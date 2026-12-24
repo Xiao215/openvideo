@@ -1,0 +1,41 @@
+{
+  "name": "openvideo",
+  "version": "0.1.0",
+  "description": "Open-source, local-first agent-native video editor (Tauri v2 desktop app + web studio + Rust video engine).",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Xiao215/openvideo.git"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "test:rust": "cargo test --workspace",
+    "test:ts": "pnpm -r test",
+    "test": "pnpm test:rust && pnpm test:ts",
+    "typecheck": "pnpm -r typecheck",
+    "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings",
+    "check": "pnpm typecheck && pnpm lint:rust && pnpm test && pnpm build:desktop",
+    "build:cli": "cargo build --release -p video-cli",
+    "build:shared": "pnpm --filter @video-editor/shared build",
+    "build:desktop": "pnpm --filter @video-editor/desktop build",
+    "dev": "pnpm --filter @video-editor/desktop dev:full",
+    "desktop:dev": "pnpm --filter @video-editor/desktop tauri dev",
+    "desktop:build": "pnpm --filter @video-editor/desktop tauri build",
+    "benchmark": "node eval/run_benchmark.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

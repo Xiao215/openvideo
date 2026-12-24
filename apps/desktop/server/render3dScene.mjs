@@ -1,0 +1,392 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, execFileSync } from "node:child_process";
+import { chromium } from "playwright-core";
+import { synthesizeTravelScoreWav } from "./synthScore.mjs";
+
+const CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+async function renderFrameSlice({
+  browser,
+  config,
+  width,
+  height,
+  fps,
+  crf,
+  viteUrl,
+  startFrame,
+  endFrame,
+  outSegMp4,
+  pendingSnaps,
+  snapshotDir,
+  workerIdx,
+}) {
+  const page = await browser.newPage({
+    viewport: { width, height },
+    deviceScaleFactor: 1,
+  });
+  page.on("pageerror", (err) => console.error(`[3D Worker ${workerIdx}]`, err));
+  try {
+    await page.goto(viteUrl, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
+      timeout: 30_000,
+    });
+    const initRes = await page.evaluate(
+      async ({ cfg, w, h }) => await window.__initCutGraphScene(cfg, w, h),
+      { cfg: config, w: width, h: height }
+    );
+    if (!initRes?.ok) {
+      throw new Error(`Worker ${workerIdx} failed to initialize scene`);
+    }
+
+    const ff = spawn(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-framerate",
+        String(fps),
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        String(crf),
+        "-pix_fmt",
+        "yuv420p",
+        outSegMp4,
+      ],
+      { stdio: ["pipe", "inherit", "inherit"] }
+    );
+
+    const ffDone = new Promise((resolve, reject) => {
+      ff.on("error", reject);
+      ff.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg worker ${workerIdx} exited with code ${code}`));
+      });
+    });
+
+    const totalSlice = endFrame - startFrame;
+    const t0 = Date.now();
+    for (let f = startFrame; f < endFrame; f++) {
+      const t = f / fps;
+      const b64 = await page.evaluate((ts) => {
+        window.__renderCutGraphFrame(ts);
+        const c = document.getElementById("render-canvas");
+        const url = c.toDataURL("image/jpeg", 0.92);
+        return url.slice(url.indexOf(",") + 1);
+      }, t);
+      const buf = Buffer.from(b64, "base64");
+
+      const snapName = pendingSnaps.get(f);
+      if (snapName && snapshotDir) {
+        fs.writeFileSync(path.join(snapshotDir, snapName), buf);
+      }
+
+      if (!ff.stdin.write(buf)) {
+        await new Promise((r) => ff.stdin.once("drain", r));
+      }
+
+      const doneInSlice = f - startFrame + 1;
+      if (doneInSlice % 240 === 0 || doneInSlice === totalSlice) {
+        const dt = ((Date.now() - t0) / 1000).toFixed(1);
+        console.log(
+          `  [GPU Worker ${workerIdx}] ${doneInSlice}/${totalSlice} frames (${dt}s)`
+        );
+      }
+    }
+
+    ff.stdin.end();
+    await ffDone;
+  } finally {
+    await page.close();
+  }
+}
+
+/**
+ * Parallel Hardware-Accelerated Metal-GPU 3D Scene Renderer for CutGraph.
+ * Splits the timeline across `workers` parallel WebGL2 Chrome pages, encodes slices concurrently,
+ * losslessly concatenates them, and muxes the synchronized stereo DSP travel soundtrack!
+ */
+export async function render3dSceneToMp4({
+  config,
+  outMp4,
+  width = 1080,
+  height = 1920,
+  fps = 60,
+  crf = 17,
+  workers = 4,
+  viteUrl = "http://localhost:1425/?sceneRender=1",
+  snapshotTimes = [],
+  snapshotDir = null,
+}) {
+  fs.mkdirSync(path.dirname(outMp4), { recursive: true });
+  if (snapshotDir) fs.mkdirSync(snapshotDir, { recursive: true });
+
+  // 1. Synthesize custom stereo ambient-electronic travel score synced to journeys
+  const wavPath = outMp4.replace(/\.mp4$/i, "_score.wav");
+  synthesizeTravelScoreWav(wavPath, config);
+
+  const totalFrames = Math.ceil(config.durationSec * fps);
+  const shardCount = Math.max(1, Math.min(workers, Math.ceil(totalFrames / 120)));
+  const tmpDir = path.join(path.dirname(outMp4), `.tmp_3d_${Date.now()}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  const pendingSnaps = new Map(
+    snapshotTimes.map((s) => [Math.round(s.sec * fps), s.name])
+  );
+
+  console.log(
+    `[CutGraph 3D] Parallel Metal-GPU Render: ${width}x${height} @ ${fps}fps (${totalFrames} frames across ${shardCount} workers)...`
+  );
+  const tStart = Date.now();
+
+  const browser = await chromium.launch({
+    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    headless: true,
+    args: [
+      "--use-gl=angle",
+      "--use-angle=metal",
+      "--enable-webgl",
+      "--ignore-gpu-blocklist",
+      "--no-sandbox",
+      `--window-size=${width},${height}`,
+    ],
+  });
+
+  try {
+    const sliceSize = Math.ceil(totalFrames / shardCount);
+    const segPaths = [];
+    const jobs = [];
+    for (let wIdx = 0; wIdx < shardCount; wIdx++) {
+      const startFrame = wIdx * sliceSize;
+      const endFrame = Math.min(totalFrames, startFrame + sliceSize);
+      if (startFrame >= endFrame) break;
+      const outSegMp4 = path.join(tmpDir, `seg_${String(wIdx).padStart(2, "0")}.mp4`);
+      segPaths.push(outSegMp4);
+      jobs.push(
+        renderFrameSlice({
+          browser,
+          config,
+          width,
+          height,
+          fps,
+          crf,
+          viteUrl,
+          startFrame,
+          endFrame,
+          outSegMp4,
+          pendingSnaps,
+          snapshotDir,
+          workerIdx: wIdx + 1,
+        })
+      );
+    }
+
+    await Promise.all(jobs);
+
+    // Losslessly concat slices + mux synchronized stereo AAC soundtrack
+    const listFile = path.join(tmpDir, "concat.txt");
+    fs.writeFileSync(
+      listFile,
+      segPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
+    );
+    execFileSync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        listFile,
+        "-i",
+        wavPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "320k",
+        "-ar",
+        "48000",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        outMp4,
+      ],
+      { stdio: "inherit" }
+    );
+
+    const totalSec = ((Date.now() - tStart) / 1000).toFixed(1);
+    console.log(
+      `[CutGraph 3D] Finished ${totalFrames} frames in ${totalSec}s (${(
+        totalFrames / Math.max(0.1, Number(totalSec))
+      ).toFixed(1)} effective fps)!`
+    );
+    return { outMp4, wavPath, totalFrames, durationSec: config.durationSec };
+  } finally {
+    await browser.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Render crisp 1080x1920 single-frame style previews (Editorial, Modern, Journal) for Style Duels!
+ */
+export async function renderStylePreviewFrames({
+  configsByStyle,
+  outDir,
+  width = 1080,
+  height = 1920,
+  viteUrl = "http://localhost:1425/?sceneRender=1",
+}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const browser = await chromium.launch({
+    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    headless: true,
+    args: [
+      "--use-gl=angle",
+      "--use-angle=metal",
+      "--enable-webgl",
+      "--ignore-gpu-blocklist",
+      "--no-sandbox",
+    ],
+  });
+  const saved = [];
+  try {
+    const page = await browser.newPage({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+    });
+    await page.goto(viteUrl, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
+      timeout: 30_000,
+    });
+
+    for (const [styleName, { config, sampleTimes }] of Object.entries(configsByStyle)) {
+      await page.evaluate(
+        async ({ cfg, w, h }) => await window.__initCutGraphScene(cfg, w, h),
+        { cfg: config, w: width, h: height }
+      );
+      for (const st of sampleTimes) {
+        const b64 = await page.evaluate((ts) => {
+          window.__renderCutGraphFrame(ts);
+          const c = document.getElementById("render-canvas");
+          const url = c.toDataURL("image/jpeg", 0.94);
+          return url.slice(url.indexOf(",") + 1);
+        }, st.sec);
+        const outPath = path.join(outDir, `${styleName}_${st.label}.jpg`);
+        fs.writeFileSync(outPath, Buffer.from(b64, "base64"));
+        saved.push(outPath);
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+  return saved;
+}
+
+/**
+ * Render an AI-authored `custom_canvas` overlay (`render_code`) into a transparent RGBA `.mov`
+ * using headless Chrome + FFmpeg `qtrle` so it composites cleanly onto any exported MP4!
+ */
+export async function renderCustomCanvasOverlayMov({
+  overlay,
+  outMov,
+  width = 1920,
+  height = 1080,
+  fps = 30,
+  viteUrl = "http://localhost:1425/?sceneRender=1",
+}) {
+  fs.mkdirSync(path.dirname(outMov), { recursive: true });
+  const browser = await chromium.launch({
+    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    headless: true,
+    args: ["--no-sandbox", `--window-size=${width},${height}`],
+  });
+  try {
+    const page = await browser.newPage({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+    });
+    await page.goto(viteUrl, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
+      timeout: 30_000,
+    });
+    await page.evaluate(
+      ({ ov, w, h }) => window.__initCutGraphOverlay(ov, w, h),
+      { ov: overlay, w: width, h: height }
+    );
+
+    const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
+    const totalFrames = Math.ceil(dur * fps);
+
+    const ff = spawn(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        String(fps),
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "qtrle",
+        "-pix_fmt",
+        "argb",
+        outMov,
+      ],
+      { stdio: ["pipe", "inherit", "inherit"] }
+    );
+
+    const ffDone = new Promise((resolve, reject) => {
+      ff.on("error", reject);
+      ff.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
+      });
+    });
+
+    for (let f = 0; f < totalFrames; f++) {
+      const localT = f / fps;
+      const b64 = await page.evaluate((ts) => {
+        window.__renderCutGraphOverlayFrame(ts);
+        const c = document.getElementById("render-canvas");
+        const url = c.toDataURL("image/png");
+        return url.slice(url.indexOf(",") + 1);
+      }, localT);
+      const buf = Buffer.from(b64, "base64");
+      if (!ff.stdin.write(buf)) {
+        await new Promise((r) => ff.stdin.once("drain", r));
+      }
+    }
+
+    ff.stdin.end();
+    await ffDone;
+    return { outMov, totalFrames, durationSec: dur };
+  } finally {
+    await browser.close();
+  }
+}
+

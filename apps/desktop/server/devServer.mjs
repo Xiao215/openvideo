@@ -1,0 +1,968 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import {
+  callMcpTool,
+  loadConnectorConfigs,
+  queryGmailDirect,
+  queryGoogleDriveDirect,
+  saveConnectorConfigs,
+  testMcpServer,
+} from "./mcpBridge.mjs";
+import {
+  completeGoogleAuthCallback,
+  createGoogleAuthSession,
+  loadGoogleOAuthApp,
+  refreshGoogleAccessToken,
+  renderOAuthCallbackHtml,
+  saveGoogleOAuthApp,
+} from "./googleOAuth.mjs";
+import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const PORT = Number(process.env.STUDIO_API_PORT || 4242);
+
+function resolveCliBinary() {
+  const release = path.join(REPO_ROOT, "target/release/video-cli");
+  if (fs.existsSync(release)) return release;
+  const debug = path.join(REPO_ROOT, "target/debug/video-cli");
+  if (fs.existsSync(debug)) return debug;
+  throw new Error("video-cli binary not built. Run `cargo build --release -p video-cli`.");
+}
+
+async function runCli(args) {
+  const bin = resolveCliBinary();
+  const { stdout, stderr } = await execFileAsync(bin, args, {
+    maxBuffer: 25 * 1024 * 1024,
+  });
+  if (stderr && stderr.trim()) {
+    console.warn("[video-cli]", stderr.trim());
+  }
+  return JSON.parse(stdout);
+}
+
+const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
+
+function resolveCorsOrigin(req) {
+  const origin = req?.headers?.origin;
+  if (!origin) return "http://localhost:1425";
+  if (
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+    /^tauri:\/\/localhost$/i.test(origin) ||
+    /^https?:\/\/tauri\.localhost$/i.test(origin)
+  ) {
+    return origin;
+  }
+  return "http://localhost:1425";
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_JSON_BODY_BYTES) {
+      const err = new Error("Request body exceeds 32 MB limit");
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const err = new Error("Malformed JSON request body");
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function sendJson(res, status, data, req) {
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+    "Vary": "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  });
+  res.end(JSON.stringify(data));
+}
+
+function mimeForPath(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const map = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+function serveMediaFile(req, res, filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.writeHead(404);
+    res.end("Not found");
+    return;
+  }
+  const realPath = fs.realpathSync(filePath);
+  const stat = fs.statSync(realPath);
+  const mime = mimeForPath(realPath);
+  const range = req.headers.range;
+  const baseHeaders = {
+    "Content-Type": mime,
+    "Accept-Ranges": "bytes",
+    "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+    "Vary": "Origin",
+    "Cache-Control": "no-cache",
+  };
+
+  if (range) {
+    const [startStr, endStr] = range.replace(/bytes=/, "").split("-");
+    const start = parseInt(startStr, 10);
+    const end = endStr ? parseInt(endStr, 10) : stat.size - 1;
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      start >= stat.size ||
+      end < start ||
+      end >= stat.size
+    ) {
+      res.writeHead(416, {
+        ...baseHeaders,
+        "Content-Range": `bytes */${stat.size}`,
+      });
+      res.end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      ...baseHeaders,
+      "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+      "Content-Length": chunkSize,
+    });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(realPath, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, {
+      ...baseHeaders,
+      "Content-Length": stat.size,
+    });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(realPath).pipe(res);
+  }
+}
+
+function listAvailableProjects() {
+  const outRoot = path.join(REPO_ROOT, "eval/output");
+  const found = [];
+  if (fs.existsSync(outRoot)) {
+    for (const entry of fs.readdirSync(outRoot)) {
+      if (!entry.endsWith(".vproj")) continue;
+      const pdir = path.join(outRoot, entry);
+      const pfile = path.join(pdir, "project.json");
+      if (fs.existsSync(pfile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          found.push({
+            name: parsed.name || entry.replace(/\.vproj$/, ""),
+            projectDir: pdir,
+            assetCount: Array.isArray(parsed.assets) ? parsed.assets.length : 0,
+          });
+        } catch {
+          // skip unreadable project
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function discoverDefaultProject() {
+  const candidates = [
+    path.join(REPO_ROOT, "eval/output/showcase_mixed.vproj"),
+    path.join(REPO_ROOT, "eval/output/icml_demo.vproj"),
+    path.join(REPO_ROOT, "eval/output/benchmark.vproj"),
+    path.join(REPO_ROOT, ".vproj"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "project.json"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+      "Vary": "Origin",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+    });
+    res.end();
+    return;
+  }
+
+  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+  const pathname = url.pathname;
+
+  try {
+    if (req.method === "GET" && pathname === "/api/health") {
+      return sendJson(res, 200, {
+        ok: true,
+        cli: resolveCliBinary(),
+        defaultProjectDir: discoverDefaultProject(),
+        projects: listAvailableProjects(),
+      });
+    }
+
+    if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/media") {
+      const target = url.searchParams.get("path");
+      return serveMediaFile(req, res, target);
+    }
+
+    if (req.method === "GET" && pathname === "/api/thumb-base64") {
+      const target = url.searchParams.get("path");
+      if (!target || !fs.existsSync(target)) {
+        return sendJson(res, 404, { error: "Thumbnail not found" });
+      }
+      const b64 = fs.readFileSync(target).toString("base64");
+      return sendJson(res, 200, { base64: b64 });
+    }
+
+    if (req.method === "POST" && pathname === "/api/index") {
+      const body = await readJsonBody(req);
+      const rootDir = body.rootDir;
+      if (!rootDir || !fs.existsSync(rootDir)) {
+        return sendJson(res, 400, { error: `Folder not found: ${rootDir}` });
+      }
+      const projectDir =
+        body.projectDir ||
+        path.join(REPO_ROOT, "eval/output", `${path.basename(rootDir)}.vproj`);
+      const args = ["index", "--dir", rootDir, "--out", projectDir];
+      if (body.name) args.push("--name", body.name);
+      if (body.minName) args.push("--min-name", body.minName);
+      if (body.maxFiles) args.push("--max-files", String(body.maxFiles));
+      if (body.audioPath) args.push("--audio", body.audioPath);
+      const project = await runCli(args);
+      return sendJson(res, 200, project);
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/load") {
+      const body = await readJsonBody(req);
+      const pfile = path.join(body.projectDir, "project.json");
+      if (!fs.existsSync(pfile)) {
+        return sendJson(res, 404, { error: "project.json not found" });
+      }
+      const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      return sendJson(res, 200, project);
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/create-blank") {
+      const body = await readJsonBody(req);
+      const rawName = String(body.name || "Untitled Cut").trim() || "Untitled Cut";
+      const slug = rawName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "untitled";
+      const projectDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${Date.now()}.vproj`);
+      fs.mkdirSync(path.join(projectDir, "uploads"), { recursive: true });
+      fs.mkdirSync(path.join(projectDir, "exports"), { recursive: true });
+      const project = {
+        id: `proj_${Date.now()}`,
+        name: rawName,
+        root_dir: path.join(projectDir, "uploads"),
+        project_dir: projectDir,
+        assets: [],
+        branches: {
+          main: {
+            name: "main",
+            width: Number(body.width) || 1920,
+            height: Number(body.height) || 1080,
+            fps: 30,
+            video_clips: [],
+            audio_clips: [],
+            overlays: [],
+            captions: [],
+          },
+        },
+        active_branch: "main",
+        story_plan: null,
+        pending_diff: null,
+      };
+      fs.writeFileSync(path.join(projectDir, "project.json"), JSON.stringify(project, null, 2));
+      return sendJson(res, 200, project);
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/save") {
+      const body = await readJsonBody(req);
+      const proj = body.project;
+      if (!proj?.project_dir) {
+        return sendJson(res, 400, { error: "Missing project.project_dir" });
+      }
+      fs.mkdirSync(proj.project_dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(proj.project_dir, "project.json"),
+        JSON.stringify(proj, null, 2)
+      );
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/url") {
+      const body = await readJsonBody(req);
+      const added = await runCli([
+        "fetch-audio",
+        "--url",
+        body.url,
+        "--project",
+        body.projectDir,
+      ]);
+      return sendJson(res, 200, added);
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/file") {
+      const body = await readJsonBody(req);
+      const added = await runCli([
+        "add-audio",
+        "--file",
+        body.filePath,
+        "--project",
+        body.projectDir,
+      ]);
+      return sendJson(res, 200, added);
+    }
+
+    if (req.method === "POST" && pathname === "/api/lint") {
+      const body = await readJsonBody(req);
+      const args = ["lint", "--project", body.projectDir];
+      if (body.autofix) args.push("--autofix");
+      const report = await runCli(args);
+      const project = JSON.parse(
+        fs.readFileSync(path.join(body.projectDir, "project.json"), "utf8")
+      );
+      return sendJson(res, 200, { project, report });
+    }
+
+    if (req.method === "POST" && pathname === "/api/render") {
+      const body = await readJsonBody(req);
+      const outPath =
+        body.outPath || path.join(body.projectDir, "exports", `cut_${Date.now()}.mp4`);
+      const pfile = path.join(body.projectDir, "project.json");
+      const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
+      const activeTl = proj?.branches?.[proj.active_branch];
+      const customOverlays = (activeTl?.overlays ?? []).filter(
+        (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
+      );
+
+      const baseOut =
+        customOverlays.length > 0
+          ? outPath.replace(/\.mp4$/i, "_base.mp4")
+          : outPath;
+
+      const args = [
+        "render",
+        "--project",
+        body.projectDir,
+        "--out",
+        baseOut,
+        "--crf",
+        String(body.crf ?? 19),
+      ];
+      const result = await runCli(args);
+
+      // Composite any AI-authored `custom_canvas` animations (flying whale, particles, etc.) with full alpha!
+      if (customOverlays.length > 0 && fs.existsSync(baseOut)) {
+        const w = Number(activeTl?.width) || 1920;
+        const h = Number(activeTl?.height) || 1080;
+        const fps = Number(activeTl?.fps) || 30;
+        const tmpDir = path.join(body.projectDir, "exports", `.custom_ov_${Date.now()}`);
+        fs.mkdirSync(tmpDir, { recursive: true });
+        try {
+          const movs = [];
+          for (let i = 0; i < customOverlays.length; i++) {
+            const ov = customOverlays[i];
+            const movPath = path.join(tmpDir, `custom_${i}.mov`);
+            await renderCustomCanvasOverlayMov({
+              overlay: ov,
+              outMov: movPath,
+              width: w,
+              height: h,
+              fps,
+            });
+            movs.push({ ov, movPath });
+          }
+          const ffArgs = ["-y", "-loglevel", "error", "-i", baseOut];
+          const filters = [];
+          let curV = "[0:v]";
+          movs.forEach(({ ov, movPath }, idx) => {
+            const st = Math.max(0, Number(ov.timeline_start) || 0);
+            const en = st + Math.max(0.5, Number(ov.duration) || 3);
+            ffArgs.push("-itsoffset", st.toFixed(3), "-i", movPath);
+            const inIdx = idx + 1;
+            const outV = idx + 1 === movs.length ? "[vout]" : `[cv${idx}]`;
+            filters.push(
+              `${curV}[${inIdx}:v]overlay=0:0:enable='between(t,${st.toFixed(3)},${en.toFixed(3)})':eof_action=pass${outV}`
+            );
+            curV = outV;
+          });
+          ffArgs.push(
+            "-filter_complex",
+            filters.join(";"),
+            "-map",
+            curV,
+            "-map",
+            "0:a?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            String(body.crf ?? 19),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            outPath
+          );
+          await execFileAsync("ffmpeg", ffArgs, { maxBuffer: 25 * 1024 * 1024 });
+          fs.rmSync(baseOut, { force: true });
+          result.output = outPath;
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === "POST" && pathname === "/api/ai/proxy") {
+      const body = await readJsonBody(req);
+      const targetUrl = String(body.url || "");
+      const method = body.method === "GET" ? "GET" : "POST";
+      if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+        return sendJson(res, 400, { error: "Invalid target URL" });
+      }
+      const headers = {};
+      if (body.apiKey) {
+        headers["Authorization"] = `Bearer ${body.apiKey}`;
+      } else {
+        headers["Authorization"] = "Bearer local-bridge";
+      }
+      if (method === "POST") {
+        headers["Content-Type"] = "application/json";
+      }
+      const upstream = await fetch(targetUrl, {
+        method,
+        headers,
+        body: method === "POST" ? JSON.stringify(body.payload ?? {}) : undefined,
+      });
+      const text = await upstream.text();
+      res.writeHead(upstream.status, {
+        "Content-Type": upstream.headers.get("content-type") || "application/json",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(text);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/export-fcpxml") {
+      const body = await readJsonBody(req);
+      const outPath =
+        body.outPath || path.join(body.projectDir, "exports", `cut_${Date.now()}.fcpxml`);
+      const result = await runCli([
+        "export-fcpxml",
+        "--project",
+        body.projectDir,
+        "--out",
+        outPath,
+      ]);
+      return sendJson(res, 200, result);
+    }
+
+    // ── Drag-and-Drop / Attach Document, Image, or Media Upload into Project ──
+    if (req.method === "POST" && pathname === "/api/project/upload") {
+      const body = await readJsonBody(req);
+      const projectDir = body.projectDir;
+      const rawName = String(body.filename || `upload_${Date.now()}.txt`);
+      const safeName = rawName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
+      const mime = String(body.mimeType || "application/octet-stream").toLowerCase();
+      const b64 = String(body.base64 || "");
+      if (!projectDir || !fs.existsSync(path.join(projectDir, "project.json"))) {
+        return sendJson(res, 400, { error: "Active project not found" });
+      }
+      const uploadDir = path.join(projectDir, "uploads");
+      fs.mkdirSync(uploadDir, { recursive: true });
+      const filePath = path.join(uploadDir, `${Date.now()}_${safeName}`);
+      const buf = Buffer.from(b64, "base64");
+      fs.writeFileSync(filePath, buf);
+
+      const pfile = path.join(projectDir, "project.json");
+      const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const ext = path.extname(safeName).toLowerCase().replace(/^\./, "");
+
+      const isImage =
+        mime.startsWith("image/") ||
+        ["png", "jpg", "jpeg", "webp", "gif", "heic"].includes(ext);
+      const isAudio =
+        mime.startsWith("audio/") ||
+        ["mp3", "wav", "m4a", "aac", "flac", "ogg"].includes(ext);
+      const isVideo =
+        mime.startsWith("video/") ||
+        ["mp4", "mov", "m4v", "mkv", "webm"].includes(ext);
+
+      let asset;
+      let textExcerpt = "";
+
+      if (isImage) {
+        const count = project.assets.filter((a) => a.kind === "photo").length + 1;
+        const id = `p${String(count).padStart(2, "0")}`;
+        asset = {
+          id,
+          path: filePath,
+          filename: rawName,
+          kind: "photo",
+          width: Number(body.width) || 1920,
+          height: Number(body.height) || 1080,
+          duration_sec: 3.0,
+          fps: 30,
+          has_audio: false,
+          proxy_path: filePath,
+          thumb_path: filePath,
+          keyframes: [],
+          captured_at: null,
+          data_preview: null,
+          scene_config: null,
+          signals: {
+            sharpness: 88,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 90,
+            orientation:
+              (Number(body.height) || 1080) > (Number(body.width) || 1920)
+                ? "portrait"
+                : "landscape",
+            scene_group: count,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: `Uploaded image (${rawName}, ${(buf.length / 1024).toFixed(0)} KB)`,
+            tags: ["uploaded", "image", "reference"],
+          },
+        };
+      } else if (isAudio) {
+        const count = project.assets.filter((a) => a.kind === "audio").length + 1;
+        const id = `a${String(count).padStart(2, "0")}`;
+        asset = {
+          id,
+          path: filePath,
+          filename: rawName,
+          kind: "audio",
+          width: 0,
+          height: 0,
+          duration_sec: 30.0,
+          fps: 0,
+          has_audio: true,
+          proxy_path: filePath,
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: null,
+          scene_config: null,
+          signals: {
+            sharpness: 0,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            quality_score: 90,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: `Uploaded audio (${rawName})`,
+            tags: ["uploaded", "audio"],
+          },
+        };
+      } else if (isVideo) {
+        const count = project.assets.filter((a) => a.kind === "video").length + 1;
+        const id = `v${String(count).padStart(2, "0")}`;
+        asset = {
+          id,
+          path: filePath,
+          filename: rawName,
+          kind: "video",
+          width: 1920,
+          height: 1080,
+          duration_sec: 10.0,
+          fps: 30,
+          has_audio: true,
+          proxy_path: filePath,
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: null,
+          scene_config: null,
+          signals: {
+            sharpness: 85,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 88,
+            orientation: "landscape",
+            scene_group: count,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: `Uploaded video (${rawName}, ${(buf.length / (1024 * 1024)).toFixed(1)} MB)`,
+            tags: ["uploaded", "video"],
+          },
+        };
+      } else {
+        // Document / Data file (.csv, .md, .txt, .json, .pdf, .srt, etc.)
+        const count = project.assets.filter((a) => a.kind === "data").length + 1;
+        const id = `d${String(count).padStart(2, "0")}`;
+        let decoded = "";
+        if (ext === "pdf") {
+          // Extract readable ASCII/UTF-8 text runs from PDF cleanly without external binary deps
+          const latin = buf.toString("latin1");
+          const chunks = latin.match(/\(([^()\\]{4,160})\)/g) || [];
+          decoded = chunks
+            .map((c) => c.slice(1, -1))
+            .filter((s) => /[a-zA-Z0-9\u4e00-\u9fff]{3}/.test(s))
+            .slice(0, 120)
+            .join(" ");
+          if (!decoded.trim()) {
+            decoded = `[PDF Document: ${rawName}, ${(buf.length / 1024).toFixed(1)} KB]`;
+          }
+        } else {
+          decoded = buf.toString("utf8");
+        }
+        const totalLines = decoded.split("\n").length;
+        textExcerpt = decoded.slice(0, 6000);
+        const caption =
+          ext === "csv"
+            ? `CSV dataset (${Math.max(0, totalLines - 1)} rows, ${(buf.length / 1024).toFixed(1)} KB)`
+            : `${(ext || "DOC").toUpperCase()} document (${totalLines} lines, ${(buf.length / 1024).toFixed(1)} KB)`;
+        asset = {
+          id,
+          path: filePath,
+          filename: rawName,
+          kind: "data",
+          width: 0,
+          height: 0,
+          duration_sec: 0,
+          fps: 0,
+          has_audio: false,
+          proxy_path: "",
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: textExcerpt,
+          scene_config: null,
+          signals: {
+            sharpness: 100,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: caption,
+            tags: ["data", ext || "doc", "uploaded"],
+          },
+        };
+      }
+
+      project.assets.push(asset);
+      fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+      return sendJson(res, 200, { ok: true, asset, project, textExcerpt });
+    }
+
+    // ── MCP & External Connectors (Google OAuth 2.0 + PKCE, Drive, Gmail, Custom MCP) ──
+    if (req.method === "GET" && pathname === "/api/connectors") {
+      const appCfg = loadGoogleOAuthApp();
+      return sendJson(res, 200, {
+        connectors: loadConnectorConfigs(),
+        googleOAuth: {
+          configured: Boolean(appCfg.clientId),
+          clientIdPreview: appCfg.clientId ? `${appCfg.clientId.slice(0, 14)}…` : "",
+          redirectUri: appCfg.redirectUri,
+        },
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/oauth/google/config") {
+      const body = await readJsonBody(req);
+      const saved = saveGoogleOAuthApp({
+        clientId: body.clientId,
+        clientSecret: body.clientSecret,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        configured: Boolean(saved.clientId),
+        redirectUri: saved.redirectUri,
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/oauth/google/start") {
+      const body = await readJsonBody(req);
+      const kind = body.kind === "gmail" ? "gmail" : "gdrive";
+      const session = createGoogleAuthSession(kind);
+      return sendJson(res, 200, session);
+    }
+
+    if (req.method === "GET" && pathname === "/api/oauth/google/callback") {
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      const errParam = url.searchParams.get("error") || "";
+      try {
+        const done = await completeGoogleAuthCallback({ code, state, error: errParam });
+        const list = loadConnectorConfigs();
+        const updated = list.map((c) =>
+          c.kind === done.connectorKind
+            ? {
+                ...c,
+                enabled: true,
+                status: "connected",
+                authToken: done.accessToken,
+                refreshToken: done.refreshToken || c.refreshToken || "",
+                expiresAt: done.expiresAt,
+                accountEmail: done.profile.email || c.accountEmail || "",
+                accountName: done.profile.name || c.accountName || "",
+                accountPicture: done.profile.picture || c.accountPicture || "",
+              }
+            : c
+        );
+        saveConnectorConfigs(updated);
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: true,
+            connectorKind: done.connectorKind,
+            email: done.profile.email,
+          })
+        );
+        return;
+      } catch (oauthErr) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          renderOAuthCallbackHtml({
+            ok: false,
+            connectorKind: "gdrive",
+            error: oauthErr instanceof Error ? oauthErr.message : String(oauthErr),
+          })
+        );
+        return;
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/api/oauth/google/disconnect") {
+      const body = await readJsonBody(req);
+      const kind = body.kind === "gmail" ? "gmail" : "gdrive";
+      const updated = loadConnectorConfigs().map((c) =>
+        c.kind === kind
+          ? {
+              ...c,
+              enabled: false,
+              status: "disconnected",
+              authToken: "",
+              refreshToken: "",
+              expiresAt: 0,
+              accountEmail: "",
+              accountName: "",
+              accountPicture: "",
+            }
+          : c
+      );
+      saveConnectorConfigs(updated);
+      return sendJson(res, 200, { ok: true, connectors: updated });
+    }
+
+    if (req.method === "POST" && pathname === "/api/connectors/save") {
+      const body = await readJsonBody(req);
+      const saved = saveConnectorConfigs(Array.isArray(body.connectors) ? body.connectors : []);
+      return sendJson(res, 200, { ok: true, connectors: saved });
+    }
+
+    if (req.method === "POST" && pathname === "/api/mcp/test") {
+      const body = await readJsonBody(req);
+      const result = await testMcpServer(String(body.mcpUrl || ""), String(body.authToken || ""));
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === "POST" && pathname === "/api/mcp/call") {
+      const body = await readJsonBody(req);
+      const called = await callMcpTool(
+        String(body.mcpUrl || ""),
+        String(body.toolName || ""),
+        body.args || {},
+        String(body.authToken || "")
+      );
+      return sendJson(res, 200, called);
+    }
+
+    if (
+      req.method === "POST" &&
+      (pathname === "/api/connectors/gdrive/import" || pathname === "/api/connectors/gmail/import")
+    ) {
+      const body = await readJsonBody(req);
+      const isGmail = pathname.includes("/gmail/");
+      const query = String(body.query || "");
+      const mcpUrl = String(body.mcpUrl || "").trim();
+      let authToken = String(body.authToken || "").trim();
+      const projectDir = String(body.projectDir || "");
+
+      // Auto-resolve & auto-refresh stored Google OAuth token if caller didn't pass an explicit token
+      const savedConns = loadConnectorConfigs();
+      const savedConn = savedConns.find((c) => c.kind === (isGmail ? "gmail" : "gdrive"));
+      if (!authToken && savedConn?.authToken) {
+        authToken = savedConn.authToken;
+        if (
+          savedConn.refreshToken &&
+          savedConn.expiresAt &&
+          Date.now() > Number(savedConn.expiresAt) - 60_000
+        ) {
+          const refreshed = await refreshGoogleAccessToken(savedConn.refreshToken);
+          authToken = refreshed.accessToken;
+          saveConnectorConfigs(
+            savedConns.map((c) =>
+              c.id === savedConn.id
+                ? { ...c, authToken: refreshed.accessToken, expiresAt: refreshed.expiresAt }
+                : c
+            )
+          );
+        }
+      }
+
+      let imported;
+      if (mcpUrl) {
+        const listed = await testMcpServer(mcpUrl, authToken);
+        const preferred = listed.tools.find((t) =>
+          isGmail
+            ? /search|list|message|email|gmail/i.test(t.name)
+            : /search|list|read|drive|file/i.test(t.name)
+        );
+        if (!preferred) {
+          throw new Error(`No matching search/read tool found on MCP server (${listed.tools.length} tools).`);
+        }
+        const callRes = await callMcpTool(mcpUrl, preferred.name, { query, q: query }, authToken);
+        imported = {
+          filename: `${isGmail ? "gmail" : "gdrive"}_mcp_${Date.now()}.md`,
+          content: callRes.text,
+          matchCount: 1,
+        };
+      } else if (isGmail) {
+        imported = await queryGmailDirect(query, authToken);
+      } else {
+        imported = await queryGoogleDriveDirect(query, authToken);
+      }
+
+      if (projectDir && fs.existsSync(path.join(projectDir, "project.json"))) {
+        const uploadDir = path.join(projectDir, "uploads");
+        fs.mkdirSync(uploadDir, { recursive: true });
+        const filePath = path.join(uploadDir, imported.filename);
+        fs.writeFileSync(filePath, imported.content, "utf8");
+        const pfile = path.join(projectDir, "project.json");
+        const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const count = project.assets.filter((a) => a.kind === "data").length + 1;
+        const asset = {
+          id: `d${String(count).padStart(2, "0")}`,
+          path: filePath,
+          filename: imported.filename,
+          kind: "data",
+          width: 0,
+          height: 0,
+          duration_sec: 0,
+          fps: 0,
+          has_audio: false,
+          proxy_path: "",
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: imported.content.slice(0, 6000),
+          scene_config: null,
+          signals: {
+            sharpness: 100,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: `${isGmail ? "Gmail" : "Google Drive"} import (${imported.matchCount} matches, ${(imported.content.length / 1024).toFixed(1)} KB)`,
+            tags: ["data", isGmail ? "gmail" : "gdrive", "connector"],
+          },
+        };
+        project.assets.push(asset);
+        fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+        return sendJson(res, 200, { ok: true, asset, project, content: imported.content });
+      }
+      return sendJson(res, 200, { ok: true, ...imported });
+    }
+
+    sendJson(res, 404, { error: `Unknown route ${pathname}` });
+  } catch (err) {
+    console.error("[devServer error]", err);
+    const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
+    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+  }
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`[OpenVideo API] listening on http://127.0.0.1:${PORT}`);
+});

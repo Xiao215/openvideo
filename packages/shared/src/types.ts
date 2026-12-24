@@ -1,0 +1,413 @@
+export type MediaKind = "video" | "photo" | "audio" | "data" | "scene_3d";
+export type Orientation = "landscape" | "portrait" | "square";
+export type EasingKind = "linear" | "ease_in_out" | "ease_out";
+export type TransitionKind =
+  | "cut"
+  | "crossfade"
+  | "dip_black"
+  | "slide_left"
+  | "slide_up"
+  | "wipe_right"
+  | "zoom_in"
+  | "flash_white"
+  | "circle_open"
+  | "radial"
+  | "pixelize";
+export type ClipLayout =
+  | "full"
+  | "pip"
+  | "split_left"
+  | "split_right"
+  | "split_top"
+  | "split_bottom";
+export type OverlayAnimation = "fade" | "slide_up" | "pop" | "typewriter";
+export type ColorLook =
+  | "natural"
+  | "warm_golden"
+  | "cool_cinema"
+  | "teal_orange"
+  | "noir_bw";
+export type OverlayKind =
+  | "title"
+  | "subtitle"
+  | "lower_third"
+  | "callout"
+  | "spotlight"
+  | "stat_counter"
+  | "kinetic_intro"
+  | "stinger_wipe"
+  | "chapter_bumper"
+  | "route_progress"
+  | "viewfinder"
+  | "custom_canvas";
+export type DiffHunkStatus = "pending" | "accepted" | "rejected";
+export type DiffHunkKind =
+  | "add_clip"
+  | "remove_clip"
+  | "modify_clip"
+  | "add_overlay"
+  | "remove_overlay"
+  | "modify_audio"
+  | "modify_style";
+export type LintSeverity = "error" | "warning" | "info";
+export type AutonomyMode = "autopilot" | "copilot" | "manual";
+export type SkillId = "travel_montage" | "talking_head" | "screen_demo" | "custom";
+
+export interface TimeRange {
+  start: number;
+  end: number;
+}
+
+export interface AssetSignals {
+  sharpness: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  quality_score: number;
+  orientation: Orientation;
+  scene_group: number;
+  culled: boolean;
+  cull_reason?: string | null;
+  dominant_hex: string;
+  beats: number[];
+  bpm?: number | null;
+  energy_curve: number[];
+  speech_segments: TimeRange[];
+  transcript?: string | null;
+  visual_caption?: string | null;
+  tags: string[];
+}
+
+export interface VideoKeyframe {
+  time: number;
+  thumb_path: string;
+  caption?: string | null;
+}
+
+export interface MediaAsset {
+  id: string;
+  path: string;
+  filename: string;
+  kind: MediaKind;
+  width: number;
+  height: number;
+  duration_sec: number;
+  fps: number;
+  has_audio: boolean;
+  proxy_path: string;
+  thumb_path: string;
+  keyframes?: VideoKeyframe[];
+  captured_at?: string | null;
+  data_preview?: string | null;
+  scene_config?: Record<string, unknown> | null;
+  signals: AssetSignals;
+}
+
+export interface MotionSpec {
+  start_scale: number;
+  end_scale: number;
+  start_x: number;
+  start_y: number;
+  end_x: number;
+  end_y: number;
+  easing: EasingKind;
+}
+
+export interface ColorGrade {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+}
+
+export interface VideoClip {
+  id: string;
+  asset_id: string;
+  track: number;
+  timeline_start: number;
+  duration: number;
+  source_in: number;
+  motion: MotionSpec;
+  transition_in: TransitionKind;
+  transition_sec: number;
+  color: ColorGrade;
+  speed: number;
+  volume: number;
+  label: string;
+  alternatives: string[];
+  reverse?: boolean;
+  flip_h?: boolean;
+  blur?: number;
+  freeze_frame?: boolean;
+  layout?: ClipLayout;
+  camera_shake?: number;
+  rgb_glitch?: number;
+  light_leak?: boolean;
+  zoom_punch?: boolean;
+}
+
+export interface AudioClip {
+  id: string;
+  asset_id: string;
+  track: number;
+  timeline_start: number;
+  duration: number;
+  source_in: number;
+  volume: number;
+  fade_in: number;
+  fade_out: number;
+  duck_under_speech: boolean;
+}
+
+export interface OverlayClip {
+  id: string;
+  kind: OverlayKind;
+  timeline_start: number;
+  duration: number;
+  text: string;
+  subtext?: string | null;
+  x: number;
+  y: number;
+  font_size: number;
+  color: string;
+  bg_color: string;
+  animation?: OverlayAnimation;
+  accent_color?: string | null;
+  box_width?: number | null;
+  box_height?: number | null;
+  render_code?: string | null;
+}
+
+export interface TimelineMarker {
+  id: string;
+  time: number;
+  label: string;
+  kind: string;
+}
+
+export interface Timeline {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  fps: number;
+  color_look?: ColorLook;
+  letterbox?: boolean;
+  vignette?: boolean;
+  film_grain?: number;
+  chapter_bar?: boolean;
+  sound_fx?: boolean;
+  voice_enhance?: boolean;
+  video_clips: VideoClip[];
+  audio_clips: AudioClip[];
+  overlays: OverlayClip[];
+  markers: TimelineMarker[];
+}
+
+export interface DiffHunk {
+  id: string;
+  kind: DiffHunkKind;
+  summary: string;
+  reason: string;
+  time_range: TimeRange;
+  status: DiffHunkStatus;
+  target_id?: string | null;
+  before_clip?: VideoClip | null;
+  after_clip?: VideoClip | null;
+  after_overlay?: OverlayClip | null;
+  after_audio?: AudioClip | null;
+  after_style?: {
+    width?: number;
+    height?: number;
+    color_look?: ColorLook;
+    letterbox?: boolean;
+    vignette?: boolean;
+    film_grain?: number;
+    chapter_bar?: boolean;
+    sound_fx?: boolean;
+    voice_enhance?: boolean;
+  } | null;
+}
+
+export interface TimelineDiff {
+  id: string;
+  prompt: string;
+  base_branch: string;
+  hunks: DiffHunk[];
+}
+
+export interface StoryBeat {
+  id: string;
+  title: string;
+  goal: string;
+  target_duration_sec: number;
+  energy: "low" | "medium" | "high" | string;
+  suggested_asset_ids: string[];
+}
+
+export interface StoryPlan {
+  title: string;
+  logline: string;
+  skill: SkillId | string;
+  target_duration_sec: number;
+  aspect_ratio: "16:9" | "9:16" | "1:1" | string;
+  music_asset_id?: string | null;
+  beats: StoryBeat[];
+}
+
+export interface DuelOption {
+  asset_id: string;
+  label: string;
+  note: string;
+}
+
+export interface DuelCard {
+  id: string;
+  title: string;
+  reason: string;
+  clip_id: string;
+  option_a: DuelOption;
+  option_b: DuelOption;
+  resolved?: "a" | "b" | string | null;
+}
+
+export interface LintIssue {
+  code: string;
+  severity: LintSeverity;
+  message: string;
+  time?: number | null;
+  clip_id?: string | null;
+  auto_fixable: boolean;
+}
+
+export interface LintReport {
+  passed: boolean;
+  score: number;
+  issues: LintIssue[];
+}
+
+export interface Project {
+  version: number;
+  name: string;
+  root_dir: string;
+  project_dir: string;
+  assets: MediaAsset[];
+  branches: Record<string, Timeline>;
+  active_branch: string;
+  pending_diff?: TimelineDiff | null;
+  story_plan?: StoryPlan | null;
+  duel_cards: DuelCard[];
+  lint_report?: LintReport | null;
+}
+
+export interface OpenAiConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  visionModel?: string;
+  timeoutMs?: number;
+}
+
+export interface SpatialPin {
+  x: number;
+  y: number;
+  time: number;
+  note?: string;
+}
+
+export interface ClarifyQuestion {
+  question: string;
+  options: string[];
+  recommended_index?: number;
+  recommended_reason?: string;
+}
+
+export interface DirectionProposal {
+  title: string;
+  style_summary: string;
+  animations: string[];
+  pacing_and_audio: string;
+  execution_prompt: string;
+  approved?: boolean;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "document" | "media";
+  sizeBytes: number;
+  dataUrl?: string;
+  textContent?: string;
+  assetId?: string;
+}
+
+export interface ConnectorConfig {
+  id: string;
+  name: string;
+  kind: "gdrive" | "gmail" | "mcp";
+  description: string;
+  enabled: boolean;
+  mcpUrl: string;
+  authToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  accountEmail?: string;
+  accountName?: string;
+  accountPicture?: string;
+  tools: Array<{ name: string; description: string }>;
+  status: "connected" | "disconnected" | "error";
+}
+
+export interface RenderedFrameSample {
+  timestamp_sec: number;
+  label: string;
+  data_url: string;
+}
+
+export interface CraftSubscores {
+  typography: number;
+  composition: number;
+  graphics_craft: number;
+  motion_flow: number;
+  prompt_fidelity: number;
+}
+
+export interface VisualCritiqueIssue {
+  severity: "critical" | "high" | "polish";
+  timestamp_sec: number;
+  axis: keyof CraftSubscores;
+  observation: string;
+  fix_directive: string;
+}
+
+export interface VisualReviewReport {
+  pass: number;
+  overall_score: number;
+  verdict: "ship" | "refine";
+  subscores: CraftSubscores;
+  summary: string;
+  strengths: string[];
+  issues: VisualCritiqueIssue[];
+  sampled_frames: RenderedFrameSample[];
+}
+
+export interface VisualReviewPassSummary {
+  pass: number;
+  overall_score: number;
+  verdict: "ship" | "refine";
+  top_fix?: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  timestamp: number;
+  steps?: string[];
+  clarify?: ClarifyQuestion[];
+  proposal?: DirectionProposal;
+  attachments?: ChatAttachment[];
+  visual_review?: VisualReviewReport;
+  review_history?: VisualReviewPassSummary[];
+  review_prompt?: string;
+}

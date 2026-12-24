@@ -1,0 +1,73 @@
+import type { MediaAsset, SkillId } from "./types";
+
+export interface EditingSkill {
+  id: SkillId;
+  name: string;
+  tagline: string;
+  defaultDurationSec: number;
+  systemDirectives: string;
+}
+
+export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
+  travel_montage: {
+    id: "travel_montage",
+    name: "Travel & Memory Montage",
+    tagline: "Beat-synced visual storytelling with Ken Burns motion, scene variety & clean titles",
+    defaultDurationSec: 36,
+    systemDirectives: `EDITING SKILL: TRAVEL & MEMORY MONTAGE
+- Open with a magnetic 2.2-3.0s visual HOOK (your strongest scenic, dramatic, or human moment) + concise cinematic Title overlay (2-5 words, never cluttered).
+- Build a clear narrative & emotional arc: Establishing Hook -> Exploration/Journey -> Hero Peak/Climax -> Warm Closing Moment.
+- SCENE VARIETY RULE: NEVER place two clips from the same scene_group back-to-back. If a scene_group has 2 great shots, pick the strongest one and record the runner-up in "alternatives" (and optionally emit a Close-Call DuelCard!).
+- PACING & MUSIC SYNC: If an audio track with beats & energy_curve is present, align cut lengths to musical phrasing (2.4-3.6s during calm intro/outro, tighter 1.5-2.4s cuts during high-energy peaks).
+- MOTION VARIETY: Alternate subtle Ken Burns motions across still photos (gentle zoom-in 1.0->1.10, zoom-out 1.10->1.0, soft pan-left, soft pan-right). Keep normal background montage shots <= 1.14 scale, EXCEPT when the user explicitly requests a zoom or places a Spatial Pin (then push to 1.38-1.65 scale targeting the pin coordinates!).
+- TRANSITIONS: Use clean hard cuts on strong music beats (60% of cuts), and expressive transitions ("crossfade", "slide_left", "zoom_in", "dip_black", 0.35-0.45s) at chapter/mood shifts.
+- PROCEDURAL ANIMATIONS: Use animation="slide_up" on opening Titles, animation="typewriter" or "pop" on LowerThird location/chapter stamps (with concise subtext), and optional letterbox=true + subtle color_look ("warm_golden" | "cool_cinema" | "teal_orange" | "natural") when fitting.
+- MIXED VIDEO + PHOTO: When real video clips (.mp4/.mov) are available, slice multiple highlight windows using distinct source_in timestamps (and optional 0.75x slow-mo or 1.4x speed-up) interleaved with still photos!
+- DO-NO-HARM: Never select assets marked culled=true. Keep color natural unless a stylistic look matches the prompt.`,
+  },
+  talking_head: {
+    id: "talking_head",
+    name: "Talking-Head + B-Roll",
+    tagline: "Tightens dialogue, covers jump cuts with B-roll & punch-ins, ducks music cleanly",
+    defaultDurationSec: 60,
+    systemDirectives: `EDITING SKILL: TALKING-HEAD + B-ROLL CREATOR
+- Anchor narrative flow on speech segments; remove dead pauses while preserving 0.15s natural breath padding.
+- Cover awkward jump cuts either with semantically matching B-roll clips or a subtle 1.12x punch-in zoom on the speaker.
+- Keep music volume gentle (0.20-0.30) with duck_under_speech=true so speech stays crystal clear.
+- Add crisp lower-third topic headers when shifting chapters and readable bottom subtitles.`,
+  },
+  screen_demo: {
+    id: "screen_demo",
+    name: "Screen Recording & Demo",
+    tagline: "Cuts dead pauses, zooms smoothly onto active UI targets, adds concise callouts",
+    defaultDurationSec: 45,
+    systemDirectives: `EDITING SKILL: SCREEN RECORDING & PRODUCT DEMO
+- Prioritize clarity and momentum: trim long idle loading/typing pauses cleanly.
+- Use smooth ease_in_out MotionSpec zooms (1.0 -> 1.45-1.75) targeting key UI areas or user spatial pins.
+- Pair key moments with short 3-6 word callout overlays positioned away from the zoomed focal point.
+- Keep cuts crisp (hard cuts) with subtle background music if provided.`,
+  },
+  custom: {
+    id: "custom",
+    name: "Custom Director",
+    tagline: "Open-ended creative direction following your exact prompt & invariants",
+    defaultDurationSec: 35,
+    systemDirectives: `EDITING SKILL: CUSTOM DIRECTOR
+- Follow the user's creative prompt closely while enforcing core filmmaking craft: zero black gaps, no culled/blurry shots, no back-to-back duplicate scene_groups, smooth audio fades, and readable typography.`,
+  },
+};
+
+export function recommendSkill(assets: MediaAsset[]): SkillId {
+  const photos = assets.filter((a) => a.kind === "photo" && !a.signals.culled);
+  const videos = assets.filter((a) => a.kind === "video" && !a.signals.culled);
+  if (photos.length >= videos.length * 2 && photos.length >= 4) {
+    return "travel_montage";
+  }
+  const hasSpeechVideo = videos.some(
+    (v) => v.has_audio && v.signals.speech_segments.length > 0 && v.duration_sec > 15
+  );
+  if (hasSpeechVideo && videos.length <= 4) {
+    return "talking_head";
+  }
+  return "travel_montage";
+}

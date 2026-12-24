@@ -1,0 +1,25 @@
+# Dependencies & build artifacts
+node_modules/
+target/
+dist/
+coverage/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+.cutgraph/
+
+# Local video projects, rendered media & personal eval scripts
+.vproj/
+*.vproj/
+eval/media/
+eval/output/
+eval/run_*_2026*.ts

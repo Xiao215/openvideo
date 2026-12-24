@@ -1,0 +1,487 @@
+import { describe, expect, it } from "vitest";
+import {
+  applySpatialPinZoom,
+  buildDeterministicCut,
+  buildDeterministicStoryPlan,
+  buildRefinementInstruction,
+  buildTravelGlobeConfigFromCsv,
+  commitDiffToProject,
+  computeTimelineDiff,
+  createTimelineBranch,
+  duplicateClipInTimeline,
+  extractFirstJsonObject,
+  materializeDiff,
+  normalizeBaseUrl,
+  pickInspectionTimestamps,
+  recommendSkill,
+  repackV1Timeline,
+  setHunkStatus,
+  snapTimelineToBeats,
+  splitClipAtTime,
+  swapClipAlternative,
+  tightenSpeechTimeline,
+  type MediaAsset,
+  type Project,
+} from "./index";
+
+function makeAsset(id: string, scene: number, quality: number): MediaAsset {
+  return {
+    id,
+    path: `/tmp/${id}.jpg`,
+    filename: `${id}.HEIC`,
+    kind: "photo",
+    width: 1920,
+    height: 1080,
+    duration_sec: 3,
+    fps: 30,
+    has_audio: false,
+    proxy_path: `/tmp/proxies/${id}.jpg`,
+    thumb_path: `/tmp/thumbs/${id}.jpg`,
+    signals: {
+      sharpness: quality,
+      brightness: 0.5,
+      contrast: 0.4,
+      saturation: 0.4,
+      quality_score: quality,
+      orientation: "landscape",
+      scene_group: scene,
+      culled: false,
+      dominant_hex: "#445566",
+      beats: [],
+      energy_curve: [],
+      speech_segments: [],
+      tags: [],
+    },
+  };
+}
+
+function makeProject(): Project {
+  return {
+    version: 1,
+    name: "Winter Trip",
+    root_dir: "/tmp",
+    project_dir: "/tmp/.vproj",
+    assets: [
+      makeAsset("p01", 1, 88),
+      makeAsset("p02", 1, 84),
+      makeAsset("p03", 2, 92),
+      makeAsset("p04", 3, 79),
+      makeAsset("p05", 4, 90),
+      {
+        id: "a01",
+        path: "/tmp/lofi.mp3",
+        filename: "lofi.mp3",
+        kind: "audio",
+        width: 0,
+        height: 0,
+        duration_sec: 90,
+        fps: 0,
+        has_audio: true,
+        proxy_path: "/tmp/lofi.mp3",
+        thumb_path: "",
+        signals: {
+          sharpness: 0,
+          brightness: 0,
+          contrast: 0,
+          saturation: 0,
+          quality_score: 0,
+          orientation: "landscape",
+          scene_group: 0,
+          culled: false,
+          dominant_hex: "#000000",
+          beats: [0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0],
+          bpm: 120,
+          energy_curve: [0.3, 0.5, 0.8, 0.9, 0.6],
+          speech_segments: [],
+          tags: [],
+        },
+      },
+    ],
+    branches: {
+      main: {
+        id: "tl-main",
+        name: "main",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        video_clips: [],
+        audio_clips: [],
+        overlays: [],
+        markers: [],
+      },
+    },
+    active_branch: "main",
+    duel_cards: [],
+  };
+}
+
+describe("openaiClient helpers", () => {
+  it("normalizes OpenAI-compatible base URLs cleanly", () => {
+    expect(normalizeBaseUrl("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787/v1");
+    expect(normalizeBaseUrl("http://127.0.0.1:8787/v1/")).toBe("http://127.0.0.1:8787/v1");
+    expect(normalizeBaseUrl("https://api.openai.com/v1/chat/completions")).toBe(
+      "https://api.openai.com/v1"
+    );
+  });
+
+  it("extracts JSON from fenced markdown blocks", () => {
+    const raw = 'Sure! Here is your plan:\n```json\n{"ok": true, "beats": [1, 2]}\n```';
+    expect(JSON.parse(extractFirstJsonObject(raw)!)).toEqual({ ok: true, beats: [1, 2] });
+  });
+});
+
+describe("deterministic story plan, diff, branching & spatial pins", () => {
+  it("builds a diverse beat-synced cut with duel cards and selective diff commit", () => {
+    let proj = makeProject();
+    const plan = buildDeterministicStoryPlan(proj, "Chill winter memories");
+    expect(plan.beats.length).toBeGreaterThanOrEqual(2);
+
+    const { proposed, diff, duelCards } = buildDeterministicCut(proj, plan);
+    expect(proposed.video_clips.length).toBe(4);
+    expect(duelCards.length).toBe(1); // p01 vs p02 in scene_group 1!
+    expect(diff.hunks.length).toBeGreaterThanOrEqual(5);
+
+    // Reject the last clip addition, accept everything else
+    let updatedDiff = diff;
+    for (const h of updatedDiff.hunks) {
+      updatedDiff = setHunkStatus(
+        updatedDiff,
+        h.id,
+        h.target_id === "c04" ? "rejected" : "accepted"
+      );
+    }
+    const preview = materializeDiff(proj.branches.main!, updatedDiff, false);
+    expect(preview.video_clips.length).toBe(3);
+
+    proj = commitDiffToProject({ ...proj, pending_diff: updatedDiff });
+    expect(proj.branches.main!.video_clips.length).toBe(3);
+    expect(proj.pending_diff).toBeNull();
+
+    // Swap alternative on the clip holding p01 (which shares scene_group 1 with p02)
+    const p01Clip = proj.branches.main!.video_clips.find((c) => c.asset_id === "p01")!;
+    expect(p01Clip).toBeDefined();
+    const swapped = swapClipAlternative(proj.branches.main!, p01Clip.id);
+    const updatedP01Clip = swapped.video_clips.find((c) => c.id === p01Clip.id)!;
+    expect(updatedP01Clip.asset_id).toBe("p02");
+    expect(updatedP01Clip.alternatives).toContain("p01");
+
+    // Branch to 9:16 vertical short without losing main
+    proj = createTimelineBranch(proj, "shorts-9x16", { width: 1080, height: 1920 });
+    expect(proj.active_branch).toBe("shorts-9x16");
+    expect(proj.branches["shorts-9x16"]!.width).toBe(1080);
+    expect(proj.branches.main!.width).toBe(1920);
+
+    // Spatial pin zoom targets the clip at t=0.5s
+    const zoomed = applySpatialPinZoom(proj.branches["shorts-9x16"]!, {
+      x: 0.72,
+      y: 0.35,
+      time: 0.5,
+    });
+    expect(zoomed.video_clips[0]!.motion.end_scale).toBeCloseTo(1.45, 2);
+    expect(zoomed.video_clips[0]!.motion.end_x).toBeCloseTo(0.72, 2);
+
+    // Diff detects the motion change as 1 single modify hunk
+    const pinDiff = computeTimelineDiff(
+      "d-pin",
+      "Zoom into pin",
+      proj.branches["shorts-9x16"]!,
+      zoomed
+    );
+    expect(pinDiff.hunks.length).toBe(1);
+    expect(pinDiff.hunks[0]!.kind).toBe("modify_clip");
+  });
+
+  it("repacks gaps cleanly and recommends skills accurately", () => {
+    const proj = makeProject();
+    expect(recommendSkill(proj.assets)).toBe("travel_montage");
+
+    const talkingHeadAssets: MediaAsset[] = [
+      {
+        ...makeAsset("v01", 1, 85),
+        kind: "video",
+        duration_sec: 48,
+        has_audio: true,
+        signals: {
+          ...makeAsset("v01", 1, 85).signals,
+          speech_segments: [{ start: 1, end: 22 }],
+        },
+      },
+    ];
+    expect(recommendSkill(talkingHeadAssets)).toBe("talking_head");
+
+    const gapped = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c1",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 1.5,
+          duration: 2.0,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "One",
+          alternatives: [],
+        },
+        {
+          id: "c2",
+          asset_id: "p03",
+          track: 1,
+          timeline_start: 6.0,
+          duration: 3.0,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "Two",
+          alternatives: [],
+        },
+      ],
+    };
+    const packed = repackV1Timeline(gapped);
+    expect(packed.video_clips[0]!.timeline_start).toBe(0);
+    expect(packed.video_clips[1]!.timeline_start).toBe(2);
+  });
+
+  it("computes and materializes modify_style diff hunks for look and aspect changes", () => {
+    const proj = makeProject();
+    const base = proj.branches.main!;
+    const proposed = {
+      ...base,
+      width: 1080,
+      height: 1920,
+      color_look: "noir_bw" as const,
+      letterbox: true,
+      vignette: true,
+      film_grain: 0.3,
+      chapter_bar: true,
+    };
+    const diff = computeTimelineDiff("d-style", "Noir vertical reel", base, proposed);
+    expect(diff.hunks.length).toBe(1);
+    expect(diff.hunks[0]!.kind).toBe("modify_style");
+
+    const applied = materializeDiff(base, diff, true);
+    expect(applied.width).toBe(1080);
+    expect(applied.height).toBe(1920);
+    expect(applied.color_look).toBe("noir_bw");
+    expect(applied.letterbox).toBe(true);
+    expect(applied.vignette).toBe(true);
+    expect(applied.film_grain).toBeCloseTo(0.3, 2);
+    expect(applied.chapter_bar).toBe(true);
+
+    const rejected = materializeDiff(base, setHunkStatus(diff, diff.hunks[0]!.id, "rejected"), false);
+    expect(rejected.width).toBe(1920);
+    expect(rejected.color_look).toBeUndefined();
+  });
+
+  it("splits clips cleanly at playhead and snaps cuts to music beats", () => {
+    const proj = makeProject();
+    const videoAsset: MediaAsset = {
+      ...makeAsset("v01", 9, 90),
+      kind: "video",
+      duration_sec: 12,
+      has_audio: true,
+    };
+    const assets = [...proj.assets, videoAsset];
+    const tl = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c01",
+          asset_id: "v01",
+          track: 1,
+          timeline_start: 0,
+          duration: 4.15,
+          source_in: 2.0,
+          motion: { start_scale: 1, end_scale: 1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1.5,
+          volume: 1,
+          label: "Intro",
+          alternatives: [],
+        },
+        {
+          id: "c02",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 4.15,
+          duration: 2.0,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.08, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "Second",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [
+        {
+          id: "au01",
+          asset_id: "a01",
+          track: 2,
+          timeline_start: 0,
+          duration: 10,
+          source_in: 0,
+          volume: 0.85,
+          fade_in: 0.5,
+          fade_out: 1.0,
+          duck_under_speech: true,
+        },
+      ],
+    };
+
+    // Beat snap should snap c01 end (4.15) to nearest beat 4.0!
+    const snapped = snapTimelineToBeats(tl, assets);
+    expect(snapped.video_clips[0]!.duration).toBe(4.0);
+    expect(snapped.video_clips[1]!.timeline_start).toBe(4.0);
+
+    // Split c01 at t=2.0s: right half source_in should advance by 2.0 * 1.5 = 3.0 -> 5.0!
+    const split = splitClipAtTime(snapped, 2.0, assets);
+    expect(split).not.toBeNull();
+    expect(split!.video_clips.length).toBe(3);
+    expect(split!.video_clips[0]!.duration).toBe(2.0);
+    expect(split!.video_clips[1]!.duration).toBe(2.0);
+    expect(split!.video_clips[1]!.source_in).toBeCloseTo(5.0, 2);
+
+    // Duplicate clip should insert a contiguous copy right after c01
+    const duped = duplicateClipInTimeline(split!, "c01");
+    expect(duped.video_clips.length).toBe(4);
+    expect(duped.video_clips[1]!.label).toContain("(copy)");
+
+    // Tighten speech should slice out dead silence (>0.65s) and enable Studio Voice EQ!
+    const speechAsset: MediaAsset = {
+      ...videoAsset,
+      id: "v_talk",
+      duration_sec: 14,
+      signals: {
+        ...videoAsset.signals,
+        speech_segments: [
+          { start: 0.5, end: 3.0 },
+          { start: 6.0, end: 9.5 },
+        ],
+      },
+    };
+    const talkTl = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          ...tl.video_clips[0]!,
+          id: "talk1",
+          asset_id: "v_talk",
+          source_in: 0,
+          duration: 12,
+          speed: 1,
+        },
+      ],
+    };
+    const tightened = tightenSpeechTimeline(talkTl, [...assets, speechAsset]);
+    expect(tightened.timeline.voice_enhance).toBe(true);
+    expect(tightened.timeline.video_clips.length).toBe(2);
+    expect(tightened.removedSec).toBeGreaterThanOrEqual(4.0);
+  });
+
+  it("picks smart inspection timestamps for custom_canvas & builds semantic-gradient refinement prompts", () => {
+    const proj = makeProject();
+    const tl = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c01",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 0,
+          duration: 10,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.05, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "Sky",
+          alternatives: [],
+        },
+      ],
+      overlays: [
+        {
+          id: "ov_whale",
+          kind: "custom_canvas" as const,
+          text: "Flying Whale",
+          timeline_start: 1.0,
+          duration: 5.0,
+          x: 0.5,
+          y: 0.5,
+          font_size: 42,
+          color: "#ffffff",
+          bg_color: "transparent",
+          render_code: "ctx.fillRect(0,0,10,10);",
+        },
+      ],
+    };
+
+    const moments = pickInspectionTimestamps(tl, proj, null);
+    expect(moments.length).toBe(4);
+    expect(moments[0]!.timeSec).toBeGreaterThanOrEqual(1.0);
+    expect(moments[3]!.timeSec).toBeLessThanOrEqual(6.0);
+    expect(moments[0]!.timeSec).toBeLessThan(moments[2]!.timeSec);
+
+    const refinePrompt = buildRefinementInstruction("Add a glowing whale flying across the sky", {
+      pass: 1,
+      overall_score: 71,
+      verdict: "refine",
+      subscores: {
+        typography: 90,
+        composition: 75,
+        graphics_craft: 62,
+        motion_flow: 70,
+        prompt_fidelity: 74,
+      },
+      summary: "Whale silhouette looks flat.",
+      strengths: ["Clean sky backdrop"],
+      issues: [
+        {
+          severity: "high",
+          timestamp_sec: 3.1,
+          axis: "graphics_craft",
+          observation: "Whale body lacks layered shading and rim highlight",
+          fix_directive: "Add multi-stop radial gradient belly glow and trailing mist particles",
+        },
+      ],
+      sampled_frames: [],
+    });
+    expect(refinePrompt).toContain("Pass 1 scored 71/100");
+    expect(refinePrompt).toContain("Add multi-stop radial gradient belly glow");
+    expect(refinePrompt).toContain("PRESERVE THESE STRENGTHS");
+  });
+
+  it("parses travel itinerary CSV into a deterministic 3D Travel Globe scene config", () => {
+    const csv = [
+      "Date,From,To,Country,Mode,Service,Status",
+      "2026-01-12,Toronto,Tokyo,Japan,Flight,AC 1,Verified",
+      "2026-01-18,Tokyo,Kyoto,Japan,Train,Nozomi,Verified",
+      "2026-02-02,Kyoto,Osaka,Japan,Bus,Local,Unconfirmed",
+    ].join("\n");
+    const cfg = buildTravelGlobeConfigFromCsv(csv, { year: "2026" });
+    expect(cfg.personName).toBe("Traveler");
+    expect(cfg.year).toBe("2026");
+    expect(cfg.legs.length).toBe(2);
+    expect(cfg.legs[0]!.mode).toBe("Flight");
+    expect(cfg.legs[1]!.mode).toBe("Train");
+    expect(cfg.summary.flights).toBe(1);
+    expect(cfg.summary.trains).toBe(1);
+    expect(cfg.summary.totalDistanceKm).toBeGreaterThan(10000);
+  });
+});

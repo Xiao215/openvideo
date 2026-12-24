@@ -1,0 +1,641 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Video,
+    Photo,
+    Audio,
+    Data,
+    Scene3d,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    Landscape,
+    Portrait,
+    Square,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoKeyframe {
+    pub time: f64,
+    pub thumb_path: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetSignals {
+    pub sharpness: f64,
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub quality_score: f64,
+    pub orientation: Orientation,
+    pub scene_group: u32,
+    pub culled: bool,
+    pub cull_reason: Option<String>,
+    pub dominant_hex: String,
+    #[serde(default)]
+    pub beats: Vec<f64>,
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub energy_curve: Vec<f64>,
+    #[serde(default)]
+    pub speech_segments: Vec<TimeRange>,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub visual_caption: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl Default for AssetSignals {
+    fn default() -> Self {
+        Self {
+            sharpness: 50.0,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.4,
+            quality_score: 50.0,
+            orientation: Orientation::Landscape,
+            scene_group: 0,
+            culled: false,
+            cull_reason: None,
+            dominant_hex: "#20242c".to_string(),
+            beats: Vec::new(),
+            bpm: None,
+            energy_curve: Vec::new(),
+            speech_segments: Vec::new(),
+            transcript: None,
+            visual_caption: None,
+            tags: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: String,
+    pub path: String,
+    pub filename: String,
+    pub kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f64,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub proxy_path: String,
+    pub thumb_path: String,
+    #[serde(default)]
+    pub keyframes: Vec<VideoKeyframe>,
+    #[serde(default)]
+    pub captured_at: Option<String>,
+    #[serde(default)]
+    pub data_preview: Option<String>,
+    #[serde(default)]
+    pub scene_config: Option<serde_json::Value>,
+    pub signals: AssetSignals,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EasingKind {
+    Linear,
+    EaseInOut,
+    EaseOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionSpec {
+    pub start_scale: f64,
+    pub end_scale: f64,
+    pub start_x: f64,
+    pub start_y: f64,
+    pub end_x: f64,
+    pub end_y: f64,
+    #[serde(default = "default_easing")]
+    pub easing: EasingKind,
+}
+
+fn default_easing() -> EasingKind {
+    EasingKind::EaseInOut
+}
+
+impl Default for MotionSpec {
+    fn default() -> Self {
+        Self {
+            start_scale: 1.0,
+            end_scale: 1.08,
+            start_x: 0.5,
+            start_y: 0.5,
+            end_x: 0.5,
+            end_y: 0.5,
+            easing: EasingKind::EaseInOut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Cut,
+    Crossfade,
+    DipBlack,
+    SlideLeft,
+    SlideUp,
+    WipeRight,
+    ZoomIn,
+    FlashWhite,
+    CircleOpen,
+    Radial,
+    Pixelize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipLayout {
+    #[default]
+    Full,
+    Pip,
+    SplitLeft,
+    SplitRight,
+    SplitTop,
+    SplitBottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnimation {
+    #[default]
+    Fade,
+    SlideUp,
+    Pop,
+    Typewriter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorLook {
+    #[default]
+    Natural,
+    WarmGolden,
+    CoolCinema,
+    TealOrange,
+    NoirBw,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorGrade {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoClip {
+    pub id: String,
+    pub asset_id: String,
+    #[serde(default = "default_track_one")]
+    pub track: u8,
+    pub timeline_start: f64,
+    pub duration: f64,
+    #[serde(default)]
+    pub source_in: f64,
+    #[serde(default)]
+    pub motion: MotionSpec,
+    #[serde(default = "default_transition")]
+    pub transition_in: TransitionKind,
+    #[serde(default)]
+    pub transition_sec: f64,
+    #[serde(default)]
+    pub color: ColorGrade,
+    #[serde(default = "default_one")]
+    pub speed: f64,
+    #[serde(default = "default_one")]
+    pub volume: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub blur: f64,
+    #[serde(default)]
+    pub freeze_frame: bool,
+    #[serde(default)]
+    pub layout: ClipLayout,
+    #[serde(default)]
+    pub camera_shake: f64,
+    #[serde(default)]
+    pub rgb_glitch: f64,
+    #[serde(default)]
+    pub light_leak: bool,
+    #[serde(default)]
+    pub zoom_punch: bool,
+}
+
+fn default_track_one() -> u8 {
+    1
+}
+fn default_transition() -> TransitionKind {
+    TransitionKind::Cut
+}
+fn default_one() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: String,
+    pub asset_id: String,
+    #[serde(default = "default_track_two")]
+    pub track: u8,
+    pub timeline_start: f64,
+    pub duration: f64,
+    #[serde(default)]
+    pub source_in: f64,
+    #[serde(default = "default_music_vol")]
+    pub volume: f64,
+    #[serde(default = "default_fade")]
+    pub fade_in: f64,
+    #[serde(default = "default_fade")]
+    pub fade_out: f64,
+    #[serde(default = "default_true")]
+    pub duck_under_speech: bool,
+}
+
+fn default_track_two() -> u8 {
+    2
+}
+fn default_music_vol() -> f64 {
+    0.85
+}
+fn default_fade() -> f64 {
+    0.8
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayKind {
+    Title,
+    Subtitle,
+    LowerThird,
+    Callout,
+    Spotlight,
+    StatCounter,
+    KineticIntro,
+    StingerWipe,
+    ChapterBumper,
+    RouteProgress,
+    Viewfinder,
+    CustomCanvas,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayClip {
+    pub id: String,
+    pub kind: OverlayKind,
+    pub timeline_start: f64,
+    pub duration: f64,
+    pub text: String,
+    #[serde(default)]
+    pub subtext: Option<String>,
+    #[serde(default = "default_half")]
+    pub x: f64,
+    #[serde(default = "default_overlay_y")]
+    pub y: f64,
+    #[serde(default = "default_font_size")]
+    pub font_size: u32,
+    #[serde(default = "default_white")]
+    pub color: String,
+    #[serde(default = "default_bg")]
+    pub bg_color: String,
+    #[serde(default)]
+    pub animation: OverlayAnimation,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub box_width: Option<f64>,
+    #[serde(default)]
+    pub box_height: Option<f64>,
+    #[serde(default)]
+    pub render_code: Option<String>,
+}
+
+fn default_half() -> f64 {
+    0.5
+}
+fn default_overlay_y() -> f64 {
+    0.82
+}
+fn default_font_size() -> u32 {
+    44
+}
+fn default_white() -> String {
+    "#FFFFFF".to_string()
+}
+fn default_bg() -> String {
+    "rgba(10,12,18,0.58)".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineMarker {
+    pub id: String,
+    pub time: f64,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timeline {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[serde(default)]
+    pub color_look: ColorLook,
+    #[serde(default)]
+    pub letterbox: bool,
+    #[serde(default)]
+    pub vignette: bool,
+    #[serde(default)]
+    pub film_grain: f64,
+    #[serde(default)]
+    pub chapter_bar: bool,
+    #[serde(default)]
+    pub sound_fx: bool,
+    #[serde(default)]
+    pub voice_enhance: bool,
+    #[serde(default)]
+    pub video_clips: Vec<VideoClip>,
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    #[serde(default)]
+    pub overlays: Vec<OverlayClip>,
+    #[serde(default)]
+    pub markers: Vec<TimelineMarker>,
+}
+
+impl Timeline {
+    pub fn new(name: impl Into<String>, width: u32, height: u32, fps: u32) -> Self {
+        let name = name.into();
+        Self {
+            id: format!("tl-{}", name),
+            name,
+            width,
+            height,
+            fps,
+            color_look: ColorLook::Natural,
+            letterbox: false,
+            vignette: false,
+            film_grain: 0.0,
+            chapter_bar: false,
+            sound_fx: false,
+            voice_enhance: false,
+            video_clips: Vec::new(),
+            audio_clips: Vec::new(),
+            overlays: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
+
+    pub fn total_duration(&self) -> f64 {
+        let v_end = self
+            .video_clips
+            .iter()
+            .map(|c| c.timeline_start + c.duration)
+            .fold(0.0_f64, f64::max);
+        let o_end = self
+            .overlays
+            .iter()
+            .map(|o| o.timeline_start + o.duration)
+            .fold(0.0_f64, f64::max);
+        if v_end > 0.0 {
+            v_end.max(o_end)
+        } else {
+            self.audio_clips
+                .iter()
+                .map(|a| a.timeline_start + a.duration)
+                .fold(0.0_f64, f64::max)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffHunkStatus {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffHunkKind {
+    AddClip,
+    RemoveClip,
+    ModifyClip,
+    AddOverlay,
+    RemoveOverlay,
+    ModifyAudio,
+    ModifyStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StylePatch {
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub color_look: Option<ColorLook>,
+    #[serde(default)]
+    pub letterbox: Option<bool>,
+    #[serde(default)]
+    pub vignette: Option<bool>,
+    #[serde(default)]
+    pub film_grain: Option<f64>,
+    #[serde(default)]
+    pub chapter_bar: Option<bool>,
+    #[serde(default)]
+    pub sound_fx: Option<bool>,
+    #[serde(default)]
+    pub voice_enhance: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub id: String,
+    pub kind: DiffHunkKind,
+    pub summary: String,
+    pub reason: String,
+    pub time_range: TimeRange,
+    pub status: DiffHunkStatus,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub before_clip: Option<VideoClip>,
+    #[serde(default)]
+    pub after_clip: Option<VideoClip>,
+    #[serde(default)]
+    pub after_overlay: Option<OverlayClip>,
+    #[serde(default)]
+    pub after_audio: Option<AudioClip>,
+    #[serde(default)]
+    pub after_style: Option<StylePatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineDiff {
+    pub id: String,
+    pub prompt: String,
+    pub base_branch: String,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryBeat {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub target_duration_sec: f64,
+    pub energy: String,
+    #[serde(default)]
+    pub suggested_asset_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryPlan {
+    pub title: String,
+    pub logline: String,
+    pub skill: String,
+    pub target_duration_sec: f64,
+    pub aspect_ratio: String,
+    #[serde(default)]
+    pub music_asset_id: Option<String>,
+    pub beats: Vec<StoryBeat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuelOption {
+    pub asset_id: String,
+    pub label: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuelCard {
+    pub id: String,
+    pub title: String,
+    pub reason: String,
+    pub clip_id: String,
+    pub option_a: DuelOption,
+    pub option_b: DuelOption,
+    #[serde(default)]
+    pub resolved: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LintSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LintIssue {
+    pub code: String,
+    pub severity: LintSeverity,
+    pub message: String,
+    #[serde(default)]
+    pub time: Option<f64>,
+    #[serde(default)]
+    pub clip_id: Option<String>,
+    pub auto_fixable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LintReport {
+    pub passed: bool,
+    pub score: u32,
+    pub issues: Vec<LintIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    pub name: String,
+    pub root_dir: String,
+    pub project_dir: String,
+    pub assets: Vec<MediaAsset>,
+    pub branches: BTreeMap<String, Timeline>,
+    pub active_branch: String,
+    #[serde(default)]
+    pub pending_diff: Option<TimelineDiff>,
+    #[serde(default)]
+    pub story_plan: Option<StoryPlan>,
+    #[serde(default)]
+    pub duel_cards: Vec<DuelCard>,
+    #[serde(default)]
+    pub lint_report: Option<LintReport>,
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>, root_dir: impl Into<String>, project_dir: impl Into<String>) -> Self {
+        let mut branches = BTreeMap::new();
+        branches.insert("main".to_string(), Timeline::new("main", 1920, 1080, 30));
+        Self {
+            version: PROJECT_SCHEMA_VERSION,
+            name: name.into(),
+            root_dir: root_dir.into(),
+            project_dir: project_dir.into(),
+            assets: Vec::new(),
+            branches,
+            active_branch: "main".to_string(),
+            pending_diff: None,
+            story_plan: None,
+            duel_cards: Vec::new(),
+            lint_report: None,
+        }
+    }
+
+    pub fn active_timeline(&self) -> Option<&Timeline> {
+        self.branches.get(&self.active_branch)
+    }
+
+    pub fn active_timeline_mut(&mut self) -> Option<&mut Timeline> {
+        self.branches.get_mut(&self.active_branch)
+    }
+}

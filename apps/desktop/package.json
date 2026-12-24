@@ -1,0 +1,33 @@
+{
+  "name": "@video-editor/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 1425 --strictPort --configLoader native",
+    "dev:api": "node server/devServer.mjs",
+    "dev:full": "node scripts/dev-full.mjs",
+    "build": "tsc -p tsconfig.json --noEmit && vite build --configLoader native",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@types/three": "^0.188.0",
+    "@video-editor/shared": "workspace:*",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

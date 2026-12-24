@@ -1,0 +1,2171 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  applyInlineRangeEdit,
+  applySpatialPinZoom,
+  assembleTimelineFromPlan,
+  buildDeterministicCut,
+  buildDeterministicStoryPlan,
+  buildRefinementInstruction,
+  captionMediaBatch,
+  commitDiffToProject,
+  computeTimelineDiff,
+  createTimelineBranch,
+  critiqueRenderedFrames,
+  critiqueTimelineWithVlm,
+  duplicateClipInTimeline,
+  generateStoryPlan,
+  listOpenAiModels,
+  materializeDiff,
+  pickInspectionTimestamps,
+  recommendSkill,
+  repackV1Timeline,
+  resolveAllHunks,
+  setHunkStatus,
+  splitClipAtTime,
+  swapClipAlternative,
+  tightenSpeechTimeline,
+  timelineDuration,
+  type AgentMessage,
+  type AudioClip,
+  type AutonomyMode,
+  type ChatAttachment,
+  type ColorLook,
+  type ConnectorConfig,
+  type MediaAsset,
+  type OpenAiConfig,
+  type OverlayClip,
+  type Project,
+  type SkillId,
+  type SpatialPin,
+  type TimeRange,
+  type TransitionKind,
+  type VideoClip,
+  type VisualReviewPassSummary,
+  type VisualReviewReport,
+  type VlmCritiqueResult,
+} from "@video-editor/shared";
+import {
+  addAudioUrl,
+  createBlankProject,
+  exportFcpxml,
+  getHealth,
+  indexFolder,
+  lintAndFixProject,
+  listConnectors,
+  loadProject,
+  readThumbBase64,
+  renderMp4,
+  saveProject,
+  uploadProjectFile,
+  type ProjectSummary,
+} from "./api/studioApi";
+import { AgentPanel } from "./components/AgentPanel";
+import { ConnectorsModal } from "./components/ConnectorsModal";
+import { MediaBin } from "./components/MediaBin";
+import {
+  AiSettingsModal,
+  ExportModal,
+  OpenFolderModal,
+  ShortcutsModal,
+} from "./components/Modals";
+import { PreviewCanvas, type PreviewCanvasHandle } from "./components/PreviewCanvas";
+import { TimelinePanel } from "./components/TimelinePanel";
+import { TopBar } from "./components/TopBar";
+
+const DEFAULT_AI_CONFIG: OpenAiConfig = {
+  baseUrl: "http://127.0.0.1:8787/v1",
+  apiKey: "",
+  model: "sonnet",
+  visionModel: "haiku",
+};
+
+function loadSavedAiConfig(): OpenAiConfig {
+  try {
+    const raw = localStorage.getItem("cutgraph.aiConfig");
+    if (raw) return { ...DEFAULT_AI_CONFIG, ...JSON.parse(raw) };
+  } catch {
+    // ignore
+  }
+  return DEFAULT_AI_CONFIG;
+}
+
+export default function App() {
+  const [project, setProject] = useState<Project | null>(null);
+  const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
+  const [undoStack, setUndoStack] = useState<Project[]>([]);
+  const [redoStack, setRedoStack] = useState<Project[]>([]);
+  const [autonomy, setAutonomy] = useState<AutonomyMode>("copilot");
+  const [skill, setSkill] = useState<SkillId>("travel_montage");
+  const [aiConfig, setAiConfig] = useState<OpenAiConfig>(loadSavedAiConfig);
+  const [aiConnected, setAiConnected] = useState(false);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [diffPreviewMode, setDiffPreviewMode] = useState<"after" | "split" | "before">("after");
+  const [activePin, setActivePin] = useState<SpatialPin | null>(null);
+  const [cmdKOpen, setCmdKOpen] = useState(false);
+  const [vlmCritique, setVlmCritique] = useState<VlmCritiqueResult | null>(null);
+
+  const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState("");
+  const [busyAudio, setBusyAudio] = useState(false);
+  const [queuedPrompts, setQueuedPrompts] = useState<
+    Array<{ id: string; text: string; attachments?: ChatAttachment[] }>
+  >([]);
+  const [connectors, setConnectors] = useState<ConnectorConfig[]>([]);
+  const [connectorsModalTab, setConnectorsModalTab] = useState<
+    "gdrive" | "gmail" | "mcp" | null
+  >(null);
+  const busyRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const projectRef = useRef<Project | null>(null);
+  const messagesRef = useRef<AgentMessage[]>([]);
+  const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
+  const [autoReview, setAutoReview] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("cutgraph.autoReview");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+
+  const [showOpenModal, setShowOpenModal] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [shortcutToast, setShortcutToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const flashToast = useCallback((text: string) => {
+    setShortcutToast(text);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setShortcutToast(null), 1400);
+  }, []);
+
+  useEffect(() => {
+    const onToast = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (typeof detail === "string" && detail) flashToast(detail);
+    };
+    window.addEventListener("cutgraph:toast", onToast);
+    return () => window.removeEventListener("cutgraph:toast", onToast);
+  }, [flashToast]);
+
+  // Responsive viewport mode: wide (>=1160), medium (760..1159), compact (<760)
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440
+  );
+  const [timelineHeight, setTimelineHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("cutgraph.timelineHeight"));
+      return Number.isFinite(saved) && saved >= 190 && saved <= 440 ? saved : 266;
+    } catch {
+      return 266;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("cutgraph.timelineHeight", String(timelineHeight));
+    } catch {
+      // ignore
+    }
+  }, [timelineHeight]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("cutgraph.autoReview", autoReview ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [autoReview]);
+  const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
+  const [compactTab, setCompactTab] = useState<"agent" | "media" | "timeline">("agent");
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const layoutMode: "wide" | "medium" | "compact" =
+    viewportWidth >= 1160 ? "wide" : viewportWidth >= 760 ? "medium" : "compact";
+
+  const [messages, setMessages] = useState<AgentMessage[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      timestamp: Date.now(),
+      content:
+        "Welcome to CutGraph. Open a folder of videos/photos (and optional audio), then tell me what you want to make. I'll draft a Story Plan first, propose a non-destructive Timeline Diff, and surface Close-Call Duels for your taste.",
+    },
+  ]);
+
+  projectRef.current = project;
+  messagesRef.current = messages;
+  busyRef.current = busy;
+
+  const pushMsg = useCallback(
+    (
+      role: AgentMessage["role"],
+      content: string,
+      steps?: string[],
+      extra?: Pick<
+        AgentMessage,
+        "clarify" | "proposal" | "attachments" | "visual_review" | "review_history" | "review_prompt"
+      >
+    ) => {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m-${Date.now()}-${Math.random()}`,
+          role,
+          content,
+          timestamp: Date.now(),
+          steps,
+          ...extra,
+        },
+      ]);
+    },
+    []
+  );
+
+  // Auto-check AI endpoint, connectors & auto-load benchmark project if available
+  useEffect(() => {
+    void listOpenAiModels(aiConfig).then((list) => setAiConnected(list.length > 0));
+  }, [aiConfig]);
+
+  useEffect(() => {
+    void listConnectors().then(setConnectors).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void getHealth()
+      .then(async (h) => {
+        if (h.projects) setAvailableProjects(h.projects);
+        if (h.defaultProjectDir) {
+          const loaded = await loadProject(h.defaultProjectDir);
+          setProject(loaded);
+          setSkill(recommendSkill(loaded.assets));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const persistProject = useCallback(
+    async (next: Project, recordUndo = true) => {
+      setProject((prev) => {
+        if (recordUndo && prev) {
+          setUndoStack((stack) => [...stack.slice(-19), prev]);
+          setRedoStack([]);
+        }
+        return next;
+      });
+      try {
+        await saveProject(next);
+      } catch {
+        // non-fatal during local preview
+      }
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const previous = stack[stack.length - 1]!;
+      if (project) setRedoStack((r) => [...r.slice(-19), project]);
+      void persistProject(previous, false);
+      return stack.slice(0, -1);
+    });
+  }, [persistProject, project]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const nextProj = stack[stack.length - 1]!;
+      if (project) setUndoStack((u) => [...u.slice(-19), project]);
+      void persistProject(nextProj, false);
+      return stack.slice(0, -1);
+    });
+  }, [persistProject, project]);
+
+  const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    if (!project || !activeBaseTimeline) return;
+    const split = splitClipAtTime(activeBaseTimeline, currentTime, project.assets);
+    if (!split) return;
+    void persistProject({
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: split },
+    });
+  }, [project, activeBaseTimeline, currentTime, persistProject]);
+
+  // Pro NLE Global Keyboard Shortcuts (iMovie / FCPX / Premiere / CapCut muscle memory)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.isContentEditable);
+
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      // Universal modal / overlay escape
+      if (e.key === "Escape") {
+        if (showShortcutsModal) {
+          setShowShortcutsModal(false);
+          return;
+        }
+        if (showExportModal) {
+          setShowExportModal(false);
+          return;
+        }
+        if (showAiModal) {
+          setShowAiModal(false);
+          return;
+        }
+        if (showOpenModal) {
+          setShowOpenModal(false);
+          return;
+        }
+        if (connectorsModalTab) {
+          setConnectorsModalTab(null);
+          return;
+        }
+        if (cmdKOpen) {
+          setCmdKOpen(false);
+          return;
+        }
+        if (activePin) {
+          setActivePin(null);
+          return;
+        }
+        if (selectedClipId) {
+          setSelectedClipId(null);
+          return;
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+S: Save project explicitly (never open browser "Save Page As")
+      if (mod && key === "s") {
+        e.preventDefault();
+        if (project) {
+          void saveProject(project);
+          flashToast("✓ Project saved (⌘S)");
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+E: Open Export MP4 modal
+      if (mod && key === "e" && !isInput) {
+        e.preventDefault();
+        if (project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
+          setShowExportModal(true);
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+/: Toggle Keyboard Shortcuts
+      if (mod && e.key === "/") {
+        e.preventDefault();
+        setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      // Cmd/Ctrl+Z / Cmd+Shift+Z / Ctrl+Y: Undo / Redo
+      if (mod && key === "z" && !isInput) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+          flashToast("↪ Redid edit (⌘⇧Z)");
+        } else {
+          handleUndo();
+          flashToast("↩ Undid edit (⌘Z)");
+        }
+        return;
+      }
+      if (mod && key === "y" && !isInput) {
+        e.preventDefault();
+        handleRedo();
+        flashToast("↪ Redid edit");
+        return;
+      }
+
+      // Cmd/Ctrl+K: Inline AI range edit
+      if (mod && key === "k") {
+        e.preventDefault();
+        setCmdKOpen((v) => !v);
+        return;
+      }
+
+      if (isInput) return;
+
+      // Cmd/Ctrl+B or S: Blade / Split clip at playhead
+      if ((mod && key === "b") || (!mod && key === "s")) {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+        flashToast(`✂ Split clip at ${currentTime.toFixed(1)}s`);
+        return;
+      }
+
+      // Cmd/Ctrl+D: Duplicate selected clip
+      if (mod && key === "d" && selectedClipId && project && activeBaseTimeline) {
+        e.preventDefault();
+        const duped = duplicateClipInTimeline(activeBaseTimeline, selectedClipId);
+        void persistProject({
+          ...project,
+          branches: { ...project.branches, [project.active_branch]: duped },
+        });
+        flashToast("Duplicated clip (⌘D)");
+        return;
+      }
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      const total = activeBaseTimeline ? Math.max(timelineDuration(activeBaseTimeline), 1) : 1;
+      const frameStep = 1 / Math.max(24, activeBaseTimeline?.fps || 30);
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      } else if (key === "k") {
+        e.preventDefault();
+        setIsPlaying(false);
+      } else if (key === "j") {
+        e.preventDefault();
+        setCurrentTime((t) => Math.max(0, t - (e.shiftKey ? 5 : 2)));
+      } else if (key === "l") {
+        e.preventDefault();
+        setCurrentTime((t) => Math.min(total, t + (e.shiftKey ? 5 : 2)));
+      } else if (e.key === "ArrowLeft" || e.key === ",") {
+        e.preventDefault();
+        setCurrentTime((t) => Math.max(0, t - (e.shiftKey ? 1.0 : frameStep)));
+      } else if (e.key === "ArrowRight" || e.key === ".") {
+        e.preventDefault();
+        setCurrentTime((t) => Math.min(total, t + (e.shiftKey ? 1.0 : frameStep)));
+      } else if (e.key === "ArrowUp") {
+        // Jump to Previous Cut (iMovie / FCPX)
+        e.preventDefault();
+        const v1 = (activeBaseTimeline?.video_clips ?? [])
+          .filter((c) => c.track === 1)
+          .sort((a, b) => a.timeline_start - b.timeline_start);
+        const prev = [...v1].reverse().find((c) => c.timeline_start < currentTime - 0.12);
+        setCurrentTime(prev ? prev.timeline_start : 0);
+      } else if (e.key === "ArrowDown") {
+        // Jump to Next Cut (iMovie / FCPX)
+        e.preventDefault();
+        const v1 = (activeBaseTimeline?.video_clips ?? [])
+          .filter((c) => c.track === 1)
+          .sort((a, b) => a.timeline_start - b.timeline_start);
+        const next = v1.find((c) => c.timeline_start > currentTime + 0.12);
+        setCurrentTime(next ? next.timeline_start : total);
+      } else if (e.key === "Home" || (!mod && e.key === "0")) {
+        e.preventDefault();
+        setCurrentTime(0);
+        flashToast("⏮ Start (00:00.0)");
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setCurrentTime(total);
+        flashToast(`⏭ End (${total.toFixed(1)}s)`);
+      } else if (!mod && key === "m") {
+        e.preventDefault();
+        if (selectedClipId && project && activeBaseTimeline) {
+          const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+          if (targetClip) {
+            const nextVol = targetClip.volume > 0.05 ? 0 : 0.85;
+            void persistProject({
+              ...project,
+              branches: {
+                ...project.branches,
+                [project.active_branch]: {
+                  ...activeBaseTimeline,
+                  video_clips: activeBaseTimeline.video_clips.map((c) =>
+                    c.id === selectedClipId ? { ...c, volume: nextVol } : c
+                  ),
+                },
+              },
+            });
+            flashToast(nextVol === 0 ? "🔇 Muted clip (M)" : "🔊 Unmuted clip (M)");
+            return;
+          }
+        }
+        const nowMuted = previewCanvasRef.current?.toggleMute();
+        flashToast(nowMuted ? "🔇 Preview muted (M)" : "🔊 Preview unmuted (M)");
+      } else if (!mod && (e.key === "[" || e.key === "]") && selectedClipId && project && activeBaseTimeline) {
+        e.preventDefault();
+        const delta = e.key === "[" ? -0.2 : 0.2;
+        void persistProject({
+          ...project,
+          branches: {
+            ...project.branches,
+            [project.active_branch]: repackV1Timeline({
+              ...activeBaseTimeline,
+              video_clips: activeBaseTimeline.video_clips.map((c) =>
+                c.id === selectedClipId
+                  ? { ...c, duration: Math.max(0.6, Math.round((c.duration + delta) * 10) / 10) }
+                  : c
+              ),
+            }),
+          },
+        });
+        flashToast(`Trimmed clip ${delta > 0 ? "+0.2s" : "−0.2s"}`);
+      } else if (!mod && key === "t" && project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
+        e.preventDefault();
+        const id = `ov-${Date.now()}`;
+        void persistProject({
+          ...project,
+          branches: {
+            ...project.branches,
+            [project.active_branch]: {
+              ...activeBaseTimeline,
+              overlays: [
+                ...activeBaseTimeline.overlays,
+                {
+                  id,
+                  kind: "lower_third",
+                  text: "NEW TITLE",
+                  subtext: "Edit text below",
+                  timeline_start: Math.round(currentTime * 10) / 10,
+                  duration: 2.6,
+                  x: 0.08,
+                  y: 0.78,
+                  font_size: 40,
+                  color: "#ffffff",
+                  bg_color: "rgba(10,14,22,0.72)",
+                  animation: "slide_up",
+                  accent_color: "#6c8cff",
+                },
+              ],
+            },
+          },
+        });
+        flashToast(`✦ Added graphic at ${currentTime.toFixed(1)}s (T)`);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId && project && activeBaseTimeline) {
+        e.preventDefault();
+        const idToRemove = selectedClipId;
+        setSelectedClipId(null);
+        void persistProject({
+          ...project,
+          branches: {
+            ...project.branches,
+            [project.active_branch]: repackV1Timeline({
+              ...activeBaseTimeline,
+              video_clips: activeBaseTimeline.video_clips.filter((c) => c.id !== idToRemove),
+            }),
+          },
+        });
+        flashToast("Removed clip");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    handleUndo,
+    handleRedo,
+    handleSplitAtPlayhead,
+    activeBaseTimeline,
+    selectedClipId,
+    project,
+    persistProject,
+    currentTime,
+    showShortcutsModal,
+    showExportModal,
+    showAiModal,
+    showOpenModal,
+    connectorsModalTab,
+    cmdKOpen,
+    activePin,
+    flashToast,
+  ]);
+
+  // Materialized timeline for preview: shows either Before (base) or After (with pending diff hunks)
+  const displayTimeline = useMemo(() => {
+    if (!activeBaseTimeline) return null;
+    if (!project?.pending_diff) return activeBaseTimeline;
+    if (diffPreviewMode === "before") return activeBaseTimeline;
+    return materializeDiff(activeBaseTimeline, project.pending_diff, true);
+  }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
+
+  const handleSaveAiConfig = (cfg: OpenAiConfig) => {
+    setAiConfig(cfg);
+    localStorage.setItem("cutgraph.aiConfig", JSON.stringify(cfg));
+  };
+
+  const handleCreateBlankProject = async (name: string) => {
+    setBusy(true);
+    setBusyLabel("Creating blank studio project...");
+    try {
+      const proj = await createBlankProject({ name });
+      setProject(proj);
+      setCurrentTime(0);
+      setSelectedClipId(null);
+      setUndoStack([]);
+      setRedoStack([]);
+      setAvailableProjects((prev) => [
+        { name: proj.name, projectDir: proj.project_dir, assetCount: 0 },
+        ...prev.filter((p) => p.projectDir !== proj.project_dir),
+      ]);
+      pushMsg(
+        "assistant",
+        `Created blank project "${proj.name}". Drag & drop photos, videos, audio, CSVs, or docs anywhere onto the Media bin or chat — or describe any custom animation you want to generate!`
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleIndexFolder = async (params: {
+    rootDir: string;
+    name?: string;
+    minName?: string;
+    maxFiles?: number;
+  }) => {
+    setBusy(true);
+    setBusyLabel("Indexing proxies, quality signals & scene clusters...");
+    try {
+      const proj = await indexFolder(params);
+      setProject(proj);
+      setSkill(recommendSkill(proj.assets));
+      setCurrentTime(0);
+      const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
+      const culled = proj.assets.filter((a) => a.kind !== "audio" && a.signals.culled).length;
+      pushMsg(
+        "assistant",
+        `Indexed "${proj.name}": ${kept} sharp visual shots kept (${culled} blurry/duplicate frames safely culled).`,
+        [
+          "Click 'See Media' so I can visually caption your shots, or type a prompt to generate a Story Plan.",
+        ]
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleAddAudioUrl = async (url: string) => {
+    if (!project) return;
+    setBusyAudio(true);
+    try {
+      const added = await addAudioUrl(project.project_dir, url);
+      const next: Project = {
+        ...project,
+        assets: [...project.assets, added],
+      };
+      await persistProject(next);
+      pushMsg(
+        "assistant",
+        `Added soundtrack "${added.filename}" (${Math.round(
+          added.signals.bpm ?? 0
+        )} BPM, ${added.signals.beats.length} detected beats).`
+      );
+    } catch (e) {
+      pushMsg(
+        "assistant",
+        `Audio fetch error: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setBusyAudio(false);
+    }
+  };
+
+  const handleCritiqueCut = async () => {
+    if (!project || !displayTimeline || !aiConnected) return;
+    if (displayTimeline.video_clips.length === 0) return;
+
+    setBusy(true);
+    setBusyLabel("Rendering composited frames for Visual Critic...");
+    try {
+      const lastUserMsg = [...messagesRef.current]
+        .reverse()
+        .find((m) => m.role === "user")?.content;
+      const moments = pickInspectionTimestamps(displayTimeline, project, project.pending_diff);
+      const captured = previewCanvasRef.current
+        ? await previewCanvasRef.current.captureCompositedStrip(displayTimeline, moments)
+        : null;
+
+      if (captured && captured.frames.length > 0) {
+        setBusyLabel("VLM Visual Critic inspecting rendered 2×2 contact sheet...");
+        const report = await critiqueRenderedFrames(
+          aiConfig,
+          project,
+          displayTimeline,
+          captured.frames,
+          lastUserMsg,
+          1,
+          undefined,
+          captured.contactSheetDataUrl
+        );
+        pushMsg("assistant", report.summary, undefined, {
+          visual_review: report,
+          review_history: [
+            {
+              pass: 1,
+              overall_score: report.overall_score,
+              verdict: report.verdict,
+              top_fix: report.issues[0]?.observation,
+            },
+          ],
+          review_prompt: lastUserMsg || `Elevate visual craft and polish of "${project.name}"`,
+        });
+        return;
+      }
+
+      const v1 = displayTimeline.video_clips
+        .filter((c) => c.track === 1)
+        .sort((a, b) => a.timeline_start - b.timeline_start);
+      const pickIndices = Array.from(
+        new Set([0, Math.floor(v1.length * 0.33), Math.floor(v1.length * 0.66), v1.length - 1])
+      ).slice(0, 4);
+      const frames: Array<{ timeSec: number; dataUrl: string; label?: string }> = [];
+      for (const idx of pickIndices) {
+        const clip = v1[idx];
+        if (!clip) continue;
+        const asset = project.assets.find((a) => a.id === clip.asset_id);
+        if (!asset?.thumb_path) continue;
+        const b64 = await readThumbBase64(asset.thumb_path);
+        frames.push({
+          timeSec: clip.timeline_start + clip.duration * 0.5,
+          dataUrl: `data:image/jpeg;base64,${b64}`,
+          label: clip.label || asset.filename,
+        });
+      }
+      const review = await critiqueTimelineWithVlm(aiConfig, project, frames);
+      setVlmCritique(review);
+      pushMsg(
+        "assistant",
+        `VLM Cut Review (${review.score}/100): ${review.improvements[0] ?? "Looking sharp!"}`
+      );
+    } catch (e) {
+      pushMsg(
+        "assistant",
+        `Critique error: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleVisualIndex = async () => {
+    if (!project || !aiConnected) return;
+    const targets = project.assets.filter(
+      (a) => a.kind !== "audio" && !a.signals.culled && !a.signals.visual_caption && a.thumb_path
+    );
+    if (targets.length === 0) {
+      pushMsg("assistant", "All kept visual shots are already visually captioned!");
+      return;
+    }
+    setBusy(true);
+    setBusyLabel(`Visually inspecting ${targets.length} shots...`);
+    try {
+      const payloads = await Promise.all(
+        targets.slice(0, 24).map(async (asset) => ({
+          asset,
+          thumbBase64: await readThumbBase64(asset.thumb_path),
+        }))
+      );
+      const captions = await captionMediaBatch(aiConfig, payloads, 6);
+      const map = new Map(captions.map((c) => [c.id, c]));
+      const next: Project = {
+        ...project,
+        assets: project.assets.map((a) => {
+          const hit = map.get(a.id);
+          if (!hit) return a;
+          return {
+            ...a,
+            signals: {
+              ...a.signals,
+              visual_caption: hit.caption,
+              tags: hit.tags,
+            },
+          };
+        }),
+      };
+      await persistProject(next);
+      pushMsg(
+        "assistant",
+        `Visually logged ${captions.length} shots with scene captions & tags. Now I can pick the strongest narrative hook and visual flow.`
+      );
+    } catch (e) {
+      pushMsg(
+        "assistant",
+        `Visual indexing error: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleAttachFiles = useCallback(
+    async (files: File[]): Promise<ChatAttachment[]> => {
+      const curProj = projectRef.current;
+      const results: ChatAttachment[] = [];
+
+      const readAsDataUrl = (file: File) =>
+        new Promise<string>((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || ""));
+          r.onerror = reject;
+          r.readAsDataURL(file);
+        });
+
+      const readAsText = (file: File) =>
+        new Promise<string>((resolve) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || ""));
+          r.onerror = () => resolve("");
+          r.readAsText(file);
+        });
+
+      for (const f of files) {
+        const isImg =
+          f.type.startsWith("image/") ||
+          /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name);
+        const isMedia =
+          f.type.startsWith("video/") ||
+          f.type.startsWith("audio/") ||
+          /\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(f.name);
+        const kind: ChatAttachment["kind"] = isImg
+          ? "image"
+          : isMedia
+          ? "media"
+          : "document";
+
+        const dataUrl = await readAsDataUrl(f);
+        const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+        let textContent: string | undefined;
+        if (kind === "document" && !/\.pdf$/i.test(f.name)) {
+          textContent = (await readAsText(f)).slice(0, 8000);
+        }
+
+        let assetId: string | undefined;
+        if (curProj?.project_dir && base64) {
+          try {
+            const uploaded = await uploadProjectFile({
+              projectDir: curProj.project_dir,
+              filename: f.name,
+              mimeType: f.type || "application/octet-stream",
+              base64,
+            });
+            if (uploaded.project) {
+              setProject(uploaded.project);
+            }
+            assetId = uploaded.asset?.id;
+            if (!textContent && uploaded.textExcerpt) {
+              textContent = uploaded.textExcerpt;
+            }
+          } catch {
+            // Still attach locally to chat even if upload fails
+          }
+        }
+
+        results.push({
+          id: `att-${Date.now()}-${Math.random()}`,
+          name: f.name,
+          mimeType: f.type || "application/octet-stream",
+          kind,
+          sizeBytes: f.size,
+          dataUrl: isImg ? dataUrl : undefined,
+          textContent,
+          assetId,
+        });
+      }
+      return results;
+    },
+    []
+  );
+
+  const executePromptNow = useCallback(
+    async (prompt: string, forceExecute = false, attachments?: ChatAttachment[]) => {
+      const curProj = projectRef.current;
+      if (!curProj) return;
+      const curBaseTl = curProj.branches[curProj.active_branch] ?? null;
+
+      pushMsg(
+        "user",
+        prompt,
+        undefined,
+        attachments && attachments.length > 0 ? { attachments } : undefined
+      );
+      busyRef.current = true;
+      setBusy(true);
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        const hasClips = (curBaseTl?.video_clips.length ?? 0) > 0;
+        if (!hasClips || !curProj.story_plan) {
+          setBusyLabel("Pass 1: Drafting Story Plan...");
+          const plan = aiConnected
+            ? await generateStoryPlan(aiConfig, curProj, prompt, skill, controller.signal)
+            : buildDeterministicStoryPlan(curProj, prompt, skill);
+
+          let next: Project = { ...curProj, story_plan: plan };
+          if (autonomy === "autopilot") {
+            setBusyLabel("Pass 2 (Autopilot): Assembling & beat-snapping cut...");
+            const res = aiConnected
+              ? await assembleTimelineFromPlan(aiConfig, next, plan, prompt, controller.signal)
+              : buildDeterministicCut(next, plan);
+            next = commitDiffToProject({
+              ...next,
+              pending_diff: resolveAllHunks(res.diff, "accepted"),
+              duel_cards: res.duelCards,
+            });
+            await persistProject(next);
+            const linted = await lintAndFixProject(next.project_dir, true);
+            setProject(linted.project);
+            pushMsg(
+              "assistant",
+              `Autopilot assembled "${plan.title}" (${linted.report.score}/100 lint score) — ready to play or export MP4!`,
+              plan.beats.map((b) => `${b.title}: ${b.goal}`)
+            );
+          } else {
+            await persistProject(next);
+            pushMsg(
+              "assistant",
+              `Drafted Story Plan "${plan.title}" (${plan.beats.length} beats). Review or prune beats on the Story Plan card above, then click Proceed to assemble a Timeline Diff.`
+            );
+          }
+        } else {
+          setBusyLabel(
+            forceExecute
+              ? "Building approved animations & Timeline Diff..."
+              : "Directing & planning your edit..."
+          );
+          const workingTl = curProj.pending_diff
+            ? materializeDiff(curBaseTl!, curProj.pending_diff, true)
+            : curBaseTl!;
+          const total = Math.max(
+            workingTl.video_clips.reduce(
+              (m, c) => Math.max(m, c.timeline_start + c.duration),
+              0
+            ),
+            10
+          );
+          const recentHistory = messagesRef.current
+            .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
+            .slice(-6)
+            .map((m) => ({
+              role: m.role as "user" | "assistant",
+              content:
+                m.proposal
+                  ? `${m.content}\nProposal: ${m.proposal.title} — ${m.proposal.animations.join("; ")}`
+                  : m.clarify
+                  ? `${m.content}\nQuestions: ${m.clarify.map((q) => q.question).join(" | ")}`
+                  : m.content,
+            }));
+          const res = aiConnected
+            ? await applyInlineRangeEdit(
+                aiConfig,
+                curProj,
+                prompt,
+                { start: 0, end: total },
+                activePin,
+                {
+                  skillId: skill,
+                  history: recentHistory,
+                  signal: controller.signal,
+                  autonomy,
+                  forceExecute,
+                  attachments,
+                }
+              )
+            : {
+                mode: "edit" as const,
+                ...buildDeterministicCut(curProj, curProj.story_plan),
+                reply: "Re-assembled timeline deterministically.",
+              };
+
+          if (res.mode === "clarify" && res.clarify) {
+            pushMsg("assistant", res.reply, undefined, { clarify: res.clarify });
+          } else if (res.mode === "propose" && res.proposal) {
+            pushMsg("assistant", res.reply, undefined, { proposal: res.proposal });
+          } else {
+            let finalRes = res;
+            let finalProj: Project = { ...curProj, pending_diff: res.diff };
+            setDiffPreviewMode("after");
+            await persistProject(finalProj);
+
+            let finalReview: VisualReviewReport | undefined;
+            const passHistory: VisualReviewPassSummary[] = [];
+
+            // CLOSED-LOOP VISUAL SELF-CRITIQUE & AUTO-REFINEMENT (Render -> Watch -> Score -> Refine)
+            if (
+              aiConnected &&
+              autoReview &&
+              finalRes.diff.hunks.length > 0 &&
+              previewCanvasRef.current &&
+              !controller.signal.aborted
+            ) {
+              try {
+                setBusyLabel("Pass 1 Review: Watching rendered output frames...");
+                const afterTl1 = materializeDiff(curBaseTl!, finalRes.diff, true);
+                const moments1 = pickInspectionTimestamps(afterTl1, finalProj, finalRes.diff);
+                const cap1 = await previewCanvasRef.current.captureCompositedStrip(afterTl1, moments1);
+                if (cap1.frames.length > 0 && !controller.signal.aborted) {
+                  setBusyLabel("Visual Critic scoring graphics craft, framing & motion...");
+                  const rev1 = await critiqueRenderedFrames(
+                    aiConfig,
+                    finalProj,
+                    afterTl1,
+                    cap1.frames,
+                    prompt,
+                    1,
+                    controller.signal,
+                    cap1.contactSheetDataUrl
+                  );
+                  finalReview = rev1;
+                  passHistory.push({
+                    pass: 1,
+                    overall_score: rev1.overall_score,
+                    verdict: rev1.verdict,
+                    top_fix: rev1.issues[0]?.observation,
+                  });
+
+                  // Autonomous Refinement Pass 2 if Critic flags visual defects or score < 86!
+                  if (rev1.verdict === "refine" && rev1.issues.length > 0 && !controller.signal.aborted) {
+                    setBusyLabel(
+                      `Pass 2 Refine: Fixing visual issues (Pass 1 scored ${rev1.overall_score}/100)...`
+                    );
+                    const refinePrompt = buildRefinementInstruction(prompt, rev1);
+                    const frameAtts: ChatAttachment[] = [
+                      {
+                        id: "vr-p1-sheet",
+                        name: "pass1_rendered_contact_sheet.jpg",
+                        mimeType: "image/jpeg",
+                        kind: "image",
+                        sizeBytes: Math.round((cap1.contactSheetDataUrl.length * 3) / 4),
+                        dataUrl: cap1.contactSheetDataUrl,
+                      },
+                    ];
+                    const refined = await applyInlineRangeEdit(
+                      aiConfig,
+                      finalProj,
+                      refinePrompt,
+                      { start: 0, end: total },
+                      activePin,
+                      {
+                        skillId: skill,
+                        history: recentHistory,
+                        signal: controller.signal,
+                        autonomy,
+                        forceExecute: true,
+                        attachments: frameAtts,
+                      }
+                    );
+                    if (refined.mode === "edit" && refined.diff.hunks.length > 0) {
+                      finalRes = refined;
+                      finalProj = { ...curProj, pending_diff: refined.diff };
+                      await persistProject(finalProj);
+
+                      setBusyLabel("Pass 2 Verify: Re-watching refined render...");
+                      const afterTl2 = materializeDiff(curBaseTl!, refined.diff, true);
+                      const moments2 = pickInspectionTimestamps(afterTl2, finalProj, refined.diff);
+                      const cap2 = await previewCanvasRef.current.captureCompositedStrip(
+                        afterTl2,
+                        moments2
+                      );
+                      if (cap2.frames.length > 0 && !controller.signal.aborted) {
+                        const rev2 = await critiqueRenderedFrames(
+                          aiConfig,
+                          finalProj,
+                          afterTl2,
+                          cap2.frames,
+                          prompt,
+                          2,
+                          controller.signal,
+                          cap2.contactSheetDataUrl
+                        );
+                        finalReview = rev2;
+                        passHistory.push({
+                          pass: 2,
+                          overall_score: rev2.overall_score,
+                          verdict: rev2.verdict,
+                          top_fix: rev2.issues[0]?.observation,
+                        });
+                      }
+                    }
+                  }
+                }
+              } catch (reviewErr) {
+                console.warn("[Visual Self-Review] skipped:", reviewErr);
+              }
+            }
+
+            const steps = [
+              `${finalRes.diff.hunks.length} diff hunks ready — toggle Before/Split/After in the preview or click Accept All.`,
+            ];
+            if (passHistory.length === 2) {
+              steps.unshift(
+                `Self-reviewed rendered frames & auto-refined: Pass 1 (${passHistory[0]!.overall_score}/100) → Pass 2 (${passHistory[1]!.overall_score}/100).`
+              );
+            } else if (finalReview) {
+              steps.unshift(
+                `Watched ${finalReview.sampled_frames.length} rendered frames — Visual Craft Score: ${finalReview.overall_score}/100.`
+              );
+            }
+            pushMsg("assistant", finalRes.reply, steps, {
+              visual_review: finalReview,
+              review_history: passHistory.length > 0 ? passHistory : undefined,
+              review_prompt: prompt,
+            });
+          }
+        }
+      } catch (e) {
+        if (controller.signal.aborted || (e instanceof Error && e.name === "AbortError")) {
+          pushMsg("assistant", "Stopped current generation.");
+        } else {
+          pushMsg(
+            "assistant",
+            `Agent error: ${e instanceof Error ? e.message : String(e)}`
+          );
+        }
+      } finally {
+        abortRef.current = null;
+        busyRef.current = false;
+        setBusy(false);
+        setBusyLabel("");
+      }
+    },
+    [aiConnected, aiConfig, skill, autonomy, activePin, autoReview, persistProject, pushMsg]
+  );
+
+  // AGY-style queue runner: automatically runs the next queued follow-up on top of the latest state!
+  useEffect(() => {
+    if (busy || queuedPrompts.length === 0) return;
+    const [nextItem, ...rest] = queuedPrompts;
+    if (!nextItem) return;
+    setQueuedPrompts(rest);
+    void executePromptNow(nextItem.text, false, nextItem.attachments);
+  }, [busy, queuedPrompts, executePromptNow]);
+
+  const handleSendPrompt = useCallback(
+    (prompt: string, attachments?: ChatAttachment[]) => {
+      if (!projectRef.current) return;
+      if (busyRef.current) {
+        setQueuedPrompts((q) => [
+          ...q,
+          { id: `q-${Date.now()}-${Math.random()}`, text: prompt, attachments },
+        ]);
+        return;
+      }
+      void executePromptNow(prompt, false, attachments);
+    },
+    [executePromptNow]
+  );
+
+  const handleRefineFromReview = useCallback(
+    (report: VisualReviewReport, origPrompt?: string) => {
+      const refinePrompt = buildRefinementInstruction(
+        origPrompt || "Elevate visual polish and graphic quality",
+        report
+      );
+      const frameAtts: ChatAttachment[] = report.sampled_frames.map((f, idx) => ({
+        id: `vr-manual-${Date.now()}-${idx}`,
+        name: `review_${f.label.replace(/\s+/g, "_")}_${f.timestamp_sec.toFixed(1)}s.jpg`,
+        mimeType: "image/jpeg",
+        kind: "image",
+        sizeBytes: Math.round((f.data_url.length * 3) / 4),
+        dataUrl: f.data_url,
+      }));
+      if (busyRef.current) {
+        setQueuedPrompts((q) => [
+          ...q,
+          { id: `q-${Date.now()}`, text: refinePrompt, attachments: frameAtts },
+        ]);
+        return;
+      }
+      void executePromptNow(refinePrompt, true, frameAtts);
+    },
+    [executePromptNow]
+  );
+
+  const handleApproveProposal = useCallback(
+    (messageId: string, executionPrompt: string) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId && m.proposal
+            ? { ...m, proposal: { ...m.proposal, approved: true } }
+            : m
+        )
+      );
+      if (busyRef.current) {
+        setQueuedPrompts((q) => [
+          ...q,
+          { id: `q-${Date.now()}-${Math.random()}`, text: `Approved plan — execute now: ${executionPrompt}` },
+        ]);
+        return;
+      }
+      void executePromptNow(`Approved plan — execute now: ${executionPrompt}`, true);
+    },
+    [executePromptNow]
+  );
+
+  const handleCancelCurrent = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  const handleRemoveQueued = useCallback((id: string) => {
+    setQueuedPrompts((q) => q.filter((item) => item.id !== id));
+  }, []);
+
+  const handleAssembleFromPlan = async () => {
+    if (!project || !project.story_plan) return;
+    setBusy(true);
+    setBusyLabel("Pass 2: Assembling Timeline Diff + Close-Call Duels...");
+    try {
+      const res = aiConnected
+        ? await assembleTimelineFromPlan(
+            aiConfig,
+            project,
+            project.story_plan,
+            project.story_plan.logline
+          )
+        : buildDeterministicCut(project, project.story_plan);
+
+      const next: Project = {
+        ...project,
+        pending_diff: res.diff,
+        duel_cards: res.duelCards,
+      };
+      setDiffPreviewMode("after");
+      await persistProject(next);
+      pushMsg(
+        "assistant",
+        `Assembled ${res.proposed.video_clips.length} clips as a non-destructive Timeline Diff (${res.diff.hunks.length} hunks) + ${res.duelCards.length} Close-Call Duels. Preview Before/After, then Accept All or pick individual hunks.`
+      );
+    } catch (e) {
+      pushMsg(
+        "assistant",
+        `Assembly error: ${e instanceof Error ? e.message : String(e)}`
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleSubmitInlineEdit = async (instruction: string, range: TimeRange) => {
+    if (!project) return;
+    if (!aiConnected) {
+      pushMsg("assistant", "Connect an OpenAI-compatible API in AI Settings to run inline Cmd+K edits.");
+      return;
+    }
+    setBusy(true);
+    setBusyLabel(`Inline edit ${range.start.toFixed(1)}s–${range.end.toFixed(1)}s...`);
+    try {
+      const recentHistory = messages
+        .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
+        .slice(-4)
+        .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
+      const res = await applyInlineRangeEdit(
+        aiConfig,
+        project,
+        instruction,
+        range,
+        activePin,
+        { skillId: skill, history: recentHistory }
+      );
+      setDiffPreviewMode("after");
+      setActivePin(null);
+      await persistProject({ ...project, pending_diff: res.diff });
+      pushMsg("assistant", res.reply);
+    } catch (e) {
+      pushMsg("assistant", `Inline edit failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  };
+
+  const handleResolveHunk = async (hunkId: string, status: "accepted" | "rejected") => {
+    if (!project?.pending_diff) return;
+    const updatedDiff = setHunkStatus(project.pending_diff, hunkId, status);
+    const anyPending = updatedDiff.hunks.some((h) => h.status === "pending");
+    const next = anyPending
+      ? { ...project, pending_diff: updatedDiff }
+      : commitDiffToProject({ ...project, pending_diff: updatedDiff });
+    await persistProject(next);
+  };
+
+  const handleAcceptAllDiff = async () => {
+    if (!project?.pending_diff) return;
+    const resolved = resolveAllHunks(project.pending_diff, "accepted");
+    const committed = commitDiffToProject({ ...project, pending_diff: resolved });
+    await persistProject(committed);
+    const linted = await lintAndFixProject(committed.project_dir, true);
+    setProject(linted.project);
+    pushMsg(
+      "assistant",
+      `Committed Timeline Diff and ran beat-snap auto-fix (Lint score: ${linted.report.score}/100).`
+    );
+  };
+
+  const handleRejectAllDiff = async () => {
+    if (!project) return;
+    await persistProject({ ...project, pending_diff: null });
+  };
+
+  const handleAddAssetToTimeline = async (asset: MediaAsset) => {
+    if (!project || !activeBaseTimeline) return;
+    const tl = { ...activeBaseTimeline };
+    if (asset.kind === "audio") {
+      tl.audio_clips = [
+        {
+          id: "au01",
+          asset_id: asset.id,
+          track: 2,
+          timeline_start: 0,
+          duration: Math.max(
+            tl.video_clips.reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 20),
+            10
+          ),
+          source_in: 0,
+          volume: 0.85,
+          fade_in: 0.6,
+          fade_out: 1.6,
+          duck_under_speech: true,
+        },
+      ];
+    } else {
+      const end = tl.video_clips.reduce(
+        (m, c) => Math.max(m, c.timeline_start + c.duration),
+        0
+      );
+      tl.video_clips = [
+        ...tl.video_clips,
+        {
+          id: `c${String(tl.video_clips.length + 1).padStart(2, "0")}`,
+          asset_id: asset.id,
+          track: 1,
+          timeline_start: Math.round(end * 100) / 100,
+          duration: asset.kind === "photo" ? 2.8 : Math.min(4, asset.duration_sec),
+          source_in: 0,
+          motion: {
+            start_scale: 1.0,
+            end_scale: 1.09,
+            start_x: 0.48,
+            start_y: 0.5,
+            end_x: 0.52,
+            end_y: 0.5,
+            easing: "ease_in_out",
+          },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: asset.kind === "video" ? 0.8 : 0,
+          label: asset.filename,
+          alternatives: [],
+        },
+      ];
+    }
+    await persistProject({
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: repackV1Timeline(tl) },
+    });
+  };
+
+  const handleDropAssetOnTrack = async (
+    assetId: string,
+    track: "v1" | "v2" | "a2",
+    atTime?: number
+  ) => {
+    if (!project || !activeBaseTimeline) return;
+    const asset = project.assets.find((a) => a.id === assetId);
+    if (!asset) return;
+
+    if (asset.kind === "audio" || track === "a2") {
+      if (asset.kind !== "audio") {
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", { detail: "Drop audio tracks on A2 ♪" })
+        );
+        return;
+      }
+      await handleAddAssetToTimeline(asset);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", { detail: `Set soundtrack · ${asset.filename}` })
+      );
+      return;
+    }
+
+    if (track === "v2") {
+      const targetTime = Math.max(0, Math.round((atTime ?? currentTime) * 10) / 10);
+      const clipId = `v2-${String(activeBaseTimeline.video_clips.length + 1).padStart(2, "0")}`;
+      const tl = {
+        ...activeBaseTimeline,
+        video_clips: [
+          ...activeBaseTimeline.video_clips,
+          {
+            id: clipId,
+            asset_id: asset.id,
+            track: 2,
+            timeline_start: targetTime,
+            duration: asset.kind === "photo" ? 3.0 : Math.min(4.0, asset.duration_sec),
+            source_in: 0,
+            motion: {
+              start_scale: 0.34,
+              end_scale: 0.34,
+              start_x: 0.8,
+              start_y: 0.22,
+              end_x: 0.8,
+              end_y: 0.22,
+              easing: "ease_in_out" as const,
+            },
+            transition_in: "cut" as const,
+            transition_sec: 0,
+            color: { brightness: 0, contrast: 1, saturation: 1 },
+            speed: 1,
+            volume: 0,
+            label: asset.filename,
+            alternatives: [],
+            layout: "pip" as const,
+          },
+        ],
+      };
+      await persistProject({
+        ...project,
+        branches: { ...project.branches, [project.active_branch]: tl },
+      });
+      setSelectedClipId(clipId);
+      setCurrentTime(targetTime);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", { detail: `Layered PiP · ${asset.filename}` })
+      );
+      return;
+    }
+
+    // Insert onto V1 at the dropped timestamp slot!
+    const dropT = atTime ?? Number.POSITIVE_INFINITY;
+    const v1Sorted = activeBaseTimeline.video_clips
+      .filter((c) => c.track === 1)
+      .sort((a, b) => a.timeline_start - b.timeline_start);
+    const others = activeBaseTimeline.video_clips.filter((c) => c.track !== 1);
+    let insertIdx = v1Sorted.findIndex((c) => c.timeline_start + c.duration * 0.5 > dropT);
+    if (insertIdx < 0) insertIdx = v1Sorted.length;
+
+    const newClipId = `c${String(Date.now()).slice(-4)}`;
+    const newClip = {
+      id: newClipId,
+      asset_id: asset.id,
+      track: 1,
+      timeline_start: 0,
+      duration: asset.kind === "photo" ? 2.8 : Math.min(4, Math.max(1.5, asset.duration_sec)),
+      source_in: 0,
+      motion: {
+        start_scale: 1.0,
+        end_scale: 1.09,
+        start_x: 0.48,
+        start_y: 0.5,
+        end_x: 0.52,
+        end_y: 0.5,
+        easing: "ease_in_out" as const,
+      },
+      transition_in: "cut" as const,
+      transition_sec: 0,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: asset.kind === "video" ? 0.8 : 0,
+      label: asset.filename,
+      alternatives: [],
+    };
+    const nextV1 = [...v1Sorted];
+    nextV1.splice(insertIdx, 0, newClip);
+    const repacked = repackV1Timeline(
+      { ...activeBaseTimeline, video_clips: [...nextV1, ...others] },
+      true
+    );
+    await persistProject({
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: repacked },
+    });
+    const placed = repacked.video_clips.find((c) => c.id === newClipId);
+    setSelectedClipId(newClipId);
+    if (placed) setCurrentTime(placed.timeline_start + 0.05);
+    window.dispatchEvent(
+      new CustomEvent("cutgraph:toast", {
+        detail: `Inserted ${asset.filename} at #${insertIdx + 1}`,
+      })
+    );
+  };
+
+  const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
+    if (!project || !activeBaseTimeline) return;
+    const updated = fn(activeBaseTimeline);
+    await persistProject({
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: updated },
+    });
+  };
+
+  const handleResolveDuel = async (duelId: string, pick: "a" | "b") => {
+    if (!project || !activeBaseTimeline) return;
+    const duel = project.duel_cards.find((d) => d.id === duelId);
+    if (!duel) return;
+    const chosenAsset = pick === "a" ? duel.option_a.asset_id : duel.option_b.asset_id;
+    const altAsset = pick === "a" ? duel.option_b.asset_id : duel.option_a.asset_id;
+
+    // Update active timeline OR pending diff clip seamlessly
+    const nextBranches = { ...project.branches };
+    nextBranches[project.active_branch] = {
+      ...activeBaseTimeline,
+      video_clips: activeBaseTimeline.video_clips.map((c) =>
+        c.id === duel.clip_id
+          ? { ...c, asset_id: chosenAsset, alternatives: [altAsset] }
+          : c
+      ),
+    };
+    const nextDiff = project.pending_diff
+      ? {
+          ...project.pending_diff,
+          hunks: project.pending_diff.hunks.map((h) =>
+            h.after_clip?.id === duel.clip_id
+              ? {
+                  ...h,
+                  after_clip: {
+                    ...h.after_clip,
+                    asset_id: chosenAsset,
+                    alternatives: [altAsset],
+                  },
+                }
+              : h
+          ),
+        }
+      : null;
+
+    await persistProject({
+      ...project,
+      branches: nextBranches,
+      pending_diff: nextDiff,
+      duel_cards: project.duel_cards.map((d) =>
+        d.id === duelId ? { ...d, resolved: pick } : d
+      ),
+    });
+  };
+
+  const handleAddAssetAsPip = async (asset: MediaAsset) => {
+    if (!project || !activeBaseTimeline || asset.kind === "audio") return;
+    const clipId = `v2-${String(activeBaseTimeline.video_clips.length + 1).padStart(2, "0")}`;
+    const tl = {
+      ...activeBaseTimeline,
+      video_clips: [
+        ...activeBaseTimeline.video_clips,
+        {
+          id: clipId,
+          asset_id: asset.id,
+          track: 2,
+          timeline_start: Math.round(currentTime * 10) / 10,
+          duration: asset.kind === "photo" ? 3.0 : Math.min(4.0, asset.duration_sec),
+          source_in: 0,
+          motion: {
+            start_scale: 0.34,
+            end_scale: 0.34,
+            start_x: 0.8,
+            start_y: 0.22,
+            end_x: 0.8,
+            end_y: 0.22,
+            easing: "ease_in_out" as const,
+          },
+          transition_in: "cut" as const,
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: asset.filename,
+          alternatives: [],
+          layout: "pip" as const,
+        },
+      ],
+    };
+    await persistProject({
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: tl },
+    });
+    pushMsg("assistant", `Added "${asset.filename}" as V2 Picture-in-Picture at ${currentTime.toFixed(1)}s.`);
+  };
+
+  const mediaBinEl = (
+    <MediaBin
+      assets={project?.assets ?? []}
+      onAddAssetToTimeline={(a) => void handleAddAssetToTimeline(a)}
+      onAddAssetAsPip={(a) => void handleAddAssetAsPip(a)}
+      onAddAudioUrl={handleAddAudioUrl}
+      onRestoreCulled={(id) => {
+        if (!project) return;
+        void persistProject({
+          ...project,
+          assets: project.assets.map((a) =>
+            a.id === id
+              ? { ...a, signals: { ...a.signals, culled: false, cull_reason: null } }
+              : a
+          ),
+        });
+      }}
+      onUploadFiles={async (files) => {
+        const added = await handleAttachFiles(files);
+        if (added.length > 0) {
+          pushMsg(
+            "assistant",
+            `Uploaded ${added.map((a) => a.name).join(", ")} into the Media & Signals bin.`
+          );
+        }
+      }}
+      busyAudio={busyAudio}
+    />
+  );
+
+  const previewEl = (
+    <PreviewCanvas
+      ref={previewCanvasRef}
+      timeline={displayTimeline}
+      beforeTimeline={activeBaseTimeline}
+      assets={project?.assets ?? []}
+      currentTime={currentTime}
+      isPlaying={isPlaying}
+      onTimeChange={setCurrentTime}
+      onTogglePlay={() => setIsPlaying((p) => !p)}
+      hasPendingDiff={Boolean(project?.pending_diff)}
+      diffPreviewMode={diffPreviewMode}
+      onDiffPreviewModeChange={setDiffPreviewMode}
+      activePin={activePin}
+      onPlacePin={setActivePin}
+      onApplyPinZoom={(pin) => {
+        if (!project || !activeBaseTimeline) return;
+        const zoomed = applySpatialPinZoom(activeBaseTimeline, pin, 1.45);
+        const diff = computeTimelineDiff(
+          `diff-pin-${Date.now()}`,
+          "Spatial pin zoom",
+          activeBaseTimeline,
+          zoomed
+        );
+        setActivePin(null);
+        setDiffPreviewMode("after");
+        void persistProject({ ...project, pending_diff: diff });
+      }}
+      onOpenPinPrompt={(pin) => {
+        setActivePin(pin);
+        setCmdKOpen(true);
+        if (layoutMode === "compact") setCompactTab("timeline");
+      }}
+      onMoveOverlay={(overlayId, x, y) => {
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.map((o) =>
+            o.id === overlayId ? { ...o, x, y } : o
+          ),
+        }));
+      }}
+      onQuickUploadFiles={async (files) => {
+        const added = await handleAttachFiles(files);
+        if (added.length > 0) {
+          pushMsg(
+            "assistant",
+            `Uploaded ${added.map((a) => a.name).join(", ")} into your Media bin. Click '+ Cut' on any clip or ask me to assemble your video!`
+          );
+        }
+      }}
+      onQuickOpenFolder={() => setShowOpenModal(true)}
+      onQuickPrompt={(p) => handleSendPrompt(p)}
+    />
+  );
+
+  const agentEl = (
+    <AgentPanel
+      assets={project?.assets ?? []}
+      skill={skill}
+      onSkillChange={setSkill}
+      storyPlan={project?.story_plan ?? null}
+      onRemoveStoryBeat={(beatId) => {
+        if (!project?.story_plan) return;
+        void persistProject({
+          ...project,
+          story_plan: {
+            ...project.story_plan,
+            beats: project.story_plan.beats.filter((b) => b.id !== beatId),
+          },
+        });
+      }}
+      onAssembleFromPlan={handleAssembleFromPlan}
+      duelCards={project?.duel_cards ?? []}
+      onResolveDuel={(id, pick) => void handleResolveDuel(id, pick)}
+      pendingDiff={project?.pending_diff ?? null}
+      onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
+      onAcceptAllDiff={() => void handleAcceptAllDiff()}
+      onRejectAllDiff={() => void handleRejectAllDiff()}
+      messages={messages}
+      queuedPrompts={queuedPrompts}
+      onSendPrompt={handleSendPrompt}
+      onAttachFiles={handleAttachFiles}
+      onOpenFolder={() => setShowOpenModal(true)}
+      connectors={connectors}
+      onOpenConnectors={(tab) => setConnectorsModalTab(tab)}
+      onApproveProposal={handleApproveProposal}
+      onCancelCurrent={handleCancelCurrent}
+      onRemoveQueued={handleRemoveQueued}
+      onVisualIndex={handleVisualIndex}
+      onCritiqueCut={handleCritiqueCut}
+      onRefineFromReview={handleRefineFromReview}
+      onSeekToTime={(t) => {
+        setIsPlaying(false);
+        setCurrentTime(t);
+      }}
+      autoReview={autoReview}
+      onToggleAutoReview={() => setAutoReview((v) => !v)}
+      critique={vlmCritique}
+      hasClips={(displayTimeline?.video_clips.length ?? 0) > 0}
+      busy={busy}
+      busyLabel={busyLabel}
+      aiConnected={aiConnected}
+    />
+  );
+
+  const timelineEl = (
+    <TimelinePanel
+      timeline={displayTimeline}
+      assets={project?.assets ?? []}
+      pendingDiff={project?.pending_diff ?? null}
+      lintReport={project?.lint_report ?? null}
+      currentTime={currentTime}
+      selectedClipId={selectedClipId}
+      onSelectClip={setSelectedClipId}
+      onSeek={setCurrentTime}
+      onSwapAlt={(clipId) =>
+        void updateActiveTimeline((tl) => swapClipAlternative(tl, clipId))
+      }
+      onAdjustClipDuration={(clipId, delta) =>
+        void updateActiveTimeline((tl) =>
+          repackV1Timeline({
+            ...tl,
+            video_clips: tl.video_clips.map((c) =>
+              c.id === clipId
+                ? { ...c, duration: Math.max(0.8, c.duration + delta) }
+                : c
+            ),
+          })
+        )
+      }
+      onSetClipTransition={(clipId: string, kind: TransitionKind) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId
+              ? { ...c, transition_in: kind, transition_sec: kind === "cut" ? 0 : 0.4 }
+              : c
+          ),
+        }))
+      }
+      onSetClipSpeed={(clipId: string, speed: number) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId ? { ...c, speed } : c
+          ),
+        }))
+      }
+      onSetClipVolume={(clipId: string, volume: number) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId ? { ...c, volume } : c
+          ),
+        }))
+      }
+      onSetClipMotion={(clipId, preset) => {
+        const map = {
+          zoom_in: { start_scale: 1.0, end_scale: 1.1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          zoom_out: { start_scale: 1.1, end_scale: 1.0, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+          pan_right: { start_scale: 1.08, end_scale: 1.08, start_x: 0.42, start_y: 0.5, end_x: 0.58, end_y: 0.5, easing: "ease_in_out" as const },
+          pan_left: { start_scale: 1.08, end_scale: 1.08, start_x: 0.58, start_y: 0.5, end_x: 0.42, end_y: 0.5, easing: "ease_in_out" as const },
+          static: { start_scale: 1.0, end_scale: 1.0, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "linear" as const },
+        };
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId ? { ...c, motion: map[preset] } : c
+          ),
+        }));
+      }}
+      onNudgeClipBrightness={(clipId, delta) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  color: {
+                    ...c.color,
+                    brightness: Math.max(
+                      -0.25,
+                      Math.min(0.25, Math.round((c.color.brightness + delta) * 100) / 100)
+                    ),
+                  },
+                }
+              : c
+          ),
+        }))
+      }
+      onUpdateClip={(clip: VideoClip) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) => (c.id === clip.id ? clip : c)),
+        }))
+      }
+      onSetScene3dStyle={(assetId, style) => {
+        if (!project) return;
+        void persistProject({
+          ...project,
+          assets: project.assets.map((a) =>
+            a.id === assetId && a.scene_config
+              ? { ...a, scene_config: { ...a.scene_config, style } }
+              : a
+          ),
+        });
+      }}
+      onDuplicateClip={(clipId: string) =>
+        void updateActiveTimeline((tl) => duplicateClipInTimeline(tl, clipId))
+      }
+      onReorderV1Clip={(draggedId: string, targetId: string) =>
+        void updateActiveTimeline((tl) => {
+          const v1 = tl.video_clips
+            .filter((c) => c.track === 1)
+            .sort((a, b) => a.timeline_start - b.timeline_start);
+          const fromIdx = v1.findIndex((c) => c.id === draggedId);
+          const toIdx = v1.findIndex((c) => c.id === targetId);
+          if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return tl;
+          const [moved] = v1.splice(fromIdx, 1);
+          v1.splice(toIdx, 0, moved!);
+          const other = tl.video_clips.filter((c) => c.track !== 1);
+          return repackV1Timeline({ ...tl, video_clips: [...v1, ...other] }, true);
+        })
+      }
+      onUpdateAudio={(audio: AudioClip) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          audio_clips: tl.audio_clips.map((a) => (a.id === audio.id ? audio : a)),
+        }))
+      }
+      onDeleteAudio={(audioId: string) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
+        }))
+      }
+      onDeleteClip={(clipId) => {
+        setSelectedClipId(null);
+        void updateActiveTimeline((tl) =>
+          repackV1Timeline({
+            ...tl,
+            video_clips: tl.video_clips.filter((c) => c.id !== clipId),
+          })
+        );
+      }}
+      onSplitAtPlayhead={handleSplitAtPlayhead}
+      onMoveClip={(clipId, dir) =>
+        void updateActiveTimeline((tl) => {
+          const v1 = tl.video_clips
+            .filter((c) => c.track === 1)
+            .sort((a, b) => a.timeline_start - b.timeline_start);
+          const idx = v1.findIndex((c) => c.id === clipId);
+          const target = idx + dir;
+          if (idx < 0 || target < 0 || target >= v1.length) return tl;
+          [v1[idx], v1[target]] = [v1[target]!, v1[idx]!];
+          const other = tl.video_clips.filter((c) => c.track !== 1);
+          return repackV1Timeline({ ...tl, video_clips: [...v1, ...other] }, true);
+        })
+      }
+      onAddGraphic={(atTime: number) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: [
+            ...tl.overlays,
+            {
+              id: `ov${String(tl.overlays.length + 1).padStart(2, "0")}`,
+              kind: "lower_third",
+              animation: "slide_up",
+              timeline_start: Math.round(atTime * 10) / 10,
+              duration: 3.0,
+              text: "NEW CHAPTER",
+              subtext: "PROGRAMMATIC MOTION GRAPHIC",
+              x: 0.5,
+              y: 0.78,
+              font_size: 42,
+              color: "#FFFFFF",
+              bg_color: "rgba(10,12,18,0.65)",
+              accent_color: "#6c8cff",
+            },
+          ],
+        }))
+      }
+      onUpdateOverlay={(ov: OverlayClip) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
+        }))
+      }
+      onDeleteOverlay={(overlayId: string) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.filter((o) => o.id !== overlayId),
+        }))
+      }
+      onColorLookChange={(look: ColorLook) =>
+        void updateActiveTimeline((tl) => ({ ...tl, color_look: look }))
+      }
+      onToggleLetterbox={() =>
+        void updateActiveTimeline((tl) => ({ ...tl, letterbox: !tl.letterbox }))
+      }
+      onToggleVignette={() =>
+        void updateActiveTimeline((tl) => ({ ...tl, vignette: !tl.vignette }))
+      }
+      onToggleGrain={() =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          film_grain: (tl.film_grain ?? 0) > 0.05 ? 0 : 0.28,
+        }))
+      }
+      onToggleChapterBar={() =>
+        void updateActiveTimeline((tl) => ({ ...tl, chapter_bar: !tl.chapter_bar }))
+      }
+      onToggleSoundFx={() =>
+        void updateActiveTimeline((tl) => ({ ...tl, sound_fx: !tl.sound_fx }))
+      }
+      onToggleVoiceEnhance={() =>
+        void updateActiveTimeline((tl) => ({ ...tl, voice_enhance: !tl.voice_enhance }))
+      }
+      onTightenSpeech={() => {
+        if (!project || !activeBaseTimeline) return;
+        const res = tightenSpeechTimeline(activeBaseTimeline, project.assets);
+        const diff = computeTimelineDiff(
+          `diff-silence-${Date.now()}`,
+          "Remove silences & enable Studio Voice EQ",
+          activeBaseTimeline,
+          res.timeline
+        );
+        if (diff.hunks.length === 0) {
+          pushMsg("assistant", "Speech pacing is already tight — no dead silences (>0.65s) found.");
+          return;
+        }
+        setDiffPreviewMode("after");
+        void persistProject({ ...project, pending_diff: diff });
+        pushMsg(
+          "assistant",
+          `Removed ${res.removedSec.toFixed(1)}s of dead silence across ${res.cutsCreated} jump-cut punch-ins and enabled Studio Voice EQ (${diff.hunks.length} diff hunks ready to review).`
+        );
+      }}
+      onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
+      onAcceptAllDiff={() => void handleAcceptAllDiff()}
+      onRejectAllDiff={() => void handleRejectAllDiff()}
+      onAutoFixLint={() => {
+        if (!project) return;
+        void lintAndFixProject(project.project_dir, true).then(({ project: p, report }) => {
+          setProject(p);
+          pushMsg(
+            "assistant",
+            `Lint & Beat-Snap complete: ${report.score}/100 (${report.issues.length} notices).`
+          );
+        });
+      }}
+      cmdKOpen={cmdKOpen}
+      onToggleCmdK={setCmdKOpen}
+      onSubmitInlineEdit={handleSubmitInlineEdit}
+      busyAgent={busy}
+      onResizeHeight={(deltaY) =>
+        setTimelineHeight((h) => Math.max(190, Math.min(440, h + deltaY)))
+      }
+      onDropAssetOnTrack={(assetId, track, atTime) =>
+        void handleDropAssetOnTrack(assetId, track, atTime)
+      }
+    />
+  );
+
+  return (
+    <div
+      className={`studio-shell layout-${layoutMode}`}
+      style={
+        layoutMode !== "compact"
+          ? { gridTemplateRows: `auto minmax(0, 1fr) ${timelineHeight}px` }
+          : undefined
+      }
+    >
+      <TopBar
+        project={project}
+        availableProjects={availableProjects}
+        onSwitchProject={(dir) => {
+          abortRef.current?.abort();
+          setIsPlaying(false);
+          setCurrentTime(0);
+          setQueuedPrompts([]);
+          setUndoStack([]);
+          setRedoStack([]);
+          setSelectedClipId(null);
+          setVlmCritique(null);
+          void loadProject(dir).then((loaded) => {
+            setProject(loaded);
+            setSkill(recommendSkill(loaded.assets));
+            setIsPlaying(false);
+            setCurrentTime(0);
+          });
+        }}
+        autonomy={autonomy}
+        onAutonomyChange={setAutonomy}
+        onOpenFolder={() => setShowOpenModal(true)}
+        onCreateBlankProject={() => void handleCreateBlankProject("Untitled Cut")}
+        onSwitchBranch={(b) => project && setProject({ ...project, active_branch: b })}
+        onCreateVerticalBranch={() => {
+          if (!project) return;
+          const branched = createTimelineBranch(project, "shorts-9x16", {
+            width: 1080,
+            height: 1920,
+          });
+          void persistProject(branched);
+        }}
+        onOpenAiSettings={() => setShowAiModal(true)}
+        onOpenExport={() => setShowExportModal(true)}
+        aiConnected={aiConnected}
+        aiModel={aiConfig.model}
+        canUndo={undoStack.length > 0}
+        onUndo={handleUndo}
+        canRedo={redoStack.length > 0}
+        onRedo={handleRedo}
+        onOpenShortcuts={() => setShowShortcutsModal(true)}
+      />
+
+      {layoutMode === "compact" ? (
+        <>
+          {previewEl}
+          <div className="compact-tabs" role="tablist" aria-label="Studio sections">
+            {(["agent", "media", "timeline"] as const).map((t) => (
+              <button
+                key={t}
+                role="tab"
+                aria-selected={compactTab === t}
+                className={`pill-btn ${compactTab === t ? "active" : ""}`}
+                style={{ flex: 1, textAlign: "center" }}
+                onClick={() => setCompactTab(t)}
+              >
+                {t === "agent"
+                  ? "Video Agent"
+                  : t === "media"
+                  ? `Media (${project?.assets.length ?? 0})`
+                  : "Timeline"}
+              </button>
+            ))}
+          </div>
+          <div className="compact-drawer">
+            {compactTab === "agent"
+              ? agentEl
+              : compactTab === "media"
+              ? mediaBinEl
+              : timelineEl}
+          </div>
+        </>
+      ) : layoutMode === "medium" ? (
+        <>
+          <main className="studio-main layout-medium">
+            {previewEl}
+            <div className="medium-right-drawer">
+              <div className="compact-tabs" style={{ borderTop: "none" }}>
+                <button
+                  className={`pill-btn ${mediumRightTab === "agent" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setMediumRightTab("agent")}
+                >
+                  Video Agent
+                </button>
+                <button
+                  className={`pill-btn ${mediumRightTab === "media" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setMediumRightTab("media")}
+                >
+                  Media ({project?.assets.length ?? 0})
+                </button>
+              </div>
+              {mediumRightTab === "agent" ? agentEl : mediaBinEl}
+            </div>
+          </main>
+          {timelineEl}
+        </>
+      ) : (
+        <>
+          <main className="studio-main">
+            {mediaBinEl}
+            {previewEl}
+            {agentEl}
+          </main>
+          {timelineEl}
+        </>
+      )}
+
+      {showOpenModal && (
+        <OpenFolderModal
+          onClose={() => setShowOpenModal(false)}
+          onIndex={handleIndexFolder}
+          onCreateBlank={handleCreateBlankProject}
+          busy={busy}
+        />
+      )}
+
+      {showAiModal && (
+        <AiSettingsModal
+          config={aiConfig}
+          onSave={handleSaveAiConfig}
+          onClose={() => setShowAiModal(false)}
+        />
+      )}
+
+      {showShortcutsModal && (
+        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
+      )}
+
+      {connectorsModalTab && (
+        <ConnectorsModal
+          connectors={connectors}
+          initialTab={connectorsModalTab}
+          projectDir={project?.project_dir ?? null}
+          onConnectorsChange={setConnectors}
+          onImportedProject={(nextProj, summary) => {
+            setProject(nextProj);
+            pushMsg("assistant", summary);
+          }}
+          onClose={() => setConnectorsModalTab(null)}
+        />
+      )}
+
+      {showExportModal && project && (
+        <ExportModal
+          branchName={project.active_branch}
+          onRenderMp4={async (crf) => {
+            await saveProject(project);
+            const res = await renderMp4({ projectDir: project.project_dir, crf });
+            return res.output;
+          }}
+          onExportXml={async () => {
+            await saveProject(project);
+            const res = await exportFcpxml({ projectDir: project.project_dir });
+            return res.output;
+          }}
+          onClose={() => setShowExportModal(false)}
+        />
+      )}
+      {shortcutToast && (
+        <div className="shortcut-toast" role="status" data-testid="shortcut-toast">
+          {shortcutToast}
+        </div>
+      )}
+    </div>
+  );
+}
