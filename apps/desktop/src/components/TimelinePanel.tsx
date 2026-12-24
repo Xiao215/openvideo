@@ -63,7 +63,7 @@ interface TimelinePanelProps {
   onSetClipMotion: (clipId: string, preset: "zoom_in" | "zoom_out" | "pan_right" | "pan_left" | "static") => void;
   onNudgeClipBrightness: (clipId: string, delta: number) => void;
   onUpdateClip: (clip: VideoClip) => void;
-  onSetScene3dStyle?: (assetId: string, style: "editorial" | "modern" | "journal") => void;
+  onSetScene3dStyle?: (assetId: string, style: "wrapped" | "editorial" | "modern" | "journal") => void;
   onDuplicateClip: (clipId: string) => void;
   onReorderV1Clip: (draggedId: string, targetId: string) => void;
   onUpdateAudio: (audio: AudioClip) => void;
@@ -890,24 +890,25 @@ export function TimelinePanel({
               onSetScene3dStyle
             ) {
               const curStyle = String(
-                (selAsset.scene_config as Record<string, unknown>).style || "editorial"
+                (selAsset.scene_config as Record<string, unknown>).style || "wrapped"
               );
               return (
                 <StudioSelect
                   ariaLabel="3D Globe Style"
                   prefix="3D Style:"
                   direction="up"
-                  minMenuWidth={132}
+                  minMenuWidth={154}
                   value={curStyle}
                   options={[
+                    { value: "wrapped", label: "Wrapped (Rec)" },
+                    { value: "journal", label: "Travel Journal" },
                     { value: "editorial", label: "Editorial Serif" },
                     { value: "modern", label: "Modern Sans" },
-                    { value: "journal", label: "Travel Journal" },
                   ]}
                   onChange={(v) =>
                     onSetScene3dStyle(
                       selAsset.id,
-                      v as "editorial" | "modern" | "journal"
+                      v as "wrapped" | "editorial" | "modern" | "journal"
                     )
                   }
                 />

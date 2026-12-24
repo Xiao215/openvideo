@@ -168,12 +168,18 @@ export function synthesizeTravelScoreWav(outWavPath, config) {
     }
   }
 
-  // Soft limiter + WAV write (16-bit stereo PCM)
+  // Broadcast-grade RMS makeup + soft-knee bus limiter targeting ~ -16.5 dB mean / -1.2 dB true peak
+  let sumSq = 0;
   let peak = 0.001;
   for (let i = 0; i < totalSamples; i++) {
-    peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]));
+    const al = Math.abs(left[i]);
+    const ar = Math.abs(right[i]);
+    peak = Math.max(peak, al, ar);
+    sumSq += left[i] * left[i] + right[i] * right[i];
   }
-  const norm = Math.min(1.0, 0.86 / peak);
+  const rms = Math.sqrt(sumSq / (2 * totalSamples)) || 0.01;
+  const targetRms = 0.158; // ~ -16.0 dBFS broadcast warmth
+  const makeup = Math.min(2.6, Math.max(1.0, targetRms / rms));
 
   const dataBytes = totalSamples * 4; // 2 channels * 2 bytes
   const buf = Buffer.alloc(44 + dataBytes);
@@ -192,9 +198,10 @@ export function synthesizeTravelScoreWav(outWavPath, config) {
   buf.writeUInt32LE(dataBytes, 40);
 
   let pos = 44;
+  const ceiling = 0.87; // -1.2 dBFS peak ceiling
   for (let i = 0; i < totalSamples; i++) {
-    const l = Math.max(-1, Math.min(1, Math.tanh(left[i] * norm)));
-    const r = Math.max(-1, Math.min(1, Math.tanh(right[i] * norm)));
+    const l = Math.tanh(left[i] * makeup) * ceiling;
+    const r = Math.tanh(right[i] * makeup) * ceiling;
     buf.writeInt16LE(Math.round(l * 32767), pos);
     buf.writeInt16LE(Math.round(r * 32767), pos + 2);
     pos += 4;

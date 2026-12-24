@@ -147,18 +147,25 @@ export async function critiqueRenderedFrames(
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a Senior Creative Director & VFX Supervisor reviewing ACTUAL RENDERED OUTPUT FRAMES of a video edited in CutGraph.
-Be honest and rigorous — if typography is low-contrast/clipped, graphics look flat or misoriented, proportions are awkward, or motion is static, call it out with concrete pixel-grounded fix directives.
+      text: `You are a Ruthless Cinema Art Director & VFX Supervisor reviewing ACTUAL RENDERED OUTPUT FRAMES of a video edited in OpenVideo.
+Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary broadcast quality — NEVER grade leniently!
 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
 PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
 ACTIVE OVERLAYS: ${overlaySummary || "(none)"}
 
+STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
+1. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
+2. Texture / Map Pixelation on Zoom: blurry low-res map terrain, blocky sprites, or flat plastic shading -> mark severity "high" on graphics_craft (<72).
+3. Garish / Cartoonish Palette: overly saturated bright green/royal-blue graphics instead of moody, desaturated cinema obsidian/deep-slate contrast -> mark severity "high".
+4. HUD / Subject Collision or Weak Hierarchy: text colliding with focal subjects, cramped bottom cards, or generic uniform typography lacking display personality -> mark severity "high" on typography/composition.
+5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
+
 Score 5 axes (0-100):
-- "typography": contrast, editorial hierarchy, legibility, safe margins, zero clipping/overlap
-- "composition": balance, focal clarity, framing, clean negative space, zero HUD clutter
-- "graphics_craft": lighting drama, shading/depth/glow, crisp silhouettes, realistic proportions & orientation
+- "typography": contrast, expressive editorial hierarchy, legibility, safe margins, zero clipping/overlap
+- "composition": balance, focal clarity, negative space, clean upper/lower separation, zero HUD clutter
+- "graphics_craft": cinema lighting & color grade, sharp detail, zero additive blowout, realistic proportions & paths
 - "motion_flow": cross-panel progression (#1 -> #2 -> #3 -> #4), smooth animation & pacing
 - "prompt_fidelity": how impressively the rendered output delivers the user's vision
 
@@ -256,7 +263,7 @@ Return ONLY raw valid JSON (no markdown fences):
 
   const hasSevere = issues.some((i) => i.severity === "critical" || i.severity === "high");
   const verdict: "ship" | "refine" =
-    overall_score >= 86 && !hasSevere && raw.verdict !== "refine" ? "ship" : "refine";
+    overall_score >= 88 && !hasSevere && raw.verdict !== "refine" ? "ship" : "refine";
 
   return {
     pass,

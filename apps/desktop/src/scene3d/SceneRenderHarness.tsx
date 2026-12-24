@@ -45,8 +45,11 @@ export function SceneRenderHarness() {
       }
       const r = new TravelGlobeRenderer(width, height, "/textures/earth");
       rendererRef.current = r;
-      await r.waitUntilReady();
       r.setConfig(config);
+      await Promise.all([
+        r.waitUntilReady(),
+        document.fonts?.ready?.catch(() => {}) ?? Promise.resolve(),
+      ]);
       return { ok: true, durationSec: config.durationSec };
     };
 

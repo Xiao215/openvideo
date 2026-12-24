@@ -42,17 +42,32 @@ export const MODE_HEX: Record<TravelMode, string> = {
 interface StylePalette {
   serif: string;
   sans: string;
+  script: string;
   accent: string;
   accentWarm: string;
   yearColors?: [string, string, string, string];
-  italicTitle?: boolean;
+  useWrappedLayout?: boolean;
 }
 
 function getStylePalette(style: TravelGlobeStyle): StylePalette {
+  const jakarta = "'Plus Jakarta Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, sans-serif";
+  const caveat = "'Caveat', 'Brush Script MT', 'Segoe Script', 'Georgia', cursive";
+  if (style === "wrapped") {
+    return {
+      serif: jakarta,
+      sans: jakarta,
+      script: caveat,
+      accent: "#7dd3fc",
+      accentWarm: "#fde09b",
+      yearColors: ["#7dd3fc", "#6ee7b7", "#fcd34d", "#d8b4fe"],
+      useWrappedLayout: true,
+    };
+  }
   if (style === "modern") {
     return {
-      serif: "'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif",
-      sans: "'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif",
+      serif: jakarta,
+      sans: jakarta,
+      script: jakarta,
       accent: "#38bdf8",
       accentWarm: "#60a5fa",
     };
@@ -60,17 +75,19 @@ function getStylePalette(style: TravelGlobeStyle): StylePalette {
   if (style === "journal") {
     return {
       serif: "'Georgia', 'Baskerville', 'Times New Roman', serif",
-      sans: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif",
+      sans: jakarta,
+      script: caveat,
       accent: "#fbbf24",
-      accentWarm: "#f472b6",
-      yearColors: ["#60a5fa", "#34d399", "#fbbf24", "#c084fc"],
-      italicTitle: true,
+      accentWarm: "#fde09b",
+      yearColors: ["#7dd3fc", "#6ee7b7", "#fcd34d", "#d8b4fe"],
+      useWrappedLayout: true,
     };
   }
-  // Editorial (default luxury Apple/Condé Nast look)
+  // Editorial (Apple/Condé Nast luxury serif)
   return {
     serif: "'Didot', 'Baskerville', 'Georgia', 'Times New Roman', serif",
-    sans: "'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif",
+    sans: jakarta,
+    script: caveat,
     accent: "#60a5fa",
     accentWarm: "#fbbf24",
   };
@@ -407,49 +424,74 @@ export function drawTravelGlobeHud(
     ctx.shadowColor = "rgba(0,0,0,0.65)";
     ctx.shadowBlur = 24 * scale;
 
-    // Top name line ("S H I R L E Y ’ S")
-    const topPx = Math.round((config.style === "journal" ? 78 : 34) * scale);
-    ctx.font = config.style === "journal"
-      ? `italic 600 ${topPx}px ${pal.serif}`
-      : `600 ${topPx}px ${pal.sans}`;
-    ctx.fillStyle = config.style === "editorial" ? "rgba(241, 245, 249, 0.94)" : pal.accent;
-    const rawTop = config.style === "journal" ? `${config.personName}’s` : config.titleTop;
-    const topText = config.style === "editorial" ? rawTop.split("").join(" ") : rawTop;
-    ctx.fillText(topText, w * 0.5, h * 0.325 + lift);
+    // Top name line ("Shirley's" in expressive warm script for Wrapped/Journal, or tracked Editorial)
+    if (pal.useWrappedLayout) {
+      const topPx = Math.round(132 * scale);
+      ctx.font = `700 ${topPx}px ${pal.script}`;
+      ctx.fillStyle = pal.accentWarm;
+      ctx.fillText(`${config.personName}’s`, w * 0.5, h * 0.275 + lift);
 
-    // Main title ("Travel Wrapped")
-    const mainPx = Math.round(108 * scale);
-    ctx.font = `${config.style === "modern" ? "700" : "400"} ${mainPx}px ${pal.serif}`;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(config.titleMain, w * 0.5, h * 0.398 + lift);
+      const mainPx = Math.round(92 * scale);
+      ctx.font = `800 ${mainPx}px ${pal.sans}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(config.titleMain, w * 0.5, h * 0.365 + lift);
 
-    // Dramatic Magazine-Scale Year ("2026")
-    const yearPx = Math.round(285 * scale);
-    ctx.font = `${config.style === "modern" ? "800" : "400"} ${yearPx}px ${pal.serif}`;
-    if (pal.yearColors && config.year.length === 4) {
+      // Giant Iconic 4-Color Year ("2026")
+      const yearPx = Math.round(296 * scale);
+      ctx.font = `800 ${yearPx}px ${pal.sans}`;
       const digits = config.year.split("");
       const totalW = digits.reduce((s, d) => s + ctx.measureText(d).width, 0);
       let dx = w * 0.5 - totalW / 2;
       digits.forEach((d, idx) => {
         const dw = ctx.measureText(d).width;
-        ctx.fillStyle = pal.yearColors![idx % 4]!;
-        ctx.fillText(d, dx + dw / 2, h * 0.535 + lift);
+        ctx.fillStyle = (pal.yearColors ?? ["#7dd3fc", "#6ee7b7", "#fcd34d", "#d8b4fe"])[idx % 4]!;
+        ctx.fillText(d, dx + dw / 2, h * 0.495 + lift);
         dx += dw;
       });
+
+      // Gently arched hand-drawn golden brush underline
+      ctx.save();
+      const uw = 540 * scale * enter;
+      const uy = h * 0.578 + lift;
+      ctx.strokeStyle = pal.accentWarm;
+      ctx.lineWidth = Math.max(4, 7 * scale);
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5 - uw * 0.5, uy + 6 * scale);
+      ctx.quadraticCurveTo(w * 0.5, uy - 10 * scale, w * 0.5 + uw * 0.5, uy - 2 * scale);
+      ctx.stroke();
+      ctx.restore();
+
+      const subPx = Math.round(32 * scale);
+      ctx.font = `600 ${subPx}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(248, 250, 252, 0.94)";
+      ctx.fillText(config.subtitle.replace(" · ", ", "), w * 0.5, h * 0.625 + lift);
     } else {
+      const topPx = Math.round(34 * scale);
+      ctx.font = `600 ${topPx}px ${pal.sans}`;
+      ctx.fillStyle = config.style === "editorial" ? "rgba(241, 245, 249, 0.94)" : pal.accent;
+      const topText = config.style === "editorial" ? config.titleTop.split("").join(" ") : config.titleTop;
+      ctx.fillText(topText, w * 0.5, h * 0.325 + lift);
+
+      const mainPx = Math.round(108 * scale);
+      ctx.font = `${config.style === "modern" ? "700" : "400"} ${mainPx}px ${pal.serif}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(config.titleMain, w * 0.5, h * 0.398 + lift);
+
+      const yearPx = Math.round(285 * scale);
+      ctx.font = `${config.style === "modern" ? "800" : "400"} ${yearPx}px ${pal.serif}`;
       ctx.fillStyle = "#ffffff";
       ctx.fillText(config.year, w * 0.5, h * 0.535 + lift);
+
+      const lineW = 120 * scale * enter;
+      ctx.fillStyle = pal.accent;
+      ctx.fillRect(w * 0.5 - lineW / 2, h * 0.628 + lift, lineW, 2 * scale);
+
+      const subPx = Math.round(33 * scale);
+      ctx.font = `500 ${subPx}px ${pal.sans}`;
+      ctx.fillStyle = "#f1f5f9";
+      ctx.fillText(config.subtitle, w * 0.5, h * 0.665 + lift);
     }
-
-    // Subtle hairline + subtitle
-    const lineW = 120 * scale * enter;
-    ctx.fillStyle = pal.accent;
-    ctx.fillRect(w * 0.5 - lineW / 2, h * 0.628 + lift, lineW, 2 * scale);
-
-    const subPx = Math.round(33 * scale);
-    ctx.font = `500 ${subPx}px ${pal.sans}`;
-    ctx.fillStyle = "#f1f5f9";
-    ctx.fillText(config.subtitle, w * 0.5, h * 0.665 + lift);
     ctx.restore();
     return;
   }
@@ -482,24 +524,28 @@ export function drawTravelGlobeHud(
     ctx.globalAlpha = alpha;
     const padX = 76 * scale;
 
-    // TOP HEADER: Year + Readable Date (Left) | JOURNEY # (Right)
+    // TOP HEADER: Year + Readable Date (Left) | Journey # (Right)
     const topY = h * 0.088;
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     ctx.font = `600 ${Math.round(22 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = "rgba(203, 213, 225, 0.82)";
+    ctx.fillStyle = "rgba(203, 213, 225, 0.80)";
     ctx.fillText(config.year, padX, topY);
 
-    ctx.font = `${config.style === "modern" ? "700" : "400"} ${Math.round(62 * scale)}px ${pal.serif}`;
+    ctx.font = pal.useWrappedLayout
+      ? `700 ${Math.round(74 * scale)}px ${pal.script}`
+      : `${config.style === "modern" ? "700" : "400"} ${Math.round(62 * scale)}px ${pal.serif}`;
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(formatDateReadable(activeLeg.date), padX, topY + 64 * scale);
+    ctx.fillText(formatDateReadable(activeLeg.date), padX, topY + (pal.useWrappedLayout ? 66 : 64) * scale);
 
     ctx.textAlign = "right";
     ctx.font = `600 ${Math.round(21 * scale)}px ${pal.sans}`;
     ctx.fillStyle = "rgba(203, 213, 225, 0.78)";
-    ctx.fillText("JOURNEY", w - padX, topY);
+    ctx.fillText(pal.useWrappedLayout ? "Journey" : "JOURNEY", w - padX, topY);
 
-    ctx.font = `${config.style === "modern" ? "700" : "400"} ${Math.round(62 * scale)}px ${pal.serif}`;
+    ctx.font = pal.useWrappedLayout
+      ? `800 ${Math.round(58 * scale)}px ${pal.sans}`
+      : `${config.style === "modern" ? "700" : "400"} ${Math.round(62 * scale)}px ${pal.serif}`;
     ctx.fillStyle = "#ffffff";
     ctx.fillText(`${Math.max(1, activeLeg.index)}`, w - padX, topY + 64 * scale);
 
@@ -527,27 +573,31 @@ export function drawTravelGlobeHud(
       ctx.fillText(mLbl, mx, barY + 14 * scale);
     });
 
-    // Unlocked Country Flag Strip
-    const flagY = barY + 48 * scale;
-    const fW = 30 * scale;
-    const fH = 20 * scale;
-    unlockedCountries.slice(0, 14).forEach((cc, i) => {
-      drawVectorFlag(ctx, cc, padX + i * (fW + 10 * scale), flagY, fW, fH);
-    });
+    // Unlocked Country Flag Strip (shown under top scrubber only in non-wrapped modes; Wrapped displays inline flags in bottom 3-col HUD!)
+    if (!pal.useWrappedLayout) {
+      const flagY = barY + 48 * scale;
+      const fW = 30 * scale;
+      const fH = 20 * scale;
+      unlockedCountries.slice(0, 14).forEach((cc, i) => {
+        drawVectorFlag(ctx, cc, padX + i * (fW + 10 * scale), flagY, fW, fH);
+      });
+    }
 
     // BOTTOM FLIGHT / ROUTE CARD (High Contrast Both Cities!)
     const routeY = h * 0.785;
     const modeColor = MODE_HEX[activeLeg.mode] ?? "#38bdf8";
-    const cityPx = Math.round(48 * scale);
-    const flagBigW = 36 * scale;
-    const flagBigH = 24 * scale;
+    const cityPx = Math.round((pal.useWrappedLayout ? 46 : 48) * scale);
+    const flagBigW = 34 * scale;
+    const flagBigH = 23 * scale;
 
     // Departure city (left)
     drawVectorFlag(ctx, activeLeg.from.country, padX, routeY - flagBigH * 0.52, flagBigW, flagBigH);
-    ctx.font = `${config.style === "modern" ? "700" : "400"} ${cityPx}px ${pal.serif}`;
+    ctx.font = pal.useWrappedLayout
+      ? `700 ${cityPx}px ${pal.sans}`
+      : `${config.style === "modern" ? "700" : "400"} ${cityPx}px ${pal.serif}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillStyle = "rgba(241, 245, 249, 0.92)";
+    ctx.fillStyle = "rgba(226, 232, 240, 0.88)";
     const fromName = activeLeg.from.name;
     ctx.fillText(fromName, padX + flagBigW + 14 * scale, routeY);
     const fromEndX = padX + flagBigW + 14 * scale + ctx.measureText(fromName).width + 20 * scale;
@@ -562,72 +612,127 @@ export function drawTravelGlobeHud(
     drawVectorFlag(ctx, activeLeg.to.country, toFlagX, routeY - flagBigH * 0.52, flagBigW, flagBigH);
     const toStartX = toFlagX - 20 * scale;
 
-    // Progress connector between departure & arrival with moving vehicle icon!
+    // Progress connector between departure & arrival (dashed for unrecorded transfer!)
     if (toStartX - fromEndX > 48 * scale) {
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-      ctx.lineWidth = 3 * scale;
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+      ctx.lineWidth = 2.6 * scale;
+      if (activeLeg.isGapConnector) ctx.setLineDash([6 * scale, 8 * scale]);
       ctx.beginPath();
       ctx.moveTo(fromEndX, routeY);
       ctx.lineTo(toStartX, routeY);
       ctx.stroke();
 
       const curX = fromEndX + (toStartX - fromEndX) * Math.max(0.04, Math.min(0.96, legProgress));
-      ctx.strokeStyle = modeColor;
-      ctx.lineWidth = 3.5 * scale;
-      ctx.beginPath();
-      ctx.moveTo(fromEndX, routeY);
-      ctx.lineTo(curX, routeY);
-      ctx.stroke();
-
-      drawModeBadgeIcon(ctx, activeLeg.mode, curX, routeY, 18 * scale, modeColor);
+      if (!activeLeg.isGapConnector) {
+        ctx.strokeStyle = modeColor;
+        ctx.lineWidth = 3.2 * scale;
+        ctx.beginPath();
+        ctx.moveTo(fromEndX, routeY);
+        ctx.lineTo(curX, routeY);
+        ctx.stroke();
+        drawModeBadgeIcon(ctx, activeLeg.mode, curX, routeY, 17 * scale, modeColor);
+      } else {
+        ctx.fillStyle = "#f8fafc";
+        ctx.beginPath();
+        ctx.arc(curX, routeY, 5.5 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
     }
 
     // Service & Segment Distance row
-    const metaY = routeY + 50 * scale;
+    const metaY = routeY + 46 * scale;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.font = `500 ${Math.round(27 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = "rgba(226, 232, 240, 0.88)";
+    ctx.font = `500 ${Math.round(25 * scale)}px ${pal.sans}`;
+    ctx.fillStyle = "rgba(203, 213, 225, 0.84)";
     const svcText = activeLeg.isGapConnector
-      ? "Unrecorded transfer"
+      ? "Unrecorded connection"
       : activeLeg.fromAirport && activeLeg.toAirport
       ? `${activeLeg.service}  ·  ${activeLeg.fromAirport} → ${activeLeg.toAirport}`
       : activeLeg.service;
     ctx.fillText(svcText, padX, metaY);
 
     ctx.textAlign = "right";
-    ctx.font = `600 ${Math.round(28 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = modeColor;
+    ctx.font = `600 ${Math.round(26 * scale)}px ${pal.sans}`;
+    ctx.fillStyle = activeLeg.isGapConnector ? "rgba(148, 163, 184, 0.7)" : modeColor;
     const segDistStr = activeLeg.isGapConnector
       ? "—"
       : `${Math.round(activeLeg.distanceKm).toLocaleString()} km`;
     ctx.fillText(segDistStr, w - padX, metaY);
 
-    // Live Rolling Cumulative Distance Odometer
+    // Live Rolling Stats Footer
     const odoY = metaY + 72 * scale;
     const liveKm = Math.round(
       activeLeg.cumDistanceBeforeKm +
         (activeLeg.cumDistanceAfterKm - activeLeg.cumDistanceBeforeKm) * legProgress
     );
 
-    ctx.textAlign = "left";
-    ctx.font = `600 ${Math.round(21 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
-    ctx.fillText("TOTAL DISTANCE", padX, odoY);
+    if (pal.useWrappedLayout) {
+      // Crisp 3-Column Live Rolling Stats: kilometres | cities | countries & territories (+ inline unlocked flags!)
+      const col1X = w * 0.21;
+      const col2X = w * 0.50;
+      const col3X = w * 0.79;
+      const numPx = Math.round(52 * scale);
+      const lblPx = Math.round(21 * scale);
 
-    const earthX = (liveKm / 40075).toFixed(1);
-    ctx.font = `500 ${Math.round(22 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = "rgba(147, 197, 253, 0.85)";
-    ctx.fillText(`${earthX}× around Earth`, padX, odoY + 32 * scale);
+      ctx.textAlign = "center";
+      ctx.font = `700 ${numPx}px ${pal.sans}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(liveKm.toLocaleString(), col1X, odoY);
+      ctx.font = `500 ${lblPx}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.88)";
+      ctx.fillText("kilometres", col1X, odoY + 40 * scale);
 
-    ctx.textAlign = "right";
-    ctx.font = `${config.style === "modern" ? "700" : "400"} ${Math.round(64 * scale)}px ${pal.serif}`;
-    ctx.fillStyle = "#ffffff";
-    const kmNum = liveKm.toLocaleString();
-    ctx.fillText(kmNum, w - padX - 66 * scale, odoY + 8 * scale);
-    ctx.font = `400 ${Math.round(32 * scale)}px ${pal.serif}`;
-    ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
-    ctx.fillText("km", w - padX, odoY + 14 * scale);
+      const cityCount = Math.max(1, activeLeg.cumCitiesAfter ?? 2);
+      ctx.font = `700 ${numPx}px ${pal.sans}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(`${cityCount}`, col2X, odoY);
+      ctx.font = `500 ${lblPx}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.88)";
+      ctx.fillText(cityCount === 1 ? "city" : "cities", col2X, odoY + 40 * scale);
+
+      const cCount = Math.max(1, unlockedCountries.length);
+      const cText = `${cCount}`;
+      ctx.font = `700 ${numPx}px ${pal.sans}`;
+      const cTextW = ctx.measureText(cText).width;
+      const shownFlags = unlockedCountries.slice(0, 3);
+      const fW = 26 * scale;
+      const fH = 18 * scale;
+      const fGap = 6 * scale;
+      const flagsBlockW = shownFlags.length > 0 ? 12 * scale + shownFlags.length * (fW + fGap) - fGap : 0;
+      const startC3 = col3X - (cTextW + flagsBlockW) / 2;
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(cText, startC3, odoY);
+      shownFlags.forEach((cc, i) => {
+        drawVectorFlag(ctx, cc, startC3 + cTextW + 12 * scale + i * (fW + fGap), odoY - fH * 0.52, fW, fH);
+      });
+      ctx.textAlign = "center";
+      ctx.font = `500 ${lblPx}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.88)";
+      ctx.fillText(cCount === 1 ? "country" : "countries & territories", col3X, odoY + 40 * scale);
+    } else {
+      ctx.textAlign = "left";
+      ctx.font = `600 ${Math.round(21 * scale)}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+      ctx.fillText("TOTAL DISTANCE", padX, odoY);
+
+      const earthX = (liveKm / 40075).toFixed(1);
+      ctx.font = `500 ${Math.round(22 * scale)}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(147, 197, 253, 0.85)";
+      ctx.fillText(`${earthX}× around Earth`, padX, odoY + 32 * scale);
+
+      ctx.textAlign = "right";
+      ctx.font = `${config.style === "modern" ? "700" : "400"} ${Math.round(64 * scale)}px ${pal.serif}`;
+      ctx.fillStyle = "#ffffff";
+      const kmNum = liveKm.toLocaleString();
+      ctx.fillText(kmNum, w - padX - 66 * scale, odoY + 8 * scale);
+      ctx.font = `400 ${Math.round(32 * scale)}px ${pal.serif}`;
+      ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
+      ctx.fillText("km", w - padX, odoY + 14 * scale);
+    }
 
     ctx.restore();
     return;
@@ -655,40 +760,53 @@ export function drawTravelGlobeHud(
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
-    // Eyebrow
-    ctx.font = `600 ${Math.round(24 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = "rgba(203, 213, 225, 0.9)";
-    ctx.fillText(
-      `${config.personName.toUpperCase()}’S ${config.year}  ·  ${s.totalJourneys} JOURNEYS`,
-      w * 0.5,
-      h * 0.535 + lift
-    );
+    // Eyebrow / Warm Closing Headline
+    if (pal.useWrappedLayout) {
+      ctx.font = `700 ${Math.round(62 * scale)}px ${pal.script}`;
+      ctx.fillStyle = pal.accentWarm;
+      ctx.fillText(`What a ${config.year}, ${config.personName}!`, w * 0.5, h * 0.53 + lift);
+    } else {
+      ctx.font = `600 ${Math.round(24 * scale)}px ${pal.sans}`;
+      ctx.fillStyle = "rgba(203, 213, 225, 0.9)";
+      ctx.fillText(
+        `${config.personName.toUpperCase()}’S ${config.year}  ·  ${s.totalJourneys} JOURNEYS`,
+        w * 0.5,
+        h * 0.535 + lift
+      );
+    }
 
     // Hero Total Distance roll-up
     const animKm = Math.round(s.totalDistanceKm * countP).toLocaleString();
-    ctx.font = `${config.style === "modern" ? "800" : "400"} ${Math.round(118 * scale)}px ${pal.serif}`;
-    ctx.fillStyle = "#ffffff";
+    const heroFont = pal.useWrappedLayout
+      ? `800 ${Math.round(112 * scale)}px ${pal.sans}`
+      : `${config.style === "modern" ? "800" : "400"} ${Math.round(118 * scale)}px ${pal.serif}`;
+    const unitFont = pal.useWrappedLayout
+      ? `600 ${Math.round(46 * scale)}px ${pal.sans}`
+      : `400 ${Math.round(48 * scale)}px ${pal.serif}`;
+    ctx.font = heroFont;
     const numW = ctx.measureText(animKm).width;
-    ctx.font = `400 ${Math.round(48 * scale)}px ${pal.serif}`;
+    ctx.font = unitFont;
     const unitW = ctx.measureText(" km").width;
     const startX = w * 0.5 - (numW + unitW) / 2;
 
     ctx.textAlign = "left";
-    ctx.font = `${config.style === "modern" ? "800" : "400"} ${Math.round(118 * scale)}px ${pal.serif}`;
+    ctx.font = heroFont;
     ctx.fillStyle = "#ffffff";
     ctx.fillText(animKm, startX, h * 0.605 + lift);
-    ctx.font = `400 ${Math.round(48 * scale)}px ${pal.serif}`;
+    ctx.font = unitFont;
     ctx.fillStyle = "rgba(203, 213, 225, 0.88)";
     ctx.fillText(" km", startX + numW, h * 0.618 + lift);
 
-    // Times around Earth
+    // Journeys + Times around Earth
     ctx.textAlign = "center";
-    ctx.font = `500 ${Math.round(30 * scale)}px ${pal.sans}`;
-    ctx.fillStyle = pal.accent;
+    ctx.font = `500 ${Math.round(28 * scale)}px ${pal.sans}`;
+    ctx.fillStyle = pal.useWrappedLayout ? "rgba(203, 213, 225, 0.88)" : pal.accent;
     ctx.fillText(
-      `${(s.timesAroundEarth * countP).toFixed(1)} times around the Earth`,
+      pal.useWrappedLayout
+        ? `${s.totalJourneys} journeys, ${(s.timesAroundEarth * countP).toFixed(1)} times around the Earth`
+        : `${(s.timesAroundEarth * countP).toFixed(1)} times around the Earth`,
       w * 0.5,
-      h * 0.658 + lift
+      h * 0.656 + lift
     );
 
     // 4-Column Mode Breakdown
@@ -764,7 +882,7 @@ export function drawTravelGlobeHud(
     ctx.font = `400 ${Math.round(16 * scale)}px ${pal.sans}`;
     ctx.fillStyle = "rgba(148, 163, 184, 0.55)";
     ctx.fillText(
-      "Imagery: NASA Blue Marble & Black Marble · CutGraph 3D Scene Engine",
+      "Imagery: NASA Blue/Black Marble & Sentinel-2 Cloudless (EOX) · OpenVideo 3D Engine",
       w * 0.5,
       h * 0.976 + lift
     );

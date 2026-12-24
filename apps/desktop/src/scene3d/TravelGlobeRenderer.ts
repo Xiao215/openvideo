@@ -71,6 +71,8 @@ const EARTH_FRAG = /* glsl */ `
   uniform sampler2D uDayMap;
   uniform sampler2D uNightMap;
   uniform sampler2D uWaterMap;
+  uniform sampler2D uCloudMap;
+  uniform sampler2D uTopoMap;
   uniform vec3 uSunDir;
   uniform float uCloudDrift;
   uniform float uNightBoost;
@@ -78,57 +80,6 @@ const EARTH_FRAG = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vNormalWorld;
   varying vec3 vPosWorld;
-
-  float hash31(vec3 p) {
-    p = fract(p * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return fract((p.x + p.y) * p.z);
-  }
-
-  float vnoise(vec3 x) {
-    vec3 i = floor(x);
-    vec3 f = fract(x);
-    f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
-    float nx00 = mix(n000, n100, f.x);
-    float nx10 = mix(n010, n110, f.x);
-    float nx01 = mix(n001, n101, f.x);
-    float nx11 = mix(n011, n111, f.x);
-    float nxy0 = mix(nx00, nx10, f.y);
-    float nxy1 = mix(nx01, nx11, f.y);
-    return mix(nxy0, nxy1, f.z);
-  }
-
-  float fbm(vec3 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 5; i++) {
-      v += a * vnoise(p);
-      p = p * 2.06 + vec3(11.3, 7.1, 19.7);
-      a *= 0.5;
-    }
-    return v;
-  }
-
-  float sampleCloud(vec3 dir, float drift) {
-    float ca = cos(drift), sa = sin(drift);
-    vec3 p = vec3(ca * dir.x - sa * dir.z, dir.y, sa * dir.x + ca * dir.z);
-    // Domain-warped synoptic weather swirls (infinite resolution, zero tile blocks!)
-    vec3 q = vec3(
-      fbm(p * 2.6 + vec3(1.7, 9.2, 3.4)),
-      fbm(p * 2.6 + vec3(8.3, 2.8, 6.1)),
-      fbm(p * 2.6 + vec3(4.2, 5.5, 1.9))
-    );
-    float raw = fbm(p * 4.4 + q * 2.1);
-    return smoothstep(0.51, 0.80, raw);
-  }
 
   vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -143,53 +94,99 @@ const EARTH_FRAG = /* glsl */ `
     vec3 nightTex = texture2D(uNightMap, vUv).rgb;
     float water = texture2D(uWaterMap, vUv).r;
 
+    // Subtle topographic normal relief from real NASA elevation map
+    float eps = 0.0009;
+    float hC = texture2D(uTopoMap, vUv).r;
+    float hR = texture2D(uTopoMap, vec2(fract(vUv.x + eps), vUv.y)).r;
+    float hU = texture2D(uTopoMap, vec2(vUv.x, clamp(vUv.y + eps, 0.001, 0.999))).r;
+    float reliefShade = clamp(1.0 + ((hR - hC) * 2.2 + (hU - hC) * 1.8) * (1.0 - water), 0.78, 1.24);
+
     float nl = dot(N, L);
-    float dayMask = smoothstep(-0.20, 0.36, nl);
+    float dayMask = smoothstep(-0.22, 0.34, nl);
 
-    // Rich cinema Earth surface: crisp natural land with subtle procedural micro-relief for sharp close-ups + deep space-doc oceans
+    // Cinema-graded satellite Earth: moody forest-emerald land + deep obsidian-slate oceans
     float lum = dot(dayTex, vec3(0.2126, 0.7152, 0.0722));
-    float microRelief = fbm(N * 68.0) - 0.5;
-    float fineRelief = vnoise(N * 185.0) - 0.5;
-    float landDetail = 1.0 + (microRelief * 0.22 + fineRelief * 0.12) * (1.0 - water);
-    vec3 landCol = mix(vec3(lum), dayTex, 1.04) * vec3(0.94, 0.96, 0.92) * landDetail;
-    vec3 oceanCol = mix(vec3(0.005, 0.018, 0.052), dayTex * vec3(0.32, 0.56, 0.92), 0.44);
-    vec3 surface = mix(landCol, oceanCol, smoothstep(0.2, 0.8, water) * 0.88);
+    vec3 landCol = mix(vec3(lum), dayTex, 0.80) * vec3(0.76, 0.86, 0.74) * reliefShade;
+    vec3 oceanCol = mix(vec3(0.012, 0.026, 0.052), dayTex * vec3(0.16, 0.30, 0.52), 0.32);
+    vec3 surface = mix(landCol, oceanCol, smoothstep(0.22, 0.78, water) * 0.92);
 
-    // Smooth infinite-res volumetric clouds + subtle directional shadow
-    float cloud = sampleCloud(N, uCloudDrift) * uCloudOpacity;
-    float cloudShadow = sampleCloud(normalize(N + L * 0.010), uCloudDrift) * uCloudOpacity;
-    surface *= (1.0 - cloudShadow * 0.34 * (1.0 - cloud));
+    // Real satellite swirling cloud layer: earth_clouds.png stores cloud density in ALPHA (.a)!
+    vec2 cloudUv = vec2(fract(vUv.x + uCloudDrift), vUv.y);
+    vec2 shadowUv = vec2(fract(vUv.x + uCloudDrift + 0.0020), clamp(vUv.y - 0.0012, 0.001, 0.999));
+    vec4 cloudSample = texture2D(uCloudMap, cloudUv);
+    vec4 shadowSample = texture2D(uCloudMap, shadowUv);
+    float cloud = smoothstep(0.08, 0.92, cloudSample.a * cloudSample.r) * uCloudOpacity;
+    float cloudShadow = smoothstep(0.08, 0.92, shadowSample.a * shadowSample.r) * uCloudOpacity;
+    surface *= (1.0 - cloudShadow * 0.34 * (1.0 - cloud * 0.65));
 
-    vec3 litDay = surface * (0.08 + 1.22 * max(nl, 0.0));
+    vec3 litDay = surface * (0.10 + 1.12 * max(nl, 0.0));
 
-    // Specular ocean glint
+    // Subtle ocean specular sheen
     vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), 72.0) * water * (1.0 - cloud * 0.92) * smoothstep(0.0, 0.3, nl);
-    litDay += vec3(0.75, 0.88, 1.0) * spec * 0.22;
+    float spec = pow(max(dot(N, H), 0.0), 84.0) * water * (1.0 - cloud * 0.92) * smoothstep(0.0, 0.3, nl);
+    litDay += vec3(0.62, 0.80, 0.98) * spec * 0.14;
 
-    // Soft sunlit clouds
-    vec3 cloudCol = vec3(0.92, 0.95, 1.0) * (0.14 + 0.96 * max(nl, 0.0));
-    litDay = mix(litDay, cloudCol, cloud * 0.62);
+    // Soft silver-white sunlit weather systems
+    vec3 cloudCol = vec3(0.90, 0.93, 0.98) * (0.14 + 0.92 * max(nl, 0.0));
+    litDay = mix(litDay, cloudCol, cloud * 0.78);
 
-    // Glowing warm golden NASA Black Marble city lights on night side
-    vec3 nightLights = pow(nightTex, vec3(1.06)) * vec3(1.55, 1.16, 0.68) * (3.2 * uNightBoost);
-    vec3 nightBase = surface * vec3(0.022, 0.038, 0.082) + nightLights * (1.0 - cloud * 0.40);
+    // Extract ONLY warm golden city lights from earth_night.jpg (completely suppresses blue ocean/ice floor!)
+    float cityMask = smoothstep(0.12, 0.48, nightTex.r) * (1.0 - water * 0.85);
+    vec3 nightLights = vec3(1.0, 0.78, 0.40) * pow(max(nightTex.r, 0.0), 1.1) * cityMask * (4.4 * uNightBoost);
+    vec3 nightBase = surface * vec3(0.014, 0.020, 0.036) + nightLights * (1.0 - cloud * 0.40);
 
     vec3 col = mix(nightBase, litDay, dayMask);
 
-    // Subtle twilight amber band along solar terminator
+    // Subtle twilight amber along the solar terminator
     float dusk = smoothstep(-0.22, 0.02, nl) * (1.0 - smoothstep(0.02, 0.24, nl));
-    col += vec3(0.38, 0.17, 0.06) * dusk * 0.24;
+    col += vec3(0.32, 0.14, 0.05) * dusk * 0.18;
 
-    // Razor-crisp orbital Fresnel Rayleigh atmospheric rim (NASA documentary look!)
+    // Razor-crisp sapphire Rayleigh Fresnel atmospheric limb
     float nv = max(dot(N, V), 0.0);
-    float fresnel = pow(1.0 - nv, 4.4);
+    float fresnel = pow(1.0 - nv, 4.8);
     float sunRim = smoothstep(-0.35, 0.55, nl);
-    vec3 atmoColor = mix(vec3(0.10, 0.28, 0.78), vec3(0.38, 0.76, 1.0), sunRim);
-    col += atmoColor * fresnel * (0.28 + 0.92 * sunRim);
+    vec3 atmoColor = mix(vec3(0.14, 0.36, 0.84), vec3(0.42, 0.78, 1.0), sunRim);
+    col += atmoColor * fresnel * (0.34 + 0.88 * sunRim);
 
-    col = aces(col * 1.12);
+    col = aces(col * 1.08);
     gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const PATCH_VERT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormalWorld;
+  void main() {
+    vUv = uv;
+    vNormalWorld = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const PATCH_FRAG = /* glsl */ `
+  uniform sampler2D uTileMap;
+  uniform vec3 uSunDir;
+  uniform float uOpacity;
+  varying vec2 vUv;
+  varying vec3 vNormalWorld;
+
+  vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+  }
+
+  void main() {
+    vec3 tex = texture2D(uTileMap, vUv).rgb;
+    // Match exact moody deep-slate/emerald cinema tone of base Earth so zero square edge is ever visible
+    float lum = dot(tex, vec3(0.2126, 0.7152, 0.0722));
+    vec3 graded = mix(vec3(lum), tex, 0.84) * vec3(0.76, 0.85, 0.76);
+    float nl = dot(normalize(vNormalWorld), normalize(uSunDir));
+    float dayMask = smoothstep(-0.22, 0.34, nl);
+    vec3 lit = graded * (0.10 + 1.10 * max(nl, 0.0));
+    // Wide smooth radial feathering so the Sentinel-2 continent blends invisibly into the 4K globe
+    float fx = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x);
+    float fy = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.78, vUv.y);
+    float alpha = fx * fy * dayMask * uOpacity;
+    gl_FragColor = vec4(aces(lit * 1.08), alpha);
   }
 `;
 
@@ -225,6 +222,8 @@ interface BuiltLegVisual {
   glowMesh: THREE.Mesh;
   coreMat: THREE.MeshBasicMaterial;
   glowMat: THREE.MeshBasicMaterial;
+  dashLine?: THREE.Line;
+  dashMat?: THREE.LineDashedMaterial;
   totalIndices: number;
 }
 
@@ -242,12 +241,17 @@ export class TravelGlobeRenderer {
     uDayMap: { value: THREE.Texture };
     uNightMap: { value: THREE.Texture };
     uWaterMap: { value: THREE.Texture };
+    uCloudMap: { value: THREE.Texture };
+    uTopoMap: { value: THREE.Texture };
     uSunDir: { value: THREE.Vector3 };
     uCloudDrift: { value: number };
     uNightBoost: { value: number };
     uCloudOpacity: { value: number };
   };
   private atmoUniforms: { uSunDir: { value: THREE.Vector3 } };
+  private regionalPatchesGroup: THREE.Group;
+  private regionalPatchMats: THREE.ShaderMaterial[] = [];
+  private regionalPatchPromise: Promise<void> = Promise.resolve();
   private stars: THREE.Points;
   private routesGroup: THREE.Group;
   private vehicles: Record<TravelMode, THREE.Group>;
@@ -329,10 +333,12 @@ export class TravelGlobeRenderer {
       uDayMap: { value: placeholder },
       uNightMap: { value: placeholder },
       uWaterMap: { value: placeholder },
+      uCloudMap: { value: placeholder },
+      uTopoMap: { value: placeholder },
       uSunDir: { value: new THREE.Vector3(0.6, 0.35, 0.72).normalize() },
       uCloudDrift: { value: 0 },
       uNightBoost: { value: 1.0 },
-      uCloudOpacity: { value: 0.78 },
+      uCloudOpacity: { value: 0.72 },
     };
 
     const earthMesh = new THREE.Mesh(
@@ -344,6 +350,9 @@ export class TravelGlobeRenderer {
       })
     );
     this.scene.add(earthMesh);
+
+    this.regionalPatchesGroup = new THREE.Group();
+    this.scene.add(this.regionalPatchesGroup);
 
     // 3. Volumetric Outer Atmosphere Halo
     this.atmoUniforms = {
@@ -404,13 +413,17 @@ export class TravelGlobeRenderer {
       loadTex("earth_day.jpg"),
       loadTex("earth_night.jpg"),
       loadTex("earth_water.png"),
+      loadTex("earth_clouds.png"),
+      loadTex("earth_topology.png"),
       this.loadCountryBorders(`${textureBaseUrl}/countries_110m.geojson`),
     ])
-      .then(([day, night, water]) => {
+      .then(([day, night, water, clouds, topo]) => {
         if (this.disposed) return;
         this.earthUniforms.uDayMap.value = day;
         this.earthUniforms.uNightMap.value = night;
         this.earthUniforms.uWaterMap.value = water;
+        this.earthUniforms.uCloudMap.value = clouds;
+        this.earthUniforms.uTopoMap.value = topo;
         this.isReady = true;
       })
       .catch((err) => {
@@ -420,7 +433,7 @@ export class TravelGlobeRenderer {
   }
 
   public waitUntilReady(): Promise<void> {
-    return this.readyPromise;
+    return this.readyPromise.then(() => this.regionalPatchPromise);
   }
 
   public get ready(): boolean {
@@ -546,11 +559,173 @@ export class TravelGlobeRenderer {
     }
   }
 
+  /**
+   * Stitch crisp Copernicus Sentinel-2 cloudless satellite tiles (EOX CC BY 4.0)
+   * over the top zoomed-in regional ground clusters so close-up views (e.g. Ontario Great Lakes,
+   * Japan, Florida) look razor-sharp instead of blurry 2K equirectangular pixels.
+   * Graceful offline fallback: if tiles cannot be fetched, silently keeps the base topology Earth.
+   */
+  private async loadRegionalSentinelPatches(config: TravelGlobeSceneConfig): Promise<void> {
+    while (this.regionalPatchesGroup.children.length > 0) {
+      const ch = this.regionalPatchesGroup.children[0] as THREE.Mesh;
+      this.regionalPatchesGroup.remove(ch);
+      ch.geometry.dispose();
+    }
+    for (const m of this.regionalPatchMats) m.dispose();
+    this.regionalPatchMats = [];
+
+    // Cluster dense ground/regional legs into ~6° geographic regions
+    const buckets = new Map<string, { latSum: number; lonSum: number; count: number }>();
+    for (const leg of config.legs) {
+      if (leg.isGapConnector || leg.distanceKm > 900) continue;
+      const midLat = (leg.from.lat + leg.to.lat) * 0.5;
+      const midLon = (leg.from.lon + leg.to.lon) * 0.5;
+      const k = `${Math.round(midLat / 6) * 6},${Math.round(midLon / 6) * 6}`;
+      const cur = buckets.get(k) ?? { latSum: 0, lonSum: 0, count: 0 };
+      cur.latSum += midLat;
+      cur.lonSum += midLon;
+      cur.count += 1;
+      buckets.set(k, cur);
+    }
+    const topRegions = [...buckets.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 2);
+
+    const lonToTileX = (lon: number, z: number) => Math.floor(((lon + 180) / 360) * (1 << z));
+    const latToTileY = (lat: number, z: number) => {
+      const rad = (lat * Math.PI) / 180;
+      return Math.floor(((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * (1 << z));
+    };
+    const tileXToLon = (x: number, z: number) => (x / (1 << z)) * 360 - 180;
+    const tileYToLat = (y: number, z: number) => {
+      const n = Math.PI - (2 * Math.PI * y) / (1 << z);
+      return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+    };
+
+    const loadImg = (url: string): Promise<HTMLImageElement | null> =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        const timer = setTimeout(() => resolve(null), 5000);
+        img.onload = () => {
+          clearTimeout(timer);
+          resolve(img);
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          resolve(null);
+        };
+        img.src = url;
+      });
+
+    for (const reg of topRegions) {
+      if (this.disposed) return;
+      const cLat = reg.latSum / reg.count;
+      const cLon = reg.lonSum / reg.count;
+      // z=5 with 6x6 tiles = 1536x1536 covering ~67° wide (~5000km continent-scale seamless Sentinel-2!)
+      const z = 5;
+      const cx = lonToTileX(cLon, z);
+      const cy = latToTileY(cLat, z);
+      const half = 3;
+      const x0 = cx - half;
+      const y0 = Math.max(0, cy - half);
+      const gridN = 6;
+      const tileSize = 256;
+
+      const jobs: Array<Promise<{ dx: number; dy: number; img: HTMLImageElement | null }>> = [];
+      for (let dy = 0; dy < gridN; dy++) {
+        for (let dx = 0; dx < gridN; dx++) {
+          const tx = ((x0 + dx) % (1 << z) + (1 << z)) % (1 << z);
+          const ty = Math.min((1 << z) - 1, Math.max(0, y0 + dy));
+          const url = `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/${z}/${ty}/${tx}.jpg`;
+          jobs.push(loadImg(url).then((img) => ({ dx, dy, img })));
+        }
+      }
+      const loaded = await Promise.all(jobs);
+      if (this.disposed) return;
+      const okCount = loaded.filter((t) => t.img).length;
+      if (okCount < gridN * gridN * 0.75) continue;
+
+      const canvas = document.createElement("canvas");
+      canvas.width = gridN * tileSize;
+      canvas.height = gridN * tileSize;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      for (const item of loaded) {
+        if (item.img) {
+          ctx.drawImage(item.img, item.dx * tileSize, item.dy * tileSize, tileSize, tileSize);
+        }
+      }
+
+      // Build curved spherical grid mesh matching exact Mercator tile lat/lon bounds
+      const segs = 32;
+      const positions: number[] = [];
+      const normals: number[] = [];
+      const uvs: number[] = [];
+      const indices: number[] = [];
+      const rPatch = EARTH_RADIUS * 1.00065;
+
+      for (let iy = 0; iy <= segs; iy++) {
+        const vFrac = iy / segs; // 0 = top (north), 1 = bottom (south)
+        const lat = tileYToLat(y0 + vFrac * gridN, z);
+        for (let ix = 0; ix <= segs; ix++) {
+          const uFrac = ix / segs;
+          const lon = tileXToLon(x0 + uFrac * gridN, z);
+          const p = latLonToVec3(lat, lon, rPatch);
+          const n = p.clone().normalize();
+          positions.push(p.x, p.y, p.z);
+          normals.push(n.x, n.y, n.z);
+          uvs.push(uFrac, 1 - vFrac);
+        }
+      }
+      for (let iy = 0; iy < segs; iy++) {
+        for (let ix = 0; ix < segs; ix++) {
+          const a = iy * (segs + 1) + ix;
+          const b = a + 1;
+          const c = a + (segs + 1);
+          const d = c + 1;
+          indices.push(a, c, b, b, c, d);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+      geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+      tex.needsUpdate = true;
+
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: PATCH_VERT,
+        fragmentShader: PATCH_FRAG,
+        uniforms: {
+          uTileMap: { value: tex },
+          uSunDir: { value: this.earthUniforms.uSunDir.value },
+          uOpacity: { value: 0.94 },
+        },
+        transparent: true,
+        depthWrite: false,
+      });
+      this.regionalPatchMats.push(mat);
+      this.regionalPatchesGroup.add(new THREE.Mesh(geo, mat));
+    }
+  }
+
   public setConfig(config: TravelGlobeSceneConfig) {
     this.config = config;
+    this.regionalPatchPromise = this.loadRegionalSentinelPatches(config).catch(() => {});
+
     for (const lv of this.legVisuals) {
       this.routesGroup.remove(lv.coreMesh);
       this.routesGroup.remove(lv.glowMesh);
+      if (lv.dashLine) {
+        this.routesGroup.remove(lv.dashLine);
+        lv.dashLine.geometry.dispose();
+        lv.dashMat?.dispose();
+      }
       lv.coreMesh.geometry.dispose();
       lv.glowMesh.geometry.dispose();
       lv.coreMat.dispose();
@@ -569,37 +744,55 @@ export class TravelGlobeRenderer {
 
       const isFlight = leg.mode === "Flight";
       const maxArcHeight = isFlight
-        ? Math.min(0.145, Math.max(0.012, angle * 0.095)) + Math.abs(leg.corridorOffset) * 0.0035
+        ? Math.min(0.135, Math.max(0.012, angle * 0.09)) + Math.abs(leg.corridorOffset) * 0.0028
         : leg.isGapConnector
-        ? Math.min(0.024, angle * 0.03)
-        : 0.0036 + Math.abs(leg.corridorOffset) * 0.0006;
+        ? Math.min(0.018, angle * 0.025)
+        : 0.0024 + Math.abs(leg.corridorOffset) * 0.0004;
 
       const lateralAmp = isFlight
-        ? leg.corridorOffset * 0.0042
-        : leg.corridorOffset * 0.0020 + (leg.mode === "Bus" ? 0.0022 : -0.0016);
+        ? leg.corridorOffset * 0.0036
+        : leg.corridorOffset * 0.0014;
 
       const pts: THREE.Vector3[] = [];
-      for (let i = 0; i <= TUBULAR_SEGS; i++) {
-        const u = i / TUBULAR_SEGS;
-        const dir = slerpUnit(a, b, u);
-        const arch = Math.sin(Math.PI * u);
-        const r = EARTH_RADIUS + 0.0025 + maxArcHeight * arch;
-        const p = dir.multiplyScalar(r);
-        if (Math.abs(lateralAmp) > 1e-6) {
-          p.addScaledVector(lateral, lateralAmp * arch);
-          p.normalize().multiplyScalar(r);
+      if (!isFlight && !leg.isGapConnector && leg.waypoints && leg.waypoints.length >= 2) {
+        // Follow realistic curved highway/rail corridor waypoints cleanly hugging Earth surface!
+        const rawCtrl = leg.waypoints.map(([lat, lon]) =>
+          latLonToVec3(lat, lon, EARTH_RADIUS + 0.0024 + Math.abs(leg.corridorOffset) * 0.0003)
+        );
+        const wpCurve = new THREE.CatmullRomCurve3(rawCtrl);
+        for (let i = 0; i <= TUBULAR_SEGS; i++) {
+          const u = i / TUBULAR_SEGS;
+          const p = wpCurve.getPoint(u);
+          const arch = Math.sin(Math.PI * u);
+          if (Math.abs(lateralAmp) > 1e-6) {
+            p.addScaledVector(lateral, lateralAmp * arch);
+          }
+          p.normalize().multiplyScalar(EARTH_RADIUS + 0.0024 + Math.abs(leg.corridorOffset) * 0.0003);
+          pts.push(p);
         }
-        pts.push(p);
+      } else {
+        for (let i = 0; i <= TUBULAR_SEGS; i++) {
+          const u = i / TUBULAR_SEGS;
+          const dir = slerpUnit(a, b, u);
+          const arch = Math.sin(Math.PI * u);
+          const r = EARTH_RADIUS + 0.0022 + maxArcHeight * arch;
+          const p = dir.multiplyScalar(r);
+          if (Math.abs(lateralAmp) > 1e-6) {
+            p.addScaledVector(lateral, lateralAmp * arch);
+            p.normalize().multiplyScalar(r);
+          }
+          pts.push(p);
+        }
       }
 
       const curve = new THREE.CatmullRomCurve3(pts);
-      // Razor-sharp luminous core + subtle dual-layer bloom aura
+      // Jewel-thin core + restrained halo (ZERO additive overdraw blowout even with 89 routes!)
       const coreRadius = leg.isGapConnector
-        ? 0.0009
+        ? 0.00055
         : isFlight
-        ? Math.min(0.0026, Math.max(0.0013, angle * 0.002))
-        : 0.0012;
-      const glowRadius = coreRadius * 2.6;
+        ? Math.min(0.0020, Math.max(0.0010, angle * 0.0016))
+        : 0.00095;
+      const glowRadius = coreRadius * 2.1;
 
       const coreGeo = new THREE.TubeGeometry(curve, TUBULAR_SEGS, coreRadius, RADIAL_SEGS, false);
       const glowGeo = new THREE.TubeGeometry(curve, TUBULAR_SEGS, glowRadius, RADIAL_SEGS, false);
@@ -608,20 +801,21 @@ export class TravelGlobeRenderer {
       glowGeo.setDrawRange(0, 0);
 
       const baseCol = new THREE.Color(MODE_HEX[leg.mode] ?? "#38bdf8");
-      const brightCoreCol = baseCol.clone().lerp(new THREE.Color(0xffffff), 0.45);
 
+      // NormalBlending prevents overlapping historical trails from blowing out to yellow-white,
+      // while pure jewel route color keeps completed routes vibrant (never washed-out grey)!
       const coreMat = new THREE.MeshBasicMaterial({
-        color: brightCoreCol,
+        color: baseCol,
         transparent: true,
         opacity: 0.96,
-        blending: THREE.AdditiveBlending,
+        blending: THREE.NormalBlending,
         depthWrite: false,
       });
       const glowMat = new THREE.MeshBasicMaterial({
-        color: baseCol,
+        color: baseCol.clone().lerp(new THREE.Color(0xffffff), 0.25),
         transparent: true,
-        opacity: 0.36,
-        blending: THREE.AdditiveBlending,
+        opacity: 0.34,
+        blending: THREE.NormalBlending,
         depthWrite: false,
       });
 
@@ -632,6 +826,25 @@ export class TravelGlobeRenderer {
       this.routesGroup.add(coreMesh);
       this.routesGroup.add(glowMesh);
 
+      // Delicate white dashed arc specifically for unrecorded/gap transfers
+      let dashLine: THREE.Line | undefined;
+      let dashMat: THREE.LineDashedMaterial | undefined;
+      if (leg.isGapConnector) {
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+        dashMat = new THREE.LineDashedMaterial({
+          color: 0xe2e8f0,
+          dashSize: 0.005,
+          gapSize: 0.0055,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false,
+        });
+        dashLine = new THREE.Line(lineGeo, dashMat);
+        dashLine.computeLineDistances();
+        dashLine.visible = false;
+        this.routesGroup.add(dashLine);
+      }
+
       this.legVisuals.push({
         leg,
         points: pts,
@@ -639,6 +852,8 @@ export class TravelGlobeRenderer {
         glowMesh,
         coreMat,
         glowMat,
+        dashLine,
+        dashMat,
         totalIndices,
       });
     }
@@ -661,19 +876,19 @@ export class TravelGlobeRenderer {
     if (t < cfg.introEndSec) {
       const p = easeInOutCubic(t / cfg.introEndSec);
       const introStart = latLonToVec3(26, -82, 1.0); // Americas centered cleanly in space
-      const dir = slerpUnit(introStart, startDir, Math.pow(p, 1.65));
+      const dir = slerpUnit(introStart, startDir, Math.pow(p, 1.85));
       const dist = (3.55 - p * 1.15) * portraitFactor;
       const camPos = dir.clone().multiplyScalar(dist);
-      // Back-top grazing solar rim on Intro -> golden city lights shine brightly, then smoothly illuminates North America on zoom-in!
-      const sunStart = latLonToVec3(68, -82 + 128, 1.0);
+      // Dramatic night-orbital rim across Americas during title reveal -> golden Black Marble cities shine cleanly!
+      const sunStart = latLonToVec3(58, -82 + 150, 1.0);
       const sunEnd = latLonToVec3(34, -123 + 42, 1.0);
-      const sunDir = slerpUnit(sunStart, sunEnd, Math.pow(p, 1.35)).normalize();
+      const sunDir = slerpUnit(sunStart, sunEnd, Math.pow(p, 2.4)).normalize();
       return {
         camPos,
         lookAt: new THREE.Vector3(0, 0, 0),
         sunDir,
-        nightBoost: 2.1 - p * 0.85,
-        cloudOpacity: 0.24 + p * 0.16,
+        nightBoost: 2.35 - p * 1.0,
+        cloudOpacity: 0.22 + p * 0.28,
       };
     }
 
@@ -687,20 +902,21 @@ export class TravelGlobeRenderer {
       const sweepLon = -124 + p * 40;
       const targetDir = latLonToVec3(34, sweepLon, 1.0);
       const dir = slerpUnit(fromDir, targetDir, zoomP);
-      const dist = (2.45 + zoomP * 1.48) * portraitFactor;
+      const dist = (2.65 + zoomP * 1.95) * portraitFactor;
       const camPos = dir.clone().multiplyScalar(dist);
       const up = new THREE.Vector3(0, 1, 0);
       const camRight = new THREE.Vector3().crossVectors(up, dir).normalize();
       const camUp = new THREE.Vector3().crossVectors(dir, camRight).normalize();
-      const lookAt = camUp.clone().multiplyScalar(-0.74 * zoomP);
-      // Grazing twilight rim on Outro so glowing route network & city lights look breathtaking!
-      const sunDir = latLonToVec3(58, sweepLon + 115, 1.0);
+      // Frame the compact rotating globe cleanly in the TOP 44% so lower half is pure starfield for closing stats!
+      const lookAt = camUp.clone().multiplyScalar(-0.96 * zoomP);
+      // Back-top grazing twilight sun so oceans stay deep obsidian-black & routes shine like jewels!
+      const sunDir = latLonToVec3(54, sweepLon + 144, 1.0);
       return {
         camPos,
         lookAt,
         sunDir,
-        nightBoost: 1.85,
-        cloudOpacity: 0.26,
+        nightBoost: 2.25,
+        cloudOpacity: 0.42,
       };
     }
 
@@ -813,36 +1029,57 @@ export class TravelGlobeRenderer {
     const isOutro = t >= cfg.outroStartSec;
     const isIntro = t < cfg.introEndSec;
 
+    // Show subtle Sentinel-2 satellite detail when zoomed in during journeys; fade out smoothly on space Outro
+    const patchOp = isIntro || isOutro ? 0.0 : 0.94;
+    for (const pm of this.regionalPatchMats) {
+      pm.uniforms.uOpacity!.value = patchOp;
+    }
+
     for (const lv of this.legVisuals) {
-      const { leg, coreMesh, glowMesh, coreMat, glowMat, totalIndices, points } = lv;
+      const { leg, coreMesh, glowMesh, coreMat, glowMat, dashLine, dashMat, totalIndices, points } = lv;
       if (t < leg.startSec) {
         coreMesh.visible = false;
         glowMesh.visible = false;
+        if (dashLine) dashLine.visible = false;
         continue;
       }
 
       pushCountry(leg.from.country);
       if (t >= leg.endSec) {
         pushCountry(leg.to.country);
-        coreMesh.visible = true;
-        glowMesh.visible = !leg.isGapConnector;
-        coreMesh.geometry.setDrawRange(0, totalIndices);
-        glowMesh.geometry.setDrawRange(0, totalIndices);
-        coreMat.opacity = leg.isGapConnector ? 0.12 : isOutro ? 0.34 : 0.18;
-        glowMat.opacity = leg.isGapConnector ? 0.0 : isOutro ? 0.13 : 0.055;
+        if (leg.isGapConnector && dashLine && dashMat) {
+          coreMesh.visible = false;
+          glowMesh.visible = false;
+          dashLine.visible = true;
+          dashLine.geometry.setDrawRange(0, points.length);
+          dashMat.opacity = isOutro ? 0.16 : 0.22;
+        } else {
+          coreMesh.visible = true;
+          // Historical trails stay jewel-crisp & calm (no glow blowout!)
+          glowMesh.visible = false;
+          coreMesh.geometry.setDrawRange(0, totalIndices);
+          coreMat.opacity = isOutro ? 0.52 : 0.36;
+        }
       } else {
         activeLeg = leg;
         const rawU = (t - leg.startSec) / Math.max(0.05, leg.endSec - leg.startSec);
         legProgress = easeInOutCubic(rawU);
         const segIdx = Math.max(1, Math.floor(legProgress * TUBULAR_SEGS));
-        // Each tubular segment uses RADIAL_SEGS * 6 triangle indices
         const drawCount = Math.min(totalIndices, segIdx * RADIAL_SEGS * 6);
-        coreMesh.visible = true;
-        glowMesh.visible = true;
-        coreMesh.geometry.setDrawRange(0, drawCount);
-        glowMesh.geometry.setDrawRange(0, drawCount);
-        coreMat.opacity = leg.isGapConnector ? 0.42 : 1.0;
-        glowMat.opacity = leg.isGapConnector ? 0.12 : 0.46;
+        if (leg.isGapConnector && dashLine && dashMat) {
+          coreMesh.visible = false;
+          glowMesh.visible = false;
+          dashLine.visible = true;
+          dashLine.geometry.setDrawRange(0, Math.max(2, segIdx + 1));
+          dashMat.opacity = 0.85;
+        } else {
+          coreMesh.visible = true;
+          glowMesh.visible = true;
+          coreMesh.geometry.setDrawRange(0, drawCount);
+          glowMesh.geometry.setDrawRange(0, drawCount);
+          coreMat.opacity = 0.98;
+          glowMat.opacity = 0.28;
+        }
 
         // Place animated 3D PBR vehicle smoothly along curve
         const fIdx = Math.min(points.length - 1.001, legProgress * (points.length - 1));
@@ -863,31 +1100,33 @@ export class TravelGlobeRenderer {
         const basis = new THREE.Matrix4().makeBasis(right, orthoUp, forward);
         const camDist = this.camera.position.distanceTo(pos);
 
-        if (!leg.isGapConnector) {
-          if (leg.mode === "Flight") {
-            // Crisp glossy 3D commercial jetliner flying cleanly ahead of its contrail (NO blob covering the plane!)
-            const vehicle = this.vehicles.Flight;
-            vehicle.visible = true;
-            vehicle.position.copy(pos);
-            vehicle.quaternion.setFromRotationMatrix(basis);
-            const vScale = Math.max(0.032, Math.min(0.125, camDist * 0.046));
-            vehicle.scale.setScalar(vScale);
-          } else {
-            // Refined compact ground vehicle + subtle glowing beacon (never an oversized grey brick!)
-            const vehicle = this.vehicles[leg.mode];
-            vehicle.visible = true;
-            vehicle.position.copy(pos);
-            vehicle.quaternion.setFromRotationMatrix(basis);
-            const vScale = Math.max(0.015, Math.min(0.042, camDist * 0.020));
-            vehicle.scale.setScalar(vScale);
+        if (leg.isGapConnector) {
+          // Soft white glowing orb gliding along the dotted unrecorded connection
+          this.cometHead.visible = true;
+          this.cometHead.position.copy(pos);
+          (this.cometHead.material as THREE.MeshBasicMaterial).color.set("#f8fafc");
+          this.cometHead.scale.setScalar(Math.max(0.42, camDist * 0.34));
+        } else if (leg.mode === "Flight") {
+          const vehicle = this.vehicles.Flight;
+          vehicle.visible = true;
+          vehicle.position.copy(pos);
+          vehicle.quaternion.setFromRotationMatrix(basis);
+          const vScale = Math.max(0.032, Math.min(0.118, camDist * 0.044));
+          vehicle.scale.setScalar(vScale);
+        } else {
+          const vehicle = this.vehicles[leg.mode];
+          vehicle.visible = true;
+          vehicle.position.copy(pos);
+          vehicle.quaternion.setFromRotationMatrix(basis);
+          const vScale = Math.max(0.014, Math.min(0.038, camDist * 0.018));
+          vehicle.scale.setScalar(vScale);
 
-            this.cometHead.visible = true;
-            this.cometHead.position.copy(pos);
-            (this.cometHead.material as THREE.MeshBasicMaterial).color.set(
-              MODE_HEX[leg.mode] ?? "#f59e0b"
-            );
-            this.cometHead.scale.setScalar(Math.max(0.4, camDist * 0.32));
-          }
+          this.cometHead.visible = true;
+          this.cometHead.position.copy(pos);
+          (this.cometHead.material as THREE.MeshBasicMaterial).color.set(
+            MODE_HEX[leg.mode] ?? "#f59e0b"
+          );
+          this.cometHead.scale.setScalar(Math.max(0.32, camDist * 0.24));
         }
 
         // Expanding arrival ripple ring on final 25% of leg

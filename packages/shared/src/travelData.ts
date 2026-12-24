@@ -1,5 +1,5 @@
 export type TravelMode = "Flight" | "Train" | "Bus" | "Car" | "Unknown";
-export type TravelGlobeStyle = "editorial" | "modern" | "journal";
+export type TravelGlobeStyle = "wrapped" | "editorial" | "modern" | "journal";
 
 export interface GeoPoint {
   name: string;
@@ -21,11 +21,13 @@ export interface TravelLeg {
   distanceKm: number;
   cumDistanceBeforeKm: number;
   cumDistanceAfterKm: number;
+  cumCitiesAfter?: number;
   startSec: number;
   endSec: number;
   verified: boolean;
   isGapConnector?: boolean;
   corridorOffset: number; // subtle lane offset so repeated routes fan cleanly
+  waypoints?: Array<[number, number]>; // optional [lat, lon] highway/rail corridor geometry
 }
 
 export interface TravelGlobeSummary {
@@ -225,6 +227,131 @@ export function haversineKm(a: GeoPoint, b: GeoPoint): number {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
 }
 
+/**
+ * Curated real-world highway & rail corridor waypoints ([lat, lon]) so ground journeys
+ * follow realistic land corridors (e.g. Hwy 401/416 hugging Lake Ontario's north shore,
+ * 401/403 through Kitchener/London, Shinkansen Tokyo->Kyoto->Osaka) instead of cutting across water.
+ */
+const GROUND_CORRIDORS: Record<string, Array<[number, number]>> = {
+  "toronto::ottawa": [
+    [43.6777, -79.6248],
+    [43.78, -79.18],
+    [43.89, -78.86],
+    [43.96, -78.17],
+    [44.17, -77.38],
+    [44.26, -76.50],
+    [44.58, -75.69],
+    [44.95, -75.64],
+    [45.4215, -75.6972],
+  ],
+  "toronto::london, on": [
+    [43.6777, -79.6248],
+    [43.59, -79.64],
+    [43.51, -79.88],
+    [43.44, -80.22],
+    [43.39, -80.42],
+    [43.13, -80.76],
+    [43.02, -80.98],
+    [42.9849, -81.2453],
+  ],
+  "mississauga::london, on": [
+    [43.589, -79.6441],
+    [43.51, -79.88],
+    [43.44, -80.22],
+    [43.39, -80.42],
+    [43.13, -80.76],
+    [42.9849, -81.2453],
+  ],
+  "toronto::kitchener": [
+    [43.6777, -79.6248],
+    [43.58, -79.72],
+    [43.50, -79.90],
+    [43.45, -80.24],
+    [43.4516, -80.4925],
+  ],
+  "toronto::stratford": [
+    [43.6777, -79.6248],
+    [43.52, -79.88],
+    [43.45, -80.48],
+    [43.39, -80.72],
+    [43.37, -80.9822],
+  ],
+  "kitchener::london, on": [
+    [43.4516, -80.4925],
+    [43.36, -80.66],
+    [43.18, -80.82],
+    [43.04, -81.05],
+    [42.9849, -81.2453],
+  ],
+  "stratford::london, on": [
+    [43.37, -80.9822],
+    [43.26, -81.14],
+    [43.12, -81.20],
+    [42.9849, -81.2453],
+  ],
+  "london, on::sarnia": [
+    [42.9849, -81.2453],
+    [42.97, -81.62],
+    [42.96, -81.98],
+    [42.9794, -82.3892],
+  ],
+  "toronto::montreal": [
+    [43.6777, -79.6248],
+    [43.89, -78.86],
+    [44.17, -77.38],
+    [44.26, -76.50],
+    [44.60, -75.66],
+    [45.03, -74.73],
+    [45.4706, -73.7408],
+  ],
+  "tokyo::kyoto": [
+    [35.6762, 139.6503],
+    [35.44, 139.63],
+    [35.10, 138.86],
+    [34.97, 138.38],
+    [34.71, 137.73],
+    [35.17, 136.88],
+    [35.0116, 135.7681],
+  ],
+  "tokyo::osaka": [
+    [35.6762, 139.6503],
+    [35.44, 139.63],
+    [34.97, 138.38],
+    [35.17, 136.88],
+    [35.01, 135.76],
+    [34.6937, 135.5023],
+  ],
+  "kyoto::osaka": [
+    [35.0116, 135.7681],
+    [34.86, 135.63],
+    [34.6937, 135.5023],
+  ],
+  "tampa::st. petersburg": [
+    [27.9506, -82.4572],
+    [27.93, -82.55],
+    [27.87, -82.61],
+    [27.7676, -82.6403],
+  ],
+  "tampa::orlando": [
+    [27.9506, -82.4572],
+    [28.03, -82.12],
+    [28.04, -81.95],
+    [28.25, -81.62],
+    [28.5383, -81.3792],
+  ],
+};
+
+function resolveGroundWaypoints(from: GeoPoint, to: GeoPoint, mode: TravelMode): Array<[number, number]> | undefined {
+  if (mode === "Flight" || mode === "Unknown") return undefined;
+  const fKey = from.name.toLowerCase();
+  const tKey = to.name.toLowerCase();
+  const direct = GROUND_CORRIDORS[`${fKey}::${tKey}`];
+  if (direct) return direct;
+  const rev = GROUND_CORRIDORS[`${tKey}::${fKey}`];
+  if (rev) return [...rev].reverse();
+  return undefined;
+}
+
 /** RFC-4180 compliant CSV parser handling quoted commas cleanly. */
 export function parseCsvRows(csvText: string): Record<string, string>[] {
   const lines: string[][] = [];
@@ -317,7 +444,7 @@ export function buildTravelGlobeConfigFromCsv(
     options?.year ||
     (verifiedRows[0]?.["Date"]?.slice(0, 4) ?? "2026");
   const personName = options?.personName ?? "Traveler";
-  const style: TravelGlobeStyle = options?.style ?? "editorial";
+  const style: TravelGlobeStyle = options?.style ?? "wrapped";
 
   // Summary counters (computed strictly from verified journeys!)
   let totalDistanceKm = 0;
@@ -450,13 +577,18 @@ export function buildTravelGlobeConfigFromCsv(
 
   let cursor = introEndSec;
   let cumKm = 0;
+  const seenCitiesSoFar = new Set<string>();
   const legs: TravelLeg[] = rawLegs.map((rl) => {
     const dur = Math.max(0.36, (rl.rawWeight / totalWeight) * journeyBudgetSec);
     const startSec = Math.round(cursor * 1000) / 1000;
     cursor += dur;
     const endSec = Math.round(cursor * 1000) / 1000;
     const before = Math.round(cumKm * 10) / 10;
-    if (rl.verified) cumKm += rl.distanceKm;
+    if (rl.verified) {
+      cumKm += rl.distanceKm;
+      seenCitiesSoFar.add(rl.from.name);
+      seenCitiesSoFar.add(rl.to.name);
+    }
     const after = Math.round(cumKm * 10) / 10;
     return {
       index: rl.index,
@@ -471,11 +603,13 @@ export function buildTravelGlobeConfigFromCsv(
       distanceKm: Math.round(rl.distanceKm * 10) / 10,
       cumDistanceBeforeKm: before,
       cumDistanceAfterKm: after,
+      cumCitiesAfter: seenCitiesSoFar.size,
       startSec,
       endSec,
       verified: rl.verified,
       isGapConnector: rl.isGapConnector,
       corridorOffset: rl.corridorOffset,
+      waypoints: rl.isGapConnector ? undefined : resolveGroundWaypoints(rl.from, rl.to, rl.mode),
     };
   });
 

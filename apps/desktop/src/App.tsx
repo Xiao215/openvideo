@@ -1036,20 +1036,29 @@ export default function App() {
                     top_fix: rev1.issues[0]?.observation,
                   });
 
-                  // Autonomous Refinement Pass 2 if Critic flags visual defects or score < 86!
-                  if (rev1.verdict === "refine" && rev1.issues.length > 0 && !controller.signal.aborted) {
+                  // Multi-Pass Autonomous Refinement (up to 2 automatic polish passes until score >= 88!)
+                  let latestRev = rev1;
+                  let latestSheet = cap1.contactSheetDataUrl;
+                  for (let refPass = 2; refPass <= 3; refPass++) {
+                    if (
+                      latestRev.verdict !== "refine" ||
+                      latestRev.issues.length === 0 ||
+                      controller.signal.aborted
+                    ) {
+                      break;
+                    }
                     setBusyLabel(
-                      `Pass 2 Refine: Fixing visual issues (Pass 1 scored ${rev1.overall_score}/100)...`
+                      `Pass ${refPass} Refine: Fixing visual issues (Pass ${refPass - 1} scored ${latestRev.overall_score}/100)...`
                     );
-                    const refinePrompt = buildRefinementInstruction(prompt, rev1);
+                    const refinePrompt = buildRefinementInstruction(prompt, latestRev);
                     const frameAtts: ChatAttachment[] = [
                       {
-                        id: "vr-p1-sheet",
-                        name: "pass1_rendered_contact_sheet.jpg",
+                        id: `vr-p${refPass - 1}-sheet`,
+                        name: `pass${refPass - 1}_rendered_contact_sheet.jpg`,
                         mimeType: "image/jpeg",
                         kind: "image",
-                        sizeBytes: Math.round((cap1.contactSheetDataUrl.length * 3) / 4),
-                        dataUrl: cap1.contactSheetDataUrl,
+                        sizeBytes: Math.round((latestSheet.length * 3) / 4),
+                        dataUrl: latestSheet,
                       },
                     ];
                     const refined = await applyInlineRangeEdit(
@@ -1067,38 +1076,41 @@ export default function App() {
                         attachments: frameAtts,
                       }
                     );
-                    if (refined.mode === "edit" && refined.diff.hunks.length > 0) {
-                      finalRes = refined;
-                      finalProj = { ...curProj, pending_diff: refined.diff };
-                      await persistProject(finalProj);
+                    if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
+                    finalRes = refined;
+                    finalProj = { ...curProj, pending_diff: refined.diff };
+                    await persistProject(finalProj);
 
-                      setBusyLabel("Pass 2 Verify: Re-watching refined render...");
-                      const afterTl2 = materializeDiff(curBaseTl!, refined.diff, true);
-                      const moments2 = pickInspectionTimestamps(afterTl2, finalProj, refined.diff);
-                      const cap2 = await previewCanvasRef.current.captureCompositedStrip(
-                        afterTl2,
-                        moments2
-                      );
-                      if (cap2.frames.length > 0 && !controller.signal.aborted) {
-                        const rev2 = await critiqueRenderedFrames(
-                          aiConfig,
-                          finalProj,
-                          afterTl2,
-                          cap2.frames,
-                          prompt,
-                          2,
-                          controller.signal,
-                          cap2.contactSheetDataUrl
-                        );
-                        finalReview = rev2;
-                        passHistory.push({
-                          pass: 2,
-                          overall_score: rev2.overall_score,
-                          verdict: rev2.verdict,
-                          top_fix: rev2.issues[0]?.observation,
-                        });
-                      }
-                    }
+                    setBusyLabel(`Pass ${refPass} Verify: Re-watching refined render...`);
+                    const afterTlNext = materializeDiff(curBaseTl!, refined.diff, true);
+                    const momentsNext = pickInspectionTimestamps(afterTlNext, finalProj, refined.diff);
+                    const capNext = await previewCanvasRef.current.captureCompositedStrip(
+                      afterTlNext,
+                      momentsNext
+                    );
+                    if (capNext.frames.length === 0 || controller.signal.aborted) break;
+                    const revNext = await critiqueRenderedFrames(
+                      aiConfig,
+                      finalProj,
+                      afterTlNext,
+                      capNext.frames,
+                      prompt,
+                      refPass,
+                      controller.signal,
+                      capNext.contactSheetDataUrl
+                    );
+                    const prevScore = latestRev.overall_score;
+                    latestRev = revNext;
+                    latestSheet = capNext.contactSheetDataUrl;
+                    finalReview = revNext;
+                    passHistory.push({
+                      pass: refPass,
+                      overall_score: revNext.overall_score,
+                      verdict: revNext.verdict,
+                      top_fix: revNext.issues[0]?.observation,
+                    });
+                    // Stop early if score plateaued or reached studio-grade bar (>= 88)
+                    if (revNext.overall_score >= 88 || revNext.overall_score <= prevScore) break;
                   }
                 }
               } catch (reviewErr) {
