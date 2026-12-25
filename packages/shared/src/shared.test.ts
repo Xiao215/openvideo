@@ -629,4 +629,50 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     };
     expect(auditCustomCanvasCode(cleanTimeline)).toHaveLength(0);
   });
+
+  it("summarizes real clip diff attributes accurately and suppresses no-op phantom diffs", () => {
+    const proj = makeProject();
+    const plan = buildDeterministicStoryPlan(proj, "Test diff summaries");
+    const base = buildDeterministicCut(proj, plan).proposed;
+    const c1 = base.video_clips[0]!;
+
+    // Same duration (2.2s) but light_leak + color changed -> must NOT say "(2.2s → 2.2s)"!
+    const fxEdited = {
+      ...base,
+      video_clips: [
+        {
+          ...c1,
+          light_leak: true,
+          color: { brightness: 0.06, contrast: 1.08, saturation: 1.1 },
+        },
+        ...base.video_clips.slice(1),
+      ],
+    };
+    const fxDiff = computeTimelineDiff("d-fx", "Add warm light leak", base, fxEdited);
+    expect(fxDiff.hunks.length).toBe(1);
+    expect(fxDiff.hunks[0]!.summary).toContain("+light leak");
+    expect(fxDiff.hunks[0]!.summary).toContain("color grade");
+    expect(fxDiff.hunks[0]!.summary).not.toContain("→ 3.0s");
+
+    // Phantom diff with default false/undefined fields only -> 0 hunks!
+    const phantomEdited = {
+      ...base,
+      video_clips: [
+        {
+          ...c1,
+          reverse: false,
+          flip_h: false,
+          blur: 0,
+          camera_shake: 0,
+          rgb_glitch: 0,
+          light_leak: false,
+          zoom_punch: false,
+          layout: "full" as const,
+        },
+        ...base.video_clips.slice(1),
+      ],
+    };
+    const phantomDiff = computeTimelineDiff("d-noop", "No real change", base, phantomEdited);
+    expect(phantomDiff.hunks.length).toBe(0);
+  });
 });

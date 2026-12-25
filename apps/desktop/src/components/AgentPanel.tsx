@@ -139,7 +139,7 @@ export function AgentPanel({
   const [dragActive, setDragActive] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
-  const [showQuickActions, setShowQuickActions] = useState(true);
+  const [showQuickActions, setShowQuickActions] = useState(false);
   const [planOpen, setPlanOpen] = useState(!hasClips);
   const [duelsOpen, setDuelsOpen] = useState(!hasClips);
   const [elapsedSec, setElapsedSec] = useState(0);

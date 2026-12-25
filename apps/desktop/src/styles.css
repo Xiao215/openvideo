@@ -1008,11 +1008,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .hunk-actions {
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  z-index: 4;
   display: flex;
   gap: 2px;
   flex-shrink: 0;
-  margin-left: auto;
-  background: rgba(10, 12, 16, 0.82);
+  background: rgba(10, 12, 16, 0.88);
+  backdrop-filter: blur(4px);
   border-radius: 5px;
   padding: 2px;
 }

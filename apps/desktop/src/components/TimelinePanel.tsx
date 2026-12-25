@@ -629,22 +629,25 @@ export function TimelinePanel({
     onDropAssetOnTrack(assetId, track, atTime);
   };
 
-  // Assign overlapping FX overlays into non-overlapping visual sub-rows
-  const fxPlaced: Array<{ ov: OverlayClip; row: number }> = [];
-  const fxRowEnds: number[] = [];
+  // Assign overlapping FX overlays into non-overlapping visual sub-layers (Final Cut Pro / CapCut style)
+  // Pack using ACTUAL rendered pixel bounds so minimum-width short stingers NEVER visually collide with neighbors!
+  const fxPlaced: Array<{ ov: OverlayClip; row: number; widthPx: number }> = [];
+  const fxRowEndPx: number[] = [];
   for (const ov of [...(timeline?.overlays ?? [])].sort(
-    (a, b) => a.timeline_start - b.timeline_start
+    (a, b) => a.timeline_start - b.timeline_start || b.duration - a.duration
   )) {
-    let row = fxRowEnds.findIndex((endT) => endT <= ov.timeline_start + 0.05);
+    const leftPx = ov.timeline_start * pxPerSec;
+    const widthPx = Math.max(28, ov.duration * pxPerSec - 2);
+    let row = fxRowEndPx.findIndex((endPx) => endPx <= leftPx + 0.5);
     if (row < 0) {
-      row = fxRowEnds.length;
-      fxRowEnds.push(ov.timeline_start + ov.duration);
+      row = fxRowEndPx.length;
+      fxRowEndPx.push(leftPx + widthPx + 3);
     } else {
-      fxRowEnds[row] = ov.timeline_start + ov.duration;
+      fxRowEndPx[row] = leftPx + widthPx + 3;
     }
-    fxPlaced.push({ ov, row });
+    fxPlaced.push({ ov, row, widthPx });
   }
-  const fxRowCount = Math.max(1, fxRowEnds.length);
+  const fxRowCount = Math.max(1, fxRowEndPx.length);
   const fxLaneHeight = fxRowCount * 28 + 4;
 
   const handleCmdKSubmit = async () => {
@@ -1817,7 +1820,33 @@ export function TimelinePanel({
             </div>
 
             <div className="track-row" style={{ height: fxLaneHeight }}>
-              <div className="track-label">FX</div>
+              <div
+                className="track-label"
+                style={{
+                  flexDirection: "column",
+                  justifyContent: fxRowCount > 1 ? "flex-start" : "center",
+                  paddingTop: fxRowCount > 1 ? 6 : 0,
+                  gap: 0,
+                }}
+              >
+                {fxRowCount <= 1 ? (
+                  <span>FX</span>
+                ) : (
+                  Array.from({ length: fxRowCount }).map((_, rIdx) => (
+                    <span
+                      key={rIdx}
+                      style={{
+                        height: 28,
+                        lineHeight: "24px",
+                        fontSize: 9.5,
+                        color: rIdx === 0 ? "var(--text-2)" : "var(--text-3)",
+                      }}
+                    >
+                      FX{rIdx + 1}
+                    </span>
+                  ))
+                )}
+              </div>
               <div
                 className="track-lane"
                 style={{ width: laneWidth, cursor: "ew-resize" }}
@@ -1825,10 +1854,26 @@ export function TimelinePanel({
                 onPointerMove={handleEmptyLanePointerMove}
                 onPointerUp={handleEmptyLanePointerUp}
               >
+                {fxRowCount > 1 &&
+                  Array.from({ length: fxRowCount - 1 }).map((_, rIdx) => (
+                    <div
+                      key={`fx-div-${rIdx}`}
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        right: 0,
+                        top: (rIdx + 1) * 28,
+                        height: 1,
+                        background: "rgba(255, 255, 255, 0.045)",
+                        pointerEvents: "none",
+                      }}
+                    />
+                  ))}
                 {fxPlaced.map(({ ov, row }) => {
                   const isLiveOv = liveOverlay?.id === ov.id;
                   const dispStart = isLiveOv ? liveOverlay.start : ov.timeline_start;
                   const dispDur = isLiveOv ? liveOverlay.duration : ov.duration;
+                  const fxWidthPx = Math.max(28, dispDur * pxPerSec - 2);
                   return (
                   <div
                     key={ov.id}
@@ -1838,7 +1883,7 @@ export function TimelinePanel({
                       top: 2 + row * 28,
                       bottom: "auto",
                       height: 24,
-                      width: Math.max(46, dispDur * pxPerSec - 2),
+                      width: fxWidthPx,
                       background: isLiveOv
                         ? "rgba(167, 139, 250, 0.24)"
                         : "linear-gradient(180deg, rgba(167, 139, 250, 0.15), rgba(139, 92, 246, 0.09))",
@@ -1999,7 +2044,7 @@ export function TimelinePanel({
                         className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
                         style={{
                           left: dispStart * pxPerSec,
-                          width: Math.max(46, dispDur * pxPerSec - 2),
+                          width: Math.max(10, dispDur * pxPerSec - 2),
                           background: isLiveV2
                             ? "rgba(245, 182, 66, 0.28)"
                             : "rgba(245, 182, 66, 0.16)",
@@ -2158,7 +2203,7 @@ export function TimelinePanel({
                       ? Math.max(0.6, Math.round((clip.duration - liveTrim.deltaSec) * 10) / 10)
                       : Math.max(0.8, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
                     : clip.duration;
-                  const clipWidthPx = Math.max(42, dispDuration * pxPerSec - 2);
+                  const clipWidthPx = Math.max(8, dispDuration * pxPerSec - 2);
                   const hasVideoAudio =
                     asset?.kind === "video" &&
                     asset.has_audio &&
@@ -2174,6 +2219,8 @@ export function TimelinePanel({
                         width: clipWidthPx,
                         opacity: draggedClipId === clip.id ? 0.5 : 1,
                         paddingBottom: hasVideoAudio ? 15 : 0,
+                        paddingLeft: clipWidthPx < 36 ? 2 : undefined,
+                        paddingRight: clipWidthPx < 36 ? 2 : undefined,
                       }}
                       draggable={!hunk}
                       onDragStart={(e) => {
@@ -2240,24 +2287,27 @@ export function TimelinePanel({
                           />
                         </div>
                       )}
-                      {asset?.thumb_path && !hunk && (
+                      {asset?.thumb_path && clipWidthPx >= 32 && (
                         <img
                           className="clip-thumb-mini"
                           src={mediaUrl(asset.thumb_path)}
                           alt=""
+                          style={hunk ? { opacity: 0.72 } : undefined}
                         />
                       )}
-                      <div className="clip-text">
-                        <div className="clip-name">{clip.label || clip.asset_id}</div>
-                        <div className="clip-dur">
-                          {dispDuration.toFixed(1)}s
-                          {isTrimmingThis
-                            ? " (trimming)"
-                            : clip.transition_in !== "cut"
-                            ? ` · ${clip.transition_in.replace("_", " ")}`
-                            : ""}
+                      {clipWidthPx >= 56 && (
+                        <div className="clip-text">
+                          <div className="clip-name">{clip.label || clip.asset_id}</div>
+                          <div className="clip-dur">
+                            {dispDuration.toFixed(1)}s
+                            {isTrimmingThis
+                              ? " (trimming)"
+                              : clip.transition_in !== "cut"
+                              ? ` · ${clip.transition_in.replace("_", " ")}`
+                              : ""}
+                          </div>
                         </div>
-                      </div>
+                      )}
                       {!hunk && onTrimClipStart && (
                         <div
                           title="Drag left edge to trim clip start (in-point)"
@@ -2356,7 +2406,7 @@ export function TimelinePanel({
                           }}
                         />
                       )}
-                      {hunk && (
+                      {hunk && clipWidthPx >= 54 && (
                         <div
                           className="hunk-actions"
                           onClick={(e) => e.stopPropagation()}
@@ -2391,7 +2441,7 @@ export function TimelinePanel({
                       className="clip-block diff-removed"
                       style={{
                         left: bc.timeline_start * pxPerSec,
-                        width: Math.max(40, bc.duration * pxPerSec - 2),
+                        width: Math.max(8, bc.duration * pxPerSec - 2),
                       }}
                     >
                       <span className="clip-name">− {bc.label || bc.asset_id}</span>

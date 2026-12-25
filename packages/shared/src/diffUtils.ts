@@ -27,8 +27,108 @@ export function timelineDuration(tl: Timeline): number {
   return Math.max(vEnd, oEnd, aEnd);
 }
 
+function approxEq(a: number | undefined, b: number | undefined, eps = 0.02): boolean {
+  return Math.abs((a ?? 0) - (b ?? 0)) <= eps;
+}
+
+export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): string[] {
+  const changes: string[] = [];
+  if (oldClip.asset_id !== nextClip.asset_id) {
+    changes.push(`swap ${oldClip.asset_id}→${nextClip.asset_id}`);
+  }
+  if (!approxEq(oldClip.duration, nextClip.duration, 0.04)) {
+    changes.push(`${oldClip.duration.toFixed(1)}s → ${nextClip.duration.toFixed(1)}s`);
+  }
+  if (!approxEq(oldClip.source_in, nextClip.source_in, 0.04)) {
+    changes.push(`trim in ${nextClip.source_in.toFixed(1)}s`);
+  }
+  if (oldClip.transition_in !== nextClip.transition_in || !approxEq(oldClip.transition_sec, nextClip.transition_sec, 0.04)) {
+    changes.push(
+      nextClip.transition_in === "cut"
+        ? "hard cut"
+        : `transition: ${nextClip.transition_in.replace(/_/g, " ")}`
+    );
+  }
+  if (
+    !approxEq(oldClip.motion?.start_scale, nextClip.motion?.start_scale, 0.015) ||
+    !approxEq(oldClip.motion?.end_scale, nextClip.motion?.end_scale, 0.015) ||
+    !approxEq(oldClip.motion?.start_x, nextClip.motion?.start_x, 0.015) ||
+    !approxEq(oldClip.motion?.start_y, nextClip.motion?.start_y, 0.015) ||
+    !approxEq(oldClip.motion?.end_x, nextClip.motion?.end_x, 0.015) ||
+    !approxEq(oldClip.motion?.end_y, nextClip.motion?.end_y, 0.015)
+  ) {
+    changes.push(
+      `motion ${nextClip.motion.start_scale.toFixed(2)}×→${nextClip.motion.end_scale.toFixed(2)}×`
+    );
+  }
+  if (
+    !approxEq(oldClip.color?.brightness, nextClip.color?.brightness, 0.015) ||
+    !approxEq(oldClip.color?.contrast, nextClip.color?.contrast, 0.015) ||
+    !approxEq(oldClip.color?.saturation, nextClip.color?.saturation, 0.015)
+  ) {
+    changes.push("color grade");
+  }
+  if (!approxEq(oldClip.speed, nextClip.speed, 0.02)) {
+    changes.push(`speed ${nextClip.speed.toFixed(2)}×`);
+  }
+  if (!approxEq(oldClip.volume, nextClip.volume, 0.02)) {
+    changes.push(`vol ${Math.round(nextClip.volume * 100)}%`);
+  }
+  if (Boolean(oldClip.light_leak) !== Boolean(nextClip.light_leak)) {
+    changes.push(nextClip.light_leak ? "+light leak" : "-light leak");
+  }
+  if (Boolean(oldClip.zoom_punch) !== Boolean(nextClip.zoom_punch)) {
+    changes.push(nextClip.zoom_punch ? "+zoom punch" : "-zoom punch");
+  }
+  if (!approxEq(oldClip.camera_shake, nextClip.camera_shake, 0.02)) {
+    changes.push((nextClip.camera_shake ?? 0) > 0 ? "+camera shake" : "-camera shake");
+  }
+  if (!approxEq(oldClip.rgb_glitch, nextClip.rgb_glitch, 0.02)) {
+    changes.push((nextClip.rgb_glitch ?? 0) > 0 ? "+RGB glitch" : "-RGB glitch");
+  }
+  if (!approxEq(oldClip.blur, nextClip.blur, 0.02)) {
+    changes.push((nextClip.blur ?? 0) > 0 ? "+blur" : "-blur");
+  }
+  if (Boolean(oldClip.reverse) !== Boolean(nextClip.reverse)) {
+    changes.push(nextClip.reverse ? "reverse" : "forward");
+  }
+  if (Boolean(oldClip.flip_h) !== Boolean(nextClip.flip_h)) {
+    changes.push("mirror flip");
+  }
+  if (Boolean(oldClip.freeze_frame) !== Boolean(nextClip.freeze_frame)) {
+    changes.push("freeze frame");
+  }
+  if ((oldClip.layout || "full") !== (nextClip.layout || "full") || oldClip.track !== nextClip.track) {
+    changes.push(`layout: ${nextClip.layout || "full"}`);
+  }
+  if (changes.length === 0 && !approxEq(oldClip.timeline_start, nextClip.timeline_start, 0.04)) {
+    changes.push(`shift to ${nextClip.timeline_start.toFixed(1)}s`);
+  }
+  return changes;
+}
+
 function clipsEqual(a: VideoClip, b: VideoClip): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return describeClipChanges(a, b).length === 0;
+}
+
+function overlaysEqual(a: OverlayClip, b: OverlayClip): boolean {
+  return (
+    a.kind === b.kind &&
+    approxEq(a.timeline_start, b.timeline_start, 0.03) &&
+    approxEq(a.duration, b.duration, 0.03) &&
+    (a.text || "") === (b.text || "") &&
+    (a.subtext || "") === (b.subtext || "") &&
+    approxEq(a.x, b.x, 0.005) &&
+    approxEq(a.y, b.y, 0.005) &&
+    (a.font_size ?? 46) === (b.font_size ?? 46) &&
+    (a.color || "#FFFFFF") === (b.color || "#FFFFFF") &&
+    (a.bg_color || "") === (b.bg_color || "") &&
+    (a.animation || "fade") === (b.animation || "fade") &&
+    (a.accent_color || "") === (b.accent_color || "") &&
+    approxEq(a.box_width ?? 0, b.box_width ?? 0, 0.005) &&
+    approxEq(a.box_height ?? 0, b.box_height ?? 0, 0.005) &&
+    (a.render_code || "") === (b.render_code || "")
+  );
 }
 
 export function computeTimelineDiff(
@@ -58,14 +158,16 @@ export function computeTimelineDiff(
         after_clip: null,
       });
     } else if (!clipsEqual(oldClip, nextClip)) {
+      const changes = describeClipChanges(oldClip, nextClip);
+      const changeSummary = changes.slice(0, 3).join(", ");
       hunks.push({
         id: `hunk-${String(seq++).padStart(2, "0")}`,
         kind: "modify_clip",
-        summary: `Update '${nextClip.label || nextClip.asset_id}' (${oldClip.duration.toFixed(1)}s → ${nextClip.duration.toFixed(1)}s)`,
+        summary: `Update '${nextClip.label || nextClip.asset_id}' (${changeSummary})`,
         reason:
           oldClip.asset_id !== nextClip.asset_id
             ? `Swapped ${oldClip.asset_id} → ${nextClip.asset_id}`
-            : "Adjusted pacing, motion, or transition",
+            : `Updated ${changes.join(", ")}`,
         time_range: {
           start: Math.min(oldClip.timeline_start, nextClip.timeline_start),
           end: Math.max(
@@ -120,7 +222,7 @@ export function computeTimelineDiff(
 
   for (const newOv of proposed.overlays) {
     const oldOv = base.overlays.find((o) => o.id === newOv.id);
-    if (!oldOv || JSON.stringify(oldOv) !== JSON.stringify(newOv)) {
+    if (!oldOv || !overlaysEqual(oldOv, newOv)) {
       const ovLabel = newOv.text.trim()
         ? `"${newOv.text}"`
         : newOv.kind.replace(/_/g, " ");
