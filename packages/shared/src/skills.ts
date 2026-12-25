@@ -21,24 +21,33 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
 - PACING & MUSIC SYNC: If an audio track with beats & energy_curve is present, align cut lengths to musical phrasing (2.4-3.6s during calm intro/outro, tighter 1.5-2.4s cuts during high-energy peaks).
 - MOTION VARIETY: Alternate subtle Ken Burns motions across still photos (gentle zoom-in 1.0->1.10, zoom-out 1.10->1.0, soft pan-left, soft pan-right). Keep normal background montage shots <= 1.14 scale, EXCEPT when the user explicitly requests a zoom or places a Spatial Pin (then push to 1.38-1.65 scale targeting the pin coordinates!).
 - TRANSITIONS: Use clean hard cuts on strong music beats (60% of cuts), and expressive transitions ("crossfade", "slide_left", "zoom_in", "dip_black", 0.35-0.45s) at chapter/mood shifts.
-- PROCEDURAL ANIMATIONS: Use animation="slide_up" on opening Titles, animation="typewriter" or "pop" on LowerThird location/chapter stamps (with concise subtext), and optional letterbox=true + subtle color_look ("warm_golden" | "cool_cinema" | "teal_orange" | "natural") when fitting.
+- PROCEDURAL ANIMATIONS & STINGERS: Layer expressive non-generic animations when appropriate — e.g., masked kinetic titles (fx.kineticTitle), tactile Polaroid collages (fx.photoStack with real assetIds), animated 2D travel route maps (fx.mapRoute), and short 0.5-0.8s transition stingers (fx.stinger("film_burn" | "whip_pan" | "paper_tear")) or subtle atmosphere (fx.vfx("light_leak" | "film_gate" | "particles")) across chapter shifts.
 - MIXED VIDEO + PHOTO: When real video clips (.mp4/.mov) are available, slice multiple highlight windows using distinct source_in timestamps (and optional 0.75x slow-mo or 1.4x speed-up) interleaved with still photos!
 - DO-NO-HARM: Never select assets marked culled=true. Keep color natural unless a stylistic look matches the prompt.`,
   },
   editorial_explainer: {
     id: "editorial_explainer",
     name: "Editorial Explainer",
-    tagline: "Vox / Johnny Harris / documentary motion graphics: paper desks, quote strips, tactile dials, data charts & chapter rails",
+    tagline: "Vox / Johnny Harris / documentary motion graphics: paper desks, map routes, quote strips, dials, charts & paper-tear stingers",
     defaultDurationSec: 28,
     systemDirectives: `EDITING SKILL: EDITORIAL / DOCUMENTARY MOTION-GRAPHIC EXPLAINER (Vox / Johnny Harris / 分不清大小王 Style)
-- Think like a documentary motion designer, NOT an iMovie slideshow! Use multi-scene full-frame "custom_canvas" scenes leveraging the built-in \`fx\` Editorial Motion Design Toolkit (fx.paperBg, fx.photoCard, fx.quoteStrips, fx.rotaryDial, fx.stamp, fx.editorialText, fx.dataChart, fx.chapterRail, fx.drawEmblem).
-- Structure every explainer into 3-5 distinct visual acts (4-7s each) with deliberate palette shifts across acts (e.g., charcoal dark intro -> emerald_dark tactile rotary dial -> warm_paper archival desk & data chart -> crimson_noir or editorial_navy conclusion).
-- Vary visual metaphors across scenes: NEVER repeat the same layout twice! Mix:
-  1. Archival photo/emblem card (fx.photoCard) + progressive date/location/headline typography (fx.editorialText) + newspaper quote strips with animated highlighter sweep (fx.quoteStrips).
-  2. Tactile mechanical metaphor (fx.rotaryDial) turning smoothly across policy/state stages + spring-slammed legal stamp (fx.stamp).
-  3. Animated documentary data chart (fx.dataChart) on warm textured paper showing clear historical jump/contrast.
-  4. Persistent bottom chapter roadmap rail (fx.chapterRail) tracking the current act seamlessly across all scenes!
+- Think like a documentary motion designer, NOT an iMovie slideshow! Use multi-scene full-frame "custom_canvas" scenes leveraging the built-in \`fx\` Motion Design Toolkit (fx.paperBg, fx.photoCard, fx.photoStack, fx.mapRoute, fx.quoteStrips, fx.rotaryDial, fx.stamp, fx.editorialText, fx.kineticTitle, fx.dataChart, fx.timelineRibbon, fx.splitCard, fx.metricCallout, fx.calloutArrow, fx.chapterRail, fx.stinger("paper_tear" | "ink_sweep")).
+- Structure every explainer into 3-5 distinct visual acts (4-7s each) with deliberate palette shifts across acts (e.g., charcoal dark intro -> emerald_dark tactile rotary dial -> warm_paper archival desk & data chart -> editorial_navy animated map route -> crimson_noir conclusion), bridged by crisp 0.5-0.8s fx.stinger("paper_tear") or fx.stinger("ink_sweep") transitions!
+- Vary visual metaphors across scenes: NEVER repeat the same layout twice!
 - Pure-animation projects (0 video clips) are first-class: generate full-screen sequential custom_canvas overlays cleanly from t=0 with zero overlap or black gaps, and crisp readable CJK/Latin typography!`,
+  },
+  product_launch: {
+    id: "product_launch",
+    name: "Product Launch",
+    tagline: "Apple Keynote / Linear / SaaS showcase: aurora dark-mode, macOS browser & terminal mockups, animated cursor, bento grids & kinetic titles",
+    defaultDurationSec: 24,
+    systemDirectives: `EDITING SKILL: APPLE KEYNOTE / LINEAR / SAAS PRODUCT LAUNCH SHOWCASE
+- Build sleek, high-craft product launch motion graphics using multi-scene "custom_canvas" overlays powered by \`fx\`:
+  1. Opening Hero Act: fx.auroraBg("apple_dark" | "linear_midnight", t) + bold masked fx.kineticTitle(...) with highlighter accent + subtle fx.vfx("particles", t, { mode: "dust", intensity: 0.35 }).
+  2. Live Interface / CLI Act: fx.browserWindow(...) (optionally showing a real uploaded app screenshot via assetId) + fx.terminalCard(...) typing live commands + animated fx.cursor(...) moving smoothly with click ripple!
+  3. Bento Feature Grid Act: fx.bentoGrid(...) revealing 3-4 crisp metric/capability glass cards with staggered spring motion + fx.metricCallout(...)!
+  4. Sleek Bridges: Bridge acts cleanly with 0.5-0.75s fx.stinger("shutter_wipe" | "whip_pan" | "iris_portal") transitions!
+- Keep typography ultra-clean, generous negative space, crisp contrast, zero clutter, and tight Apple-style 4-6s scene pacing. Works seamlessly with 0 video clips OR real product screenshots!`,
   },
   talking_head: {
     id: "talking_head",

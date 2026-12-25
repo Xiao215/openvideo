@@ -87,47 +87,106 @@ export function synthesizeMotionSfxWav(outWavPath, timeline, durationSec, includ
     }
   };
 
-  // Optional subtle editorial ambient pulse bed (warm low-pass documentary pad + soft clock pulse)
+  const addGlitchZap = (atSec, dur = 0.24, amp = 0.22) => {
+    const startIdx = Math.max(0, Math.floor(atSec * sampleRate));
+    const len = Math.floor(dur * sampleRate);
+    let hold = 0;
+    for (let i = 0; i < len && startIdx + i < numSamples; i++) {
+      const p = i / len;
+      if (i % 18 === 0) hold = rand();
+      const env = Math.sin(p * Math.PI) ** 0.8;
+      const fm = Math.sin(2 * Math.PI * (420 + 1800 * p * (i % 64 < 32 ? 1 : 0.4)) * (i / sampleRate));
+      const sig = (hold * 0.55 + fm * 0.45) * env * amp;
+      left[startIdx + i] += sig * 1.05;
+      right[startIdx + i] += sig * 0.85;
+    }
+  };
+
+  const addUiClick = (atSec, amp = 0.24) => {
+    const startIdx = Math.max(0, Math.floor(atSec * sampleRate));
+    const len = Math.floor(0.045 * sampleRate);
+    for (let i = 0; i < len && startIdx + i < numSamples; i++) {
+      const t = i / sampleRate;
+      const sig =
+        (Math.sin(2 * Math.PI * 1650 * t) * 0.6 + Math.sin(2 * Math.PI * 3100 * t) * 0.4) *
+        Math.exp(-t * 180) *
+        amp;
+      left[startIdx + i] += sig;
+      right[startIdx + i] += sig;
+    }
+  };
+
+  // Detect genre tone from overlays (Apple/Tech launch vs Editorial Documentary)
+  const overlays = Array.isArray(timeline?.overlays) ? timeline.overlays : [];
+  const isTechLaunch = overlays.some(
+    (ov) =>
+      typeof ov.render_code === "string" &&
+      /fx\.(auroraBg|browserWindow|terminalCard|bentoGrid|cursor)/.test(ov.render_code)
+  );
+
+  // Optional subtle ambient pulse bed (warm editorial pad OR sleek Apple/Linear modern synth pulse)
   if (includeAmbientBed) {
-    const chord = [110.0, 164.81, 196.0, 261.63]; // Am7 documentary tension
+    const chord = isTechLaunch
+      ? [130.81, 196.0, 246.94, 329.63] // Cmaj9 sleek modern tech pad
+      : [110.0, 164.81, 196.0, 261.63]; // Am7 documentary tension
+    const beatPeriod = isTechLaunch ? 0.5 : 1.0;
     for (let i = 0; i < numSamples; i++) {
       const t = i / sampleRate;
-      const fadeIn = Math.min(1, t / 1.2);
-      const fadeOut = Math.min(1, Math.max(0, (totalDur - t) / 1.8));
-      const pulse = 0.72 + 0.28 * Math.sin(2 * Math.PI * 0.5 * t);
+      const fadeIn = Math.min(1, t / 1.0);
+      const fadeOut = Math.min(1, Math.max(0, (totalDur - t) / 1.6));
+      const pulse = 0.72 + 0.28 * Math.sin(2 * Math.PI * (isTechLaunch ? 1.0 : 0.5) * t);
       let sL = 0;
       let sR = 0;
       for (let c = 0; c < chord.length; c++) {
         const f = chord[c];
-        sL += Math.sin(2 * Math.PI * f * t + c * 0.7) * 0.018;
-        sR += Math.sin(2 * Math.PI * (f * 1.002) * t + c * 1.3) * 0.018;
+        sL += Math.sin(2 * Math.PI * f * t + c * 0.7) * 0.017;
+        sR += Math.sin(2 * Math.PI * (f * 1.0025) * t + c * 1.3) * 0.017;
       }
-      // Subtle muffled documentary bass pulse every 1.0s
-      const beatFrac = t % 1.0;
-      const kick = Math.sin(2 * Math.PI * (65 - 20 * beatFrac) * beatFrac) * Math.exp(-beatFrac * 14) * 0.045;
+      const beatFrac = t % beatPeriod;
+      const kick =
+        Math.sin(2 * Math.PI * ((isTechLaunch ? 78 : 65) - 24 * beatFrac) * beatFrac) *
+        Math.exp(-beatFrac * (isTechLaunch ? 18 : 14)) *
+        0.045;
       left[i] += (sL * pulse + kick) * fadeIn * fadeOut;
       right[i] += (sR * pulse + kick) * fadeIn * fadeOut;
     }
   }
 
   // Trigger synced Foley SFX for every overlay & motion-graphic scene
-  const overlays = Array.isArray(timeline?.overlays) ? timeline.overlays : [];
   for (let i = 0; i < overlays.length; i++) {
     const ov = overlays[i];
     const st = Math.max(0, Number(ov.timeline_start) || 0);
     const dur = Math.max(0.5, Number(ov.duration) || 3);
+    const code = typeof ov.render_code === "string" ? ov.render_code : "";
     if (ov.kind === "stinger_wipe") {
       addWhoosh(Math.max(0, st - 0.05), Math.min(0.55, dur * 0.7), 0.28, i % 2 === 0 ? -0.25 : 0.25);
     } else if (ov.kind === "kinetic_intro" || ov.kind === "chapter_bumper") {
       addSubImpact(st + 0.06, 0.3);
       addWhoosh(st, 0.38, 0.18, 0);
     } else if (ov.kind === "custom_canvas") {
-      addPaperFlip(st + 0.04, 0.24);
-      if (dur >= 3.5) {
-        addDetentClick(st + dur * 0.35, 0.18, 720);
-        addDetentClick(st + dur * 0.64, 0.22, 540);
+      if (/fx\.stinger\s*\(\s*["']glitch_slice["']/.test(code)) {
+        addGlitchZap(st + dur * 0.25, Math.min(0.35, dur * 0.5), 0.25);
+      } else if (/fx\.stinger\s*\(\s*["'](whip_pan|film_burn|shutter_wipe|ink_sweep)["']/.test(code)) {
+        addWhoosh(st + 0.02, Math.min(0.52, dur * 0.75), 0.32, i % 2 === 0 ? -0.35 : 0.35);
+      } else if (/fx\.stinger\s*\(\s*["']paper_tear["']/.test(code)) {
+        addPaperFlip(st + 0.05, 0.32);
+        addPaperFlip(st + dur * 0.38, 0.26);
+      } else if (/fx\.(terminalCard|cursor)/.test(code)) {
+        addUiClick(st + 0.18, 0.22);
+        addUiClick(st + dur * 0.45, 0.25);
+        addDetentClick(st + dur * 0.72, 0.2, 920);
+      } else if (/fx\.(bentoGrid|browserWindow)/.test(code)) {
+        addSubImpact(st + 0.05, 0.26);
+        addUiClick(st + dur * 0.32, 0.2);
+        addUiClick(st + dur * 0.56, 0.2);
+      } else {
+        addPaperFlip(st + 0.04, 0.24);
+        if (dur >= 3.5) {
+          addDetentClick(st + dur * 0.35, 0.18, 720);
+          addDetentClick(st + dur * 0.64, 0.22, 540);
+        }
       }
-      if (i > 0) {
+      if (i > 0 && !/fx\.stinger/.test(code)) {
         addWhoosh(Math.max(0, st - 0.14), 0.34, 0.18, i % 2 === 0 ? -0.2 : 0.2);
       }
     } else {

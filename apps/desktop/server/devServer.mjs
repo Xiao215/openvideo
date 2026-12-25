@@ -381,9 +381,17 @@ const server = http.createServer(async (req, res) => {
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];
       const v1Clips = (activeTl?.video_clips ?? []).filter((c) => c && c.track === 1);
-      const customOverlays = (activeTl?.overlays ?? []).filter(
-        (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
-      );
+      const customOverlayZRank = (o) => {
+        const code = typeof o?.render_code === "string" ? o.render_code : "";
+        if (/fx\.stinger\s*\(/.test(code)) return 2;
+        if (/fx\.(paperBg|auroraBg)\s*\(/.test(code)) return 0;
+        return 1;
+      };
+      const customOverlays = (activeTl?.overlays ?? [])
+        .filter(
+          (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
+        )
+        .sort((a, b) => customOverlayZRank(a) - customOverlayZRank(b));
 
       const baseOut =
         customOverlays.length > 0
@@ -528,7 +536,7 @@ const server = http.createServer(async (req, res) => {
           let curV = "[0:v]";
           movs.forEach(({ ov, movPath }, idx) => {
             const st = Math.max(0, Number(ov.timeline_start) || 0);
-            const en = st + Math.max(0.5, Number(ov.duration) || 3);
+            const en = st + Math.max(0.35, Number(ov.duration) || 3);
             ffArgs.push("-itsoffset", st.toFixed(3), "-i", movPath);
             const inIdx = idx + 1;
             const outV = idx + 1 === movs.length ? "[vout]" : `[cv${idx}]`;

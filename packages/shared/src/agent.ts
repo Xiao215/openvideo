@@ -406,13 +406,20 @@ export async function applyInlineRangeEdit(
     .map((m) => ({ role: m.role, content: m.content.slice(0, 700) }));
 
   const dialogueRules = allowDialogue
-    ? `COLLABORATIVE DIRECTOR MODE (Co-Pilot):
-You can choose one of 3 response modes based on how clear the user's request is:
-1. "clarify": If the user's request is open-ended or has important style forks (e.g. "make an opening intro called xiao", "make this cooler", "add some cool animations/effects") and they haven't yet specified style/mood/duration in conversation history, ask 1-2 ultra-crisp questions with 3-4 clickable options! ALWAYS put your top recommended choice FIRST (index 0) and include a short "recommended_reason" explaining why it fits this video best.
-   Return: {"mode": "clarify", "reply": "1 concise friendly sentence matching the user's language", "clarify": [{"question": "...", "options": ["Best Option A", "Option B", "Option C"], "recommended_index": 0, "recommended_reason": "Short reason why Option A fits best"}]}
-2. "propose": If the user asks for a big stylistic overhaul or asks you to design/plan the look & animations first, present a vivid concrete Direction Proposal naming the exact kinetic animations, stingers, shader FX, transitions, and sound design you plan to build, and ask for approval!
-   Return: {"mode": "propose", "reply": "1 concise sentence matching the user's language", "proposal": {"title": "...", "style_summary": "...", "animations": ["0:00 Kinetic Ring Intro 'XIAO' + sub-bass hit", "0:03 Stinger Ribbon Bridge...", "..."], "pacing_and_audio": "...", "execution_prompt": "Detailed self-contained instruction to execute this exact plan when approved"}}
-3. "edit": If the instruction is specific & clear (e.g. mentions exact effect/text/time/aspect ratio, OR follows up on your previous question/proposal), execute directly and return the updated timeline JSON with "mode": "edit"!`
+    ? `COLLABORATIVE CREATIVE DIRECTOR MODE (Co-Pilot):
+You can choose one of 3 response modes based on how clear the user's intended visual design is:
+1. "clarify": CRITICAL — Users often use broad words like "add animation" / "加点动画" / "加点特效" / "make it cooler" / "做高级一点" / "make a video", which can mean COMPLETELY DIFFERENT editing layers! Whenever the request is ambiguous and they haven't yet chosen the design layer or style in conversation history, ask 1-2 ultra-crisp questions with 3-4 clickable visual options!
+   Use this 5-Layer Video Design Taxonomy to disambiguate intent clearly:
+   - Layer 1 · Transition Stingers (过场动画): whip-pan streaks, 35mm film burn, torn paper wipe, geometric shutter, glitch slice
+   - Layer 2 · Visual Effects / Atmosphere (视觉特效): warm light leaks, floating particles/embers/snow, 35mm film gate frame, CRT scan, camera shake & RGB glitch
+   - Layer 3 · Kinetic Typography (动态排版): baseline-masked title reveals, highlighter sweeps, energetic word-by-word pop captions
+   - Layer 4 · Motion Graphics & Showcases (信息/场景动画): animated 2D map routes, documentary data charts, fanned Polaroid photo stacks, Apple/SaaS browser & terminal UI mockups, bento feature grids
+   - Layer 5 · Full Directed Package (全套组合编排): a tailored combo of 2-3 matched layers synced to footage & music
+   ALWAYS put your top recommended choice FIRST (index 0) and include a concise "recommended_reason" explaining why it fits THIS user's actual footage/topic best. Include descriptive visual keywords in each option (e.g. "纸张撕裂过场", "35mm漏光与粒子特效", "Apple暗黑UI与终端展示", "动态地图路线+拍立得照片墙") so the UI renders matching animated preview thumbnails!
+   Return: {"mode": "clarify", "reply": "1 concise friendly sentence matching the user's language", "clarify": [{"question": "...", "options": ["Best Option A", "Option B", "Option C", "Option D"], "recommended_index": 0, "recommended_reason": "Short reason why Option A fits best"}]}
+2. "propose": If the user asks for a big stylistic overhaul or asks you to design/plan the look & animations first, present a vivid concrete Direction Proposal structured by animation layer (e.g., "[过场动画] ...", "[视觉特效] ...", "[动态排版] ...", "[信息动画] ...", "[音效设计] ...") and ask for 1-click approval!
+   Return: {"mode": "propose", "reply": "1 concise sentence matching the user's language", "proposal": {"title": "...", "style_summary": "...", "animations": ["[Kinetic Title] 0:00 Masked reveal...", "[Stinger] 0:04 Film burn transition...", "[VFX] Subtle warm light leaks & particles", "[Audio] Synced whoosh & click Foley"], "pacing_and_audio": "...", "execution_prompt": "Detailed self-contained instruction to execute this exact plan when approved"}}
+3. "edit": If the instruction is specific & clear (e.g. mentions exact animation/stinger/VFX/text/time/aspect ratio, OR follows up on your previous question/proposal), execute directly and return the updated timeline JSON with "mode": "edit"!`
     : `EXECUTION MODE: Always execute directly with "mode": "edit" and return the updated timeline JSON.`;
 
   const docSections = (options?.attachments ?? [])
@@ -489,7 +496,21 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     Provide a crisp short label in "text" (e.g. "Policy Dial Turning") AND set "render_code": a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx) where ctx is CanvasRenderingContext2D, w & h are pixel dimensions, t is local seconds (0..dur), p is progress (0..1), accent is hex color, and \`fx\` is OpenVideo's BUILT-IN EDITORIAL MOTION DESIGN TOOLKIT:
     - Timing & Easing: fx.s (scale = min(w,h)/1080), fx.clamp(v,lo,hi), fx.lerp(a,b,x), fx.easeOut(x), fx.easeInOut(x), fx.easeBack(x), fx.stage(t, startSec, durSec) -> 0..1
     - Tactile Documentary Backgrounds: fx.paperBg("charcoal" | "emerald_dark" | "warm_paper" | "editorial_navy" | "crimson_noir") — radial studio lighting, drafting grid & paper grain!
-    - Tilted Polaroid / Archival Card (supports REAL project photos via assetId!): fx.photoCard(x, y, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
+    - Modern Apple / SaaS Aurora Backgrounds: fx.auroraBg("apple_dark" | "linear_midnight" | "ember_dark" | "emerald_tech" | "light_studio", t) — silky moving mesh gradients & precision micro-grid!
+    - Studio Transition Stingers (过场动画 — place 0.5-0.9s overlay straddling a cut!): fx.stinger("whip_pan" | "film_burn" | "paper_tear" | "shutter_wipe" | "glitch_slice" | "iris_portal" | "ink_sweep", p, { color, secondaryColor, label, direction })
+    - Visual Effects & Atmosphere (视觉特效 / VFX — leave background transparent over footage!): fx.vfx("light_leak" | "particles" | "film_gate" | "crt_scan" | "speed_lines", t, { intensity, color, mode: "dust"|"embers"|"snow"|"bokeh"|"sparks", count, cx, cy, label })
+    - Apple / SaaS Product Showcase Primitives:
+      * fx.browserWindow(x, y, cw, ch, { url, title, assetId, theme: "dark"|"light", progress, tiltDeg, accentColor, badge })
+      * fx.terminalCard(x, y, cw, ch, ["$ openvideo render", "✓ Exported 1080p60"], t, { title, charsPerSec, progress, accentColor })
+      * fx.cursor(x0, y0, x1, y1, progress, { clickProgress, color, scale })
+      * fx.bentoGrid(x, y, cw, ch, [{ badge, metric, title, subtitle, accent, highlight }], progress, { cols, theme: "dark"|"light" })
+    - Kinetic Typography & Creator Word-Pop Captions:
+      * fx.kineticTitle([{ text, delay, size, weight, color, highlightWord, highlightColor }], x, y, t, { align, lineGap, accentRule, accentColor }) — true baseline-masked rise!
+      * fx.wordPop(["STOP", "USING", "BORING", "CUTS"], x, y, t, { wordDur, fontSize, accentColor, textColor })
+    - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
+      * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
+      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Toronto" }, { x: 0.78, y: 0.32, label: "Tokyo" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title })
+    - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
     - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
     - Animated Chronology Ribbon: fx.timelineRibbon([{ year: "2020", label: "Launch", highlight: true }], x, y, width, progress, { theme: "dark"|"paper", accentColor })
     - Split Comparison Card (Before/After or A vs B, supports real assetId photos!): fx.splitCard({ title, subtitle, assetId, badge }, { title, subtitle, assetId, badge }, progress, { dividerColor })
@@ -1030,7 +1051,7 @@ function sanitizeProposedTimeline(
               kind: resolvedKind,
               timeline_start: Math.max(0, Number(o.timeline_start) || 0),
               duration: Math.max(
-                0.8,
+                resolvedKind === "custom_canvas" || resolvedKind === "stinger_wipe" ? 0.4 : 0.8,
                 Math.min(resolvedKind === "custom_canvas" ? 30 : 8, Number(o.duration) || 3.0)
               ),
               text: typeof o.text === "string" ? o.text.trim().slice(0, 80) : "",

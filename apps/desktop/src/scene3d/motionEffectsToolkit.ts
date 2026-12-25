@@ -1,0 +1,1411 @@
+const CJK_SANS =
+  '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+const MONO_FONT =
+  '"JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, monospace';
+
+export interface MotionEffectsPrimitives {
+  auroraBg: (
+    palette?: "apple_dark" | "linear_midnight" | "ember_dark" | "emerald_tech" | "light_studio",
+    t?: number
+  ) => void;
+  stinger: (
+    style:
+      | "whip_pan"
+      | "film_burn"
+      | "paper_tear"
+      | "shutter_wipe"
+      | "glitch_slice"
+      | "iris_portal"
+      | "ink_sweep",
+    progress: number,
+    opts?: { color?: string; secondaryColor?: string; label?: string; direction?: "left" | "right" }
+  ) => void;
+  vfx: (
+    kind: "light_leak" | "particles" | "film_gate" | "crt_scan" | "speed_lines",
+    t: number,
+    opts?: {
+      intensity?: number;
+      color?: string;
+      mode?: "dust" | "embers" | "snow" | "bokeh" | "sparks";
+      count?: number;
+      cx?: number;
+      cy?: number;
+      label?: string;
+    }
+  ) => void;
+  browserWindow: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    opts?: {
+      url?: string;
+      title?: string;
+      assetId?: string;
+      theme?: "dark" | "light";
+      progress?: number;
+      tiltDeg?: number;
+      accentColor?: string;
+      badge?: string;
+    }
+  ) => void;
+  terminalCard: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    lines: string[],
+    t: number,
+    opts?: { title?: string; charsPerSec?: number; progress?: number; accentColor?: string }
+  ) => void;
+  cursor: (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    progress: number,
+    opts?: { clickProgress?: number; color?: string; scale?: number }
+  ) => void;
+  bentoGrid: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    cards: Array<{
+      badge?: string;
+      metric?: string;
+      title: string;
+      subtitle?: string;
+      accent?: string;
+      highlight?: boolean;
+    }>,
+    progress: number,
+    opts?: { cols?: number; theme?: "dark" | "light" }
+  ) => void;
+  kineticTitle: (
+    lines: Array<{
+      text: string;
+      delay?: number;
+      size?: number;
+      weight?: number;
+      color?: string;
+      highlightWord?: string;
+      highlightColor?: string;
+    }>,
+    x: number,
+    y: number,
+    t: number,
+    opts?: { align?: CanvasTextAlign; lineGap?: number; accentRule?: boolean; accentColor?: string }
+  ) => void;
+  wordPop: (
+    words: string[],
+    x: number,
+    y: number,
+    t: number,
+    opts?: { wordDur?: number; fontSize?: number; accentColor?: string; textColor?: string }
+  ) => void;
+  photoStack: (
+    items: Array<{
+      assetId?: string;
+      title?: string;
+      caption?: string;
+      angleDeg?: number;
+      bg?: string;
+    }>,
+    cx: number,
+    cy: number,
+    progress: number,
+    opts?: { cardW?: number; cardH?: number; spread?: number; showTape?: boolean }
+  ) => void;
+  mapRoute: (
+    stops: Array<{ x: number; y: number; label: string; sublabel?: string }>,
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    progress: number,
+    opts?: { theme?: "dark" | "paper"; accentColor?: string; title?: string; routeTag?: string }
+  ) => void;
+}
+
+interface HelperDeps {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+  s: number;
+  accent: string;
+  clamp: (v: number, lo?: number, hi?: number) => number;
+  lerp: (a: number, b: number, t: number) => number;
+  easeOut: (x: number) => number;
+  easeInOut: (x: number) => number;
+  easeBack: (x: number) => number;
+  stage: (t: number, startSec: number, durSec: number) => number;
+  assetImages?: Map<string, HTMLImageElement>;
+}
+
+function hash01(seed: number): number {
+  const x = Math.sin(seed * 127.1 + 311.7) * 43758.5453123;
+  return x - Math.floor(x);
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, rad);
+}
+
+function drawCoverImage(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  x: number,
+  y: number,
+  cw: number,
+  ch: number
+) {
+  const iw = img.naturalWidth || 1;
+  const ih = img.naturalHeight || 1;
+  const srcRatio = iw / ih;
+  const dstRatio = cw / Math.max(1, ch);
+  let sx = 0;
+  let sy = 0;
+  let sw = iw;
+  let sh = ih;
+  if (srcRatio > dstRatio) {
+    sw = ih * dstRatio;
+    sx = (iw - sw) / 2;
+  } else {
+    sh = iw / dstRatio;
+    sy = (ih - sh) / 2;
+  }
+  ctx.drawImage(img, sx, sy, sw, sh, x, y, cw, ch);
+}
+
+export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPrimitives {
+  const { ctx, w, h, s, accent, clamp, lerp, easeOut, easeInOut, easeBack, stage, assetImages } =
+    deps;
+
+  const auroraBg: MotionEffectsPrimitives["auroraBg"] = (palette = "apple_dark", t = 0) => {
+    const themes = {
+      apple_dark: {
+        base: "#05060b",
+        blobs: ["rgba(86,115,255,0.28)", "rgba(168,85,247,0.22)", "rgba(56,189,248,0.18)"],
+        grid: "rgba(255,255,255,0.032)",
+      },
+      linear_midnight: {
+        base: "#070911",
+        blobs: ["rgba(56,189,248,0.24)", "rgba(99,102,241,0.24)", "rgba(45,212,191,0.15)"],
+        grid: "rgba(255,255,255,0.028)",
+      },
+      ember_dark: {
+        base: "#0b0708",
+        blobs: ["rgba(249,115,22,0.26)", "rgba(239,68,68,0.20)", "rgba(245,182,66,0.18)"],
+        grid: "rgba(255,235,215,0.028)",
+      },
+      emerald_tech: {
+        base: "#050c0a",
+        blobs: ["rgba(16,185,129,0.25)", "rgba(20,184,166,0.20)", "rgba(56,189,248,0.14)"],
+        grid: "rgba(210,255,235,0.03)",
+      },
+      light_studio: {
+        base: "#f5f5f7",
+        blobs: ["rgba(99,102,241,0.12)", "rgba(56,189,248,0.13)", "rgba(236,72,153,0.09)"],
+        grid: "rgba(15,23,42,0.04)",
+      },
+    };
+    const cfg = themes[palette] ?? themes.apple_dark;
+
+    ctx.save();
+    ctx.fillStyle = cfg.base;
+    ctx.fillRect(0, 0, w, h);
+
+    // 3 drifting smooth silk aurora orbs
+    const centers = [
+      [w * (0.26 + 0.1 * Math.sin(t * 0.55)), h * (0.28 + 0.08 * Math.cos(t * 0.42)), w * 0.56],
+      [w * (0.76 + 0.09 * Math.cos(t * 0.48)), h * (0.34 + 0.1 * Math.sin(t * 0.36)), w * 0.52],
+      [w * (0.5 + 0.12 * Math.sin(t * 0.31 + 1.4)), h * (0.78 + 0.07 * Math.cos(t * 0.44)), w * 0.58],
+    ];
+    centers.forEach(([cx, cy, rad], i) => {
+      const g = ctx.createRadialGradient(cx!, cy!, 0, cx!, cy!, rad!);
+      g.addColorStop(0, cfg.blobs[i % cfg.blobs.length]!);
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    });
+
+    // Subtle precision hairline grid
+    const step = Math.round(72 * s);
+    ctx.strokeStyle = cfg.grid;
+    ctx.lineWidth = Math.max(1, s * 0.9);
+    ctx.beginPath();
+    for (let gx = step; gx < w; gx += step) {
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, h);
+    }
+    for (let gy = step; gy < h; gy += step) {
+      ctx.moveTo(0, gy);
+      ctx.lineTo(w, gy);
+    }
+    ctx.stroke();
+
+    // Subtle cinematic edge vignette on dark palettes
+    if (palette !== "light_studio") {
+      const vig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.32, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(0,0,0,0.48)");
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.restore();
+  };
+
+  const stinger: MotionEffectsPrimitives["stinger"] = (style, progress, opts = {}) => {
+    const p = clamp(progress, 0, 1);
+    if (p <= 0.001 || p >= 0.999) return;
+    const col = opts.color || accent;
+    const col2 = opts.secondaryColor || "#ffffff";
+    const peak = Math.sin(p * Math.PI); // 0 -> 1 at 0.5 -> 0
+    const dir = opts.direction === "right" ? 1 : -1;
+
+    ctx.save();
+    if (style === "whip_pan") {
+      const speedEnv = peak ** 1.3;
+      const sweepX = lerp(dir < 0 ? w * 1.25 : -w * 1.25, dir < 0 ? -w * 1.25 : w * 1.25, easeInOut(p));
+      // Full-frame directional velocity veil
+      ctx.fillStyle = `rgba(10, 12, 18, ${(speedEnv * 0.82).toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+      // Horizontal motion-blur streaks
+      for (let i = 0; i < 28; i++) {
+        const y = hash01(i * 17.3 + 1.1) * h;
+        const barH = (12 + hash01(i * 9.1) * 48) * s;
+        const barW = w * (0.45 + hash01(i * 23.7) * 0.75);
+        const offset = (hash01(i * 41.2) - 0.5) * w * 0.9;
+        const x = sweepX + offset - barW * 0.5;
+        const g = ctx.createLinearGradient(x, 0, x + barW, 0);
+        const tint = i % 3 === 0 ? col : i % 3 === 1 ? "rgba(255,255,255,0.85)" : "#1e293b";
+        g.addColorStop(0, "rgba(0,0,0,0)");
+        g.addColorStop(0.5, tint);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.globalAlpha = speedEnv * (0.28 + hash01(i * 5.7) * 0.55);
+        ctx.fillStyle = g;
+        ctx.fillRect(x, y, barW, barH);
+      }
+      // Subtle center flash pulse at peak
+      ctx.globalAlpha = peak ** 3 * 0.32;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+    } else if (style === "film_burn") {
+      ctx.globalCompositeOperation = "lighter";
+      const bloom = peak ** 0.9;
+      const spots = [
+        [w * (0.18 + 0.58 * p), h * 0.45, Math.max(w, h) * (0.45 + 0.55 * bloom), "rgba(255, 132, 36, 0.95)"],
+        [w * (0.82 - 0.52 * p), h * 0.56, Math.max(w, h) * (0.38 + 0.5 * bloom), "rgba(255, 58, 42, 0.85)"],
+        [w * (0.48 + 0.2 * Math.sin(p * 6)), h * 0.32, Math.max(w, h) * (0.28 + 0.42 * bloom), "rgba(255, 226, 130, 0.92)"],
+      ];
+      for (const [cx, cy, r, c] of spots) {
+        const g = ctx.createRadialGradient(cx as number, cy as number, 0, cx as number, cy as number, r as number);
+        g.addColorStop(0, c as string);
+        g.addColorStop(0.45, "rgba(235, 84, 24, 0.45)");
+        g.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.globalAlpha = bloom;
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+      // Hot overexposure core at peak
+      if (peak > 0.65) {
+        ctx.globalAlpha = ((peak - 0.65) / 0.35) * 0.72;
+        ctx.fillStyle = "#fff4d6";
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (style === "paper_tear") {
+      // Stop-motion quantized 14fps feel for authentic mixed-media paper rip!
+      const qP = Math.round(p * 14) / 14;
+      const sweep = easeInOut(qP);
+      const edgeX = lerp(-w * 0.22, w * 1.24, sweep);
+      const ribbonW = w * 0.52;
+      const pts = 26;
+
+      // Cast shadow behind torn paper strip
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.52)";
+      ctx.shadowBlur = 32 * s;
+      ctx.shadowOffsetX = 12 * s;
+
+      // Dark craft paper body
+      ctx.beginPath();
+      for (let i = 0; i <= pts; i++) {
+        const py = (i / pts) * h;
+        const jag = (hash01(i * 19.3 + 4.2) - 0.5) * 34 * s;
+        if (i === 0) ctx.moveTo(edgeX + jag, py);
+        else ctx.lineTo(edgeX + jag, py);
+      }
+      for (let i = pts; i >= 0; i--) {
+        const py = (i / pts) * h;
+        const jag = (hash01(i * 31.7 + 9.8) - 0.5) * 34 * s;
+        ctx.lineTo(edgeX - ribbonW + jag, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "#f1ece1";
+      ctx.fill();
+      ctx.restore();
+
+      // Inner colored editorial strip inside the torn paper
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i <= pts; i++) {
+        const py = (i / pts) * h;
+        const jag = (hash01(i * 19.3 + 4.2) - 0.5) * 28 * s;
+        if (i === 0) ctx.moveTo(edgeX - 18 * s + jag, py);
+        else ctx.lineTo(edgeX - 18 * s + jag, py);
+      }
+      for (let i = pts; i >= 0; i--) {
+        const py = (i / pts) * h;
+        const jag = (hash01(i * 31.7 + 9.8) - 0.5) * 28 * s;
+        ctx.lineTo(edgeX - ribbonW + 18 * s + jag, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = col;
+      ctx.globalAlpha = 0.92;
+      ctx.fill();
+      ctx.restore();
+    } else if (style === "shutter_wipe") {
+      const blades = 7;
+      const angle = -0.22;
+      ctx.translate(w / 2, h / 2);
+      ctx.rotate(angle);
+      const spanW = w * 1.45;
+      const spanH = h * 1.45;
+      const slotW = spanW / blades;
+      for (let i = 0; i < blades; i++) {
+        const stagger = i * 0.032;
+        const localP = clamp((p - stagger) / (1 - stagger * 2), 0, 1);
+        const bladeOpen = Math.sin(localP * Math.PI) ** 0.72;
+        const bw = slotW * 1.04 * bladeOpen;
+        const bx = -spanW / 2 + i * slotW + (slotW - bw) / 2;
+        ctx.fillStyle = i % 2 === 0 ? "#0c0f18" : "#151a28";
+        ctx.fillRect(bx, -spanH / 2, bw, spanH);
+        if (bw > 6 * s) {
+          ctx.fillStyle = col;
+          ctx.fillRect(bx, -spanH / 2, Math.min(4 * s, bw * 0.2), spanH);
+        }
+      }
+    } else if (style === "glitch_slice") {
+      const env = peak ** 0.85;
+      const bands = 16;
+      const bandH = h / bands;
+      const qStep = Math.floor(p * 18);
+      for (let i = 0; i < bands; i++) {
+        const r = hash01(i * 13.7 + qStep * 7.3);
+        if (r < 0.25) continue;
+        const shift = (hash01(i * 29.1 + qStep * 3.1) - 0.5) * w * 0.38 * env;
+        const y = i * bandH;
+        const bh = bandH * (0.45 + hash01(i * 5.9 + qStep) * 0.75);
+        ctx.globalAlpha = env * 0.78;
+        ctx.fillStyle = i % 3 === 0 ? "#00f0ff" : i % 3 === 1 ? "#ff2a6d" : "#0b0e17";
+        ctx.fillRect(shift, y, w, bh);
+        if (r > 0.72) {
+          ctx.fillStyle = "rgba(255,255,255,0.85)";
+          ctx.fillRect(shift * 0.5, y + bh * 0.35, w * 0.75, Math.max(2, 3 * s));
+        }
+      }
+    } else if (style === "iris_portal") {
+      const maxR = Math.hypot(w, h) * 0.56;
+      const r = lerp(maxR, 0, peak ** 0.85);
+      // Outer matte ring closing toward center then reopening
+      ctx.fillStyle = "#080a12";
+      ctx.beginPath();
+      ctx.rect(0, 0, w, h);
+      ctx.arc(w / 2, h / 2, Math.max(1, r), 0, Math.PI * 2, true);
+      ctx.fill("evenodd");
+
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 6 * s * peak;
+      ctx.beginPath();
+      ctx.arc(w / 2, h / 2, Math.max(2, r + 3 * s), 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (style === "ink_sweep") {
+      const strokes = 5;
+      const sweep = easeInOut(p);
+      for (let i = 0; i < strokes; i++) {
+        const y = (h / strokes) * (i + 0.5);
+        const delay = i * 0.04;
+        const lp = clamp((sweep - delay) / (1 - strokes * 0.04), 0, 1);
+        const sx = lerp(-w * 0.35, w * 1.35, lp);
+        const sw = w * (0.55 + 0.3 * Math.sin(lp * Math.PI));
+        const sh = (h / strokes) * 1.48;
+        ctx.fillStyle = i === 2 ? col : "#0d0f14";
+        ctx.beginPath();
+        ctx.ellipse(sx, y, sw * 0.5, sh * 0.5, -0.08, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Optional centered stinger bridge text at peak
+    if (opts.label && peak > 0.45) {
+      const ta = clamp((peak - 0.45) / 0.35, 0, 1);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = ta;
+      ctx.font = `800 ${Math.round(58 * s)}px ${CJK_SANS}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = col2;
+      ctx.shadowColor = "rgba(0,0,0,0.55)";
+      ctx.shadowBlur = 18 * s;
+      ctx.fillText(opts.label, w / 2, h / 2);
+    }
+    ctx.restore();
+  };
+
+  const vfx: MotionEffectsPrimitives["vfx"] = (kind, t, opts = {}) => {
+    const intensity = clamp(opts.intensity ?? 0.65, 0, 1);
+    const col = opts.color || accent;
+    ctx.save();
+
+    if (kind === "light_leak") {
+      ctx.globalCompositeOperation = "lighter";
+      const leaks = [
+        {
+          cx: w * (0.14 + 0.18 * Math.sin(t * 0.72)),
+          cy: h * (0.24 + 0.14 * Math.cos(t * 0.54)),
+          r: w * 0.44,
+          c0: "rgba(255, 168, 76, 0.55)",
+          c1: "rgba(255, 78, 92, 0.22)",
+        },
+        {
+          cx: w * (0.86 + 0.12 * Math.cos(t * 0.61)),
+          cy: h * (0.76 + 0.12 * Math.sin(t * 0.48)),
+          r: w * 0.38,
+          c0: "rgba(255, 210, 125, 0.42)",
+          c1: "rgba(244, 114, 182, 0.18)",
+        },
+      ];
+      for (const l of leaks) {
+        const pulse = 0.65 + 0.35 * Math.sin(t * 1.4 + l.cx);
+        const g = ctx.createRadialGradient(l.cx, l.cy, 0, l.cx, l.cy, l.r);
+        g.addColorStop(0, l.c0);
+        g.addColorStop(0.5, l.c1);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.globalAlpha = intensity * 0.78 * pulse;
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (kind === "particles") {
+      const mode = opts.mode || "dust";
+      const count = Math.min(90, Math.max(12, opts.count ?? 42));
+      ctx.globalCompositeOperation = mode === "embers" || mode === "sparks" || mode === "bokeh" ? "lighter" : "source-over";
+      for (let i = 0; i < count; i++) {
+        const depth = 0.35 + hash01(i * 11.7) * 0.85;
+        const sx = hash01(i * 23.1);
+        const sy = hash01(i * 47.9);
+        let px = sx * w;
+        let py = sy * h;
+        if (mode === "embers" || mode === "sparks") {
+          px = ((sx * w + Math.sin(t * 1.4 + i) * 34 * s * depth) % w + w) % w;
+          py = (((sy * h - t * (55 + 95 * depth) * s) % h) + h) % h;
+        } else if (mode === "snow") {
+          px = ((sx * w + Math.sin(t * 1.1 + i * 2) * 42 * s * depth + t * 22 * s) % w + w) % w;
+          py = (((sy * h + t * (48 + 70 * depth) * s) % h) + h) % h;
+        } else {
+          px = ((sx * w + Math.sin(t * 0.45 + i * 1.7) * 48 * s * depth) % w + w) % w;
+          py = ((sy * h + Math.cos(t * 0.38 + i * 2.3) * 36 * s * depth) % h + h) % h;
+        }
+        const twinkle = 0.45 + 0.55 * Math.sin(t * (1.8 + depth * 2) + i * 3.1);
+        const rad =
+          (mode === "bokeh" ? 18 + depth * 36 : mode === "embers" ? 2.5 + depth * 4.5 : 2 + depth * 4) * s;
+        const pCol =
+          mode === "embers"
+            ? i % 2 === 0
+              ? "#ff8c3a"
+              : "#ffd166"
+            : mode === "snow"
+            ? "#ffffff"
+            : mode === "bokeh"
+            ? i % 2 === 0
+              ? col
+              : "#f5b642"
+            : "#f8fafc";
+        const g = ctx.createRadialGradient(px, py, 0, px, py, rad);
+        g.addColorStop(0, pCol);
+        g.addColorStop(0.55, mode === "bokeh" ? `${pCol}55` : `${pCol}88`);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.globalAlpha = intensity * twinkle * (mode === "bokeh" ? 0.36 : 0.78);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(px, py, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (kind === "film_gate") {
+      const padX = Math.round(44 * s);
+      const padY = Math.round(36 * s);
+      const rad = Math.round(22 * s);
+      // Rounded 35mm cinema gate border mask
+      ctx.fillStyle = "#060608";
+      ctx.beginPath();
+      ctx.rect(0, 0, w, h);
+      ctx.roundRect(padX, padY, w - padX * 2, h - padY * 2, rad);
+      ctx.fill("evenodd");
+
+      // Subtle sprocket holes along left & right edges
+      ctx.fillStyle = "rgba(255,255,255,0.12)";
+      const spW = 14 * s;
+      const spH = 22 * s;
+      const spGap = 72 * s;
+      const scrollOff = (t * 24 * s) % spGap;
+      for (let sy = -spGap + scrollOff; sy < h + spGap; sy += spGap) {
+        drawRoundedRectPath(ctx, 14 * s, sy, spW, spH, 3 * s);
+        ctx.fill();
+        drawRoundedRectPath(ctx, w - 14 * s - spW, sy, spW, spH, 3 * s);
+        ctx.fill();
+      }
+
+      // Film stock edge metadata
+      ctx.font = `600 ${Math.round(13 * s)}px ${MONO_FONT}`;
+      ctx.fillStyle = "rgba(245, 182, 66, 0.78)";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      const frameNum = String(Math.floor(t * 24) + 101).padStart(4, "0");
+      ctx.fillText(opts.label || `KODAK 5219 · 35MM · FR ${frameNum}`, padX + 12 * s, padY * 0.5);
+      ctx.textAlign = "right";
+      ctx.fillText("24FPS · OPENVIDEO", w - padX - 12 * s, h - padY * 0.5);
+    } else if (kind === "crt_scan") {
+      const lineStep = Math.max(3, Math.round(4 * s));
+      ctx.fillStyle = `rgba(0, 0, 0, ${(0.24 * intensity).toFixed(3)})`;
+      for (let y = 0; y < h; y += lineStep) {
+        ctx.fillRect(0, y, w, Math.max(1, lineStep * 0.42));
+      }
+      // Faint rolling phosphor scan bar
+      const scanY = ((t * 140 * s) % (h + 120 * s)) - 60 * s;
+      const sg = ctx.createLinearGradient(0, scanY - 40 * s, 0, scanY + 40 * s);
+      sg.addColorStop(0, "rgba(56,189,248,0)");
+      sg.addColorStop(0.5, `rgba(56,189,248,${(0.11 * intensity).toFixed(3)})`);
+      sg.addColorStop(1, "rgba(56,189,248,0)");
+      ctx.fillStyle = sg;
+      ctx.fillRect(0, scanY - 40 * s, w, 80 * s);
+    } else if (kind === "speed_lines") {
+      const cx = opts.cx ?? w * 0.5;
+      const cy = opts.cy ?? h * 0.5;
+      const qStep = Math.floor(t * 15);
+      const count = opts.count ?? 44;
+      const outerR = Math.hypot(w, h) * 0.78;
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = intensity * 0.55;
+      for (let i = 0; i < count; i++) {
+        const ang = (i / count) * Math.PI * 2 + (hash01(i * 11.3 + qStep * 5.7) - 0.5) * 0.08;
+        const innerR = Math.min(w, h) * (0.28 + hash01(i * 7.1 + qStep * 2.9) * 0.16);
+        ctx.lineWidth = (1.5 + hash01(i * 19.7 + qStep) * 3.8) * s;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * innerR, cy + Math.sin(ang) * innerR);
+        ctx.lineTo(cx + Math.cos(ang) * outerR, cy + Math.sin(ang) * outerR);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  };
+
+  const browserWindow: MotionEffectsPrimitives["browserWindow"] = (x, y, cw, ch, opts = {}) => {
+    const prog = easeBack(clamp(opts.progress ?? 1, 0, 1));
+    if (prog <= 0.01) return;
+    const isLight = opts.theme === "light";
+    const radius = 18 * s;
+    const barH = 44 * s;
+    const tilt = ((opts.tiltDeg ?? 0) * Math.PI) / 180;
+    const ac = opts.accentColor || accent;
+
+    ctx.save();
+    ctx.translate(x + cw / 2, y + ch / 2 + (1 - prog) * 36 * s);
+    ctx.rotate(tilt);
+    ctx.scale(lerp(0.92, 1, clamp(prog, 0, 1.06)), lerp(0.92, 1, clamp(prog, 0, 1.06)));
+    ctx.globalAlpha = clamp(prog * 1.4, 0, 1);
+
+    const lx = -cw / 2;
+    const ly = -ch / 2;
+
+    // Deep studio elevation shadow
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.62)";
+    ctx.shadowBlur = 46 * s;
+    ctx.shadowOffsetY = 24 * s;
+    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    ctx.fillStyle = isLight ? "#ffffff" : "#11131b";
+    ctx.fill();
+    ctx.restore();
+
+    // Clip to rounded window frame
+    ctx.save();
+    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    ctx.clip();
+
+    // Window title bar
+    ctx.fillStyle = isLight ? "#f1f3f6" : "#191c27";
+    ctx.fillRect(lx, ly, cw, barH);
+    ctx.fillStyle = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.07)";
+    ctx.fillRect(lx, ly + barH - 1, cw, 1);
+
+    // macOS traffic lights
+    const dots = ["#ff5f57", "#febc2e", "#28c840"];
+    dots.forEach((dc, idx) => {
+      ctx.fillStyle = dc;
+      ctx.beginPath();
+      ctx.arc(lx + (20 + idx * 18) * s, ly + barH / 2, 5.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // URL pill
+    const pillW = Math.min(cw * 0.48, 340 * s);
+    const pillH = 24 * s;
+    drawRoundedRectPath(ctx, -pillW / 2, ly + (barH - pillH) / 2, pillW, pillH, 7 * s);
+    ctx.fillStyle = isLight ? "#e5e7eb" : "rgba(255,255,255,0.06)";
+    ctx.fill();
+    ctx.font = `500 ${Math.round(12 * s)}px ${MONO_FONT}`;
+    ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(opts.url || "app.openvideo.studio", 0, ly + barH / 2);
+
+    // Viewport body: real screenshot assetId OR sleek generated studio UI skeleton
+    const bodyY = ly + barH;
+    const bodyH = ch - barH;
+    const img = opts.assetId ? assetImages?.get(opts.assetId) : undefined;
+    if (img && img.complete && img.naturalWidth > 0) {
+      drawCoverImage(ctx, img, lx, bodyY, cw, bodyH);
+    } else {
+      ctx.fillStyle = isLight ? "#f8fafc" : "#0c0e14";
+      ctx.fillRect(lx, bodyY, cw, bodyH);
+      // Clean dark SaaS dashboard chrome preview inside
+      const sideW = cw * 0.22;
+      ctx.fillStyle = isLight ? "#eef2f6" : "#121520";
+      ctx.fillRect(lx, bodyY, sideW, bodyH);
+      for (let i = 0; i < 5; i++) {
+        drawRoundedRectPath(ctx, lx + 16 * s, bodyY + (22 + i * 32) * s, sideW - 32 * s, 16 * s, 5 * s);
+        ctx.fillStyle = i === 1 ? `${ac}44` : isLight ? "#d8dee8" : "rgba(255,255,255,0.06)";
+        ctx.fill();
+      }
+      // Hero workspace card inside mockup
+      const mx = lx + sideW + 22 * s;
+      const mw = cw - sideW - 44 * s;
+      drawRoundedRectPath(ctx, mx, bodyY + 22 * s, mw, bodyH * 0.48, 12 * s);
+      const hg = ctx.createLinearGradient(mx, bodyY + 22 * s, mx + mw, bodyY + bodyH * 0.5);
+      hg.addColorStop(0, `${ac}33`);
+      hg.addColorStop(1, isLight ? "#e0e7ff" : "rgba(168,85,247,0.16)");
+      ctx.fillStyle = hg;
+      ctx.fill();
+      ctx.strokeStyle = `${ac}66`;
+      ctx.lineWidth = 1.2 * s;
+      ctx.stroke();
+
+      if (opts.title) {
+        ctx.font = `700 ${Math.round(24 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(opts.title, mx + 22 * s, bodyY + 42 * s);
+      }
+      // Bottom 3 mini metric cards
+      const cardY = bodyY + bodyH * 0.58;
+      const cardH = bodyH * 0.32;
+      const cardW = (mw - 24 * s) / 3;
+      for (let c = 0; c < 3; c++) {
+        const cx = mx + c * (cardW + 12 * s);
+        drawRoundedRectPath(ctx, cx, cardY, cardW, cardH, 10 * s);
+        ctx.fillStyle = isLight ? "#ffffff" : "rgba(255,255,255,0.04)";
+        ctx.fill();
+        ctx.strokeStyle = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.08)";
+        ctx.stroke();
+        // Mini bar sparkline inside card
+        for (let b = 0; b < 5; b++) {
+          const bh = (12 + hash01(c * 13 + b * 7) * (cardH * 0.48));
+          ctx.fillStyle = b === 4 ? ac : `${ac}55`;
+          drawRoundedRectPath(ctx, cx + (14 + b * 14) * s, cardY + cardH - 14 * s - bh, 8 * s, bh, 3 * s);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+
+    // Specular 1px outer glass rim
+    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    ctx.strokeStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(255,255,255,0.16)";
+    ctx.lineWidth = 1.4 * s;
+    ctx.stroke();
+
+    // Optional corner pill badge
+    if (opts.badge) {
+      ctx.font = `700 ${Math.round(13 * s)}px ${CJK_SANS}`;
+      const bw = ctx.measureText(opts.badge).width + 24 * s;
+      const bh = 28 * s;
+      drawRoundedRectPath(ctx, lx + cw - bw - 14 * s, ly + 8 * s, bw, bh, 14 * s);
+      ctx.fillStyle = ac;
+      ctx.fill();
+      ctx.fillStyle = "#080b12";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(opts.badge, lx + cw - bw / 2 - 14 * s, ly + 8 * s + bh / 2);
+    }
+
+    ctx.restore();
+  };
+
+  const terminalCard: MotionEffectsPrimitives["terminalCard"] = (
+    x,
+    y,
+    cw,
+    ch,
+    lines,
+    t,
+    opts = {}
+  ) => {
+    const prog = easeOut(clamp(opts.progress ?? 1, 0, 1));
+    if (prog <= 0.01) return;
+    const cps = opts.charsPerSec ?? 34;
+    const ac = opts.accentColor || "#38bdf8";
+    const rad = 16 * s;
+    const barH = 38 * s;
+
+    ctx.save();
+    ctx.globalAlpha = prog;
+    ctx.translate(0, (1 - prog) * 20 * s);
+
+    // Shadow & dark obsidian shell
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.58)";
+    ctx.shadowBlur = 38 * s;
+    ctx.shadowOffsetY = 18 * s;
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.fillStyle = "rgba(11, 14, 22, 0.96)";
+    ctx.fill();
+    ctx.restore();
+
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.lineWidth = 1.2 * s;
+    ctx.stroke();
+
+    // Title bar
+    ctx.save();
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.clip();
+    ctx.fillStyle = "#171b27";
+    ctx.fillRect(x, y, cw, barH);
+    ["#ff5f57", "#febc2e", "#28c840"].forEach((dc, i) => {
+      ctx.fillStyle = dc;
+      ctx.beginPath();
+      ctx.arc(x + (18 + i * 16) * s, y + barH / 2, 5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.font = `600 ${Math.round(12 * s)}px ${MONO_FONT}`;
+    ctx.fillStyle = "#94a3b8";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(opts.title || "zsh — studio", x + cw / 2, y + barH / 2);
+
+    // Typed terminal lines
+    const fontSize = Math.round(17 * s);
+    const lineH = Math.round(28 * s);
+    ctx.font = `500 ${fontSize}px ${MONO_FONT}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+
+    let remainingChars = Math.max(0, Math.floor(t * cps));
+    let cursorX = x + 22 * s;
+    let cursorY = y + barH + 18 * s;
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i]!;
+      const ly = y + barH + 18 * s + i * lineH;
+      if (ly > y + ch - 22 * s) break;
+      if (remainingChars <= 0) break;
+
+      const shown = rawLine.slice(0, remainingChars);
+      remainingChars -= rawLine.length + 6; // natural pause between lines
+
+      if (rawLine.startsWith("$ ")) {
+        ctx.fillStyle = ac;
+        ctx.fillText("$ ", x + 22 * s, ly);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillText(shown.slice(2), x + 22 * s + ctx.measureText("$ ").width, ly);
+      } else if (rawLine.startsWith("✓")) {
+        ctx.fillStyle = "#30d188";
+        ctx.fillText(shown, x + 22 * s, ly);
+      } else if (rawLine.startsWith("▸")) {
+        ctx.fillStyle = "#a5b4fc";
+        ctx.fillText(shown, x + 22 * s, ly);
+      } else {
+        ctx.fillStyle = "#cbd5e1";
+        ctx.fillText(shown, x + 22 * s, ly);
+      }
+      cursorX = x + 22 * s + ctx.measureText(shown).width + 3 * s;
+      cursorY = ly;
+    }
+
+    // Blinking terminal cursor
+    if (Math.floor(t * 2.5) % 2 === 0) {
+      ctx.fillStyle = ac;
+      ctx.fillRect(cursorX, cursorY + 2 * s, 9 * s, fontSize);
+    }
+    ctx.restore();
+    ctx.restore();
+  };
+
+  const cursor: MotionEffectsPrimitives["cursor"] = (x0, y0, x1, y1, progress, opts = {}) => {
+    const p = easeInOut(clamp(progress, 0, 1));
+    const cp = clamp(opts.clickProgress ?? 0, 0, 1);
+    const col = opts.color || accent;
+    const sc = (opts.scale ?? 1) * s * (cp > 0 && cp < 0.35 ? 0.86 : 1);
+
+    // Natural quadratic human curve
+    const mx = (x0 + x1) / 2 + 24 * s;
+    const my = (y0 + y1) / 2 - 28 * s;
+    const omt = 1 - p;
+    const cx = omt * omt * x0 + 2 * omt * p * mx + p * p * x1;
+    const cy = omt * omt * y0 + 2 * omt * p * my + p * p * y1;
+
+    ctx.save();
+    // Click ripple ring
+    if (cp > 0.01 && cp < 0.99) {
+      const rp = easeOut(cp);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 3 * s * (1 - rp);
+      ctx.globalAlpha = (1 - rp) * 0.9;
+      ctx.beginPath();
+      ctx.arc(cx, cy, lerp(6 * s, 44 * s, rp), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = (1 - rp) * 0.25;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(cx, cy, lerp(4 * s, 26 * s, rp), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // macOS pointer arrow
+    ctx.globalAlpha = 1;
+    ctx.translate(cx, cy);
+    ctx.scale(sc, sc);
+    ctx.shadowColor = "rgba(0,0,0,0.45)";
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 26);
+    ctx.lineTo(7, 20);
+    ctx.lineTo(12, 30);
+    ctx.lineTo(16, 28);
+    ctx.lineTo(11, 18);
+    ctx.lineTo(19, 18);
+    ctx.closePath();
+    ctx.fillStyle = "#0b0d14";
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const bentoGrid: MotionEffectsPrimitives["bentoGrid"] = (
+    x,
+    y,
+    cw,
+    ch,
+    cards,
+    progress,
+    opts = {}
+  ) => {
+    if (!cards.length) return;
+    const cols = opts.cols ?? (cards.length <= 3 ? cards.length : cards.length === 4 ? 2 : 3);
+    const rows = Math.ceil(cards.length / cols);
+    const gap = 18 * s;
+    const cellW = (cw - gap * (cols - 1)) / cols;
+    const cellH = (ch - gap * (rows - 1)) / rows;
+    const isLight = opts.theme === "light";
+
+    ctx.save();
+    cards.forEach((card, idx) => {
+      const colIdx = idx % cols;
+      const rowIdx = Math.floor(idx / cols);
+      const localP = clamp((progress - idx * 0.08) / 0.55, 0, 1);
+      const e = easeBack(localP);
+      if (localP <= 0.01) return;
+
+      const cx = x + colIdx * (cellW + gap);
+      const cy = y + rowIdx * (cellH + gap) + (1 - clamp(e, 0, 1)) * 28 * s;
+      const cardAccent = card.accent || accent;
+
+      ctx.save();
+      ctx.globalAlpha = clamp(localP * 1.6, 0, 1);
+      drawRoundedRectPath(ctx, cx, cy, cellW, cellH, 18 * s);
+      if (card.highlight) {
+        const g = ctx.createLinearGradient(cx, cy, cx + cellW, cy + cellH);
+        g.addColorStop(0, isLight ? "#eef2ff" : `${cardAccent}28`);
+        g.addColorStop(1, isLight ? "#ffffff" : "rgba(18, 22, 34, 0.94)");
+        ctx.fillStyle = g;
+      } else {
+        ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(18, 21, 32, 0.86)";
+      }
+      ctx.fill();
+
+      ctx.strokeStyle = card.highlight
+        ? `${cardAccent}aa`
+        : isLight
+        ? "rgba(15,23,42,0.09)"
+        : "rgba(255,255,255,0.11)";
+      ctx.lineWidth = (card.highlight ? 1.8 : 1.1) * s;
+      ctx.stroke();
+
+      const pad = 22 * s;
+      let cursorY = cy + pad;
+
+      if (card.badge) {
+        ctx.font = `700 ${Math.round(12 * s)}px ${CJK_SANS}`;
+        const bw = ctx.measureText(card.badge).width + 18 * s;
+        drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 24 * s, 12 * s);
+        ctx.fillStyle = `${cardAccent}26`;
+        ctx.fill();
+        ctx.fillStyle = cardAccent;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(card.badge, cx + pad + 9 * s, cursorY + 12 * s);
+        cursorY += 36 * s;
+      }
+
+      if (card.metric) {
+        ctx.font = `800 ${Math.round(48 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = card.highlight ? cardAccent : isLight ? "#0f172a" : "#ffffff";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(card.metric, cx + pad, cursorY);
+        cursorY += 56 * s;
+      }
+
+      ctx.font = `700 ${Math.round(25 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(card.title, cx + pad, cursorY);
+      cursorY += 34 * s;
+
+      if (card.subtitle) {
+        ctx.font = `500 ${Math.round(16.5 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
+        ctx.fillText(card.subtitle, cx + pad, cursorY);
+      }
+      ctx.restore();
+    });
+    ctx.restore();
+  };
+
+  const kineticTitle: MotionEffectsPrimitives["kineticTitle"] = (lines, x, y, t, opts = {}) => {
+    const align = opts.align || "left";
+    const gap = (opts.lineGap ?? 14) * s;
+    const ruleCol = opts.accentColor || accent;
+
+    ctx.save();
+    let curY = y;
+    lines.forEach((line, idx) => {
+      const delay = line.delay ?? idx * 0.18;
+      const lp = easeOut(stage(t, delay, 0.55));
+      const size = Math.round((line.size ?? (idx === 0 ? 64 : 36)) * s);
+      const weight = line.weight ?? (idx === 0 ? 800 : 600);
+      const boxH = Math.round(size * 1.28);
+
+      if (lp > 0.005) {
+        ctx.save();
+        // Horizontal clip mask so text rises cleanly out of an invisible baseline!
+        ctx.beginPath();
+        ctx.rect(0, curY - size * 0.14, w, boxH + size * 0.24);
+        ctx.clip();
+
+        ctx.font = `${weight} ${size}px ${CJK_SANS}`;
+        ctx.textAlign = align;
+        ctx.textBaseline = "top";
+        const ty = curY + (1 - lp) * (boxH * 0.95);
+
+        // Optional highlighter pen sweep behind a keyword
+        if (line.highlightWord && line.text.includes(line.highlightWord)) {
+          const hp = easeOut(stage(t, delay + 0.28, 0.42));
+          if (hp > 0.01) {
+            const fullW = ctx.measureText(line.text).width;
+            const beforeStr = line.text.slice(0, line.text.indexOf(line.highlightWord));
+            const beforeW = ctx.measureText(beforeStr).width;
+            const wordW = ctx.measureText(line.highlightWord).width;
+            const startX =
+              align === "center" ? x - fullW / 2 : align === "right" ? x - fullW : x;
+            ctx.fillStyle = line.highlightColor || `${ruleCol}55`;
+            drawRoundedRectPath(
+              ctx,
+              startX + beforeW - 6 * s,
+              ty + size * 0.08,
+              (wordW + 12 * s) * hp,
+              size * 1.04,
+              8 * s
+            );
+            ctx.fill();
+          }
+        }
+
+        ctx.globalAlpha = clamp(lp * 1.4, 0, 1);
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 16 * s;
+        ctx.fillStyle = line.color || "#ffffff";
+        ctx.fillText(line.text, x, ty);
+        ctx.restore();
+      }
+      curY += boxH + gap;
+    });
+
+    if (opts.accentRule) {
+      const rp = easeOut(stage(t, 0.25, 0.55));
+      const rw = 96 * s * rp;
+      const rx = align === "center" ? x - rw / 2 : align === "right" ? x - rw : x;
+      ctx.fillStyle = ruleCol;
+      drawRoundedRectPath(ctx, rx, curY + 4 * s, rw, 5 * s, 3 * s);
+      ctx.fill();
+    }
+    ctx.restore();
+  };
+
+  const wordPop: MotionEffectsPrimitives["wordPop"] = (words, x, y, t, opts = {}) => {
+    if (!words.length) return;
+    const wordDur = opts.wordDur ?? 0.34;
+    const fontSize = Math.round((opts.fontSize ?? 46) * s);
+    const ac = opts.accentColor || accent;
+    const tc = opts.textColor || "#ffffff";
+    const activeIdx = Math.min(words.length - 1, Math.max(0, Math.floor(t / wordDur)));
+    const wordLocal = (t - activeIdx * wordDur) / wordDur;
+    const popScale = lerp(1.18, 1.04, easeOut(clamp(wordLocal * 2.4, 0, 1)));
+
+    ctx.save();
+    ctx.font = `900 ${fontSize}px ${CJK_SANS}`;
+    const sp = 28 * s;
+    const widths = words.map((wd) => ctx.measureText(wd).width);
+    const totalW = widths.reduce((a, b) => a + b, 0) + sp * (words.length - 1);
+    let cx = x - totalW / 2;
+
+    words.forEach((wd, i) => {
+      const ww = widths[i]!;
+      const isAct = i === activeIdx;
+      ctx.save();
+      ctx.translate(cx + ww / 2, y);
+      if (isAct) {
+        ctx.scale(popScale, popScale);
+        const padX = 12 * s;
+        const padY = 7 * s;
+        drawRoundedRectPath(ctx, -ww / 2 - padX, -fontSize / 2 - padY, ww + padX * 2, fontSize + padY * 2, 11 * s);
+        ctx.fillStyle = ac;
+        ctx.shadowColor = `${ac}88`;
+        ctx.shadowBlur = 18 * s;
+        ctx.fill();
+      }
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 6 * s;
+      ctx.strokeStyle = "rgba(8,10,16,0.88)";
+      if (!isAct) ctx.strokeText(wd, 0, 0);
+      ctx.fillStyle = isAct ? "#090c14" : tc;
+      ctx.globalAlpha = i <= activeIdx ? 1 : 0.42;
+      ctx.fillText(wd, 0, 0);
+      ctx.restore();
+      cx += ww + sp;
+    });
+    ctx.restore();
+  };
+
+  const photoStack: MotionEffectsPrimitives["photoStack"] = (
+    items,
+    cx,
+    cy,
+    progress,
+    opts = {}
+  ) => {
+    if (!items.length) return;
+    const cw = opts.cardW ?? 340 * s;
+    const ch = opts.cardH ?? 410 * s;
+    const spread = opts.spread ?? 210 * s;
+    const n = items.length;
+
+    ctx.save();
+    items.forEach((item, idx) => {
+      const lp = clamp((progress - idx * 0.14) / 0.55, 0, 1);
+      const e = easeBack(lp);
+      if (lp <= 0.01) return;
+
+      const rel = n === 1 ? 0 : idx - (n - 1) / 2;
+      const targetX = cx + rel * spread * clamp(e, 0, 1.05);
+      const targetY = cy + Math.abs(rel) * 18 * s + (1 - clamp(e, 0, 1)) * 90 * s;
+      const deg = item.angleDeg ?? rel * 7.5;
+
+      ctx.save();
+      ctx.translate(targetX, targetY);
+      ctx.rotate((deg * Math.PI) / 180);
+      ctx.globalAlpha = clamp(lp * 1.5, 0, 1);
+
+      const framePad = 14 * s;
+      const bottomPad = 56 * s;
+      const lx = -cw / 2;
+      const ly = -ch / 2;
+
+      // Polaroid paper card + cast shadow
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.52)";
+      ctx.shadowBlur = 32 * s;
+      ctx.shadowOffsetY = 16 * s;
+      drawRoundedRectPath(ctx, lx, ly, cw, ch, 6 * s);
+      ctx.fillStyle = "#f4f1ea";
+      ctx.fill();
+      ctx.restore();
+
+      // Photo viewport
+      const px = lx + framePad;
+      const py = ly + framePad;
+      const pw = cw - framePad * 2;
+      const ph = ch - framePad - bottomPad;
+      const img = item.assetId ? assetImages?.get(item.assetId) : undefined;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(px, py, pw, ph);
+      ctx.clip();
+      if (img && img.complete && img.naturalWidth > 0) {
+        drawCoverImage(ctx, img, px, py, pw, ph);
+      } else {
+        ctx.fillStyle = item.bg || "#1e293b";
+        ctx.fillRect(px, py, pw, ph);
+      }
+      ctx.restore();
+
+      // Subtle translucent masking tape at top
+      if (opts.showTape !== false) {
+        ctx.save();
+        ctx.translate(0, ly - 2 * s);
+        ctx.rotate(-0.06);
+        ctx.fillStyle = "rgba(236, 224, 192, 0.72)";
+        ctx.fillRect(-38 * s, -10 * s, 76 * s, 20 * s);
+        ctx.restore();
+      }
+
+      // Handwritten-style bottom polaroid caption
+      if (item.title || item.caption) {
+        ctx.fillStyle = "#1f2430";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
+        ctx.fillText(item.title || item.caption || "", 0, ly + ch - bottomPad * 0.56);
+        if (item.title && item.caption) {
+          ctx.font = `500 ${Math.round(12 * s)}px ${MONO_FONT}`;
+          ctx.fillStyle = "#64748b";
+          ctx.fillText(item.caption, 0, ly + ch - bottomPad * 0.24);
+        }
+      }
+
+      ctx.restore();
+    });
+    ctx.restore();
+  };
+
+  const mapRoute: MotionEffectsPrimitives["mapRoute"] = (
+    stops,
+    x,
+    y,
+    cw,
+    ch,
+    progress,
+    opts = {}
+  ) => {
+    if (stops.length < 2) return;
+    const isPaper = opts.theme === "paper";
+    const ac = opts.accentColor || "#f5b642";
+    const prog = easeInOut(clamp(progress, 0, 1));
+    const rad = 18 * s;
+
+    ctx.save();
+    // Map board shell
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.45)";
+    ctx.shadowBlur = 32 * s;
+    ctx.shadowOffsetY = 14 * s;
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.fillStyle = isPaper ? "#ebe4d4" : "#0e1522";
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.clip();
+
+    // Stylized topographic contour ellipses
+    ctx.strokeStyle = isPaper ? "rgba(92,78,56,0.12)" : "rgba(148,163,184,0.09)";
+    ctx.lineWidth = 1.3 * s;
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath();
+      ctx.ellipse(
+        x + cw * (0.22 + i * 0.13),
+        y + ch * (0.35 + ((i * 37) % 30) / 100),
+        cw * (0.18 + (i % 3) * 0.08),
+        ch * (0.14 + (i % 2) * 0.09),
+        0.3 * i,
+        0,
+        Math.PI * 2
+      );
+      ctx.stroke();
+    }
+
+    // Lat/Lon cartographic graticule
+    const step = 64 * s;
+    ctx.strokeStyle = isPaper ? "rgba(60,50,35,0.08)" : "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let gx = x + step; gx < x + cw; gx += step) {
+      ctx.moveTo(gx, y);
+      ctx.lineTo(gx, y + ch);
+    }
+    for (let gy = y + step; gy < y + ch; gy += step) {
+      ctx.moveTo(x, gy);
+      ctx.lineTo(x + cw, gy);
+    }
+    ctx.stroke();
+
+    // Header badge
+    if (opts.title || opts.routeTag) {
+      ctx.font = `700 ${Math.round(14 * s)}px ${MONO_FONT}`;
+      ctx.fillStyle = isPaper ? "#332b20" : "#cbd5e1";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText((opts.title || opts.routeTag || "").toUpperCase(), x + 22 * s, y + 18 * s);
+    }
+
+    const pts = stops.map((st) => ({
+      px: x + clamp(st.x, 0.08, 0.92) * cw,
+      py: y + clamp(st.y, 0.16, 0.86) * ch,
+      label: st.label,
+      sublabel: st.sublabel,
+    }));
+
+    // Draw dashed full planned route softly underneath
+    ctx.save();
+    ctx.setLineDash([8 * s, 8 * s]);
+    ctx.strokeStyle = isPaper ? "rgba(60,50,35,0.22)" : "rgba(255,255,255,0.18)";
+    ctx.lineWidth = 2.5 * s;
+    ctx.beginPath();
+    pts.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt.px, pt.py);
+      else {
+        const prev = pts[idx - 1]!;
+        const mx = (prev.px + pt.px) / 2;
+        const my = (prev.py + pt.py) / 2 - 42 * s;
+        ctx.quadraticCurveTo(mx, my, pt.px, pt.py);
+      }
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Draw glowing animated active route legs
+    const legs = pts.length - 1;
+    const totalLegP = prog * legs;
+    let headX = pts[0]!.px;
+    let headY = pts[0]!.py;
+
+    ctx.save();
+    ctx.strokeStyle = ac;
+    ctx.lineWidth = 4.2 * s;
+    ctx.lineCap = "round";
+    ctx.shadowColor = ac;
+    ctx.shadowBlur = 12 * s;
+    for (let leg = 0; leg < legs; leg++) {
+      const lp = clamp(totalLegP - leg, 0, 1);
+      if (lp <= 0.001) break;
+      const a = pts[leg]!;
+      const b = pts[leg + 1]!;
+      const mx = (a.px + b.px) / 2;
+      const my = (a.py + b.py) / 2 - 42 * s;
+      const segs = 24;
+      const maxSeg = Math.max(1, Math.round(segs * lp));
+      ctx.beginPath();
+      ctx.moveTo(a.px, a.py);
+      for (let k = 1; k <= maxSeg; k++) {
+        const u = k / segs;
+        const omt = 1 - u;
+        headX = omt * omt * a.px + 2 * omt * u * mx + u * u * b.px;
+        headY = omt * omt * a.py + 2 * omt * u * my + u * u * b.py;
+        ctx.lineTo(headX, headY);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Animated moving traveler beacon at head of route
+    ctx.save();
+    ctx.fillStyle = `${ac}38`;
+    ctx.beginPath();
+    ctx.arc(headX, headY, 16 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(headX, headY, 6 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Draw city stop pins & crisp label pills
+    pts.forEach((pt, idx) => {
+      const reached = idx === 0 || totalLegP >= idx - 0.05;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(pt.px, pt.py, reached ? 7.5 * s : 5.5 * s, 0, Math.PI * 2);
+      ctx.fillStyle = reached ? ac : isPaper ? "#9c917e" : "#475569";
+      ctx.fill();
+      ctx.strokeStyle = isPaper ? "#ebe4d4" : "#0e1522";
+      ctx.lineWidth = 2.5 * s;
+      ctx.stroke();
+
+      // Pill badge above pin
+      ctx.font = `700 ${Math.round(14 * s)}px ${CJK_SANS}`;
+      const tw = ctx.measureText(pt.label).width + 20 * s;
+      const th = 26 * s;
+      const bx = clamp(pt.px - tw / 2, x + 12 * s, x + cw - tw - 12 * s);
+      const by = clamp(pt.py - th - 14 * s, y + 40 * s, y + ch - th - 12 * s);
+      drawRoundedRectPath(ctx, bx, by, tw, th, 8 * s);
+      ctx.fillStyle = reached
+        ? isPaper
+          ? "#1e1b18"
+          : "rgba(15, 23, 42, 0.92)"
+        : isPaper
+        ? "rgba(255,255,255,0.65)"
+        : "rgba(15, 23, 42, 0.55)";
+      ctx.fill();
+      ctx.strokeStyle = reached ? ac : "rgba(255,255,255,0.14)";
+      ctx.lineWidth = 1.2 * s;
+      ctx.stroke();
+      ctx.fillStyle = reached ? "#ffffff" : isPaper ? "#574d3d" : "#94a3b8";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pt.label, bx + tw / 2, by + th / 2);
+      ctx.restore();
+    });
+
+    ctx.restore();
+
+    // Crisp border
+    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    ctx.strokeStyle = isPaper ? "rgba(60,50,35,0.2)" : "rgba(255,255,255,0.14)";
+    ctx.lineWidth = 1.4 * s;
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  return {
+    auroraBg,
+    stinger,
+    vfx,
+    browserWindow,
+    terminalCard,
+    cursor,
+    bentoGrid,
+    kineticTitle,
+    wordPop,
+    photoStack,
+    mapRoute,
+  };
+}

@@ -307,19 +307,23 @@ export function AgentPanel({
       </div>
 
       {/* Editing Skills Bar + Closed-Loop Auto-Review Toggle (single sleek row) */}
-      <div className="skill-bar" style={{ gap: 4, flexWrap: "nowrap", overflowX: "auto" }}>
+      <div className="skill-bar" style={{ gap: 3, flexWrap: "nowrap", overflowX: "auto" }}>
         {(Object.keys(BUILTIN_SKILLS) as SkillId[]).map((id) => {
           const shortLabel =
             id === "talking_head"
               ? "Talk"
               : id === "editorial_explainer"
-              ? "Explainer"
+              ? "Explain"
+              : id === "product_launch"
+              ? "Launch"
+              : id === "screen_demo"
+              ? "Demo"
               : BUILTIN_SKILLS[id].name.split(" ")[0];
           return (
             <button
               key={id}
               className={`skill-chip ${skill === id ? "active" : ""}`}
-              style={{ padding: "3px 5.5px", fontSize: 10, whiteSpace: "nowrap" }}
+              style={{ padding: "3px 5px", fontSize: 10, whiteSpace: "nowrap" }}
               onClick={() => onSkillChange(id)}
               title={BUILTIN_SKILLS[id].tagline}
             >
@@ -330,7 +334,7 @@ export function AgentPanel({
         <button
           type="button"
           className={`skill-chip auto-review-chip ${autoReview ? "active" : ""}`}
-          style={{ padding: "3px 6px", fontSize: 10, whiteSpace: "nowrap", flexShrink: 0 }}
+          style={{ padding: "3px 5.5px", fontSize: 10, whiteSpace: "nowrap", flexShrink: 0 }}
           onClick={onToggleAutoReview}
           title="Closed-Loop Visual Self-Review: AI renders & watches its own output frames after editing and automatically refines any visual defects"
           data-testid="auto-review-toggle"
@@ -657,8 +661,7 @@ export function AgentPanel({
                   {m.clarify.length > 1 && (
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ width: "100%", justifyContent: "center" }}
+                      className="btn btn-sm clarify-rec-all-btn"
                       onClick={() => {
                         const picks = m.clarify!
                           .map((q) => {
@@ -850,8 +853,8 @@ export function AgentPanel({
                   {m.visual_review.issues.length > 0 && onRefineFromReview && (
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ width: "100%", justifyContent: "center", marginTop: 7 }}
+                      className="btn btn-sm clarify-rec-all-btn"
+                      style={{ marginTop: 7 }}
                       disabled={busy}
                       onClick={() => onRefineFromReview(m.visual_review!, m.review_prompt)}
                       data-testid="auto-refine-visual-btn"

@@ -55,6 +55,7 @@ export type AutonomyMode = "autopilot" | "copilot" | "manual";
 export type SkillId =
   | "travel_montage"
   | "editorial_explainer"
+  | "product_launch"
   | "talking_head"
   | "screen_demo"
   | "custom";

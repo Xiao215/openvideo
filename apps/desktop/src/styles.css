@@ -1342,6 +1342,22 @@ input[type="range"]::-webkit-slider-thumb:hover {
   transform: translateX(2px);
 }
 
+.clarify-rec-all-btn {
+  width: 100%;
+  justify-content: center;
+  background: rgba(108, 140, 255, 0.14);
+  border: 1px solid rgba(108, 140, 255, 0.38);
+  color: #dbe6ff;
+  font-weight: 600;
+  padding: 6px 10px;
+}
+
+.clarify-rec-all-btn:hover:not(:disabled) {
+  background: rgba(108, 140, 255, 0.24);
+  border-color: rgba(108, 140, 255, 0.6);
+  color: #ffffff;
+}
+
 /* Live 16:9 Mini SVG Motion Graphic Illustration */
 .motion-thumb {
   flex-shrink: 0;

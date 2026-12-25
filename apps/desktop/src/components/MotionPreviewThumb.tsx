@@ -7,6 +7,13 @@ export type MotionPreviewKind =
   | "lower_third"
   | "kinetic_intro"
   | "stinger_wipe"
+  | "paper_tear"
+  | "particles"
+  | "ui_mockup"
+  | "data_chart"
+  | "map_route"
+  | "photo_stack"
+  | "word_pop"
   | "chapter_bumper"
   | "viewfinder"
   | "title"
@@ -30,15 +37,22 @@ export function inferAccentColor(text: string, kind: MotionPreviewKind): string 
 
   switch (kind) {
     case "stinger_wipe":
+    case "paper_tear":
       return "#ff5c72";
     case "route_progress":
     case "combo":
+    case "data_chart":
       return "#30d188";
     case "callout":
+    case "ui_mockup":
       return "#38bdf8";
     case "light_leak":
     case "title":
+    case "map_route":
+    case "photo_stack":
+    case "word_pop":
       return "#f5b642";
+    case "particles":
     case "chapter_bumper":
       return "#a855f7";
     case "viewfinder":
@@ -64,16 +78,37 @@ export function inferMotionPreview(
   ) {
     return "combo";
   }
+  if (/paper.?tear|torn|ripped|collage wipe|撕纸|纸张|剪贴转场/.test(opt)) {
+    return "paper_tear";
+  }
+  if (/ui.?mockup|browser|terminal|saas|apple|bento|dashboard|cursor|软件|界面|终端|发布会|窗口/.test(opt)) {
+    return "ui_mockup";
+  }
+  if (/data.?chart|bar.?chart|graph|stats|metric|explainer|vox|图表|数据|柱状|科普|解说/.test(opt)) {
+    return "data_chart";
+  }
+  if (/map.?route|flight|globe|cartograph|地图|航线|轨迹|打卡/.test(opt)) {
+    return "map_route";
+  }
+  if (/photo.?stack|polaroid|collage|album|拍立得|照片墙|拼贴/.test(opt)) {
+    return "photo_stack";
+  }
+  if (/word.?pop|karaoke|highlight.?caption|subtitle.?pop|逐词|单词弹出|弹出字幕|花字|弹窗字幕|爆款字幕/.test(opt)) {
+    return "word_pop";
+  }
+  if (/particle|ember|spark|snow|bokeh|dust|atmosphere|粒子|火星|飘雪|光斑|氛围特效/.test(opt)) {
+    return "particles";
+  }
   if (/route_progress|roadmap|route|progress bar|journey|路线|进度条|节点/.test(opt)) {
     return "route_progress";
   }
   if (/callout|pin|coordinate|pointer|arrow|beacon|标注|坐标|锚点|指示/.test(opt)) {
     return "callout";
   }
-  if (/kinetic_intro|geometric|ring|burst|logo|环|光环|砸字|炫酷|开场动画/.test(opt)) {
+  if (/kinetic_intro|kinetic|geometric|ring|burst|logo|masked|环|光环|砸字|动态排版|遮罩|开场动画/.test(opt)) {
     return "kinetic_intro";
   }
-  if (/stinger_wipe|stinger|ribbon|diagonal|wipe|sweep|彩带|对角|扫过|转场/.test(opt)) {
+  if (/stinger_wipe|stinger|whip.?pan|shutter|ribbon|diagonal|wipe|sweep|彩带|甩镜|百叶窗|扫过|过场|转场/.test(opt)) {
     return "stinger_wipe";
   }
   if (/chapter_bumper|chapter|bumper|act |章节|幕|过场卡/.test(opt)) {
@@ -210,6 +245,96 @@ export const MotionPreviewThumb: React.FC<MotionPreviewThumbProps> = ({
               <polygon points="27,0 50,0 40,40 17,40" fill={accent} />
             </g>
             <rect x="23" y="18.2" width="18" height="3.4" rx="1.2" fill="#ffffff" />
+          </>
+        )}
+
+        {kind === "paper_tear" && (
+          <>
+            <rect x="0" y="0" width="68" height="40" fill="#1b1c22" />
+            <polygon
+              points="18,0 42,0 39,7 44,14 40,21 45,28 41,35 43,40 16,40 19,33 15,26 20,19 16,12 20,5"
+              fill="#f1ece1"
+            />
+            <polygon
+              points="21,0 39,0 36,7 41,14 37,21 42,28 38,35 40,40 19,40 22,33 18,26 23,19 19,12 23,5"
+              fill={accent}
+              opacity="0.88"
+            />
+          </>
+        )}
+
+        {kind === "particles" && (
+          <>
+            <circle cx="14" cy="12" r="2.2" fill={accent} opacity="0.85" className="svg-pulse-dot" />
+            <circle cx="28" cy="24" r="3.6" fill="#f5b642" opacity="0.55" />
+            <circle cx="44" cy="10" r="1.8" fill="#ffffff" opacity="0.9" />
+            <circle cx="53" cy="26" r="4.5" fill={accent} opacity="0.32" className="svg-pulse-dot" />
+            <circle cx="38" cy="30" r="1.6" fill="#ff8c3a" opacity="0.9" />
+            <circle cx="20" cy="31" r="2" fill="#ffffff" opacity="0.7" />
+            <circle cx="57" cy="14" r="2.1" fill="#f5b642" opacity="0.82" />
+          </>
+        )}
+
+        {kind === "ui_mockup" && (
+          <>
+            <rect x="8" y="6" width="52" height="28" rx="3.5" fill="#131724" stroke="rgba(255,255,255,0.22)" strokeWidth="0.9" />
+            <rect x="8" y="6" width="52" height="6" rx="3" fill="#1d2233" />
+            <circle cx="12" cy="9" r="1.1" fill="#ff5f57" />
+            <circle cx="15.2" cy="9" r="1.1" fill="#febc2e" />
+            <circle cx="18.4" cy="9" r="1.1" fill="#28c840" />
+            <rect x="12" y="15" width="18" height="15" rx="2" fill={`${accent}33`} stroke={accent} strokeWidth="0.7" />
+            <rect x="33" y="15" width="23" height="6.5" rx="1.8" fill="rgba(255,255,255,0.09)" />
+            <rect x="33" y="23.5" width="23" height="6.5" rx="1.8" fill="rgba(255,255,255,0.09)" />
+            {/* Animated cursor + click dot */}
+            <circle cx="25" cy="22" r="3.2" stroke={accent} strokeWidth="0.8" opacity="0.65" className="svg-pulse-dot" />
+            <polygon points="24,21 24,28 26.2,26.2 28.2,29 29.2,28.4 27.2,25.6 29.5,25.6" fill="#ffffff" />
+          </>
+        )}
+
+        {kind === "data_chart" && (
+          <>
+            <rect x="7" y="6" width="54" height="28" rx="3" fill="#171a22" stroke="rgba(255,255,255,0.12)" strokeWidth="0.7" />
+            <line x1="12" y1="29" x2="56" y2="29" stroke="rgba(255,255,255,0.22)" strokeWidth="0.8" />
+            <rect x="15" y="21" width="6" height="8" rx="1" fill="rgba(255,255,255,0.32)" />
+            <rect x="25" y="17" width="6" height="12" rx="1" fill="rgba(255,255,255,0.48)" />
+            <rect x="35" y="14" width="6" height="15" rx="1" fill={accent} opacity="0.72" />
+            <rect x="45" y="9" width="6" height="20" rx="1" fill={accent} />
+          </>
+        )}
+
+        {kind === "map_route" && (
+          <>
+            <rect x="6" y="6" width="56" height="28" rx="3" fill="#101827" stroke="rgba(255,255,255,0.14)" strokeWidth="0.8" />
+            <path d="M14 26 Q34 8 54 17" stroke={accent} strokeWidth="1.6" strokeDasharray="3 2" fill="none" />
+            <circle cx="14" cy="26" r="2.4" fill={accent} />
+            <circle cx="54" cy="17" r="2.6" fill={accent} />
+            <circle cx="54" cy="17" r="5" fill={accent} opacity="0.25" className="svg-pulse-dot" />
+            <rect x="10" y="18" width="12" height="3.2" rx="1.2" fill="rgba(255,255,255,0.85)" />
+            <rect x="44" y="9" width="14" height="3.2" rx="1.2" fill="rgba(255,255,255,0.9)" />
+          </>
+        )}
+
+        {kind === "photo_stack" && (
+          <>
+            <g transform="rotate(-9 23 21)">
+              <rect x="13" y="9" width="20" height="23" rx="1.5" fill="#f1ece1" />
+              <rect x="15" y="11" width="16" height="15" fill="#2b4560" />
+            </g>
+            <g transform="rotate(8 45 21)">
+              <rect x="35" y="9" width="20" height="23" rx="1.5" fill="#f1ece1" />
+              <rect x="37" y="11" width="16" height="15" fill="#6b3e4f" />
+            </g>
+            <rect x="24" y="7" width="20" height="24" rx="1.5" fill="#faf7f0" stroke="rgba(0,0,0,0.22)" strokeWidth="0.6" />
+            <rect x="26" y="9" width="16" height="16" fill={accent} opacity="0.82" />
+          </>
+        )}
+
+        {kind === "word_pop" && (
+          <>
+            <rect x="7" y="15" width="14" height="10" rx="2.5" fill="rgba(255,255,255,0.16)" />
+            <rect x="24" y="13" width="21" height="14" rx="3.5" fill={accent} />
+            <rect x="28" y="18.2" width="13" height="3.5" rx="1.2" fill="#090c14" />
+            <rect x="48" y="15" width="13" height="10" rx="2.5" fill="rgba(255,255,255,0.14)" />
           </>
         )}
 

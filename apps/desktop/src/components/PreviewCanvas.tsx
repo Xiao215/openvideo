@@ -1052,8 +1052,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
 
     // Render active programmatic animated overlays (100% matching graphics.rs!)
+    // Z-order: full-frame custom_canvas scenes (0) -> transparent graphics/VFX (1) -> transition stingers (2)
     if (!captureMode && !v2Clip) pipHitRef.current = null;
-    const activeOverlays = findActiveOverlaysAt(timeline, currentTime);
+    const overlayZRank = (ov: { kind: string; render_code?: string | null }) => {
+      if (ov.kind === "stinger_wipe") return 2;
+      if (ov.kind === "custom_canvas" && typeof ov.render_code === "string") {
+        if (/fx\.stinger\s*\(/.test(ov.render_code)) return 2;
+        if (/fx\.(paperBg|auroraBg)\s*\(/.test(ov.render_code)) return 0;
+      }
+      return 1;
+    };
+    const activeOverlays = [...findActiveOverlaysAt(timeline, currentTime)].sort(
+      (a, b) => overlayZRank(a) - overlayZRank(b)
+    );
     const nextHits: OverlayHitBox[] = [];
     for (const rawOv of activeOverlays) {
       const ov =
