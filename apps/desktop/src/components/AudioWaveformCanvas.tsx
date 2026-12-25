@@ -221,9 +221,11 @@ export function AudioWaveformCanvas({
       }
     }
 
-    // 3. iMovie-style Horizontal Volume Line + Fade-In / Fade-Out Envelope Curve
+    // 3. iMovie-style Horizontal Volume Line + Fade-In / Fade-Out Envelope Curve (100% = top, 0% = bottom)
     if (isMusic) {
-      const volY = Math.max(5, Math.min(baseY - 2, baseY - Math.min(1, gain) * usableH * 0.82));
+      const topY = 4;
+      const spanY = Math.max(1, baseY - topY);
+      const volY = baseY - Math.min(1, Math.max(0, gain)) * spanY;
       const fadeInX = Math.min(w * 0.45, (Math.max(0, fadeIn) / safeDur) * w);
       const fadeOutX = Math.max(w * 0.55, w - (Math.max(0, fadeOut) / safeDur) * w);
 

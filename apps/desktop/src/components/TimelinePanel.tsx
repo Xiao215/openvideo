@@ -2277,12 +2277,10 @@ export function TimelinePanel({
                   const effVol = liveAudioEdit ? liveAudioEdit.volume : primaryAudio.volume;
                   const safeAudioDur = Math.max(0.05, effAudioDur);
                   const canvasH = 48;
-                  const usableH = canvasH - 6;
+                  const topY = 4;
                   const baseY = canvasH - 2;
-                  const volY = Math.max(
-                    6,
-                    Math.min(baseY - 2, baseY - Math.min(1, Math.max(0, effVol)) * usableH * 0.82)
-                  );
+                  const spanY = Math.max(1, baseY - topY);
+                  const volY = baseY - Math.min(1, Math.max(0, effVol)) * spanY;
                   const fadeInX = Math.min(
                     audioWidthPx * 0.45,
                     (Math.max(0, effFadeIn) / safeAudioDur) * audioWidthPx
@@ -2348,11 +2346,11 @@ export function TimelinePanel({
                         volume: st.baseVol,
                       });
                     } else {
-                      // Dragging UP increases volume, dragging DOWN decreases volume!
-                      const deltaVol = (st.startY - e.clientY) / (usableH * 0.82);
+                      // Dragging UP increases volume (top = 100%), dragging DOWN decreases volume (bottom = 0%)
+                      const deltaVol = (st.startY - e.clientY) / spanY;
                       const nextVol = Math.max(
                         0,
-                        Math.min(1, Math.round((st.baseVol + deltaVol) * 20) / 20)
+                        Math.min(1, Math.round((st.baseVol + deltaVol) * 100) / 100)
                       );
                       setLiveAudioEdit({
                         mode: "volume",
@@ -2541,7 +2539,7 @@ export function TimelinePanel({
                         {audioAsset?.signals.bpm
                           ? ` · ${Math.round(audioAsset.signals.bpm)} BPM`
                           : ""}
-                        {effVol !== 1 ? ` · ${Math.round(effVol * 100)}%` : ""}
+                        {` · ${Math.round(effVol * 100)}%`}
                         {liveAudioDur !== null ? ` · ${liveAudioDur.toFixed(1)}s` : ""}
                       </span>
 
