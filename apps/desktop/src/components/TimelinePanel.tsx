@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   BarChart2,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Command,
@@ -232,6 +233,7 @@ export function TimelinePanel({
     | null
   >(null);
   const [draggingBinKind, setDraggingBinKind] = useState<string | null>(null);
+  const [fxCollapsed, setFxCollapsed] = useState(false);
   const [hoveredFx, setHoveredFx] = useState<{
     ov: OverlayClip;
     x: number;
@@ -759,9 +761,22 @@ export function TimelinePanel({
     fxPlaced.push({ ov, row, widthPx });
   }
   const fxRowCount = Math.max(1, fxRowEndPx.length);
-  const fxRowPitch = fxRowCount >= 4 ? 23 : 28;
-  const fxPillH = fxRowCount >= 4 ? 19 : 24;
-  const fxLaneHeight = fxRowCount * fxRowPitch + 4;
+  const fxRowPitch = fxRowCount >= 4 ? 23 : 27;
+  const fxPillH = fxRowCount >= 4 ? 19 : 23;
+  const isFxCollapsed = fxCollapsed && fxRowCount >= 2;
+  const fxLaneHeight = isFxCollapsed ? 28 : fxRowCount * fxRowPitch + 4;
+  const rulerMajorStep = pxPerSec >= 56 ? 1 : pxPerSec >= 26 ? 2 : pxPerSec >= 16 ? 5 : 10;
+  const trackGridStyle = {
+    backgroundImage: `repeating-linear-gradient(to right, rgba(255, 255, 255, 0.032) 0 1px, transparent 1px ${
+      rulerMajorStep * pxPerSec
+    }px)`,
+  };
+  const fmtPlayheadCode = (s: number) => {
+    const safe = Math.max(0, s);
+    const m = Math.floor(safe / 60);
+    const rem = safe - m * 60;
+    return `${String(m).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
+  };
 
   const handleCmdKSubmit = async () => {
     if (!inlinePrompt.trim()) return;
@@ -1849,10 +1864,10 @@ export function TimelinePanel({
           </div>
         ) : (
           <div
-            style={{ width: laneWidth + 66, position: "relative" }}
+            style={{ minWidth: "100%", width: laneWidth + 72, position: "relative" }}
             onPointerMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
-              const x = e.clientX - rect.left - 66;
+              const x = e.clientX - rect.left - 72;
               if (x >= 0 && x <= laneWidth) {
                 setHoverTime(Math.min(totalDur, Math.max(0, x / pxPerSec)));
               } else {
@@ -1861,34 +1876,20 @@ export function TimelinePanel({
             }}
             onPointerLeave={() => setHoverTime(null)}
           >
-            <div
-              style={{
-                display: "flex",
-                marginBottom: 6,
-                position: "sticky",
-                top: 0,
-                zIndex: 15,
-                background: "var(--bg-1)",
-                paddingTop: 2,
-              }}
-            >
-              <div className="track-label">TIME</div>
+            {/* Solid Opaque Sticky Timecode Ruler (Premiere Pro / Final Cut Pro style) */}
+            <div className="timeline-ruler-row" data-testid="timeline-ruler">
+              <div className="track-label timeline-ruler-corner" title="Current playhead timecode">
+                <span className="ruler-timecode">{fmtPlayheadCode(currentTime)}</span>
+              </div>
               <div
-                style={{
-                  position: "relative",
-                  width: laneWidth,
-                  height: 22,
-                  cursor: "ew-resize",
-                  borderBottom: "1px solid var(--border)",
-                  userSelect: "none",
-                }}
+                className="timeline-ruler-track"
+                style={{ minWidth: laneWidth }}
                 onPointerDown={handleRulerPointerDown}
                 onPointerMove={handleRulerPointerMove}
                 onPointerUp={handleRulerPointerUp}
               >
                 {(() => {
-                  const majorStep =
-                    pxPerSec >= 56 ? 1 : pxPerSec >= 26 ? 2 : pxPerSec >= 16 ? 5 : 10;
+                  const majorStep = rulerMajorStep;
                   const minorDivs = majorStep === 1 ? 4 : majorStep === 2 ? 4 : 5;
                   const count = Math.ceil(totalDur / majorStep) + 1;
                   const fmtRuler = (s: number) => {
@@ -1914,9 +1915,9 @@ export function TimelinePanel({
                           style={{
                             position: "absolute",
                             left: 0,
-                            top: 0,
+                            top: 4,
                             bottom: 0,
-                            borderLeft: "1px solid rgba(255,255,255,0.14)",
+                            borderLeft: "1px solid rgba(255,255,255,0.16)",
                             paddingLeft: 4,
                             fontSize: 10,
                             fontVariantNumeric: "tabular-nums",
@@ -1938,7 +1939,7 @@ export function TimelinePanel({
                                 height: isHalf ? 7 : 4,
                                 width: 1,
                                 background: isHalf
-                                  ? "rgba(255,255,255,0.16)"
+                                  ? "rgba(255,255,255,0.18)"
                                   : "rgba(255,255,255,0.08)",
                               }}
                             />
@@ -1951,41 +1952,98 @@ export function TimelinePanel({
               </div>
             </div>
 
+            <div className="timeline-tracks-wrap">
             <div className="track-row" style={{ height: fxLaneHeight }}>
               <div
-                className="track-label"
+                className="track-label track-accent-fx"
                 style={{
                   flexDirection: "column",
-                  justifyContent: fxRowCount > 1 ? "flex-start" : "center",
-                  paddingTop: fxRowCount > 1 ? 6 : 0,
+                  justifyContent: !isFxCollapsed && fxRowCount > 1 ? "flex-start" : "center",
+                  paddingTop: !isFxCollapsed && fxRowCount > 1 ? 4 : 0,
                   gap: 0,
                 }}
               >
                 {fxRowCount <= 1 ? (
                   <span>FX</span>
+                ) : isFxCollapsed ? (
+                  <button
+                    type="button"
+                    className="track-collapse-btn"
+                    onClick={() => setFxCollapsed(false)}
+                    title={`Expand ${fxRowCount} FX layers (${fxPlaced.length} effects)`}
+                    data-testid="fx-collapse-toggle"
+                  >
+                    <ChevronRight size={10} />
+                    <span>FX</span>
+                    <span className="track-count-pill">{fxPlaced.length}</span>
+                  </button>
                 ) : (
-                  Array.from({ length: fxRowCount }).map((_, rIdx) => (
-                    <span
-                      key={rIdx}
-                      style={{
-                        height: fxRowPitch,
-                        lineHeight: `${fxPillH}px`,
-                        fontSize: 9.5,
-                        color: rIdx === 0 ? "var(--text-2)" : "var(--text-3)",
-                      }}
+                  <>
+                    <button
+                      type="button"
+                      className="track-collapse-btn"
+                      style={{ height: fxRowPitch }}
+                      onClick={() => setFxCollapsed(true)}
+                      title="Collapse stacked FX rows into a compact summary strip"
+                      data-testid="fx-collapse-toggle"
                     >
-                      FX{rIdx + 1}
-                    </span>
-                  ))
+                      <ChevronDown size={10} />
+                      <span>FX1</span>
+                    </button>
+                    {Array.from({ length: fxRowCount - 1 }).map((_, rIdx) => (
+                      <span
+                        key={rIdx + 1}
+                        style={{
+                          height: fxRowPitch,
+                          lineHeight: `${fxPillH}px`,
+                          fontSize: 9.5,
+                          paddingLeft: 12,
+                          color: "var(--text-3)",
+                        }}
+                      >
+                        FX{rIdx + 2}
+                      </span>
+                    ))}
+                  </>
                 )}
               </div>
               <div
                 className="track-lane"
-                style={{ width: laneWidth, cursor: "ew-resize" }}
+                style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                 onPointerDown={handleEmptyLanePointerDown}
                 onPointerMove={handleEmptyLanePointerMove}
                 onPointerUp={handleEmptyLanePointerUp}
               >
+                {isFxCollapsed ? (
+                  fxPlaced.map(({ ov }) => {
+                    const fxMeta = classifyFxOverlay(ov);
+                    return (
+                      <div
+                        key={ov.id}
+                        className="fx-collapsed-bar"
+                        style={{
+                          left: ov.timeline_start * pxPerSec,
+                          width: Math.max(8, ov.duration * pxPerSec - 1),
+                          background: fxMeta.borderActive,
+                        }}
+                        onMouseEnter={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setHoveredFx({ ov, x: rect.left + rect.width / 2, y: rect.top });
+                        }}
+                        onMouseLeave={() => {
+                          setHoveredFx((cur) => (cur?.ov.id === ov.id ? null : cur));
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFxCollapsed(false);
+                          setSelectedOverlayId(ov.id);
+                          onSeek(ov.timeline_start + Math.min(0.4, ov.duration * 0.35));
+                        }}
+                      />
+                    );
+                  })
+                ) : (
+                  <>
                 {fxRowCount > 1 &&
                   Array.from({ length: fxRowCount - 1 }).map((_, rIdx) => (
                     <div
@@ -2136,17 +2194,19 @@ export function TimelinePanel({
                   </div>
                   );
                 })}
+                  </>
+                )}
               </div>
             </div>
 
             {(v2.length > 0 ||
               draggingOsFiles ||
               (draggingBinKind && draggingBinKind !== "audio" && draggingBinKind !== "data")) && (
-              <div className="track-row" style={{ height: 36 }}>
-                <div className="track-label">V2</div>
+              <div className="track-row" style={{ height: 38 }}>
+                <div className="track-label track-accent-v2">V2</div>
                 <div
                   className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
-                  style={{ width: laneWidth, cursor: "ew-resize" }}
+                  style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                   data-testid="v2-track-lane"
                   onPointerDown={handleEmptyLanePointerDown}
                   onPointerMove={handleEmptyLanePointerMove}
@@ -2311,11 +2371,11 @@ export function TimelinePanel({
               </div>
             )}
 
-            <div className="track-row" style={{ height: 60 }}>
-              <div className="track-label">V1</div>
+            <div className="track-row" style={{ height: 66 }}>
+              <div className="track-label track-accent-v1">V1</div>
               <div
                 className={`track-lane v1-filmstrip-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
-                style={{ width: laneWidth, cursor: "ew-resize" }}
+                style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                 data-testid="v1-track-lane"
                 onPointerDown={handleEmptyLanePointerDown}
                 onPointerMove={handleEmptyLanePointerMove}
@@ -2458,8 +2518,8 @@ export function TimelinePanel({
                         />
                       ) : null}
 
-                      {/* Subtle bottom scrim label (unobtrusive over the filmstrip, iMovie/FCP style) */}
-                      {clipWidthPx >= 54 && (
+                      {/* Subtle bottom scrim label (only when wide enough to read cleanly — zero ugly 1-letter "H..." truncation!) */}
+                      {clipWidthPx >= 96 ? (
                         <div
                           className="v1-filmstrip-scrim"
                           style={hasVideoAudio ? { bottom: 15 } : undefined}
@@ -2471,14 +2531,25 @@ export function TimelinePanel({
                             {dispDuration.toFixed(1)}s
                           </span>
                         </div>
+                      ) : (
+                        <div
+                          className="v1-filmstrip-dur-pill"
+                          style={hasVideoAudio ? { bottom: 17 } : undefined}
+                        >
+                          {dispDuration.toFixed(1)}s
+                        </div>
                       )}
 
-                      {/* Crisp transition indicator dot at left cut seam when non-cut */}
+                      {/* Authentic iMovie / Premiere Pro bowtie transition icon straddling the cut seam */}
                       {clip.transition_in !== "cut" && (
                         <div
-                          className="v1-transition-badge"
+                          className="v1-transition-bowtie"
                           title={`Transition: ${clip.transition_in.replace("_", " ")} (${clip.transition_sec.toFixed(1)}s)`}
-                        />
+                        >
+                          <svg viewBox="0 0 12 10" width="10" height="8" aria-hidden="true">
+                            <path d="M1 1 L6 5 L1 9 Z M11 1 L6 5 L11 9 Z" fill="currentColor" />
+                          </svg>
+                        </div>
                       )}
 
                       {hasVideoAudio && asset && (
@@ -2668,10 +2739,10 @@ export function TimelinePanel({
 
             {voiceAudio && voiceAsset && (
               <div className="track-row" style={{ height: 42 }}>
-                <div className="track-label" style={{ color: "#38bdf8" }}>A1 VO</div>
+                <div className="track-label track-accent-a1" style={{ color: "#38bdf8" }}>A1 VO</div>
                 <div
                   className="track-lane"
-                  style={{ width: laneWidth, cursor: "ew-resize" }}
+                  style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                   data-testid="a1-voiceover-lane"
                   onPointerDown={handleEmptyLanePointerDown}
                   onPointerMove={handleEmptyLanePointerMove}
@@ -2727,10 +2798,10 @@ export function TimelinePanel({
             )}
 
             <div className="track-row" style={{ height: 54 }}>
-              <div className="track-label">A2 ♪</div>
+              <div className="track-label track-accent-a2">A2 ♪</div>
               <div
                 className={`track-lane ${binDropTarget?.track === "a2" ? "drop-target-active drop-target-audio" : ""}`}
-                style={{ width: laneWidth, cursor: "ew-resize" }}
+                style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                 data-testid="a2-track-lane"
                 onPointerDown={handleEmptyLanePointerDown}
                 onPointerMove={handleEmptyLanePointerMove}
@@ -3087,11 +3158,13 @@ export function TimelinePanel({
               </div>
             </div>
 
+            </div>
+
             {/* Magnetic Snap Amber Guide Line */}
             {snapGuideTime !== null && (
               <div
                 className="timeline-snap-guide"
-                style={{ left: 66 + snapGuideTime * pxPerSec }}
+                style={{ left: 72 + snapGuideTime * pxPerSec }}
                 data-testid="timeline-snap-guide"
               />
             )}
@@ -3114,7 +3187,7 @@ export function TimelinePanel({
                 return (
                   <div
                     className="timeline-skimmer-line"
-                    style={{ left: 66 + hoverX }}
+                    style={{ left: 72 + hoverX }}
                     data-testid="timeline-skimmer"
                   >
                     <span
@@ -3131,7 +3204,7 @@ export function TimelinePanel({
 
             <div
               className="playhead-line"
-              style={{ left: 66 + currentTime * pxPerSec }}
+              style={{ left: 72 + currentTime * pxPerSec }}
             >
               <div
                 className="playhead-handle"
