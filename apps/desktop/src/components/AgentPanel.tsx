@@ -208,7 +208,7 @@ export function AgentPanel({
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
+  const [dragKind, setDragKind] = useState<"files" | "asset" | null>(null);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(null);
@@ -503,42 +503,96 @@ export function AgentPanel({
     (c) => c.kind === "mcp" && c.status === "connected"
   ).length;
 
+  const classifyAgentDrag = (e: React.DragEvent): "files" | "asset" | null => {
+    const types = Array.from(e.dataTransfer.types || []);
+    if (types.includes("application/x-cutgraph-clip")) return null;
+    if (types.includes("application/x-cutgraph-asset")) return "asset";
+    if (types.includes("Files")) return "files";
+    return null;
+  };
+
   return (
     <aside
-      className={`panel agent-drop-root ${dragActive ? "drag-active" : ""}`}
+      className={`panel agent-drop-root ${dragKind ? "drag-active" : ""}`}
       aria-label="Video Director Agent"
       onDragEnter={(e) => {
+        const kind = classifyAgentDrag(e);
+        if (!kind) return;
         e.preventDefault();
         dragDepthRef.current += 1;
-        setDragActive(true);
+        setDragKind(kind);
       }}
       onDragOver={(e) => {
+        const kind = classifyAgentDrag(e);
+        if (!kind) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
       }}
       onDragLeave={(e) => {
+        if (!classifyAgentDrag(e)) return;
         e.preventDefault();
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-        if (dragDepthRef.current === 0) setDragActive(false);
+        if (dragDepthRef.current === 0) setDragKind(null);
       }}
       onDrop={(e) => {
-        e.preventDefault();
+        const kind = classifyAgentDrag(e);
         dragDepthRef.current = 0;
-        setDragActive(false);
+        setDragKind(null);
+        if (!kind) return;
+        e.preventDefault();
+        if (kind === "asset") {
+          const raw = e.dataTransfer.getData("application/x-cutgraph-asset");
+          let assetId = "";
+          let filename = "";
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw) as { id?: string; filename?: string };
+              assetId = parsed.id || "";
+              filename = parsed.filename || "";
+            } catch {
+              // ignore
+            }
+          }
+          if (!assetId) assetId = e.dataTransfer.getData("text/plain");
+          const found = assets.find((a) => a.id === assetId);
+          const label = found?.filename || filename;
+          if (assetId) {
+            const token = label ? `@${assetId} (${label})` : `@${assetId}`;
+            const sep = prompt && !prompt.endsWith(" ") ? " " : "";
+            const nextVal = `${prompt}${sep}${token} `;
+            focusComposerWithCaret(nextVal, nextVal.length);
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", { detail: `Referenced ${token} in chat` })
+            );
+          }
+          return;
+        }
         const files = Array.from(e.dataTransfer.files || []);
         if (files.length > 0) {
           void ingestFileList(files);
         }
       }}
     >
-      {dragActive && (
+      {dragKind && (
         <div className="agent-drop-overlay" data-testid="agent-drop-overlay">
           <div className="agent-drop-card">
-            <Paperclip size={20} color="var(--accent)" />
-            <div style={{ fontWeight: 700, fontSize: 13 }}>Drop files to add context</div>
-            <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-              Images, CSVs, Markdown briefs, PDFs, audio, or video clips
-            </div>
+            {dragKind === "asset" ? (
+              <>
+                <AtSign size={20} color="var(--accent)" />
+                <div style={{ fontWeight: 700, fontSize: 13 }}>Drop to reference in chat</div>
+                <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                  Inserts an @mention so you can direct this asset directly
+                </div>
+              </>
+            ) : (
+              <>
+                <Paperclip size={20} color="var(--accent)" />
+                <div style={{ fontWeight: 700, fontSize: 13 }}>Drop files to add context</div>
+                <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                  Images, CSVs, Markdown briefs, PDFs, audio, or video clips
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

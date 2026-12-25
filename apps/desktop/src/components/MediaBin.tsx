@@ -26,7 +26,18 @@ export function MediaBin({
   const [tab, setTab] = useState<"kept" | "data" | "audio" | "culled">("kept");
   const [audioUrl, setAudioUrl] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [osDragActive, setOsDragActive] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const binDragDepthRef = useRef(0);
+
+  const isOsFileDrag = (e: React.DragEvent) => {
+    const types = Array.from(e.dataTransfer.types || []);
+    return (
+      types.includes("Files") &&
+      !types.includes("application/x-cutgraph-asset") &&
+      !types.includes("application/x-cutgraph-clip")
+    );
+  };
 
   const counts = useMemo(() => {
     const kept = assets.filter(
@@ -74,6 +85,13 @@ export function MediaBin({
     setUploading(true);
     try {
       await onUploadFiles(files);
+      const allAudio = files.every(
+        (f) => f.type.startsWith("audio/") || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(f.name)
+      );
+      const allData = files.every((f) => /\.(csv|json|md|txt|pdf|srt|vtt)$/i.test(f.name));
+      if (allAudio) setTab("audio");
+      else if (allData) setTab("data");
+      else setTab("kept");
     } finally {
       setUploading(false);
     }
@@ -81,21 +99,44 @@ export function MediaBin({
 
   return (
     <aside
-      className="panel"
+      className={`panel mediabin-drop-root ${osDragActive ? "drag-active" : ""}`}
       aria-label="Media & Signal Bin"
+      onDragEnter={(e) => {
+        if (!onUploadFiles || !isOsFileDrag(e)) return;
+        e.preventDefault();
+        binDragDepthRef.current += 1;
+        setOsDragActive(true);
+      }}
       onDragOver={(e) => {
-        if (onUploadFiles) {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "copy";
-        }
+        if (!onUploadFiles || !isOsFileDrag(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(e) => {
+        if (!isOsFileDrag(e)) return;
+        binDragDepthRef.current = Math.max(0, binDragDepthRef.current - 1);
+        if (binDragDepthRef.current === 0) setOsDragActive(false);
       }}
       onDrop={(e) => {
-        if (!onUploadFiles) return;
+        if (!onUploadFiles || !isOsFileDrag(e)) return;
         e.preventDefault();
+        binDragDepthRef.current = 0;
+        setOsDragActive(false);
         const files = Array.from(e.dataTransfer.files || []);
         if (files.length > 0) void handleUpload(files);
       }}
     >
+      {osDragActive && (
+        <div className="agent-drop-overlay" data-testid="mediabin-drop-overlay">
+          <div className="agent-drop-card">
+            <Upload size={20} color="var(--accent)" />
+            <div style={{ fontWeight: 700, fontSize: 13 }}>Drop to import into Media Bin</div>
+            <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+              Videos, photos, audio tracks, or CSV datasets
+            </div>
+          </div>
+        </div>
+      )}
       <input
         ref={uploadInputRef}
         type="file"
@@ -204,15 +245,21 @@ export function MediaBin({
                 key={a.id}
                 className="artifact-card"
                 draggable
-                title="Drag onto A2 ♪ track or click Use as Soundtrack"
+                title={`${a.filename} — drag into Video Agent chat to reference this dataset`}
                 data-testid={`media-card-${a.id}`}
                 onDragStart={(e) => {
                   e.dataTransfer.setData(
                     "application/x-cutgraph-asset",
-                    JSON.stringify({ id: a.id, kind: a.kind })
+                    JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
                   );
                   e.dataTransfer.setData("text/plain", a.id);
                   e.dataTransfer.effectAllowed = "copy";
+                  window.dispatchEvent(
+                    new CustomEvent("cutgraph:bin-drag", { detail: { kind: a.kind } })
+                  );
+                }}
+                onDragEnd={() => {
+                  window.dispatchEvent(new CustomEvent("cutgraph:bin-drag", { detail: null }));
                 }}
                 style={{
                   marginBottom: 0,
@@ -264,15 +311,21 @@ export function MediaBin({
                 key={a.id}
                 className="artifact-card"
                 draggable
-                title="Drag onto A2 ♪ track or click Use as Soundtrack"
+                title="Drag onto A2 ♪ track, into chat, or click Use as Soundtrack"
                 data-testid={`media-card-${a.id}`}
                 onDragStart={(e) => {
                   e.dataTransfer.setData(
                     "application/x-cutgraph-asset",
-                    JSON.stringify({ id: a.id, kind: a.kind })
+                    JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
                   );
                   e.dataTransfer.setData("text/plain", a.id);
                   e.dataTransfer.effectAllowed = "copy";
+                  window.dispatchEvent(
+                    new CustomEvent("cutgraph:bin-drag", { detail: { kind: a.kind } })
+                  );
+                }}
+                onDragEnd={() => {
+                  window.dispatchEvent(new CustomEvent("cutgraph:bin-drag", { detail: null }));
                 }}
                 style={{
                   marginBottom: 0,
@@ -321,7 +374,7 @@ export function MediaBin({
                   if (a.signals.culled) return;
                   e.dataTransfer.setData(
                     "application/x-cutgraph-asset",
-                    JSON.stringify({ id: a.id, kind: a.kind })
+                    JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
                   );
                   e.dataTransfer.setData("text/plain", a.id);
                   e.dataTransfer.effectAllowed = "copy";
@@ -340,6 +393,7 @@ export function MediaBin({
                       src={mediaUrl(a.thumb_path)}
                       alt={a.filename}
                       loading="lazy"
+                      draggable={false}
                     />
                   ) : a.kind === "scene_3d" ? (
                     <div

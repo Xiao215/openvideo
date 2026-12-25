@@ -98,6 +98,11 @@ interface TimelinePanelProps {
   busyAgent: boolean;
   onResizeHeight?: (deltaY: number) => void;
   onDropAssetOnTrack?: (assetId: string, track: "v1" | "v2" | "a2", atTime?: number) => void;
+  onDropOsFilesOnTrack?: (
+    files: File[],
+    track: "v1" | "v2" | "a2",
+    atTime: number
+  ) => Promise<void>;
 }
 
 export function TimelinePanel({
@@ -149,6 +154,7 @@ export function TimelinePanel({
   busyAgent,
   onResizeHeight,
   onDropAssetOnTrack,
+  onDropOsFilesOnTrack,
 }: TimelinePanelProps) {
   const [viewMode, setViewMode] = useState<"tracks" | "beats">("tracks");
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
@@ -170,6 +176,12 @@ export function TimelinePanel({
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [audioSelected, setAudioSelected] = useState(false);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
+  const [reorderHover, setReorderHover] = useState<{
+    clipId: string;
+    side: "before" | "after";
+  } | null>(null);
+  const [draggingOsFiles, setDraggingOsFiles] = useState(false);
+  const timelineOsDragDepthRef = useRef(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -325,9 +337,22 @@ export function TimelinePanel({
     const onBinDrag = (e: Event) => {
       const detail = (e as CustomEvent<{ kind?: string } | null>).detail;
       setDraggingBinKind(detail?.kind ?? null);
+      if (!detail) setBinDropTarget(null);
+    };
+    const onWindowDragEnd = () => {
+      setDraggingBinKind(null);
+      setDraggingOsFiles(false);
+      timelineOsDragDepthRef.current = 0;
+      setBinDropTarget(null);
+      setDraggedClipId(null);
+      setReorderHover(null);
     };
     window.addEventListener("cutgraph:bin-drag", onBinDrag);
-    return () => window.removeEventListener("cutgraph:bin-drag", onBinDrag);
+    window.addEventListener("dragend", onWindowDragEnd);
+    return () => {
+      window.removeEventListener("cutgraph:bin-drag", onBinDrag);
+      window.removeEventListener("dragend", onWindowDragEnd);
+    };
   }, []);
 
   useEffect(() => {
@@ -590,6 +615,19 @@ export function TimelinePanel({
   const isBinAssetDrag = (e: React.DragEvent) =>
     Array.from(e.dataTransfer.types || []).includes("application/x-cutgraph-asset");
 
+  const isClipReorderDrag = (e: React.DragEvent) =>
+    Boolean(draggedClipId) ||
+    Array.from(e.dataTransfer.types || []).includes("application/x-cutgraph-clip");
+
+  const isOsFileDrag = (e: React.DragEvent) => {
+    const types = Array.from(e.dataTransfer.types || []);
+    return (
+      types.includes("Files") &&
+      !types.includes("application/x-cutgraph-asset") &&
+      !types.includes("application/x-cutgraph-clip")
+    );
+  };
+
   const extractBinAssetId = (e: React.DragEvent): string | null => {
     const raw = e.dataTransfer.getData("application/x-cutgraph-asset");
     if (raw) {
@@ -608,7 +646,15 @@ export function TimelinePanel({
     track: "v1" | "v2" | "a2",
     e: React.DragEvent<HTMLDivElement>
   ) => {
-    if (!onDropAssetOnTrack || !isBinAssetDrag(e)) return;
+    // Support dropping a V1 clip onto the empty space of V1 to move it to the end
+    if (track === "v1" && isClipReorderDrag(e)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      return;
+    }
+    const isBin = Boolean(onDropAssetOnTrack) && isBinAssetDrag(e);
+    const isOs = Boolean(onDropOsFilesOnTrack) && isOsFileDrag(e);
+    if (!isBin && !isOs) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
     const rect = e.currentTarget.getBoundingClientRect();
@@ -621,16 +667,48 @@ export function TimelinePanel({
     track: "v1" | "v2" | "a2",
     e: React.DragEvent<HTMLDivElement>
   ) => {
-    if (!onDropAssetOnTrack) return;
-    const assetId = extractBinAssetId(e);
     setBinDropTarget(null);
-    if (!assetId) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
-    const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
-    onDropAssetOnTrack(assetId, track, atTime);
+    setDraggingOsFiles(false);
+    timelineOsDragDepthRef.current = 0;
+
+    // Dropped a V1 clip on empty V1 lane space -> move clip to start or end based on position
+    if (track === "v1" && draggedClipId && v1.length > 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const dropTime = Math.max(0, (e.clientX - rect.left) / pxPerSec);
+      const target =
+        v1.find((c) => c.timeline_start + c.duration * 0.5 > dropTime) ?? v1[v1.length - 1];
+      if (target && target.id !== draggedClipId) {
+        onReorderV1Clip(draggedClipId, target.id);
+      }
+      setDraggedClipId(null);
+      setReorderHover(null);
+      return;
+    }
+
+    if (onDropAssetOnTrack && isBinAssetDrag(e)) {
+      const assetId = extractBinAssetId(e);
+      if (!assetId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
+      const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+      onDropAssetOnTrack(assetId, track, atTime);
+      return;
+    }
+
+    if (onDropOsFilesOnTrack && isOsFileDrag(e)) {
+      const files = Array.from(e.dataTransfer.files || []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
+      const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+      void onDropOsFilesOnTrack(files, track, atTime);
+    }
   };
 
   // Assign overlapping FX overlays into non-overlapping visual sub-layers (Final Cut Pro / CapCut style)
@@ -678,7 +756,26 @@ export function TimelinePanel({
   });
 
   return (
-    <section className="timeline-zone" aria-label="Interactive Timeline">
+    <section
+      className="timeline-zone"
+      aria-label="Interactive Timeline"
+      onDragEnter={(e) => {
+        if (onDropOsFilesOnTrack && isOsFileDrag(e)) {
+          timelineOsDragDepthRef.current += 1;
+          setDraggingOsFiles(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (isOsFileDrag(e)) {
+          timelineOsDragDepthRef.current = Math.max(0, timelineOsDragDepthRef.current - 1);
+          if (timelineOsDragDepthRef.current === 0) setDraggingOsFiles(false);
+        }
+      }}
+      onDrop={() => {
+        timelineOsDragDepthRef.current = 0;
+        setDraggingOsFiles(false);
+      }}
+    >
       {onResizeHeight && (
         <div
           className="timeline-resize-handle"
@@ -1997,7 +2094,9 @@ export function TimelinePanel({
               </div>
             </div>
 
-            {(v2.length > 0 || (draggingBinKind && draggingBinKind !== "audio" && draggingBinKind !== "data")) && (
+            {(v2.length > 0 ||
+              draggingOsFiles ||
+              (draggingBinKind && draggingBinKind !== "audio" && draggingBinKind !== "data")) && (
               <div className="track-row" style={{ height: 36 }}>
                 <div className="track-label">V2</div>
                 <div
@@ -2116,6 +2215,7 @@ export function TimelinePanel({
                             className="clip-thumb-mini"
                             src={mediaUrl(asset.thumb_path)}
                             alt=""
+                            draggable={false}
                           />
                         )}
                         <span className="clip-name" style={{ color: "var(--amber)" }}>
@@ -2219,11 +2319,17 @@ export function TimelinePanel({
                       key={clip.id}
                       className={`clip-block ${diffCls} ${
                         selectedClipId === clip.id ? "selected" : ""
+                      } ${
+                        reorderHover?.clipId === clip.id
+                          ? reorderHover.side === "before"
+                            ? "reorder-before"
+                            : "reorder-after"
+                          : ""
                       }`}
                       style={{
                         left: dispStart * pxPerSec,
                         width: clipWidthPx,
-                        opacity: draggedClipId === clip.id ? 0.5 : 1,
+                        opacity: draggedClipId === clip.id ? 0.45 : 1,
                         paddingBottom: hasVideoAudio ? 15 : 0,
                         paddingLeft: clipWidthPx < 36 ? 2 : undefined,
                         paddingRight: clipWidthPx < 36 ? 2 : undefined,
@@ -2232,14 +2338,26 @@ export function TimelinePanel({
                       onDragStart={(e) => {
                         if (hunk) return;
                         setDraggedClipId(clip.id);
+                        e.dataTransfer.setData("application/x-cutgraph-clip", clip.id);
                         e.dataTransfer.effectAllowed = "move";
                       }}
                       onDragOver={(e) => {
                         if (draggedClipId && draggedClipId !== clip.id) {
                           e.preventDefault();
-                        } else if (onDropAssetOnTrack && isBinAssetDrag(e)) {
+                          e.dataTransfer.dropEffect = "move";
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const side =
+                            e.clientX - rect.left < rect.width * 0.5 ? "before" : "after";
+                          setReorderHover({ clipId: clip.id, side });
+                        } else if (
+                          (onDropAssetOnTrack && isBinAssetDrag(e)) ||
+                          (onDropOsFilesOnTrack && isOsFileDrag(e))
+                        ) {
                           e.preventDefault();
                         }
+                      }}
+                      onDragLeave={() => {
+                        setReorderHover((cur) => (cur?.clipId === clip.id ? null : cur));
                       }}
                       onDrop={(e) => {
                         if (draggedClipId && draggedClipId !== clip.id) {
@@ -2247,10 +2365,14 @@ export function TimelinePanel({
                           e.stopPropagation();
                           onReorderV1Clip(draggedClipId, clip.id);
                           setDraggedClipId(null);
+                          setReorderHover(null);
                         }
-                        // If a bin asset is dropped on a clip, let the event bubble to v1-track-lane!
+                        // If a bin asset or OS file is dropped on a clip, let the event bubble to v1-track-lane!
                       }}
-                      onDragEnd={() => setDraggedClipId(null)}
+                      onDragEnd={() => {
+                        setDraggedClipId(null);
+                        setReorderHover(null);
+                      }}
                       onClick={() => {
                         setSelectedOverlayId(null);
                         setAudioSelected(false);
@@ -2298,6 +2420,7 @@ export function TimelinePanel({
                           className="clip-thumb-mini"
                           src={mediaUrl(asset.thumb_path)}
                           alt=""
+                          draggable={false}
                           style={hunk ? { opacity: 0.72 } : undefined}
                         />
                       )}

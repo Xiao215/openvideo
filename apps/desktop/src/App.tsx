@@ -929,6 +929,7 @@ export default function App() {
               base64,
             });
             if (uploaded.project) {
+              projectRef.current = uploaded.project;
               setProject(uploaded.project);
             }
             assetId = uploaded.asset?.id;
@@ -1614,9 +1615,19 @@ export default function App() {
     await persistProject({ ...project, pending_diff: null });
   };
 
-  const handleAddAssetToTimeline = async (asset: MediaAsset) => {
-    if (!project || !activeBaseTimeline) return;
-    const tl = { ...activeBaseTimeline };
+  const handleAddAssetToTimeline = async (asset: MediaAsset, startAtSec = 0) => {
+    const curProj = projectRef.current;
+    const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    if (!curProj || !curTl) return;
+    if (asset.kind === "data") {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: "Drag data/CSV files into Video Agent chat to build charts or maps",
+        })
+      );
+      return;
+    }
+    const tl = { ...curTl };
     if (asset.kind === "audio") {
       const targetDur = Math.max(
         tl.video_clips
@@ -1626,12 +1637,15 @@ export default function App() {
       );
       const clampedDur =
         asset.duration_sec > 0 ? Math.min(targetDur, asset.duration_sec) : targetDur;
+      const startSec = startAtSec >= 1.5 ? Math.round(startAtSec * 10) / 10 : 0;
+      const voiceTracks = tl.audio_clips.filter((a) => a.track === 1);
       tl.audio_clips = [
+        ...voiceTracks,
         {
           id: `au-${Date.now()}`,
           asset_id: asset.id,
           track: 2,
-          timeline_start: 0,
+          timeline_start: startSec,
           duration: Math.round(clampedDur * 10) / 10,
           source_in: 0,
           volume: 0.85,
@@ -1673,8 +1687,8 @@ export default function App() {
       ];
     }
     await persistProject({
-      ...project,
-      branches: { ...project.branches, [project.active_branch]: repackV1Timeline(tl) },
+      ...curProj,
+      branches: { ...curProj.branches, [curProj.active_branch]: repackV1Timeline(tl) },
     });
   };
 
@@ -1683,18 +1697,24 @@ export default function App() {
     track: "v1" | "v2" | "a2",
     atTime?: number
   ) => {
-    if (!project || !activeBaseTimeline) return;
-    const asset = project.assets.find((a) => a.id === assetId);
+    const curProj = projectRef.current;
+    const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    if (!curProj || !curTl) return;
+    const asset = curProj.assets.find((a) => a.id === assetId);
     if (!asset) return;
 
-    if (asset.kind === "audio" || track === "a2") {
-      if (asset.kind !== "audio") {
-        window.dispatchEvent(
-          new CustomEvent("cutgraph:toast", { detail: "Drop audio tracks on A2 ♪" })
-        );
-        return;
-      }
-      await handleAddAssetToTimeline(asset);
+    if (asset.kind === "data") {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: "Drag data/CSV files into Video Agent chat to build charts or maps",
+        })
+      );
+      return;
+    }
+
+    // Smart auto-routing: audio always goes to A2 ♪; visual accidentally dropped on A2 routes cleanly to V1!
+    if (asset.kind === "audio") {
+      await handleAddAssetToTimeline(asset, atTime ?? 0);
       window.dispatchEvent(
         new CustomEvent("cutgraph:toast", { detail: `Set soundtrack · ${asset.filename}` })
       );
@@ -1705,9 +1725,9 @@ export default function App() {
       const targetTime = Math.max(0, Math.round((atTime ?? currentTime) * 10) / 10);
       const clipId = `v2-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       const tl = {
-        ...activeBaseTimeline,
+        ...curTl,
         video_clips: [
-          ...activeBaseTimeline.video_clips,
+          ...curTl.video_clips,
           {
             id: clipId,
             asset_id: asset.id,
@@ -1736,8 +1756,8 @@ export default function App() {
         ],
       };
       await persistProject({
-        ...project,
-        branches: { ...project.branches, [project.active_branch]: tl },
+        ...curProj,
+        branches: { ...curProj.branches, [curProj.active_branch]: tl },
       });
       setSelectedClipId(clipId);
       setCurrentTime(targetTime);
@@ -1749,14 +1769,14 @@ export default function App() {
 
     // Insert onto V1 at the dropped timestamp slot!
     const dropT = atTime ?? Number.POSITIVE_INFINITY;
-    const v1Sorted = activeBaseTimeline.video_clips
+    const v1Sorted = curTl.video_clips
       .filter((c) => c.track === 1)
       .sort((a, b) => a.timeline_start - b.timeline_start);
-    const others = activeBaseTimeline.video_clips.filter((c) => c.track !== 1);
+    const others = curTl.video_clips.filter((c) => c.track !== 1);
     let insertIdx = v1Sorted.findIndex((c) => c.timeline_start + c.duration * 0.5 > dropT);
     if (insertIdx < 0) insertIdx = v1Sorted.length;
 
-    const newClipId = `c${String(Date.now()).slice(-4)}`;
+    const newClipId = `c${String(Date.now()).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
     const newClip = {
       id: newClipId,
       asset_id: asset.id,
@@ -1784,21 +1804,35 @@ export default function App() {
     const nextV1 = [...v1Sorted];
     nextV1.splice(insertIdx, 0, newClip);
     const repacked = repackV1Timeline(
-      { ...activeBaseTimeline, video_clips: [...nextV1, ...others] },
+      { ...curTl, video_clips: [...nextV1, ...others] },
       true
     );
     await persistProject({
-      ...project,
-      branches: { ...project.branches, [project.active_branch]: repacked },
+      ...curProj,
+      branches: { ...curProj.branches, [curProj.active_branch]: repacked },
     });
     const placed = repacked.video_clips.find((c) => c.id === newClipId);
     setSelectedClipId(newClipId);
     if (placed) setCurrentTime(placed.timeline_start + 0.05);
     window.dispatchEvent(
       new CustomEvent("cutgraph:toast", {
-        detail: `Inserted ${asset.filename} at #${insertIdx + 1}`,
+        detail: `Inserted ${asset.filename} on V1 (#${insertIdx + 1})`,
       })
     );
+  };
+
+  const handleDropOsFilesOnTrack = async (
+    files: File[],
+    track: "v1" | "v2" | "a2",
+    atTime: number
+  ) => {
+    const added = await handleAttachFiles(files);
+    let cursorTime = atTime;
+    for (const att of added) {
+      if (!att.assetId) continue;
+      await handleDropAssetOnTrack(att.assetId, track, cursorTime);
+      cursorTime += 2.8;
+    }
   };
 
   const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
@@ -1983,12 +2017,31 @@ export default function App() {
       }}
       onQuickUploadFiles={async (files) => {
         const added = await handleAttachFiles(files);
+        let placedCount = 0;
+        for (const att of added) {
+          if (!att.assetId) continue;
+          const a = projectRef.current?.assets.find((x) => x.id === att.assetId);
+          if (a && a.kind !== "data") {
+            await handleAddAssetToTimeline(a);
+            placedCount += 1;
+          }
+        }
         if (added.length > 0) {
-          pushMsg(
-            "assistant",
-            `Uploaded ${added.map((a) => a.name).join(", ")} into your Media bin. Click '+ Cut' on any clip or ask me to assemble your video!`
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail:
+                placedCount > 0
+                  ? `Added ${placedCount} ${placedCount === 1 ? "file" : "files"} to timeline`
+                  : `Imported ${added.map((a) => a.name).join(", ")}`,
+            })
           );
         }
+      }}
+      onDropAssetOnStage={(assetId) => {
+        const curProj = projectRef.current;
+        const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+        const hasV1 = (curTl?.video_clips.some((c) => c.track === 1) ?? false);
+        void handleDropAssetOnTrack(assetId, hasV1 ? "v2" : "v1", hasV1 ? currentTime : 0);
       }}
       onQuickOpenFolder={() => setShowOpenModal(true)}
       onQuickPrompt={(p) => handleSendPrompt(p)}
@@ -2405,6 +2458,7 @@ export default function App() {
       onDropAssetOnTrack={(assetId, track, atTime) =>
         void handleDropAssetOnTrack(assetId, track, atTime)
       }
+      onDropOsFilesOnTrack={handleDropOsFilesOnTrack}
     />
   );
 

@@ -63,6 +63,7 @@ interface PreviewCanvasProps {
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
+  onDropAssetOnStage?: (assetId: string) => void;
   onQuickOpenFolder?: () => void;
   onQuickPrompt?: (prompt: string) => void;
 }
@@ -144,6 +145,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onMoveOverlay,
     onMovePip,
     onQuickUploadFiles,
+    onDropAssetOnStage,
     onQuickOpenFolder,
     onQuickPrompt,
   },
@@ -177,7 +179,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const [hoveredOverlayBox, setHoveredOverlayBox] = useState<OverlayHitBox | null>(null);
   const [hoveredPipBox, setHoveredPipBox] = useState<OverlayHitBox | null>(null);
   const [splitPos, setSplitPos] = useState(0.5);
-  const [stageDragOver, setStageDragOver] = useState(false);
+  const [stageDragKind, setStageDragKind] = useState<"files" | "asset" | null>(null);
+  const stageDragDepthRef = useRef(0);
   const stageFileInputRef = useRef<HTMLInputElement | null>(null);
   const draggingSplitRef = useRef(false);
   const renderSceneRef = useRef<
@@ -2033,19 +2036,62 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
       <div
         className="canvas-stage"
+        onDragEnter={(e) => {
+          const types = Array.from(e.dataTransfer.types || []);
+          if (types.includes("application/x-cutgraph-clip")) return;
+          const kind = types.includes("application/x-cutgraph-asset")
+            ? onDropAssetOnStage
+              ? "asset"
+              : null
+            : types.includes("Files") && onQuickUploadFiles
+            ? "files"
+            : null;
+          if (!kind) return;
+          e.preventDefault();
+          stageDragDepthRef.current += 1;
+          setStageDragKind(kind);
+        }}
         onDragOver={(e) => {
-          if (!onQuickUploadFiles) return;
+          const types = Array.from(e.dataTransfer.types || []);
+          if (types.includes("application/x-cutgraph-clip")) return;
+          const ok =
+            (types.includes("application/x-cutgraph-asset") && Boolean(onDropAssetOnStage)) ||
+            (types.includes("Files") && Boolean(onQuickUploadFiles));
+          if (!ok) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
-          setStageDragOver(true);
         }}
-        onDragLeave={() => setStageDragOver(false)}
+        onDragLeave={(e) => {
+          const types = Array.from(e.dataTransfer.types || []);
+          if (types.includes("application/x-cutgraph-clip")) return;
+          stageDragDepthRef.current = Math.max(0, stageDragDepthRef.current - 1);
+          if (stageDragDepthRef.current === 0) setStageDragKind(null);
+        }}
         onDrop={(e) => {
-          if (!onQuickUploadFiles) return;
-          e.preventDefault();
-          setStageDragOver(false);
-          const files = Array.from(e.dataTransfer.files || []);
-          if (files.length > 0) void onQuickUploadFiles(files);
+          const types = Array.from(e.dataTransfer.types || []);
+          stageDragDepthRef.current = 0;
+          setStageDragKind(null);
+          if (types.includes("application/x-cutgraph-clip")) return;
+          if (types.includes("application/x-cutgraph-asset") && onDropAssetOnStage) {
+            e.preventDefault();
+            const raw = e.dataTransfer.getData("application/x-cutgraph-asset");
+            let id = "";
+            if (raw) {
+              try {
+                id = (JSON.parse(raw) as { id?: string }).id || "";
+              } catch {
+                // ignore
+              }
+            }
+            if (!id) id = e.dataTransfer.getData("text/plain");
+            if (id) onDropAssetOnStage(id);
+            return;
+          }
+          if (onQuickUploadFiles && types.includes("Files")) {
+            e.preventDefault();
+            const files = Array.from(e.dataTransfer.files || []);
+            if (files.length > 0) void onQuickUploadFiles(files);
+          }
         }}
       >
         <input
@@ -2061,7 +2107,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }}
         />
         <div
-          className={`canvas-frame ${stageDragOver ? "drag-active" : ""}`}
+          className={`canvas-frame ${stageDragKind ? "drag-active" : ""}`}
           style={{
             aspectRatio: isVertical ? "9 / 16" : "16 / 9",
             height: isVertical ? "100%" : undefined,
@@ -2087,6 +2133,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }}
         >
           <canvas ref={canvasRef} width={canvasW} height={canvasH} />
+
+          {stageDragKind &&
+            timeline &&
+            (timeline.video_clips.length > 0 || timeline.overlays.length > 0) && (
+              <div className="stage-drop-badge" data-testid="stage-drop-badge">
+                {stageDragKind === "asset"
+                  ? "Drop to layer into scene"
+                  : "Drop files to import & add to timeline"}
+              </div>
+            )}
 
           {/* Direct Canvas Overlay / PiP Hover & Drag Bounding Guide */}
           {(hoveredOverlayBox || hoveredPipBox) && !pinMode && (() => {
