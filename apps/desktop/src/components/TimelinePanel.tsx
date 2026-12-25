@@ -2691,20 +2691,38 @@ export function TimelinePanel({
               />
             )}
 
-            {/* iMovie-Style Hover Skimmer Line & Live Timecode Indicator */}
-            {hoverTime !== null && !isScrubbing && !liveAudioEdit && (
-              <div
-                className="timeline-skimmer-line"
-                style={{ left: 66 + hoverTime * pxPerSec }}
-                data-testid="timeline-skimmer"
-              >
-                <span className="timeline-skimmer-pill">
-                  {`${String(Math.floor(hoverTime / 60)).padStart(2, "0")}:${(hoverTime % 60)
-                    .toFixed(1)
-                    .padStart(4, "0")}`}
-                </span>
-              </div>
-            )}
+            {/* iMovie-Style Hover Skimmer Line & Live Timecode Indicator (auto-flips away from playhead!) */}
+            {hoverTime !== null &&
+              !isScrubbing &&
+              !liveAudioEdit &&
+              !liveTrim &&
+              !liveOverlay &&
+              !liveV2 &&
+              liveAudioDur === null &&
+              Math.abs((hoverTime - currentTime) * pxPerSec) >= 10 && (() => {
+                const hoverX = hoverTime * pxPerSec;
+                const playheadX = currentTime * pxPerSec;
+                const wouldHitPlayhead =
+                  hoverX < playheadX + 10 && hoverX + 66 > playheadX - 10;
+                const nearRightEdge = hoverX > laneWidth - 72;
+                const flipLeft = (wouldHitPlayhead || nearRightEdge) && hoverX > 66;
+                return (
+                  <div
+                    className="timeline-skimmer-line"
+                    style={{ left: 66 + hoverX }}
+                    data-testid="timeline-skimmer"
+                  >
+                    <span
+                      className={`timeline-skimmer-pill ${flipLeft ? "flip-left" : ""}`}
+                      data-testid="timeline-skimmer-pill"
+                    >
+                      {`${String(Math.floor(hoverTime / 60)).padStart(2, "0")}:${(hoverTime % 60)
+                        .toFixed(1)
+                        .padStart(4, "0")}`}
+                    </span>
+                  </div>
+                );
+              })()}
 
             <div
               className="playhead-line"

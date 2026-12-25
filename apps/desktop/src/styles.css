@@ -2478,7 +2478,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .timeline-skimmer-pill {
   position: absolute;
   top: 2px;
-  left: 4px;
+  left: 5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
   font-weight: 600;
@@ -2488,6 +2488,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   border-radius: 4px;
   padding: 0 4px;
   white-space: nowrap;
+}
+
+.timeline-skimmer-pill.flip-left {
+  left: auto;
+  right: 5px;
 }
 
 .clip-context-menu {
