@@ -1180,27 +1180,32 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .clip-block.v1-filmstrip:hover .v1-filmstrip-dur-pill,
-.clip-block.v1-filmstrip.selected .v1-filmstrip-dur-pill {
+.clip-block.v1-filmstrip.selected .v1-filmstrip-dur-pill,
+.v1-filmstrip-dur-pill.trimming {
   opacity: 1;
+}
+
+.v1-filmstrip-dur-pill.trimming {
+  background: #f5b642;
+  color: #0b0c0f;
 }
 
 .v1-transition-bowtie {
   position: absolute;
-  left: 1px;
   top: 50%;
   transform: translateY(-50%);
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 15px;
   border-radius: 3px;
-  background: rgba(15, 18, 26, 0.86);
-  border: 1px solid rgba(110, 168, 254, 0.65);
+  background: rgba(15, 18, 26, 0.92);
+  border: 1px solid rgba(110, 168, 254, 0.72);
   color: #93c5fd;
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 3;
+  z-index: 12;
   pointer-events: none;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
 }
 
 /* FX Semantic Pills & Rich Animated Hover Preview Card */

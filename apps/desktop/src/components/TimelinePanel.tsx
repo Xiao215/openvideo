@@ -2395,7 +2395,7 @@ export function TimelinePanel({
                     data-testid="v1-drop-indicator"
                   />
                 )}
-                {v1.map((clip) => {
+                {v1.map((clip, clipIdx) => {
                   const asset = assetById(assets, clip.asset_id);
                   const hunk = hunkForClip(clip.id);
                   const diffCls =
@@ -2405,14 +2405,26 @@ export function TimelinePanel({
                       ? "diff-modified"
                       : "";
                   const isTrimmingThis = liveTrim?.clipId === clip.id;
-                  const dispStart =
-                    isTrimmingThis && liveTrim.side === "left"
-                      ? Math.max(0, clip.timeline_start + liveTrim.deltaSec)
-                      : clip.timeline_start;
+                  const trimmedIdx = liveTrim
+                    ? v1.findIndex((c) => c.id === liveTrim.clipId)
+                    : -1;
+                  // Ripple subsequent clips smoothly in real time while trimming an earlier clip!
+                  const rippleShiftSec =
+                    liveTrim && trimmedIdx >= 0 && clipIdx > trimmedIdx
+                      ? liveTrim.side === "right"
+                        ? liveTrim.deltaSec
+                        : -liveTrim.deltaSec
+                      : 0;
+                  const dispStart = Math.max(
+                    0,
+                    clip.timeline_start +
+                      rippleShiftSec +
+                      (isTrimmingThis && liveTrim.side === "left" ? Math.max(0, liveTrim.deltaSec) : 0)
+                  );
                   const dispDuration = isTrimmingThis
                     ? liveTrim.side === "left"
                       ? Math.max(0.6, Math.round((clip.duration - liveTrim.deltaSec) * 10) / 10)
-                      : Math.max(0.8, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
+                      : Math.max(0.6, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
                     : clip.duration;
                   const clipWidthPx = Math.max(8, dispDuration * pxPerSec - 1);
                   const hasVideoAudio =
@@ -2439,11 +2451,19 @@ export function TimelinePanel({
                         left: dispStart * pxPerSec,
                         width: clipWidthPx,
                         opacity: draggedClipId === clip.id ? 0.45 : 1,
+                        zIndex: isTrimmingThis ? 9 : undefined,
                       }}
                       title={`${clip.label || asset?.filename || clip.asset_id} · ${dispDuration.toFixed(1)}s`}
-                      draggable={!hunk}
+                      draggable={!hunk && !liveTrim}
                       onDragStart={(e) => {
-                        if (hunk) return;
+                        if (
+                          hunk ||
+                          trimDragRef.current ||
+                          (e.target as HTMLElement).closest("[data-trim-handle='1']")
+                        ) {
+                          e.preventDefault();
+                          return;
+                        }
                         setDraggedClipId(clip.id);
                         e.dataTransfer.setData("application/x-cutgraph-clip", clip.id);
                         e.dataTransfer.effectAllowed = "move";
@@ -2533,22 +2553,10 @@ export function TimelinePanel({
                         </div>
                       ) : (
                         <div
-                          className="v1-filmstrip-dur-pill"
+                          className={`v1-filmstrip-dur-pill ${isTrimmingThis ? "trimming" : ""}`}
                           style={hasVideoAudio ? { bottom: 17 } : undefined}
                         >
                           {dispDuration.toFixed(1)}s
-                        </div>
-                      )}
-
-                      {/* Authentic iMovie / Premiere Pro bowtie transition icon straddling the cut seam */}
-                      {clip.transition_in !== "cut" && (
-                        <div
-                          className="v1-transition-bowtie"
-                          title={`Transition: ${clip.transition_in.replace("_", " ")} (${clip.transition_sec.toFixed(1)}s)`}
-                        >
-                          <svg viewBox="0 0 12 10" width="10" height="8" aria-hidden="true">
-                            <path d="M1 1 L6 5 L1 9 Z M11 1 L6 5 L11 9 Z" fill="currentColor" />
-                          </svg>
                         </div>
                       )}
 
@@ -2582,11 +2590,22 @@ export function TimelinePanel({
                       )}
                       {!hunk && onTrimClipStart && (
                         <div
-                          title="Drag left edge to trim clip start (in-point)"
+                          title="Drag left edge to trim or extend clip start"
                           className="v1-trim-handle-left"
+                          data-trim-handle="1"
                           data-testid={`v1-trim-left-${clip.id}`}
+                          draggable={false}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            e.preventDefault();
                             e.stopPropagation();
                             e.currentTarget.setPointerCapture(e.pointerId);
                             trimDragRef.current = {
@@ -2596,13 +2615,14 @@ export function TimelinePanel({
                               baseDur: clip.duration,
                               baseSourceIn: clip.source_in,
                             };
+                            setLiveTrim({ clipId: clip.id, side: "left", deltaSec: 0 });
                           }}
                           onPointerMove={(e) => {
                             const drag = trimDragRef.current;
                             if (!drag || drag.clipId !== clip.id || drag.side !== "left") return;
                             e.stopPropagation();
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
-                            const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -(drag.baseDur * 0.5);
+                            const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -15;
                             const maxDelta = drag.baseDur - 0.6;
                             const clamped = Math.max(minDelta, Math.min(maxDelta, rawDelta));
                             setLiveTrim({
@@ -2619,20 +2639,36 @@ export function TimelinePanel({
                             if (!drag || drag.side !== "left") return;
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
                             if (Math.abs(rawDelta) > 0.08) {
-                              const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -(drag.baseDur * 0.5);
+                              const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -15;
                               const maxDelta = drag.baseDur - 0.6;
                               const clamped = Math.max(minDelta, Math.min(maxDelta, rawDelta));
                               onTrimClipStart(drag.clipId, Math.round(clamped * 100) / 100);
                             }
                           }}
+                          onPointerCancel={() => {
+                            trimDragRef.current = null;
+                            setLiveTrim(null);
+                          }}
                         />
                       )}
                       {!hunk && (
                         <div
-                          title="Drag right edge to trim duration"
+                          title="Drag right edge to lengthen or shorten clip"
                           className="v1-trim-handle"
+                          data-trim-handle="1"
+                          data-testid={`v1-trim-right-${clip.id}`}
+                          draggable={false}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            e.preventDefault();
                             e.stopPropagation();
                             e.currentTarget.setPointerCapture(e.pointerId);
                             trimDragRef.current = {
@@ -2642,20 +2678,32 @@ export function TimelinePanel({
                               baseDur: clip.duration,
                               baseSourceIn: clip.source_in,
                             };
+                            setLiveTrim({ clipId: clip.id, side: "right", deltaSec: 0 });
                           }}
                           onPointerMove={(e) => {
                             const drag = trimDragRef.current;
                             if (!drag || drag.clipId !== clip.id || drag.side !== "right") return;
                             e.stopPropagation();
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
-                            const rawEnd = clip.timeline_start + Math.max(0.8, drag.baseDur + rawDelta);
+                            const maxDur =
+                              asset?.kind === "video" && asset.duration_sec > 0
+                                ? Math.max(
+                                    drag.baseDur,
+                                    (asset.duration_sec - drag.baseSourceIn) / (clip.speed || 1)
+                                  )
+                                : 30;
+                            const rawDur = Math.max(0.6, Math.min(maxDur, drag.baseDur + rawDelta));
+                            const rawEnd = clip.timeline_start + rawDur;
                             const snap = snapTime(rawEnd, clip.timeline_start + drag.baseDur);
                             setSnapGuideTime(snap.snapped ? snap.time : null);
-                            const snappedDur = Math.max(0.8, snap.time - clip.timeline_start);
+                            const snappedDur = Math.max(
+                              0.6,
+                              Math.min(maxDur, snap.time - clip.timeline_start)
+                            );
                             setLiveTrim({
                               clipId: clip.id,
                               side: "right",
-                              deltaSec: snappedDur - drag.baseDur,
+                              deltaSec: Math.round((snappedDur - drag.baseDur) * 10) / 10,
                             });
                           }}
                           onPointerUp={(e) => {
@@ -2667,14 +2715,30 @@ export function TimelinePanel({
                             if (!drag || drag.side !== "right") return;
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
                             if (Math.abs(rawDelta) > 0.08) {
-                              const rawEnd = clip.timeline_start + Math.max(0.8, drag.baseDur + rawDelta);
+                              const maxDur =
+                                asset?.kind === "video" && asset.duration_sec > 0
+                                  ? Math.max(
+                                      drag.baseDur,
+                                      (asset.duration_sec - drag.baseSourceIn) / (clip.speed || 1)
+                                    )
+                                  : 30;
+                              const rawDur = Math.max(0.6, Math.min(maxDur, drag.baseDur + rawDelta));
+                              const rawEnd = clip.timeline_start + rawDur;
                               const snap = snapTime(rawEnd, clip.timeline_start + drag.baseDur);
-                              const snappedDur = Math.max(0.8, snap.time - clip.timeline_start);
+                              const snappedDur = Math.max(
+                                0.6,
+                                Math.min(maxDur, snap.time - clip.timeline_start)
+                              );
                               onAdjustClipDuration(
                                 drag.clipId,
                                 Math.round((snappedDur - drag.baseDur) * 100) / 100
                               );
                             }
+                          }}
+                          onPointerCancel={() => {
+                            trimDragRef.current = null;
+                            setLiveTrim(null);
+                            setSnapGuideTime(null);
                           }}
                         />
                       )}
@@ -2701,6 +2765,33 @@ export function TimelinePanel({
                           </button>
                         </div>
                       )}
+                    </div>
+                  );
+                })}
+
+                {/* Authentic iMovie / Premiere Pro bowtie transition icons straddling the cut seams cleanly above trim grips */}
+                {v1.map((clip, clipIdx) => {
+                  if (clip.transition_in === "cut" || clipIdx === 0) return null;
+                  const trimmedIdx = liveTrim
+                    ? v1.findIndex((c) => c.id === liveTrim.clipId)
+                    : -1;
+                  const rippleShiftSec =
+                    liveTrim && trimmedIdx >= 0 && clipIdx > trimmedIdx
+                      ? liveTrim.side === "right"
+                        ? liveTrim.deltaSec
+                        : -liveTrim.deltaSec
+                      : 0;
+                  const seamX = Math.max(7, (clip.timeline_start + rippleShiftSec) * pxPerSec);
+                  return (
+                    <div
+                      key={`tr-${clip.id}`}
+                      className="v1-transition-bowtie"
+                      style={{ left: seamX - 8 }}
+                      title={`Transition: ${clip.transition_in.replace("_", " ")} (${clip.transition_sec.toFixed(1)}s)`}
+                    >
+                      <svg viewBox="0 0 12 10" width="10" height="8" aria-hidden="true">
+                        <path d="M1 1 L6 5 L1 9 Z M11 1 L6 5 L11 9 Z" fill="currentColor" />
+                      </svg>
                     </div>
                   );
                 })}

@@ -2132,7 +2132,7 @@ export default function App() {
             ...tl,
             video_clips: tl.video_clips.map((c) =>
               c.id === clipId
-                ? { ...c, duration: Math.max(0.8, c.duration + delta) }
+                ? { ...c, duration: Math.max(0.6, Math.round((c.duration + delta) * 100) / 100) }
                 : c
             ),
           })
