@@ -469,6 +469,7 @@ pub enum DiffHunkKind {
     AddOverlay,
     RemoveOverlay,
     ModifyAudio,
+    RemoveAudio,
     ModifyStyle,
 }
 

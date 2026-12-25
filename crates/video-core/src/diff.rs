@@ -146,7 +146,29 @@ pub fn compute_timeline_diff(
         }
     }
 
-    // 4. Audio additions / updates
+    // 4. Audio removals / additions / updates
+    for old_au in &base.audio_clips {
+        if !proposed.audio_clips.iter().any(|a| a.id == old_au.id) {
+            hunks.push(DiffHunk {
+                id: format!("hunk-{seq:02}"),
+                kind: DiffHunkKind::RemoveAudio,
+                summary: format!("Remove audio track '{}'", old_au.asset_id),
+                reason: "Soundtrack removed".to_string(),
+                time_range: TimeRange {
+                    start: old_au.timeline_start,
+                    end: old_au.timeline_start + old_au.duration,
+                },
+                status: DiffHunkStatus::Pending,
+                target_id: Some(old_au.id.clone()),
+                before_clip: None,
+                after_clip: None,
+                after_overlay: None,
+                after_audio: None,
+                after_style: None,
+            });
+            seq += 1;
+        }
+    }
     for new_au in &proposed.audio_clips {
         if base.audio_clips.iter().find(|a| a.id == new_au.id) != Some(new_au) {
             hunks.push(DiffHunk {
@@ -301,6 +323,11 @@ pub fn materialize_diff(
                 if let Some(ov) = &hunk.after_overlay {
                     out.overlays.retain(|o| o.id != ov.id);
                     out.overlays.push(ov.clone());
+                }
+            }
+            DiffHunkKind::RemoveAudio => {
+                if let Some(tid) = &hunk.target_id {
+                    out.audio_clips.retain(|a| &a.id != tid);
                 }
             }
             DiffHunkKind::ModifyAudio => {

@@ -333,22 +333,36 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       activeClipNow.volume > 0.05
   );
 
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!el || !primaryAudio || !primaryAudioAsset) return;
+  const computeLiveAudioGain = (t: number): number => {
+    if (!primaryAudio) return 0;
+    const rel = t - primaryAudio.timeline_start;
+    if (rel < 0 || rel > primaryAudio.duration) return 0;
+    let env = 1;
+    if (primaryAudio.fade_in > 0.02 && rel < primaryAudio.fade_in) {
+      env *= Math.max(0, rel / primaryAudio.fade_in);
+    }
+    const rem = primaryAudio.duration - rel;
+    if (primaryAudio.fade_out > 0.02 && rem < primaryAudio.fade_out) {
+      env *= Math.max(0, rem / primaryAudio.fade_out);
+    }
     const duckFactor = v1HasLiveSpeech && primaryAudio.duck_under_speech ? 0.25 : 1.0;
-    el.muted = muted;
-    el.volume = Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor));
-  }, [muted, masterVol, primaryAudio, primaryAudioAsset, v1HasLiveSpeech]);
+    return Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor * env));
+  };
 
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !primaryAudio || !primaryAudioAsset) return;
-    const targetAudioTime = Math.max(
-      0,
-      currentTime - primaryAudio.timeline_start + primaryAudio.source_in
-    );
-    if (isPlaying) {
+    el.muted = muted;
+    el.volume = computeLiveAudioGain(currentTime);
+  }, [muted, masterVol, primaryAudio, primaryAudioAsset, v1HasLiveSpeech, currentTime]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !primaryAudio || !primaryAudioAsset) return;
+    const relTime = currentTime - primaryAudio.timeline_start;
+    const inAudioWindow = relTime >= 0 && relTime <= primaryAudio.duration;
+    const targetAudioTime = Math.max(0, relTime + primaryAudio.source_in);
+    if (isPlaying && inAudioWindow) {
       if (Math.abs(el.currentTime - targetAudioTime) > 0.45) {
         try {
           el.currentTime = targetAudioTime;
@@ -361,7 +375,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
     } else {
       if (!el.paused) el.pause();
-      if (Math.abs(el.currentTime - targetAudioTime) > 0.2) {
+      if (inAudioWindow && Math.abs(el.currentTime - targetAudioTime) > 0.2) {
         try {
           el.currentTime = targetAudioTime;
         } catch {
@@ -400,9 +414,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           // ignore
         }
         el.muted = muted;
-        const duckFactor = v1HasLiveSpeech && primaryAudio.duck_under_speech ? 0.25 : 1.0;
-        el.volume = Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor));
-        void el.play().catch(() => {});
+        const tPlay = currentTime >= totalDur ? 0 : currentTime;
+        el.volume = computeLiveAudioGain(tPlay);
+        if (tPlay >= primaryAudio.timeline_start && tPlay <= primaryAudio.timeline_start + primaryAudio.duration) {
+          void el.play().catch(() => {});
+        }
       }
       if (activeClipNow && activeClipAsset?.kind === "video") {
         const vSrc = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);

@@ -48,6 +48,7 @@ export type DiffHunkKind =
   | "add_overlay"
   | "remove_overlay"
   | "modify_audio"
+  | "remove_audio"
   | "modify_style";
 export type LintSeverity = "error" | "warning" | "info";
 export type AutonomyMode = "autopilot" | "copilot" | "manual";

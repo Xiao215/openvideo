@@ -163,9 +163,9 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 
 Score 5 axes (0-100):
-- "typography": contrast, expressive editorial hierarchy, legibility, safe margins, zero clipping/overlap
+- "typography": contrast, expressive editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
 - "composition": balance, focal clarity, negative space, clean upper/lower separation, zero HUD clutter
-- "graphics_craft": cinema lighting & color grade, sharp detail, zero additive blowout, realistic proportions & paths
+- "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale (penalize tiny <5% specks or faint invisible ripples!), zero additive blowout, realistic proportions & paths
 - "motion_flow": cross-panel progression (#1 -> #2 -> #3 -> #4), smooth animation & pacing
 - "prompt_fidelity": how impressively the rendered output delivers the user's vision
 

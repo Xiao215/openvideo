@@ -484,4 +484,35 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(cfg.summary.trains).toBe(1);
     expect(cfg.summary.totalDistanceKm).toBeGreaterThan(10000);
   });
+
+  it("computes and materializes remove_audio and modify_audio diff hunks cleanly", () => {
+    const proj = makeProject();
+    const base = {
+      ...proj.branches.main!,
+      audio_clips: [
+        {
+          id: "au01",
+          asset_id: "a01",
+          track: 2,
+          timeline_start: 0,
+          duration: 12,
+          source_in: 0,
+          volume: 0.75,
+          fade_in: 1.0,
+          fade_out: 2.0,
+          duck_under_speech: true,
+        },
+      ],
+    };
+    const noMusic = { ...base, audio_clips: [] };
+    const rmDiff = computeTimelineDiff("d-rm-audio", "Remove background music", base, noMusic);
+    expect(rmDiff.hunks.length).toBe(1);
+    expect(rmDiff.hunks[0]!.kind).toBe("remove_audio");
+
+    const appliedRm = materializeDiff(base, rmDiff, true);
+    expect(appliedRm.audio_clips.length).toBe(0);
+
+    const rejectedRm = materializeDiff(base, setHunkStatus(rmDiff, rmDiff.hunks[0]!.id, "rejected"), false);
+    expect(rejectedRm.audio_clips.length).toBe(1);
+  });
 });

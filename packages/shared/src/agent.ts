@@ -488,7 +488,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * "custom_canvas": UNIVERSAL PROGRAMMABLE ANIMATION ENGINE! Use this for ANY bespoke visual, creature, particle system, illustration, weather, chart, or creative effect not covered by presets (e.g. a glowing blue whale flying through the sky, falling sakura/snow/confetti/fireflies, launching rocket, audio equalizer bars, animated hand-drawn diagram, fireworks, floating lanterns, comic speedlines, retro synthwave grid)!
     Provide a crisp short label in "text" (e.g. "Flying Whale") AND set "render_code": a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent) where ctx is a cleared transparent CanvasRenderingContext2D over the video, w & h are pixel dimensions (scale using s = Math.min(w, h) / 1080), t is local seconds (0..dur), p is progress (0..1), accent is hex color.
     STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 Apple/Pixar/Studio Ghibli/Spotify Wrapped polish, NEVER flat primitive clip-art or over-blown neon!):
-    - Silhouette & Anatomy: Build rich organic multi-segment bezier paths, layered depth (far wing/fin darker behind body, near fin lighter in front), tapered edges, and realistic proportions.
+    - Silhouette, Scale & Anatomy: Make hero subjects bold and unmistakable (25-45% of frame width/height, NEVER tiny <5% specks!). Build rich organic multi-segment bezier paths, layered translucent flowing fins/wings/tails (far side darker behind body, near side lighter in front), tapered edges, and clearly visible secondary accents (ripples/petals/particles at 0.25-0.65 opacity, never faint invisible 0.05 lines!).
     - Cinema Color & Anti-Blowout Lighting: Use moody desaturated cinema dark-slate palettes (#050a14..#0e1726) with restrained jewel-tone accents, multi-stop gradients, rim highlights, and crisp contact shadows. NEVER stack many "lighter"/additive trails on top of each other (that causes ugly white/yellow clipping blobs!); keep historical trails alpha-blended ("source-over") at 0.25-0.32 opacity and reserve soft bloom strictly for the active focal subject!
     - Typography & Composition: Pair expressive display typography with clean tabular metrics; keep focal subjects cleanly separated from top/bottom text safe zones so nothing ever collides.
     - Secondary Motion & Particles: Add subtle organic secondary motion (trailing wake/mist/stardust particles, undulating fins/ribbons, parallax depth layers) and smooth cubic ease-in/out fade at edges of p (Math.min(1, p / 0.12) * Math.min(1, (1 - p) / 0.12)).
@@ -501,6 +501,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * letterbox: boolean, vignette: boolean, film_grain: 0..0.5, chapter_bar: boolean
   * sound_fx: boolean (procedural DSP transition whooshes, title sub-bass hits, callout/stinger pops!)
   * voice_enhance: boolean (studio vocal EQ & compression!)
+  * audio_clips: control soundtrack volume (0..1.5), fade_in (0..8s, set 0 for instant drop!), fade_out (0..8s), source_in (offset into song in seconds), timeline_start, duck_under_speech (true/false), or return audio_clips: [] to remove background music completely!
 
 RULES FOR "mode": "edit":
 - Keep clip IDs stable for unchanged clips so the Timeline Diff highlights ONLY what changed!
@@ -1051,9 +1052,18 @@ function sanitizeProposedTimeline(
             timeline_start: Math.max(0, Number(a.timeline_start) || 0),
             duration: Math.max(1, Number(a.duration) || 30),
             source_in: Math.max(0, Number(a.source_in) || 0),
-            volume: clamp(Number(a.volume) || 0.85, 0.05, 1.2),
-            fade_in: clamp(Number(a.fade_in) || 0.6, 0, 3.0),
-            fade_out: clamp(Number(a.fade_out) || 1.6, 0, 4.0),
+            volume:
+              a.volume === undefined || !Number.isFinite(Number(a.volume))
+                ? 0.85
+                : clamp(Number(a.volume), 0, 1.5),
+            fade_in:
+              a.fade_in === undefined || !Number.isFinite(Number(a.fade_in))
+                ? 0.6
+                : clamp(Number(a.fade_in), 0, 8.0),
+            fade_out:
+              a.fade_out === undefined || !Number.isFinite(Number(a.fade_out))
+                ? 1.6
+                : clamp(Number(a.fade_out), 0, 8.0),
             duck_under_speech: a.duck_under_speech !== false,
           }));
 

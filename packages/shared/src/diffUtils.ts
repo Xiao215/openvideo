@@ -140,13 +140,30 @@ export function computeTimelineDiff(
     }
   }
 
+  for (const oldAu of base.audio_clips) {
+    if (!proposed.audio_clips.some((a) => a.id === oldAu.id)) {
+      hunks.push({
+        id: `hunk-${String(seq++).padStart(2, "0")}`,
+        kind: "remove_audio",
+        summary: `Remove audio '${oldAu.asset_id}'`,
+        reason: "Soundtrack removed",
+        time_range: {
+          start: oldAu.timeline_start,
+          end: oldAu.timeline_start + oldAu.duration,
+        },
+        status: "pending",
+        target_id: oldAu.id,
+      });
+    }
+  }
+
   for (const newAu of proposed.audio_clips) {
     const oldAu = base.audio_clips.find((a) => a.id === newAu.id);
     if (!oldAu || JSON.stringify(oldAu) !== JSON.stringify(newAu)) {
       hunks.push({
         id: `hunk-${String(seq++).padStart(2, "0")}`,
         kind: "modify_audio",
-        summary: `${oldAu ? "Update" : "Add"} audio '${newAu.asset_id}'`,
+        summary: `${oldAu ? "Update" : "Add"} audio '${newAu.asset_id}' (${Math.round(newAu.volume * 100)}% · fade ${newAu.fade_in.toFixed(1)}s/${newAu.fade_out.toFixed(1)}s)`,
         reason: "Soundtrack / audio mix",
         time_range: {
           start: newAu.timeline_start,
@@ -272,6 +289,11 @@ export function materializeDiff(
           if (idx >= 0) overlays[idx] = hunk.after_overlay;
           else overlays.push(hunk.after_overlay);
         }
+        break;
+      }
+      case "remove_audio": {
+        const idx = audioClips.findIndex((a) => a.id === hunk.target_id);
+        if (idx >= 0) audioClips.splice(idx, 1);
         break;
       }
       case "modify_audio": {

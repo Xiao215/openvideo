@@ -1,6 +1,6 @@
 import type { OpenAiConfig } from "./types";
 
-const DEFAULT_TIMEOUT_MS = 65_000;
+const DEFAULT_TIMEOUT_MS = 150_000;
 
 export type ChatContentPart =
   | { type: "text"; text: string }

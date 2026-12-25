@@ -482,7 +482,8 @@ const server = http.createServer(async (req, res) => {
       const text = await upstream.text();
       res.writeHead(upstream.status, {
         "Content-Type": upstream.headers.get("content-type") || "application/json",
-        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+        "Vary": "Origin",
       });
       res.end(text);
       return;
