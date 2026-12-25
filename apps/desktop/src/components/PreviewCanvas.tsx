@@ -1693,17 +1693,17 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     () => ({
       captureCompositedStrip: async (targetTimeline, moments) => {
         const isVert = targetTimeline.height > targetTimeline.width;
-        const capW = isVert ? 360 : 640;
-        const capH = isVert ? 640 : 360;
+        const capW = isVert ? 540 : 960;
+        const capH = isVert ? 960 : 540;
         const off = document.createElement("canvas");
         off.width = capW;
         off.height = capH;
 
-        // Also composite a single crisp 2x2 Contact Sheet (5x smaller payload + unified temporal view for VLM!)
+        // Composite a crisp HD 2x2 Contact Sheet so small PiP typography & shadows stay razor-sharp for the VLM Critic!
         const cols = 2;
         const rows = Math.max(1, Math.ceil(moments.length / 2));
-        const tileW = isVert ? 270 : 440;
-        const tileH = isVert ? 480 : 248;
+        const tileW = isVert ? 360 : 720;
+        const tileH = isVert ? 640 : 405;
         const gap = 8;
         const sheet = document.createElement("canvas");
         sheet.width = cols * tileW + (cols + 1) * gap;
@@ -1790,7 +1790,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           samples.push({
             timestamp_sec: m.timeSec,
             label: m.label,
-            data_url: off.toDataURL("image/jpeg", 0.8),
+            data_url: off.toDataURL("image/jpeg", 0.88),
           });
         }
 
@@ -1803,7 +1803,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         }
         return {
           frames: samples,
-          contactSheetDataUrl: sheet.toDataURL("image/jpeg", 0.78),
+          contactSheetDataUrl: sheet.toDataURL("image/jpeg", 0.9),
         };
       },
       toggleMute: () => {

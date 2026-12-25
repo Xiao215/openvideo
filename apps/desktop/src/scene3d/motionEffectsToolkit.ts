@@ -301,28 +301,39 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, w, h);
     } else if (style === "film_burn") {
-      ctx.globalCompositeOperation = "lighter";
-      const bloom = peak ** 0.9;
+      // Authentic 35mm organic amber/crimson light-leak burn (rich texture, NEVER flat white blowout!)
+      const bloom = peak ** 1.1;
+      // Subtle dark burnt-celluloid vignette framing the edges
+      const edgeVig = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.25, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+      edgeVig.addColorStop(0, "rgba(0,0,0,0)");
+      edgeVig.addColorStop(1, `rgba(28, 6, 4, ${(0.52 * bloom).toFixed(3)})`);
+      ctx.fillStyle = edgeVig;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.globalCompositeOperation = "screen";
       const spots = [
-        [w * (0.18 + 0.58 * p), h * 0.45, Math.max(w, h) * (0.45 + 0.55 * bloom), "rgba(255, 132, 36, 0.95)"],
-        [w * (0.82 - 0.52 * p), h * 0.56, Math.max(w, h) * (0.38 + 0.5 * bloom), "rgba(255, 58, 42, 0.85)"],
-        [w * (0.48 + 0.2 * Math.sin(p * 6)), h * 0.32, Math.max(w, h) * (0.28 + 0.42 * bloom), "rgba(255, 226, 130, 0.92)"],
+        [w * (0.14 + 0.68 * p), h * 0.44, Math.max(w, h) * (0.34 + 0.34 * bloom), "rgba(255, 118, 28, 0.86)", "rgba(190, 32, 16, 0.36)"],
+        [w * (0.86 - 0.58 * p), h * 0.58, Math.max(w, h) * (0.28 + 0.3 * bloom), "rgba(235, 42, 34, 0.76)", "rgba(120, 14, 18, 0.28)"],
+        [w * (0.45 + 0.22 * Math.sin(p * 5)), h * 0.34, Math.max(w, h) * (0.2 + 0.24 * bloom), "rgba(255, 198, 96, 0.74)", "rgba(240, 88, 24, 0.24)"],
       ];
-      for (const [cx, cy, r, c] of spots) {
+      for (const [cx, cy, r, c0, c1] of spots) {
         const g = ctx.createRadialGradient(cx as number, cy as number, 0, cx as number, cy as number, r as number);
-        g.addColorStop(0, c as string);
-        g.addColorStop(0.45, "rgba(235, 84, 24, 0.45)");
+        g.addColorStop(0, c0 as string);
+        g.addColorStop(0.5, c1 as string);
         g.addColorStop(1, "rgba(0, 0, 0, 0)");
-        ctx.globalAlpha = bloom;
+        ctx.globalAlpha = bloom * 0.88;
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, w, h);
       }
-      // Hot overexposure core at peak
-      if (peak > 0.65) {
-        ctx.globalAlpha = ((peak - 0.65) / 0.35) * 0.72;
-        ctx.fillStyle = "#fff4d6";
-        ctx.fillRect(0, 0, w, h);
-      }
+      // Crisp localized golden-amber halation streak along right/left gate edge (keeps frame detail visible!)
+      const streakX = w * (0.18 + 0.64 * p);
+      const sg = ctx.createLinearGradient(streakX - w * 0.14, 0, streakX + w * 0.14, 0);
+      sg.addColorStop(0, "rgba(255, 140, 40, 0)");
+      sg.addColorStop(0.5, `rgba(255, 224, 150, ${(0.42 * bloom ** 1.4).toFixed(3)})`);
+      sg.addColorStop(1, "rgba(255, 140, 40, 0)");
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = sg;
+      ctx.fillRect(0, 0, w, h);
     } else if (style === "paper_tear") {
       // Stop-motion quantized 14fps feel for authentic mixed-media paper rip!
       const qP = Math.round(p * 14) / 14;

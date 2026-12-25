@@ -42,11 +42,35 @@ export function pickInspectionTimestamps(
     .filter((o) => o.kind === "custom_canvas")
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
-  // If the timeline is a multi-scene animated explainer (2+ custom_canvas scenes), inspect EVERY act!
+  // If the timeline has multiple custom_canvas overlays, prioritize hero graphic scenes over brief (<1.3s) flash stingers!
   if (customOverlays.length >= 2) {
-    const picks = customOverlays.slice(0, 4);
-    return picks.map((ov, idx) => ({
-      timeSec: clampT(ov.timeline_start + ov.duration * 0.62),
+    const isStinger = (o: Timeline["overlays"][number]) =>
+      o.duration < 1.3 || /fx\.stinger\s*\(/.test(o.render_code ?? "") || /burn|stinger|wipe|flash/i.test(o.text ?? "");
+    const isFullAmbient = (o: Timeline["overlays"][number]) =>
+      o.duration >= total * 0.8 && !/fx\.(paperBg|auroraBg|mapRoute|dataChart|bentoGrid|browserWindow|photoStack)\s*\(/.test(o.render_code ?? "");
+
+    const heroCards = customOverlays.filter((o) => !isStinger(o) && !isFullAmbient(o));
+    const ambientOvs = customOverlays.filter((o) => !isStinger(o) && isFullAmbient(o));
+    const stingerOvs = customOverlays.filter((o) => isStinger(o));
+
+    const prioritized: Array<{ ov: Timeline["overlays"][number]; frac: number }> = [];
+    for (const ov of heroCards.slice(0, 3)) {
+      prioritized.push({ ov, frac: 0.6 });
+    }
+    if (prioritized.length < 4 && stingerOvs.length > 0) {
+      prioritized.push({ ov: stingerOvs[0]!, frac: 0.5 });
+    }
+    if (prioritized.length < 4 && ambientOvs.length > 0) {
+      prioritized.push({ ov: ambientOvs[0]!, frac: 0.25 });
+    }
+    for (const ov of [...heroCards.slice(3), ...stingerOvs.slice(1)]) {
+      if (prioritized.length >= 4) break;
+      prioritized.push({ ov, frac: isStinger(ov) ? 0.5 : 0.62 });
+    }
+    prioritized.sort((a, b) => a.ov.timeline_start - b.ov.timeline_start);
+
+    return prioritized.map(({ ov, frac }, idx) => ({
+      timeSec: clampT(ov.timeline_start + ov.duration * frac),
       label: ov.text?.trim() ? `Scene ${idx + 1}: ${ov.text.trim().slice(0, 22)}` : `Scene ${idx + 1}`,
     }));
   }
@@ -104,6 +128,68 @@ function clampScore(v: unknown, fallback = 75): number {
 }
 
 /**
+ * Deterministic Static Canvas2D Defect Linter for AI-authored `custom_canvas` overlays.
+ * Catches real rendering bugs that low-res thumbnails miss (e.g., leaked ctx.shadowOffsetY +
+ * ctx.shadowColor after shadowBlur=0 causing sharp ghosted double-text/double-shapes!).
+ */
+export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[] {
+  const issues: VisualCritiqueIssue[] = [];
+  for (const ov of timeline.overlays) {
+    if (ov.kind !== "custom_canvas" || !ov.render_code) continue;
+    const code = ov.render_code;
+    const midT = Math.round((ov.timeline_start + ov.duration * 0.5) * 100) / 100;
+
+    // 1. Shadow state leak: non-zero shadowOffsetY/X + shadowColor set, then shadowBlur=0 without clearing shadowColor/offset!
+    const setsNonZeroShadowOffset =
+      /shadowOffset[XY]\s*=\s*(?!0\b)[^;,\n]+/.test(code);
+    const setsShadowColor =
+      /shadowColor\s*=\s*['"](?!transparent|none|rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\))[^'"]+['"]/.test(
+        code
+      );
+    const zerosBlurOnly =
+      /shadowBlur\s*=\s*0\b/.test(code) &&
+      !/shadowOffsetY\s*=\s*0\b/.test(code);
+    const drawsAfterShadow =
+      /fillText\s*\(|strokeText\s*\(/.test(code);
+
+    if (setsNonZeroShadowOffset && setsShadowColor && zerosBlurOnly && drawsAfterShadow) {
+      issues.push({
+        severity: "critical",
+        timestamp_sec: midT,
+        axis: "typography",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") leaks ctx.shadowColor & ctx.shadowOffsetY after shadowBlur=0, causing sharp double-ghosted text and pins.`,
+        fix_directive: `Rewrite ${ov.id} using OpenVideo's built-in state-isolated fx.* helper (e.g. fx.mapRoute / fx.photoCard / fx.kineticTitle) OR wrap every shadow in ctx.save()/ctx.restore() and explicitly reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 before drawing text.`,
+      });
+    }
+
+    // 2. Non-deterministic Math.random() causes flickering frames during export
+    if (/\bMath\.random\s*\(/.test(code)) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: midT,
+        axis: "motion_flow",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") uses Math.random(), which flickers unpredictably between preview and 1080p export.`,
+        fix_directive: `Replace Math.random() in ${ov.id} with deterministic sin/cos hashing or built-in fx.vfx("particles", t, ...).`,
+      });
+    }
+
+    // 3. Unbalanced ctx.save() / ctx.restore() can corrupt subsequent overlays
+    const saves = (code.match(/\bctx\.save\s*\(\s*\)/g) ?? []).length;
+    const restores = (code.match(/\bctx\.restore\s*\(\s*\)/g) ?? []).length;
+    if (saves !== restores) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: midT,
+        axis: "graphics_craft",
+        observation: `Overlay ${ov.id} has unbalanced ctx.save() (${saves}) vs ctx.restore() (${restores}), risking leaked canvas state.`,
+        fix_directive: `Balance every ctx.save() with a matching ctx.restore() inside ${ov.id}.`,
+      });
+    }
+  }
+  return issues;
+}
+
+/**
  * Closed-Loop Visual Critic (inspired by Renderer-in-the-Loop / ManimAgent / FrontierCutBench).
  * Inspects ACTUAL composited frames rendered by CutGraph's live Canvas2D + WebGL2 engine
  * across 5 concrete studio-craft dimensions and outputs pixel-grounded fix directives.
@@ -156,6 +242,14 @@ export async function critiqueRenderedFrames(
     )
     .join("\n");
 
+  const staticIssues = auditCustomCanvasCode(timeline);
+  const staticAlertBlock =
+    staticIssues.length > 0
+      ? `\nSTATIC CANVAS2D CODE AUDIT ALERTS (CONFIRMED BUGS — MUST BE PENALIZED & FIXED):\n${staticIssues
+          .map((s) => `- [${s.severity.toUpperCase()} @ ${s.timestamp_sec}s] ${s.observation}`)
+          .join("\n")}\n`
+      : "";
+
   const parts: ChatContentPart[] = [
     {
       type: "text",
@@ -165,23 +259,23 @@ Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
 PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
-ACTIVE OVERLAYS: ${overlaySummary || "(none)"}
+ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${staticAlertBlock}
 
 STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
-1. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
-2. Texture / Map Pixelation on Zoom: blurry low-res map terrain, blocky sprites, or flat plastic shading -> mark severity "high" on graphics_craft (<72).
-3. Garish / Cartoonish Palette: overly saturated bright green/royal-blue graphics instead of moody, desaturated cinema obsidian/deep-slate contrast -> mark severity "high".
+1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
+2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
+3. Texture / Map Pixelation or Crude Hand-Rolled Cards: blurry low-res terrain, awkward hand-coded cards/maps/burns when built-in fx.* helpers exist, or flat plastic shading -> mark severity "high" on graphics_craft (<72).
 4. HUD / Subject Collision or Weak Hierarchy: text colliding with focal subjects, cramped bottom cards, or generic uniform typography lacking display personality -> mark severity "high" on typography/composition.
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 
 Score 5 axes (0-100):
-- "typography": contrast, expressive editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
+- "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), contrast, editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
 - "composition": balance, focal clarity, negative space, clean upper/lower separation, zero HUD clutter
-- "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale (penalize tiny <5% specks or faint invisible ripples!), zero additive blowout, realistic proportions & paths
+- "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale (penalize tiny <5% specks or faint invisible ripples!), zero additive blowout, clean vector pins/icons (ZERO double-ring shadow clones!)
 - "motion_flow": cross-panel progression (#1 -> #2 -> #3 -> #4), smooth animation & pacing
 - "prompt_fidelity": how impressively the rendered output delivers the user's vision
 
-Keep strings concise (<18 words each, max 3 issues, max 3 strengths) so the JSON is crisp and complete.
+Keep strings concise (<20 words each, max 4 issues, max 3 strengths) so the JSON is crisp and complete.
 Return ONLY raw valid JSON (no markdown fences):
 {"subscores":{"typography":88,"composition":85,"graphics_craft":82,"motion_flow":84,"prompt_fidelity":86},"overall_score":85,"verdict":"refine","summary":"Concise 1-sentence verdict.","strengths":["Strength 1","Strength 2"],"issues":[{"severity":"high","timestamp_sec":2.1,"axis":"graphics_craft","observation":"Specific flaw seen in panel","fix_directive":"Specific actionable fix"}]}`,
     },
@@ -190,7 +284,7 @@ Return ONLY raw valid JSON (no markdown fences):
   if (contactSheetDataUrl) {
     parts.push({
       type: "image_url",
-      image_url: { url: contactSheetDataUrl, detail: "auto" },
+      image_url: { url: contactSheetDataUrl, detail: "high" },
     });
   } else {
     for (const frame of frames) {
@@ -200,7 +294,7 @@ Return ONLY raw valid JSON (no markdown fences):
       });
       parts.push({
         type: "image_url",
-        image_url: { url: frame.data_url, detail: "auto" },
+        image_url: { url: frame.data_url, detail: "high" },
       });
     }
   }
@@ -255,7 +349,7 @@ Return ONLY raw valid JSON (no markdown fences):
     "motion_flow",
     "prompt_fidelity",
   ]);
-  const issues: VisualCritiqueIssue[] = (raw.issues ?? [])
+  const vlmIssues: VisualCritiqueIssue[] = (raw.issues ?? [])
     .filter((i) => i && typeof i.observation === "string" && i.observation.trim().length > 0)
     .slice(0, 5)
     .map((i) => ({
@@ -273,19 +367,30 @@ Return ONLY raw valid JSON (no markdown fences):
       fix_directive: String(i.fix_directive || "Improve visual clarity and polish.").trim(),
     }));
 
+  // Merge deterministic static Canvas2D code-audit issues first so VLM can never overlook shadow leaks or state bugs!
+  const issues: VisualCritiqueIssue[] = [...staticIssues, ...vlmIssues].slice(0, 5);
+  const hasCriticalStatic = staticIssues.some((s) => s.severity === "critical");
+  if (hasCriticalStatic) {
+    subscores.typography = Math.min(subscores.typography, 52);
+    subscores.graphics_craft = Math.min(subscores.graphics_craft, 58);
+  }
+  const adjustedOverall = hasCriticalStatic ? Math.min(overall_score, 62) : overall_score;
+
   const hasSevere = issues.some((i) => i.severity === "critical" || i.severity === "high");
   const verdict: "ship" | "refine" =
-    overall_score >= 88 && !hasSevere && raw.verdict !== "refine" ? "ship" : "refine";
+    adjustedOverall >= 88 && !hasSevere && raw.verdict !== "refine" ? "ship" : "refine";
 
   return {
     pass,
-    overall_score,
+    overall_score: adjustedOverall,
     verdict,
     subscores,
     summary:
-      typeof raw.summary === "string" && raw.summary.trim()
+      hasCriticalStatic
+        ? `${staticIssues[0]!.observation}`
+        : typeof raw.summary === "string" && raw.summary.trim()
         ? raw.summary.trim()
-        : `Visual Craft Score: ${overall_score}/100.`,
+        : `Visual Craft Score: ${adjustedOverall}/100.`,
     strengths: Array.isArray(raw.strengths)
       ? raw.strengths.map(String).filter(Boolean).slice(0, 4)
       : [],
@@ -323,7 +428,7 @@ I rendered your Pass ${report.pass} cut and inspected the actual output pixels (
 ${issueLines || "- Elevate visual craft, contrast, depth, shading, and animation fluidity to broadcast quality."}
 ${keepLines}
 
-If this edit uses a "custom_canvas" overlay, UPGRADE its "render_code" substantially — add rich multi-layer shading, specular highlights, atmospheric rim glow, soft shadows, refined silhouette anatomy/proportions, smooth organic easing, and balanced composition so Pass ${
+If this edit uses "custom_canvas" overlays, PREFER OpenVideo's built-in state-isolated fx.* helpers (fx.mapRoute, fx.stinger, fx.vfx, fx.photoStack, fx.browserWindow, fx.terminalCard, fx.bentoGrid, fx.kineticTitle, fx.wordPop, fx.dataChart) instead of hand-rolling raw ctx.shadowOffsetY/ctx.arc boilerplate! If writing any custom ctx shadows, ALWAYS wrap them in ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & icons stay razor-sharp with ZERO ghosted double-rendering, aiming for 90+/100 on Pass ${
     report.pass + 1
-  } scores 90+/100!`;
+  }!`;
 }

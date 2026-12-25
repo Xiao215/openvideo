@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applySpatialPinZoom,
+  auditCustomCanvasCode,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
@@ -543,5 +544,89 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(packed.overlays[3]!.timeline_start).toBe(15);
     expect(packed.overlays[3]!.duration).toBe(5);
     expect(timelineDuration(packed)).toBe(20);
+  });
+
+  it("audits custom_canvas shadow state leaks (double-ghosted text) and prioritizes hero overlays over brief stingers", () => {
+    const proj = makeProject();
+    const leakyTimeline = {
+      ...proj.branches.main!,
+      overlays: [
+        {
+          id: "ov_amb",
+          kind: "custom_canvas" as const,
+          timeline_start: 0,
+          duration: 30,
+          text: "Warm Atmosphere",
+          x: 0.5,
+          y: 0.5,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.vfx('light_leak', t, { intensity: 0.4 });",
+        },
+        {
+          id: "ov_burn1",
+          kind: "custom_canvas" as const,
+          timeline_start: 2.4,
+          duration: 0.7,
+          text: "Film Burn",
+          x: 0.5,
+          y: 0.5,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.stinger('film_burn', p);",
+        },
+        {
+          id: "ov_map",
+          kind: "custom_canvas" as const,
+          timeline_start: 7.0,
+          duration: 3.3,
+          text: "Map Route",
+          x: 0.5,
+          y: 0.5,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code:
+            "ctx.save(); ctx.shadowColor='rgba(0,0,0,0.55)'; ctx.shadowBlur=36; ctx.shadowOffsetY=10; ctx.fillRect(0,0,100,100); ctx.shadowColor='#f5b642'; ctx.shadowBlur=14; ctx.stroke(); ctx.shadowBlur=0; ctx.fillText('Harbourfront', 10, 20); ctx.restore();",
+        },
+        {
+          id: "ov_burn2",
+          kind: "custom_canvas" as const,
+          timeline_start: 10.0,
+          duration: 0.7,
+          text: "Film Burn",
+          x: 0.5,
+          y: 0.5,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.stinger('film_burn', p);",
+        },
+      ],
+    };
+
+    const issues = auditCustomCanvasCode(leakyTimeline);
+    expect(issues.some((i) => i.severity === "critical" && i.axis === "typography" && i.observation.includes("ov_map"))).toBe(true);
+
+    // Hero overlay ("Map Route") MUST be sampled by pickInspectionTimestamps even with ambient + multiple stingers
+    const moments = pickInspectionTimestamps(leakyTimeline, proj);
+    expect(moments.some((m) => m.label.includes("Map Route"))).toBe(true);
+
+    // Clean fx.mapRoute implementation should produce 0 static issues
+    const cleanTimeline = {
+      ...leakyTimeline,
+      overlays: leakyTimeline.overlays.map((o) =>
+        o.id === "ov_map"
+          ? {
+              ...o,
+              render_code:
+                "fx.mapRoute([{x:0.15,y:0.7,label:'Maple Park'},{x:0.5,y:0.5,label:'Harbourfront'},{x:0.85,y:0.2,label:'CN Tower'}], w*0.56, h*0.08, w*0.38, h*0.46, p, { title: 'THE ROUTE' });",
+            }
+          : o
+      ),
+    };
+    expect(auditCustomCanvasCode(cleanTimeline)).toHaveLength(0);
   });
 });
