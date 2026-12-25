@@ -388,7 +388,11 @@ export default function App() {
       // Cmd/Ctrl+E: Open Export MP4 modal
       if (mod && key === "e" && !isInput) {
         e.preventDefault();
-        if (project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
+        if (
+          project &&
+          activeBaseTimeline &&
+          (activeBaseTimeline.video_clips.length > 0 || activeBaseTimeline.overlays.length > 0)
+        ) {
           setShowExportModal(true);
         }
         return;
@@ -742,7 +746,7 @@ export default function App() {
 
   const handleCritiqueCut = async () => {
     if (!project || !displayTimeline || !aiConnected) return;
-    if (displayTimeline.video_clips.length === 0) return;
+    if (displayTimeline.video_clips.length === 0 && displayTimeline.overlays.length === 0) return;
 
     setBusy(true);
     setBusyLabel("Rendering composited frames for Visual Critic...");
@@ -966,8 +970,11 @@ export default function App() {
       abortRef.current = controller;
 
       try {
-        const hasClips = (curBaseTl?.video_clips.length ?? 0) > 0;
-        if (!hasClips || !curProj.story_plan) {
+        const hasVisualAssets = curProj.assets.some((a) => a.kind !== "audio" && !a.signals.culled);
+        const hasTimelineContent =
+          (curBaseTl?.video_clips.length ?? 0) > 0 || (curBaseTl?.overlays.length ?? 0) > 0;
+        const isPureMotionRequest = !hasVisualAssets || skill === "editorial_explainer";
+        if (!isPureMotionRequest && (!hasTimelineContent || !curProj.story_plan)) {
           setBusyLabel("Pass 1: Drafting Story Plan...");
           const plan = aiConnected
             ? await generateStoryPlan(aiConfig, curProj, prompt, skill, controller.signal)
@@ -1009,11 +1016,8 @@ export default function App() {
             ? materializeDiff(curBaseTl!, curProj.pending_diff, true)
             : curBaseTl!;
           const total = Math.max(
-            workingTl.video_clips.reduce(
-              (m, c) => Math.max(m, c.timeline_start + c.duration),
-              0
-            ),
-            10
+            timelineDuration(workingTl),
+            20
           );
           const recentHistory = messagesRef.current
             .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
@@ -1045,7 +1049,10 @@ export default function App() {
               )
             : {
                 mode: "edit" as const,
-                ...buildDeterministicCut(curProj, curProj.story_plan),
+                ...buildDeterministicCut(
+                  curProj,
+                  curProj.story_plan ?? buildDeterministicStoryPlan(curProj, prompt, skill)
+                ),
                 reply: "Re-assembled timeline deterministically.",
               };
 
@@ -1095,9 +1102,14 @@ export default function App() {
                     top_fix: rev1.issues[0]?.observation,
                   });
 
-                  // Multi-Pass Autonomous Refinement (up to 2 automatic polish passes until score >= 88!)
+                  // Multi-Pass Autonomous Reviewer Loop with Automatic Regression Rollback!
+                  let bestRes = finalRes;
+                  let bestProj = finalProj;
+                  let bestReview = rev1;
+                  let bestScore = rev1.overall_score;
                   let latestRev = rev1;
                   let latestSheet = cap1.contactSheetDataUrl;
+
                   for (let refPass = 2; refPass <= 3; refPass++) {
                     if (
                       latestRev.verdict !== "refine" ||
@@ -1107,7 +1119,7 @@ export default function App() {
                       break;
                     }
                     setBusyLabel(
-                      `Pass ${refPass} Refine: Fixing visual issues (Pass ${refPass - 1} scored ${latestRev.overall_score}/100)...`
+                      `Pass ${refPass} Refine: Fixing visual issues (best so far: ${bestScore}/100)...`
                     );
                     const refinePrompt = buildRefinementInstruction(prompt, latestRev);
                     const frameAtts: ChatAttachment[] = [
@@ -1122,7 +1134,7 @@ export default function App() {
                     ];
                     const refined = await applyInlineRangeEdit(
                       aiConfig,
-                      finalProj,
+                      bestProj,
                       refinePrompt,
                       { start: 0, end: total },
                       activePin,
@@ -1136,13 +1148,16 @@ export default function App() {
                       }
                     );
                     if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
-                    finalRes = refined;
-                    finalProj = { ...curProj, pending_diff: refined.diff };
-                    await persistProject(finalProj);
+                    const candidateProj: Project = { ...curProj, pending_diff: refined.diff };
+                    await persistProject(candidateProj, false);
 
-                    setBusyLabel(`Pass ${refPass} Verify: Re-watching refined render...`);
+                    setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
                     const afterTlNext = materializeDiff(curBaseTl!, refined.diff, true);
-                    const momentsNext = pickInspectionTimestamps(afterTlNext, finalProj, refined.diff);
+                    const momentsNext = pickInspectionTimestamps(
+                      afterTlNext,
+                      candidateProj,
+                      refined.diff
+                    );
                     const capNext = await previewCanvasRef.current.captureCompositedStrip(
                       afterTlNext,
                       momentsNext
@@ -1150,7 +1165,7 @@ export default function App() {
                     if (capNext.frames.length === 0 || controller.signal.aborted) break;
                     const revNext = await critiqueRenderedFrames(
                       aiConfig,
-                      finalProj,
+                      candidateProj,
                       afterTlNext,
                       capNext.frames,
                       prompt,
@@ -1158,18 +1173,36 @@ export default function App() {
                       controller.signal,
                       capNext.contactSheetDataUrl
                     );
-                    const prevScore = latestRev.overall_score;
-                    latestRev = revNext;
-                    latestSheet = capNext.contactSheetDataUrl;
-                    finalReview = revNext;
+                    const regressed = revNext.overall_score < bestScore;
                     passHistory.push({
                       pass: refPass,
                       overall_score: revNext.overall_score,
                       verdict: revNext.verdict,
                       top_fix: revNext.issues[0]?.observation,
+                      reverted: regressed,
                     });
-                    // Stop early if score plateaued or reached studio-grade bar (>= 88)
-                    if (revNext.overall_score >= 88 || revNext.overall_score <= prevScore) break;
+
+                    if (regressed) {
+                      // Automatic Reviewer Rollback: revert to the higher-scoring cut!
+                      finalRes = bestRes;
+                      finalProj = bestProj;
+                      finalReview = bestReview;
+                      await persistProject(bestProj, false);
+                      break;
+                    }
+
+                    // Promote improved candidate as new best cut
+                    bestRes = refined;
+                    bestProj = candidateProj;
+                    bestReview = revNext;
+                    bestScore = revNext.overall_score;
+                    finalRes = bestRes;
+                    finalProj = bestProj;
+                    finalReview = bestReview;
+                    latestRev = revNext;
+                    latestSheet = capNext.contactSheetDataUrl;
+
+                    if (bestScore >= 88) break;
                   }
                 }
               } catch (reviewErr) {
@@ -1180,13 +1213,19 @@ export default function App() {
             const steps = [
               `${finalRes.diff.hunks.length} diff hunks ready — toggle Before/Split/After in the preview or click Accept All.`,
             ];
-            if (passHistory.length === 2) {
+            if (passHistory.length >= 2) {
+              const revertedPass = passHistory.find((p) => p.reverted);
+              const scoreChain = passHistory
+                .map((p) => `Pass ${p.pass} (${p.overall_score}/100${p.reverted ? " ↩ reverted" : ""})`)
+                .join(" → ");
               steps.unshift(
-                `Self-reviewed rendered frames & auto-refined: Pass 1 (${passHistory[0]!.overall_score}/100) → Pass 2 (${passHistory[1]!.overall_score}/100).`
+                revertedPass
+                  ? `Reviewer Agent compared passes: ${scoreChain} — kept stronger cut.`
+                  : `Reviewer Agent verified & polished render: ${scoreChain}.`
               );
             } else if (finalReview) {
               steps.unshift(
-                `Watched ${finalReview.sampled_frames.length} rendered frames — Visual Craft Score: ${finalReview.overall_score}/100.`
+                `Reviewer Agent watched ${finalReview.sampled_frames.length} rendered frames — Visual Craft Score: ${finalReview.overall_score}/100.`
               );
             }
             pushMsg("assistant", finalRes.reply, steps, {
@@ -1815,7 +1854,10 @@ export default function App() {
       autoReview={autoReview}
       onToggleAutoReview={() => setAutoReview((v) => !v)}
       critique={vlmCritique}
-      hasClips={(displayTimeline?.video_clips.length ?? 0) > 0}
+      hasClips={
+        (displayTimeline?.video_clips.length ?? 0) > 0 ||
+        (displayTimeline?.overlays.length ?? 0) > 0
+      }
       busy={busy}
       busyLabel={busyLabel}
       aiConnected={aiConnected}

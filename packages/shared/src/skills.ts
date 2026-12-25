@@ -25,6 +25,21 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
 - MIXED VIDEO + PHOTO: When real video clips (.mp4/.mov) are available, slice multiple highlight windows using distinct source_in timestamps (and optional 0.75x slow-mo or 1.4x speed-up) interleaved with still photos!
 - DO-NO-HARM: Never select assets marked culled=true. Keep color natural unless a stylistic look matches the prompt.`,
   },
+  editorial_explainer: {
+    id: "editorial_explainer",
+    name: "Editorial Explainer",
+    tagline: "Vox / Johnny Harris / documentary motion graphics: paper desks, quote strips, tactile dials, data charts & chapter rails",
+    defaultDurationSec: 28,
+    systemDirectives: `EDITING SKILL: EDITORIAL / DOCUMENTARY MOTION-GRAPHIC EXPLAINER (Vox / Johnny Harris / 分不清大小王 Style)
+- Think like a documentary motion designer, NOT an iMovie slideshow! Use multi-scene full-frame "custom_canvas" scenes leveraging the built-in \`fx\` Editorial Motion Design Toolkit (fx.paperBg, fx.photoCard, fx.quoteStrips, fx.rotaryDial, fx.stamp, fx.editorialText, fx.dataChart, fx.chapterRail, fx.drawEmblem).
+- Structure every explainer into 3-5 distinct visual acts (4-7s each) with deliberate palette shifts across acts (e.g., charcoal dark intro -> emerald_dark tactile rotary dial -> warm_paper archival desk & data chart -> crimson_noir or editorial_navy conclusion).
+- Vary visual metaphors across scenes: NEVER repeat the same layout twice! Mix:
+  1. Archival photo/emblem card (fx.photoCard) + progressive date/location/headline typography (fx.editorialText) + newspaper quote strips with animated highlighter sweep (fx.quoteStrips).
+  2. Tactile mechanical metaphor (fx.rotaryDial) turning smoothly across policy/state stages + spring-slammed legal stamp (fx.stamp).
+  3. Animated documentary data chart (fx.dataChart) on warm textured paper showing clear historical jump/contrast.
+  4. Persistent bottom chapter roadmap rail (fx.chapterRail) tracking the current act seamlessly across all scenes!
+- Pure-animation projects (0 video clips) are first-class: generate full-screen sequential custom_canvas overlays cleanly from t=0 with zero overlap or black gaps, and crisp readable CJK/Latin typography!`,
+  },
   talking_head: {
     id: "talking_head",
     name: "Talking-Head + B-Roll",

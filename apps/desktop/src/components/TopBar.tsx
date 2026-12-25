@@ -191,7 +191,10 @@ export function TopBar({
 
         <button
           className="icon-action-btn topbar-export-btn"
-          disabled={!activeTl || activeTl.video_clips.length === 0}
+          disabled={
+            !activeTl ||
+            (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0)
+          }
           onClick={onOpenExport}
           title="Export MP4 / FCPXML (⌘E)"
           aria-label="Export MP4"

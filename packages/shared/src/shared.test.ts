@@ -20,6 +20,7 @@ import {
   splitClipAtTime,
   swapClipAlternative,
   tightenSpeechTimeline,
+  timelineDuration,
   type MediaAsset,
   type Project,
 } from "./index";
@@ -514,5 +515,33 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
 
     const rejectedRm = materializeDiff(base, setHunkStatus(rmDiff, rmDiff.hunks[0]!.id, "rejected"), false);
     expect(rejectedRm.audio_clips.length).toBe(1);
+  });
+
+  it("preserves full duration and all scenes on pure-animation (zero-footage) timelines", () => {
+    const proj = makeProject();
+    const pureAnim = {
+      ...proj.branches.main!,
+      video_clips: [],
+      audio_clips: [],
+      overlays: [0, 5, 10, 15].map((start, i) => ({
+        id: `act${i + 1}`,
+        kind: "custom_canvas" as const,
+        timeline_start: start,
+        duration: 5,
+        text: `Scene ${i + 1}`,
+        x: 0.5,
+        y: 0.5,
+        font_size: 44,
+        color: "#ffffff",
+        bg_color: "transparent",
+        animation: "fade" as const,
+        render_code: "fx.paperBg('charcoal');",
+      })),
+    };
+    const packed = repackV1Timeline(pureAnim);
+    expect(packed.overlays.length).toBe(4);
+    expect(packed.overlays[3]!.timeline_start).toBe(15);
+    expect(packed.overlays[3]!.duration).toBe(5);
+    expect(timelineDuration(packed)).toBe(20);
   });
 });

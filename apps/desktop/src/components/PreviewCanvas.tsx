@@ -1821,7 +1821,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
     }
     // Single-click empty video area toggles Play/Pause (like QuickTime / CapCut / YouTube)
-    if (timeline.video_clips.length > 0 && e.button === 0) {
+    if (
+      (timeline.video_clips.length > 0 || timeline.overlays.length > 0) &&
+      e.button === 0
+    ) {
       handlePlayButtonClick();
     }
   };
@@ -1968,7 +1971,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               ? "grabbing"
               : hoveredOverlayBox || hoveredPipBox
               ? "grab"
-              : timeline && timeline.video_clips.length > 0
+              : timeline &&
+                (timeline.video_clips.length > 0 || timeline.overlays.length > 0)
               ? "pointer"
               : "default",
           }}
@@ -2012,8 +2016,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             );
           })()}
 
-          {/* Friendly Getting Started Dropzone whenever timeline has 0 clips */}
-          {(!timeline || timeline.video_clips.length === 0) && (
+          {/* Friendly Getting Started Dropzone whenever timeline has 0 clips AND 0 overlays */}
+          {(!timeline ||
+            (timeline.video_clips.length === 0 && timeline.overlays.length === 0)) && (
             <div
               className="stage-empty-overlay"
               onPointerDown={(e) => e.stopPropagation()}

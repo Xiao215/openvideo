@@ -52,7 +52,12 @@ export type DiffHunkKind =
   | "modify_style";
 export type LintSeverity = "error" | "warning" | "info";
 export type AutonomyMode = "autopilot" | "copilot" | "manual";
-export type SkillId = "travel_montage" | "talking_head" | "screen_demo" | "custom";
+export type SkillId =
+  | "travel_montage"
+  | "editorial_explainer"
+  | "talking_head"
+  | "screen_demo"
+  | "custom";
 
 export interface TimeRange {
   start: number;
@@ -397,6 +402,7 @@ export interface VisualReviewPassSummary {
   overall_score: number;
   verdict: "ship" | "refine";
   top_fix?: string;
+  reverted?: boolean;
 }
 
 export interface AgentMessage {

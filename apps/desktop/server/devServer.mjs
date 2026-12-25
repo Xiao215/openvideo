@@ -294,6 +294,7 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(path.join(projectDir, "uploads"), { recursive: true });
       fs.mkdirSync(path.join(projectDir, "exports"), { recursive: true });
       const project = {
+        version: 1,
         id: `proj_${Date.now()}`,
         name: rawName,
         root_dir: path.join(projectDir, "uploads"),
@@ -301,6 +302,7 @@ const server = http.createServer(async (req, res) => {
         assets: [],
         branches: {
           main: {
+            id: "tl-main",
             name: "main",
             width: Number(body.width) || 1920,
             height: Number(body.height) || 1080,
@@ -314,6 +316,8 @@ const server = http.createServer(async (req, res) => {
         active_branch: "main",
         story_plan: null,
         pending_diff: null,
+        duel_cards: [],
+        lint_report: null,
       };
       fs.writeFileSync(path.join(projectDir, "project.json"), JSON.stringify(project, null, 2));
       return sendJson(res, 200, project);
@@ -375,6 +379,7 @@ const server = http.createServer(async (req, res) => {
       const pfile = path.join(body.projectDir, "project.json");
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];
+      const v1Clips = (activeTl?.video_clips ?? []).filter((c) => c && c.track === 1);
       const customOverlays = (activeTl?.overlays ?? []).filter(
         (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
       );
@@ -384,16 +389,85 @@ const server = http.createServer(async (req, res) => {
           ? outPath.replace(/\.mp4$/i, "_base.mp4")
           : outPath;
 
-      const args = [
-        "render",
-        "--project",
-        body.projectDir,
-        "--out",
-        baseOut,
-        "--crf",
-        String(body.crf ?? 19),
-      ];
-      const result = await runCli(args);
+      let result;
+      if (v1Clips.length === 0 && customOverlays.length > 0) {
+        // Pure-animation / zero-footage documentary mode: synthesize obsidian base canvas + optional audio bed!
+        const w = Number(activeTl?.width) || 1920;
+        const h = Number(activeTl?.height) || 1080;
+        const fps = Number(activeTl?.fps) || 30;
+        const totalDur = Math.max(
+          1,
+          ...customOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
+        );
+        fs.mkdirSync(path.dirname(baseOut), { recursive: true });
+        const baseArgs = [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=0x0c0d10:s=${w}x${h}:r=${fps}:d=${totalDur.toFixed(3)}`,
+        ];
+        const primaryAudio = activeTl?.audio_clips?.[0];
+        const audioAsset = primaryAudio
+          ? (proj?.assets ?? []).find((a) => a.id === primaryAudio.asset_id)
+          : null;
+        if (primaryAudio && audioAsset && fs.existsSync(audioAsset.path)) {
+          const aStart = Math.max(0, Number(primaryAudio.source_in) || 0);
+          const aVol = Math.max(0, Math.min(2, Number(primaryAudio.volume ?? 0.75)));
+          const fIn = Math.max(0, Number(primaryAudio.fade_in) || 0);
+          const fOut = Math.max(0, Number(primaryAudio.fade_out) || 0);
+          const af = [`volume=${aVol.toFixed(3)}`];
+          if (fIn > 0.05) af.push(`afade=t=in:st=0:d=${fIn.toFixed(2)}`);
+          if (fOut > 0.05) {
+            af.push(
+              `afade=t=out:st=${Math.max(0, totalDur - fOut).toFixed(2)}:d=${fOut.toFixed(2)}`
+            );
+          }
+          baseArgs.push(
+            "-ss",
+            aStart.toFixed(3),
+            "-t",
+            totalDur.toFixed(3),
+            "-i",
+            audioAsset.path,
+            "-af",
+            af.join(","),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k"
+          );
+        }
+        baseArgs.push(
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-shortest",
+          baseOut
+        );
+        await execFileAsync("ffmpeg", baseArgs, { maxBuffer: 25 * 1024 * 1024 });
+        result = { output: outPath, mode: "pure_motion_canvas", duration_sec: totalDur };
+      } else {
+        const args = [
+          "render",
+          "--project",
+          body.projectDir,
+          "--out",
+          baseOut,
+          "--crf",
+          String(body.crf ?? 19),
+        ];
+        result = await runCli(args);
+      }
 
       // Composite any AI-authored `custom_canvas` animations (flying whale, particles, etc.) with full alpha!
       if (customOverlays.length > 0 && fs.existsSync(baseOut)) {

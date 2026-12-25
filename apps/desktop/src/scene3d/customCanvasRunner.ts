@@ -1,5 +1,121 @@
 import type { OverlayClip } from "@video-editor/shared";
 
+const CJK_SANS =
+  '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+const EDITORIAL_SERIF =
+  '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
+
+export interface EditorialMotionToolkit {
+  s: number;
+  clamp: (v: number, lo?: number, hi?: number) => number;
+  lerp: (a: number, b: number, t: number) => number;
+  easeOut: (x: number) => number;
+  easeInOut: (x: number) => number;
+  easeBack: (x: number) => number;
+  stage: (t: number, startSec: number, durSec: number) => number;
+  paperBg: (
+    tone?: "charcoal" | "emerald_dark" | "warm_paper" | "editorial_navy" | "crimson_noir"
+  ) => void;
+  photoCard: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    opts?: {
+      title?: string;
+      subtitle?: string;
+      angleDeg?: number;
+      progress?: number;
+      bg?: string;
+      emblem?: "wolf" | "horse" | "gavel" | "eu_stars" | "shield" | "scale" | "map_eu";
+      emblemColor?: string;
+      captionBg?: string;
+      captionColor?: string;
+    }
+  ) => void;
+  quoteStrips: (
+    lines: string[],
+    x: number,
+    y: number,
+    progress: number,
+    opts?: {
+      fontSize?: number;
+      highlightColor?: string;
+      paperColor?: string;
+      textColor?: string;
+      angleDeg?: number;
+      lineGap?: number;
+    }
+  ) => void;
+  rotaryDial: (
+    cx: number,
+    cy: number,
+    radius: number,
+    opts?: {
+      angleDeg?: number;
+      labels?: Array<{ angleDeg: number; text: string; active?: boolean; danger?: boolean }>;
+      ticks?: number;
+      glowColor?: string;
+    }
+  ) => void;
+  stamp: (
+    text: string,
+    x: number,
+    y: number,
+    progress: number,
+    opts?: {
+      color?: string;
+      bgColor?: string;
+      angleDeg?: number;
+      fontSize?: number;
+    }
+  ) => void;
+  editorialText: (
+    lines: Array<{
+      text: string;
+      delay?: number;
+      size?: number;
+      weight?: number;
+      color?: string;
+      serif?: boolean;
+      highlight?: string;
+    }>,
+    x: number,
+    y: number,
+    t: number,
+    opts?: { align?: CanvasTextAlign; lineGap?: number }
+  ) => void;
+  dataChart: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    opts: {
+      title?: string;
+      subtitle?: string;
+      unit?: string;
+      items: Array<{ label: string; value: number; highlight?: boolean; note?: string }>;
+      progress: number;
+      theme?: "dark" | "paper";
+      barColor?: string;
+      highlightColor?: string;
+    }
+  ) => void;
+  chapterRail: (
+    chapters: string[],
+    activeIndex: number,
+    overallProgress: number,
+    opts?: { theme?: "dark" | "paper"; accentColor?: string }
+  ) => void;
+  drawEmblem: (
+    kind: "wolf" | "horse" | "gavel" | "eu_stars" | "shield" | "scale" | "map_eu",
+    cx: number,
+    cy: number,
+    size: number,
+    color?: string
+  ) => void;
+}
+
 type CompiledRenderFn = (
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -8,6 +124,7 @@ type CompiledRenderFn = (
   dur: number,
   p: number,
   accent: string,
+  fx: EditorialMotionToolkit,
   // Shadow dangerous globals so AI-authored Canvas2D code stays strictly sandboxed & deterministic
   window: undefined,
   document: undefined,
@@ -23,7 +140,7 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
     return compileCache.get(code) ?? null;
   }
   const trimmed = code.trim();
-  if (!trimmed || trimmed.length > 24_000) {
+  if (!trimmed || trimmed.length > 32_000) {
     compileCache.set(code, null);
     return null;
   }
@@ -36,6 +153,7 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
       "dur",
       "p",
       "accent",
+      "fx",
       "window",
       "document",
       "fetch",
@@ -46,15 +164,781 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
     compileCache.set(code, fn);
     return fn;
   } catch (err) {
-    console.warn("[CutGraph CustomCanvas] compile error:", err);
+    console.warn("[OpenVideo CustomCanvas] compile error:", err);
     compileCache.set(code, null);
     return null;
   }
 }
 
+function createToolkit(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  accent: string
+): EditorialMotionToolkit {
+  const s = Math.min(w, h) / 1080;
+  const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a: number, b: number, x: number) => a + (b - a) * x;
+  const easeOut = (x: number) => {
+    const c = clamp(x);
+    return 1 - Math.pow(1 - c, 3);
+  };
+  const easeInOut = (x: number) => {
+    const c = clamp(x);
+    return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+  };
+  const easeBack = (x: number) => {
+    const c = clamp(x);
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(c - 1, 3) + c1 * Math.pow(c - 1, 2);
+  };
+  const stage = (t: number, startSec: number, durSec: number) =>
+    clamp((t - startSec) / Math.max(0.05, durSec));
+
+  const drawEmblem: EditorialMotionToolkit["drawEmblem"] = (
+    kind,
+    cx,
+    cy,
+    size,
+    color = "#e4e4e7"
+  ) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    const r = size * 0.5;
+
+    if (kind === "eu_stars") {
+      // Circle of 12 crisp 5-point gold stars (EU emblem)
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
+        const sx = Math.cos(a) * r * 0.78;
+        const sy = Math.sin(a) * r * 0.78;
+        const sr = r * 0.14;
+        ctx.beginPath();
+        for (let k = 0; k < 10; k++) {
+          const rad = k % 2 === 0 ? sr : sr * 0.42;
+          const ang = (k * Math.PI) / 5 - Math.PI / 2;
+          const px = sx + Math.cos(ang) * rad;
+          const py = sy + Math.sin(ang) * rad;
+          if (k === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (kind === "wolf") {
+      // Sharp geometric documentary wolf head silhouette
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.62, r * 0.75);
+      ctx.lineTo(-r * 0.72, -r * 0.08);
+      ctx.lineTo(-r * 0.56, -r * 0.88); // left ear
+      ctx.lineTo(-r * 0.22, -r * 0.48);
+      ctx.lineTo(r * 0.22, -r * 0.48);
+      ctx.lineTo(r * 0.56, -r * 0.88); // right ear
+      ctx.lineTo(r * 0.72, -r * 0.08);
+      ctx.lineTo(r * 0.42, r * 0.36);
+      ctx.lineTo(r * 0.14, r * 0.86); // snout
+      ctx.lineTo(-r * 0.14, r * 0.86);
+      ctx.lineTo(-r * 0.42, r * 0.36);
+      ctx.closePath();
+      ctx.fill();
+      // Piercing eyes
+      ctx.fillStyle = "#f59e0b";
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.36, -r * 0.08);
+      ctx.lineTo(-r * 0.14, -r * 0.01);
+      ctx.lineTo(-r * 0.28, r * 0.08);
+      ctx.closePath();
+      ctx.moveTo(r * 0.36, -r * 0.08);
+      ctx.lineTo(r * 0.14, -r * 0.01);
+      ctx.lineTo(r * 0.28, r * 0.08);
+      ctx.closePath();
+      ctx.fill();
+    } else if (kind === "horse") {
+      // Crisp editorial horse profile silhouette
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.55, r * 0.82);
+      ctx.bezierCurveTo(-r * 0.62, r * 0.1, -r * 0.36, -r * 0.52, -r * 0.1, -r * 0.82);
+      ctx.lineTo(r * 0.02, -r * 0.62);
+      ctx.lineTo(r * 0.18, -r * 0.84);
+      ctx.lineTo(r * 0.24, -r * 0.54);
+      ctx.bezierCurveTo(r * 0.52, -r * 0.36, r * 0.72, -r * 0.04, r * 0.68, r * 0.16);
+      ctx.lineTo(r * 0.46, r * 0.24);
+      ctx.bezierCurveTo(r * 0.32, r * 0.08, r * 0.18, r * 0.12, r * 0.14, r * 0.32);
+      ctx.lineTo(r * 0.26, r * 0.82);
+      ctx.closePath();
+      ctx.fill();
+    } else if (kind === "gavel") {
+      ctx.rotate(-0.55);
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.58, -r * 0.38, r * 1.16, r * 0.46, r * 0.1);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.12, r * 0.04, r * 0.24, r * 0.92, r * 0.08);
+      ctx.fill();
+      ctx.rotate(0.55);
+      ctx.beginPath();
+      ctx.roundRect(-r * 0.58, r * 0.66, r * 1.16, r * 0.18, r * 0.06);
+      ctx.fill();
+    } else if (kind === "shield") {
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.88);
+      ctx.lineTo(r * 0.74, -r * 0.58);
+      ctx.bezierCurveTo(r * 0.74, r * 0.24, r * 0.34, r * 0.68, 0, r * 0.9);
+      ctx.bezierCurveTo(-r * 0.34, r * 0.68, -r * 0.74, r * 0.24, -r * 0.74, -r * 0.58);
+      ctx.closePath();
+      ctx.lineWidth = Math.max(2, r * 0.14);
+      ctx.stroke();
+      ctx.globalAlpha *= 0.2;
+      ctx.fill();
+    } else if (kind === "scale") {
+      ctx.lineWidth = Math.max(2, r * 0.1);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.76);
+      ctx.lineTo(0, r * 0.76);
+      ctx.moveTo(-r * 0.48, r * 0.76);
+      ctx.lineTo(r * 0.48, r * 0.76);
+      ctx.moveTo(-r * 0.72, -r * 0.44);
+      ctx.lineTo(r * 0.72, -r * 0.44);
+      ctx.stroke();
+      for (const side of [-1, 1]) {
+        const px = side * r * 0.66;
+        ctx.beginPath();
+        ctx.moveTo(px, -r * 0.44);
+        ctx.lineTo(px - r * 0.22, r * 0.12);
+        ctx.moveTo(px, -r * 0.44);
+        ctx.lineTo(px + r * 0.22, r * 0.12);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(px, r * 0.12, r * 0.24, 0, Math.PI);
+        ctx.fill();
+      }
+    } else if (kind === "map_eu") {
+      // Stylized geometric Western/Central Europe silhouette with Germany highlight dot
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.75, r * 0.55);
+      ctx.lineTo(-r * 0.55, r * 0.05);
+      ctx.lineTo(-r * 0.2, -r * 0.35);
+      ctx.lineTo(r * 0.15, -r * 0.75);
+      ctx.lineTo(r * 0.62, -r * 0.48);
+      ctx.lineTo(r * 0.82, r * 0.08);
+      ctx.lineTo(r * 0.48, r * 0.62);
+      ctx.lineTo(r * 0.08, r * 0.44);
+      ctx.lineTo(-r * 0.32, r * 0.72);
+      ctx.closePath();
+      ctx.globalAlpha *= 0.28;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = Math.max(1.5, r * 0.05);
+      ctx.stroke();
+      // Glowing focal marker
+      ctx.fillStyle = "#ef4444";
+      ctx.beginPath();
+      ctx.arc(r * 0.08, -r * 0.06, r * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  };
+
+  const paperBg: EditorialMotionToolkit["paperBg"] = (tone = "charcoal") => {
+    const palettes: Record<
+      string,
+      { c0: string; c1: string; grid: string; grain: string }
+    > = {
+      charcoal: {
+        c0: "#202226",
+        c1: "#0c0d10",
+        grid: "rgba(255,255,255,0.032)",
+        grain: "rgba(255,255,255,0.04)",
+      },
+      emerald_dark: {
+        c0: "#23382e",
+        c1: "#0c1411",
+        grid: "rgba(180,240,210,0.04)",
+        grain: "rgba(255,255,255,0.038)",
+      },
+      warm_paper: {
+        c0: "#f2ede2",
+        c1: "#dcd4c3",
+        grid: "rgba(35,30,22,0.048)",
+        grain: "rgba(30,24,18,0.04)",
+      },
+      editorial_navy: {
+        c0: "#1c283b",
+        c1: "#0a0f18",
+        grid: "rgba(148,187,255,0.04)",
+        grain: "rgba(255,255,255,0.035)",
+      },
+      crimson_noir: {
+        c0: "#2b161a",
+        c1: "#0c090b",
+        grid: "rgba(248,113,113,0.04)",
+        grain: "rgba(255,255,255,0.038)",
+      },
+    };
+    const pal = palettes[tone] ?? palettes.charcoal!;
+
+    const grad = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.44,
+      Math.min(w, h) * 0.06,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.72
+    );
+    grad.addColorStop(0, pal.c0);
+    grad.addColorStop(1, pal.c1);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle editorial drafting grid
+    ctx.save();
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = Math.max(1, 1 * s);
+    const step = Math.round(72 * s);
+    for (let gx = step; gx < w; gx += step) {
+      ctx.beginPath();
+      ctx.moveTo(gx + 0.5, 0);
+      ctx.lineTo(gx + 0.5, h);
+      ctx.stroke();
+    }
+    for (let gy = step; gy < h; gy += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, gy + 0.5);
+      ctx.lineTo(w, gy + 0.5);
+      ctx.stroke();
+    }
+
+    // Deterministic tactile paper/film specks (zero Math.random!)
+    ctx.fillStyle = pal.grain;
+    for (let i = 0; i < 160; i++) {
+      const rx = Math.abs(Math.sin(i * 12.9898 + 1.23) * 43758.5453) % 1;
+      const ry = Math.abs(Math.sin(i * 78.233 + 4.56) * 19283.1234) % 1;
+      const sz = (1 + (i % 2)) * s;
+      ctx.fillRect(rx * w, ry * h, sz, sz);
+    }
+    ctx.restore();
+  };
+
+  const photoCard: EditorialMotionToolkit["photoCard"] = (
+    x,
+    y,
+    cw,
+    ch,
+    opts = {}
+  ) => {
+    const prog = easeOut(opts.progress ?? 1);
+    if (prog <= 0.01) return;
+    const angle = ((opts.angleDeg ?? -2) * Math.PI) / 180;
+    const framePad = Math.round(14 * s);
+    const bottomPad = opts.title
+      ? Math.round((opts.subtitle ? 70 : 50) * s)
+      : framePad;
+    const slideY = (1 - prog) * 44 * s;
+
+    ctx.save();
+    ctx.globalAlpha *= clamp(prog * 1.4);
+    ctx.translate(x, y + slideY);
+    ctx.rotate(angle * (0.6 + 0.4 * prog));
+    ctx.scale(0.92 + 0.08 * prog, 0.92 + 0.08 * prog);
+
+    // Realistic archival card shadow + cream paper frame
+    ctx.shadowColor = "rgba(0, 0, 0, 0.52)";
+    ctx.shadowBlur = 32 * s;
+    ctx.shadowOffsetY = 14 * s;
+    ctx.fillStyle = "#f4f0e6";
+    ctx.beginPath();
+    ctx.roundRect(-cw / 2, -ch / 2, cw, ch, 4 * s);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+
+    // Inner photo artwork area
+    const ix = -cw / 2 + framePad;
+    const iy = -ch / 2 + framePad;
+    const iw = cw - framePad * 2;
+    const ih = ch - framePad - bottomPad;
+    const innerGrad = ctx.createLinearGradient(ix, iy, ix + iw, iy + ih);
+    innerGrad.addColorStop(0, opts.bg || "#252932");
+    innerGrad.addColorStop(1, "#12151b");
+    ctx.fillStyle = innerGrad;
+    ctx.fillRect(ix, iy, iw, ih);
+
+    // Subtle editorial diagonal hatch inside card
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1 * s;
+    ctx.strokeRect(ix + 1, iy + 1, iw - 2, ih - 2);
+
+    if (opts.emblem) {
+      drawEmblem(
+        opts.emblem,
+        ix + iw / 2,
+        iy + ih / 2,
+        Math.min(iw, ih) * 0.56,
+        opts.emblemColor || "#f4f0e6"
+      );
+    }
+
+    // Floating editorial label strip at bottom of polaroid
+    if (opts.title) {
+      const stripY = iy + ih + (opts.subtitle ? bottomPad * 0.36 : bottomPad * 0.52);
+      ctx.font = `800 ${Math.round(24 * s)}px ${CJK_SANS}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = opts.captionColor || "#18181b";
+      ctx.fillText(opts.title, 0, stripY);
+      if (opts.subtitle) {
+        ctx.font = `600 ${Math.round(15 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = "#52525b";
+        ctx.fillText(opts.subtitle, 0, stripY + 24 * s);
+      }
+    }
+
+    // Translucent masking tape accent at top edge
+    ctx.fillStyle = "rgba(232, 224, 200, 0.45)";
+    ctx.fillRect(-34 * s, -ch / 2 - 8 * s, 68 * s, 18 * s);
+    ctx.restore();
+  };
+
+  const quoteStrips: EditorialMotionToolkit["quoteStrips"] = (
+    lines,
+    x,
+    y,
+    progress,
+    opts = {}
+  ) => {
+    const fpx = Math.round((opts.fontSize ?? 30) * s);
+    const gap = Math.round((opts.lineGap ?? 14) * s);
+    const angle = ((opts.angleDeg ?? -0.8) * Math.PI) / 180;
+    const padX = Math.round(18 * s);
+    const padY = Math.round(11 * s);
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.font = `italic 700 ${fpx}px ${EDITORIAL_SERIF}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+
+    lines.forEach((line, idx) => {
+      const lp = easeOut(clamp((progress * lines.length - idx * 0.72) / 0.85));
+      if (lp <= 0.01) return;
+      const tw = ctx.measureText(line).width;
+      const boxW = tw + padX * 2;
+      const boxH = fpx + padY * 2;
+      const ly = idx * (boxH + gap);
+      const slideX = (1 - lp) * -28 * s;
+
+      ctx.save();
+      ctx.globalAlpha *= clamp(lp * 1.3);
+      ctx.shadowColor = "rgba(0,0,0,0.42)";
+      ctx.shadowBlur = 16 * s;
+      ctx.shadowOffsetY = 6 * s;
+      ctx.fillStyle = opts.paperColor || "#ebe7dc";
+      ctx.fillRect(slideX, ly, boxW, boxH);
+      ctx.shadowColor = "transparent";
+
+      // Animated yellow/amber marker highlighter sweep behind text
+      const hlProg = easeInOut(clamp((lp - 0.25) / 0.75));
+      if (hlProg > 0) {
+        ctx.fillStyle = opts.highlightColor || "rgba(250, 204, 21, 0.34)";
+        ctx.fillRect(slideX + padX * 0.6, ly + boxH * 0.16, (tw + padX * 0.8) * hlProg, boxH * 0.68);
+      }
+
+      ctx.fillStyle = opts.textColor || "#18181b";
+      ctx.fillText(line, slideX + padX, ly + boxH * 0.52);
+      ctx.restore();
+    });
+
+    ctx.restore();
+  };
+
+  const rotaryDial: EditorialMotionToolkit["rotaryDial"] = (
+    cx,
+    cy,
+    radius,
+    opts = {}
+  ) => {
+    const angleRad = ((opts.angleDeg ?? -135) * Math.PI) / 180;
+    const ticks = opts.ticks ?? 36;
+    const glow = opts.glowColor || accent;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Outer calibrated arc & tick marks (matching Bilibili documentary dial!)
+    for (let i = 0; i < ticks; i++) {
+      const a = -Math.PI * 1.15 + (i / Math.max(1, ticks - 1)) * Math.PI * 1.3;
+      const isMajor = i % 6 === 0;
+      const r0 = radius * (isMajor ? 1.12 : 1.16);
+      const r1 = radius * (isMajor ? 1.28 : 1.23);
+      ctx.strokeStyle = isMajor ? "rgba(244,244,245,0.52)" : "rgba(244,244,245,0.22)";
+      ctx.lineWidth = (isMajor ? 2.5 : 1.3) * s;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+      ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+      ctx.stroke();
+    }
+
+    // Outer dark recessed bezel + drop shadow
+    ctx.shadowColor = "rgba(0,0,0,0.68)";
+    ctx.shadowBlur = 42 * s;
+    ctx.shadowOffsetY = 18 * s;
+    const bezelGrad = ctx.createLinearGradient(-radius, -radius, radius, radius);
+    bezelGrad.addColorStop(0, "#3a3f46");
+    bezelGrad.addColorStop(0.5, "#171a1e");
+    bezelGrad.addColorStop(1, "#090b0d");
+    ctx.fillStyle = bezelGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+
+    // Specular metallic rim highlight
+    ctx.strokeStyle = "rgba(255,255,255,0.22)";
+    ctx.lineWidth = 2.2 * s;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius - 1.5 * s, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Inner brushed machined knob face
+    const innerR = radius * 0.82;
+    const faceGrad = ctx.createRadialGradient(
+      -innerR * 0.35,
+      -innerR * 0.35,
+      innerR * 0.1,
+      0,
+      0,
+      innerR
+    );
+    faceGrad.addColorStop(0, "#3b4149");
+    faceGrad.addColorStop(0.65, "#191c21");
+    faceGrad.addColorStop(1, "#0d0f12");
+    ctx.fillStyle = faceGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, innerR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rotating raised grip ridge + indicator bar
+    ctx.save();
+    ctx.rotate(angleRad);
+    const barGrad = ctx.createLinearGradient(0, -radius * 0.24, 0, radius * 0.24);
+    barGrad.addColorStop(0, "#505660");
+    barGrad.addColorStop(0.5, "#23272d");
+    barGrad.addColorStop(1, "#0f1114");
+    ctx.fillStyle = barGrad;
+    ctx.shadowColor = "rgba(0,0,0,0.55)";
+    ctx.shadowBlur = 12 * s;
+    ctx.beginPath();
+    ctx.roundRect(-radius * 0.2, -radius * 0.2, radius * 1.12, radius * 0.4, radius * 0.2);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+
+    // Bright machined indicator notch at tip
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.roundRect(radius * 0.46, -radius * 0.05, radius * 0.38, radius * 0.1, radius * 0.05);
+    ctx.fill();
+
+    // Center metallic dome cap
+    const capGrad = ctx.createRadialGradient(-8 * s, -8 * s, 2 * s, 0, 0, radius * 0.28);
+    capGrad.addColorStop(0, "#525864");
+    capGrad.addColorStop(1, "#181b20");
+    ctx.fillStyle = capGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Optional stage labels around the dial
+    if (opts.labels) {
+      for (const lbl of opts.labels) {
+        const la = (lbl.angleDeg * Math.PI) / 180;
+        const lx = Math.cos(la) * radius * 1.44;
+        const ly = Math.sin(la) * radius * 1.44;
+        const fpx = Math.round((lbl.active ? 38 : 26) * s);
+        ctx.font = `800 ${fpx}px ${CJK_SANS}`;
+        ctx.textAlign = Math.cos(la) < -0.25 ? "right" : Math.cos(la) > 0.25 ? "left" : "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = lbl.danger
+          ? "#ef4444"
+          : lbl.active
+          ? "#f4f4f5"
+          : "rgba(244,244,245,0.45)";
+        ctx.fillText(lbl.text, lx, ly);
+      }
+    }
+
+    ctx.restore();
+  };
+
+  const stamp: EditorialMotionToolkit["stamp"] = (
+    text,
+    x,
+    y,
+    progress,
+    opts = {}
+  ) => {
+    const raw = clamp(progress);
+    if (raw <= 0.01) return;
+    const slam = easeBack(raw);
+    const scale = lerp(1.85, 1.0, slam);
+    const fpx = Math.round((opts.fontSize ?? 36) * s);
+    const angle = ((opts.angleDeg ?? -4) * Math.PI) / 180;
+    const bg = opts.bgColor || "#b91c1c";
+    const fg = opts.color || "#fef2f2";
+
+    ctx.save();
+    ctx.globalAlpha *= clamp(raw * 2.2);
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.scale(scale, scale);
+
+    ctx.font = `900 ${fpx}px ${CJK_SANS}`;
+    const tw = ctx.measureText(text).width;
+    const padX = Math.round(22 * s);
+    const padY = Math.round(12 * s);
+    const bw = tw + padX * 2;
+    const bh = fpx + padY * 2;
+
+    ctx.shadowColor = "rgba(0,0,0,0.48)";
+    ctx.shadowBlur = 18 * s;
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.roundRect(-bw / 2, -bh / 2, bw, bh, 6 * s);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 2 * s;
+    ctx.beginPath();
+    ctx.roundRect(-bw / 2 + 4 * s, -bh / 2 + 4 * s, bw - 8 * s, bh - 8 * s, 4 * s);
+    ctx.stroke();
+
+    ctx.fillStyle = fg;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, 0, 2 * s);
+    ctx.restore();
+  };
+
+  const editorialText: EditorialMotionToolkit["editorialText"] = (
+    lines,
+    x,
+    y,
+    t,
+    opts = {}
+  ) => {
+    const align = opts.align || "left";
+    const gap = Math.round((opts.lineGap ?? 14) * s);
+    let curY = y;
+
+    ctx.save();
+    ctx.textAlign = align;
+    ctx.textBaseline = "top";
+    for (const ln of lines) {
+      const lp = easeOut(stage(t, ln.delay ?? 0, 0.42));
+      const fpx = Math.round((ln.size ?? 44) * s);
+      if (lp > 0.01) {
+        ctx.save();
+        ctx.globalAlpha *= lp;
+        const dy = (1 - lp) * 18 * s;
+        ctx.font = `${ln.weight ?? 800} ${fpx}px ${ln.serif ? EDITORIAL_SERIF : CJK_SANS}`;
+        if (ln.highlight) {
+          const tw = ctx.measureText(ln.text).width;
+          const hx = align === "center" ? x - tw / 2 : align === "right" ? x - tw : x;
+          ctx.fillStyle = ln.highlight;
+          ctx.fillRect(hx - 8 * s, curY + dy - 2 * s, tw + 16 * s, fpx + 6 * s);
+        }
+        ctx.fillStyle = ln.color || "#f4f4f5";
+        ctx.fillText(ln.text, x, curY + dy);
+        ctx.restore();
+      }
+      curY += fpx + gap;
+    }
+    ctx.restore();
+  };
+
+  const dataChart: EditorialMotionToolkit["dataChart"] = (
+    x,
+    y,
+    cw,
+    ch,
+    opts
+  ) => {
+    const isPaper = opts.theme === "paper";
+    const fg = isPaper ? "#18181b" : "#f4f4f5";
+    const sub = isPaper ? "#52525b" : "#a1a1aa";
+    const grid = isPaper ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.1)";
+    const prog = easeOut(clamp(opts.progress));
+
+    ctx.save();
+    // Card container
+    ctx.fillStyle = isPaper ? "rgba(255,255,255,0.72)" : "rgba(15,18,24,0.78)";
+    ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.14)" : "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 1.5 * s;
+    ctx.beginPath();
+    ctx.roundRect(x, y, cw, ch, 10 * s);
+    ctx.fill();
+    ctx.stroke();
+
+    const pad = 28 * s;
+    let topOffset = pad;
+    if (opts.title) {
+      ctx.font = `800 ${Math.round(28 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = fg;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(opts.title, x + pad, y + topOffset);
+      topOffset += 38 * s;
+    }
+    if (opts.subtitle) {
+      ctx.font = `500 ${Math.round(17 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = sub;
+      ctx.fillText(opts.subtitle, x + pad, y + topOffset);
+      topOffset += 30 * s;
+    }
+
+    const plotX = x + pad;
+    const plotY = y + topOffset + 12 * s;
+    const plotW = cw - pad * 2;
+    const plotH = Math.max(60 * s, ch - topOffset - pad - 48 * s);
+    const maxVal = Math.max(1, ...opts.items.map((it) => it.value));
+
+    // Horizontal reference gridlines
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1 * s;
+    for (let g = 0; g <= 3; g++) {
+      const gy = plotY + (plotH * g) / 3;
+      ctx.beginPath();
+      ctx.moveTo(plotX, gy);
+      ctx.lineTo(plotX + plotW, gy);
+      ctx.stroke();
+    }
+
+    const n = Math.max(1, opts.items.length);
+    const slotW = plotW / n;
+    const barW = Math.min(slotW * 0.56, 78 * s);
+
+    opts.items.forEach((item, idx) => {
+      const bp = easeOut(clamp((prog * n - idx * 0.45) / 0.85));
+      const bh = Math.max(4 * s, (item.value / maxVal) * plotH * bp);
+      const bx = plotX + idx * slotW + (slotW - barW) / 2;
+      const by = plotY + plotH - bh;
+
+      ctx.fillStyle = item.highlight
+        ? opts.highlightColor || "#dc2626"
+        : opts.barColor || (isPaper ? "#334155" : "#475569");
+      ctx.beginPath();
+      ctx.roundRect(bx, by, barW, bh, [5 * s, 5 * s, 0, 0]);
+      ctx.fill();
+
+      // Live counting value above bar
+      const shownVal = Math.round(item.value * bp);
+      ctx.font = `800 ${Math.round(22 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = item.highlight ? opts.highlightColor || "#dc2626" : fg;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(`${shownVal}${opts.unit || ""}`, bx + barW / 2, by - 8 * s);
+
+      // X-axis year/category label
+      ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = sub;
+      ctx.textBaseline = "top";
+      ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s);
+    });
+
+    ctx.restore();
+  };
+
+  const chapterRail: EditorialMotionToolkit["chapterRail"] = (
+    chapters,
+    activeIndex,
+    overallProgress,
+    opts = {}
+  ) => {
+    if (!chapters.length) return;
+    const isPaper = opts.theme === "paper";
+    const railH = Math.round(52 * s);
+    const railY = h - railH;
+    const acc = opts.accentColor || "#ef4444";
+
+    ctx.save();
+    ctx.fillStyle = isPaper ? "rgba(235, 229, 216, 0.94)" : "rgba(10, 12, 16, 0.9)";
+    ctx.fillRect(0, railY, w, railH);
+    ctx.fillStyle = isPaper ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.1)";
+    ctx.fillRect(0, railY, w, 1.5 * s);
+
+    // Top animated progress hairline
+    ctx.fillStyle = acc;
+    ctx.fillRect(0, railY, w * clamp(overallProgress), 3.5 * s);
+
+    const marginX = 64 * s;
+    const usableW = w - marginX * 2;
+    const step = chapters.length > 1 ? usableW / (chapters.length - 1) : 0;
+
+    chapters.forEach((label, idx) => {
+      const cx = chapters.length > 1 ? marginX + idx * step : w / 2;
+      const cy = railY + railH * 0.54;
+      const isActive = idx === activeIndex;
+      const isDone = idx < activeIndex;
+
+      ctx.fillStyle = isActive
+        ? acc
+        : isDone
+        ? isPaper
+          ? "#18181b"
+          : "#e4e4e7"
+        : isPaper
+        ? "rgba(24,24,27,0.34)"
+        : "rgba(255,255,255,0.32)";
+      ctx.beginPath();
+      ctx.arc(cx - 10 * s, cy, (isActive ? 5 : 3.5) * s, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = `${isActive ? 800 : 600} ${Math.round(20 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isActive
+        ? isPaper
+          ? "#09090b"
+          : "#ffffff"
+        : isPaper
+        ? "rgba(24,24,27,0.6)"
+        : "rgba(255,255,255,0.56)";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, cx + 2 * s, cy);
+    });
+
+    ctx.restore();
+  };
+
+  return {
+    s,
+    clamp,
+    lerp,
+    easeOut,
+    easeInOut,
+    easeBack,
+    stage,
+    paperBg,
+    photoCard,
+    quoteStrips,
+    rotaryDial,
+    stamp,
+    editorialText,
+    dataChart,
+    chapterRail,
+    drawEmblem,
+  };
+}
+
 /**
  * Safely execute a deterministic AI-authored Canvas2D animation overlay (`kind: "custom_canvas"`).
- * Used identically by both live 60fps PreviewCanvas and headless MP4 alpha-overlay export!
+ * Used identically by both live 60fps PreviewCanvas and headless 1080p MP4 alpha-overlay export!
  */
 export function runCustomCanvasOverlay(
   ctx: CanvasRenderingContext2D,
@@ -72,6 +956,7 @@ export function runCustomCanvasOverlay(
   const t = Math.max(0, Math.min(dur, localTime));
   const p = Math.max(0, Math.min(1, t / dur));
   const accent = ov.accent_color || "#38bdf8";
+  const fx = createToolkit(ctx, w, h, accent);
 
   ctx.save();
   try {
@@ -83,6 +968,7 @@ export function runCustomCanvasOverlay(
       dur,
       p,
       accent,
+      fx,
       undefined,
       undefined,
       undefined,
@@ -91,7 +977,7 @@ export function runCustomCanvasOverlay(
     );
     return true;
   } catch (err) {
-    console.warn(`[CutGraph CustomCanvas] runtime error in ${ov.id}:`, err);
+    console.warn(`[OpenVideo CustomCanvas] runtime error in ${ov.id}:`, err);
     return false;
   } finally {
     ctx.restore();

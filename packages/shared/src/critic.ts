@@ -38,7 +38,19 @@ export function pickInspectionTimestamps(
       .filter((h) => h.after_overlay)
       .map((h) => h.after_overlay!.id)
   );
-  const customOverlays = timeline.overlays.filter((o) => o.kind === "custom_canvas");
+  const customOverlays = timeline.overlays
+    .filter((o) => o.kind === "custom_canvas")
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+
+  // If the timeline is a multi-scene animated explainer (2+ custom_canvas scenes), inspect EVERY act!
+  if (customOverlays.length >= 2) {
+    const picks = customOverlays.slice(0, 4);
+    return picks.map((ov, idx) => ({
+      timeSec: clampT(ov.timeline_start + ov.duration * 0.62),
+      label: ov.text?.trim() ? `Scene ${idx + 1}: ${ov.text.trim().slice(0, 22)}` : `Scene ${idx + 1}`,
+    }));
+  }
+
   const focusOverlay =
     timeline.overlays.find((o) => changedOverlayIds.has(o.id) && o.kind === "custom_canvas") ??
     timeline.overlays.find((o) => changedOverlayIds.has(o.id)) ??

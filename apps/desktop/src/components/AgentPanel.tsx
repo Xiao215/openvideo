@@ -312,12 +312,14 @@ export function AgentPanel({
           const shortLabel =
             id === "talking_head"
               ? "Talk"
+              : id === "editorial_explainer"
+              ? "Explainer"
               : BUILTIN_SKILLS[id].name.split(" ")[0];
           return (
             <button
               key={id}
               className={`skill-chip ${skill === id ? "active" : ""}`}
-              style={{ padding: "3px 7px", fontSize: 10.5, whiteSpace: "nowrap" }}
+              style={{ padding: "3px 5.5px", fontSize: 10, whiteSpace: "nowrap" }}
               onClick={() => onSkillChange(id)}
               title={BUILTIN_SKILLS[id].tagline}
             >
@@ -328,13 +330,13 @@ export function AgentPanel({
         <button
           type="button"
           className={`skill-chip auto-review-chip ${autoReview ? "active" : ""}`}
-          style={{ padding: "3px 7px", fontSize: 10.5, whiteSpace: "nowrap", flexShrink: 0 }}
+          style={{ padding: "3px 6px", fontSize: 10, whiteSpace: "nowrap", flexShrink: 0 }}
           onClick={onToggleAutoReview}
           title="Closed-Loop Visual Self-Review: AI renders & watches its own output frames after editing and automatically refines any visual defects"
           data-testid="auto-review-toggle"
         >
           <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
-          Auto-Review
+          Review
         </button>
       </div>
 
