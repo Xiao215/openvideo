@@ -199,7 +199,7 @@ export default function App() {
       role: "assistant",
       timestamp: Date.now(),
       content:
-        "Welcome to CutGraph. Open a folder of videos/photos (and optional audio), then tell me what you want to make. I'll draft a Story Plan first, propose a non-destructive Timeline Diff, and surface Close-Call Duels for your taste.",
+        "Welcome to OpenVideo. Open a folder of videos/photos (and optional audio), then tell me what you want to make. I'll draft a Story Plan first, propose a non-destructive Timeline Diff, and surface Close-Call Duels for your taste.",
     },
   ]);
 

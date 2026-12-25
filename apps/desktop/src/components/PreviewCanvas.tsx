@@ -2046,12 +2046,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       <div className="transport-bar">
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <button
-            className={`btn btn-sm ${pinMode ? "btn-primary" : ""}`}
+            className={`btn btn-sm ${pinMode ? "toolbar-btn-active" : ""}`}
             onClick={() => setPinMode((v) => !v)}
             title="Click anywhere on the video frame to zoom or direct the agent spatially"
           >
             <Crosshair size={13} />
-            {pinMode ? "Click Video Frame..." : "Spatial Pin"}
+            {pinMode ? "Click Frame…" : "Spatial Pin"}
           </button>
 
           {hasPendingDiff && (
@@ -2079,21 +2079,35 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button className="btn btn-sm" onClick={() => jumpCut(-1)} aria-label="Previous cut">
-            <SkipBack size={13} />
+        <div className="transport-center">
+          <button
+            className="transport-icon-btn"
+            onClick={() => jumpCut(-1)}
+            aria-label="Previous cut"
+            title="Previous cut"
+          >
+            <SkipBack size={14} />
           </button>
           <button
-            className="btn btn-primary btn-sm"
+            className={`transport-play-btn ${isPlaying ? "playing" : ""}`}
             onClick={handlePlayButtonClick}
             aria-label={isPlaying ? "Pause" : "Play"}
+            title={isPlaying ? "Pause (Space)" : "Play (Space)"}
             data-testid="play-toggle-btn"
           >
-            {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-            {isPlaying ? "Pause" : "Play"}
+            {isPlaying ? (
+              <Pause size={13} fill="currentColor" strokeWidth={1.8} />
+            ) : (
+              <Play size={13} fill="currentColor" strokeWidth={1.8} style={{ marginLeft: 1.5 }} />
+            )}
           </button>
-          <button className="btn btn-sm" onClick={() => jumpCut(1)} aria-label="Next cut">
-            <SkipForward size={13} />
+          <button
+            className="transport-icon-btn"
+            onClick={() => jumpCut(1)}
+            aria-label="Next cut"
+            title="Next cut"
+          >
+            <SkipForward size={14} />
           </button>
         </div>
 

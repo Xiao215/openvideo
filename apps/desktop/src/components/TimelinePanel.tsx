@@ -45,6 +45,7 @@ import {
 import { mediaUrl } from "../api/studioApi";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
 import { StudioSelect } from "./StudioSelect";
+import { StudioSwitch } from "./StudioSwitch";
 
 interface TimelinePanelProps {
   timeline: Timeline | null;
@@ -742,7 +743,7 @@ export function TimelinePanel({
               {/* Single Clean Style Popover replacing 5 cluttered finishing buttons */}
               <div ref={styleRef} style={{ position: "relative" }}>
                 <button
-                  className={`btn btn-sm ${styleMenuOpen ? "btn-primary" : ""}`}
+                  className={`btn btn-sm ${styleMenuOpen ? "toolbar-btn-active" : ""}`}
                   onClick={() => setStyleMenuOpen((v) => !v)}
                   data-testid="style-popover-btn"
                 >
@@ -751,17 +752,7 @@ export function TimelinePanel({
                 </button>
                 {styleMenuOpen && (
                   <div className="style-popover" data-testid="style-popover">
-                    <div
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: "var(--text-2)",
-                        textTransform: "uppercase",
-                        letterSpacing: "0.04em",
-                      }}
-                    >
-                      Film Finishing
-                    </div>
+                    <div className="popover-section-title">Film Finishing</div>
                     <div className="toggle-row">
                       <span>Color Look</span>
                       <StudioSelect
@@ -779,74 +770,77 @@ export function TimelinePanel({
                         onChange={(v) => onColorLookChange(v as ColorLook)}
                       />
                     </div>
+                    <div className="popover-divider" />
                     <div className="toggle-row">
                       <span>2.39:1 Cinema Bars</span>
-                      <button
-                        className={`btn btn-sm ${timeline.letterbox ? "btn-primary" : ""}`}
-                        onClick={onToggleLetterbox}
-                      >
-                        {timeline.letterbox ? "On" : "Off"}
-                      </button>
+                      <StudioSwitch
+                        checked={Boolean(timeline.letterbox)}
+                        onChange={onToggleLetterbox}
+                        ariaLabel="2.39:1 Cinema Bars"
+                        testId="toggle-letterbox-switch"
+                      />
                     </div>
                     <div className="toggle-row">
                       <span>Edge Vignette</span>
-                      <button
-                        className={`btn btn-sm ${timeline.vignette ? "btn-primary" : ""}`}
-                        onClick={onToggleVignette}
-                      >
-                        {timeline.vignette ? "On" : "Off"}
-                      </button>
+                      <StudioSwitch
+                        checked={Boolean(timeline.vignette)}
+                        onChange={onToggleVignette}
+                        ariaLabel="Edge Vignette"
+                        testId="toggle-vignette-switch"
+                      />
                     </div>
                     <div className="toggle-row">
                       <span>35mm Film Grain</span>
-                      <button
-                        className={`btn btn-sm ${(timeline.film_grain ?? 0) > 0.05 ? "btn-primary" : ""}`}
-                        onClick={onToggleGrain}
-                      >
-                        {(timeline.film_grain ?? 0) > 0.05 ? "On" : "Off"}
-                      </button>
+                      <StudioSwitch
+                        checked={(timeline.film_grain ?? 0) > 0.05}
+                        onChange={onToggleGrain}
+                        ariaLabel="35mm Film Grain"
+                        testId="toggle-grain-switch"
+                      />
                     </div>
                     <div className="toggle-row">
                       <span>Chapter Progress Bar</span>
-                      <button
-                        className={`btn btn-sm ${timeline.chapter_bar ? "btn-primary" : ""}`}
-                        onClick={onToggleChapterBar}
-                      >
-                        {timeline.chapter_bar ? "On" : "Off"}
-                      </button>
+                      <StudioSwitch
+                        checked={Boolean(timeline.chapter_bar)}
+                        onChange={onToggleChapterBar}
+                        ariaLabel="Chapter Progress Bar"
+                        testId="toggle-chapter-bar-switch"
+                      />
                     </div>
                     <div className="toggle-row">
-                      <span>Auto Sound FX (Whoosh/Pop)</span>
-                      <button
-                        className={`btn btn-sm ${timeline.sound_fx ? "btn-primary" : ""}`}
-                        onClick={onToggleSoundFx}
-                        data-testid="toggle-sfx-btn"
-                      >
-                        {timeline.sound_fx ? "On" : "Off"}
-                      </button>
+                      <span>Auto Sound FX</span>
+                      <StudioSwitch
+                        checked={Boolean(timeline.sound_fx)}
+                        onChange={onToggleSoundFx}
+                        ariaLabel="Auto Sound FX"
+                        testId="toggle-sfx-btn"
+                      />
                     </div>
                     <div className="toggle-row">
                       <span>Studio Voice EQ</span>
-                      <button
-                        className={`btn btn-sm ${timeline.voice_enhance ? "btn-primary" : ""}`}
-                        onClick={onToggleVoiceEnhance}
-                        data-testid="toggle-voice-eq-btn"
-                      >
-                        {timeline.voice_enhance ? "On" : "Off"}
-                      </button>
+                      <StudioSwitch
+                        checked={Boolean(timeline.voice_enhance)}
+                        onChange={onToggleVoiceEnhance}
+                        ariaLabel="Studio Voice EQ"
+                        testId="toggle-voice-eq-btn"
+                      />
                     </div>
                     {hasSpeechVideo && (
-                      <button
-                        className="btn btn-primary btn-sm"
-                        style={{ width: "100%", justifyContent: "center", marginTop: 2 }}
-                        onClick={() => {
-                          onTightenSpeech();
-                          setStyleMenuOpen(false);
-                        }}
-                        data-testid="tighten-speech-btn"
-                      >
-                        <Scissors size={11} /> Remove Silences (Auto-Cut)
-                      </button>
+                      <>
+                        <div className="popover-divider" />
+                        <button
+                          type="button"
+                          className="popover-action-btn"
+                          onClick={() => {
+                            onTightenSpeech();
+                            setStyleMenuOpen(false);
+                          }}
+                          data-testid="tighten-speech-btn"
+                        >
+                          <Scissors size={12} />
+                          <span>Remove Silences (Auto-Cut)</span>
+                        </button>
+                      </>
                     )}
                   </div>
                 )}
@@ -1081,7 +1075,7 @@ export function TimelinePanel({
           <div ref={clipMoreRef} style={{ position: "relative" }}>
             <button
               type="button"
-              className={`btn btn-sm ${clipMoreOpen ? "btn-primary" : ""}`}
+              className={`btn btn-sm ${clipMoreOpen ? "toolbar-btn-active" : ""}`}
               onClick={() => setClipMoreOpen((v) => !v)}
               title="More clip adjustments (Exposure, Flip, Reverse, Freeze, Slip In)"
               data-testid="clip-more-popover-btn"
@@ -1114,40 +1108,43 @@ export function TimelinePanel({
                   </div>
                 </div>
                 <div className="toggle-row">
-                  <span>Mirror / Flip</span>
-                  <button
-                    className={`btn btn-sm ${selectedClip.flip_h ? "btn-primary" : ""}`}
-                    onClick={() => onUpdateClip({ ...selectedClip, flip_h: !selectedClip.flip_h })}
-                  >
-                    <FlipHorizontal size={11} /> {selectedClip.flip_h ? "On" : "Off"}
-                  </button>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <FlipHorizontal size={11} color="var(--text-3)" /> Mirror / Flip
+                  </span>
+                  <StudioSwitch
+                    checked={Boolean(selectedClip.flip_h)}
+                    onChange={() => onUpdateClip({ ...selectedClip, flip_h: !selectedClip.flip_h })}
+                    ariaLabel="Mirror or Flip clip"
+                  />
                 </div>
                 {assetById(assets, selectedClip.asset_id)?.kind === "video" && (
                   <>
                     <div className="toggle-row">
-                      <span>Reverse</span>
-                      <button
-                        className={`btn btn-sm ${selectedClip.reverse ? "btn-primary" : ""}`}
-                        onClick={() =>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <Rewind size={11} color="var(--text-3)" /> Reverse
+                      </span>
+                      <StudioSwitch
+                        checked={Boolean(selectedClip.reverse)}
+                        onChange={() =>
                           onUpdateClip({ ...selectedClip, reverse: !selectedClip.reverse })
                         }
-                      >
-                        <Rewind size={11} /> {selectedClip.reverse ? "On" : "Off"}
-                      </button>
+                        ariaLabel="Reverse clip"
+                      />
                     </div>
                     <div className="toggle-row">
-                      <span>Freeze Frame</span>
-                      <button
-                        className={`btn btn-sm ${selectedClip.freeze_frame ? "btn-primary" : ""}`}
-                        onClick={() =>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <Snowflake size={11} color="var(--text-3)" /> Freeze Frame
+                      </span>
+                      <StudioSwitch
+                        checked={Boolean(selectedClip.freeze_frame)}
+                        onChange={() =>
                           onUpdateClip({
                             ...selectedClip,
                             freeze_frame: !selectedClip.freeze_frame,
                           })
                         }
-                      >
-                        <Snowflake size={11} /> {selectedClip.freeze_frame ? "On" : "Off"}
-                      </button>
+                        ariaLabel="Freeze Frame"
+                      />
                     </div>
                     <div className="toggle-row">
                       <span>Slip In-Point</span>
@@ -1464,17 +1461,29 @@ export function TimelinePanel({
               <Zap size={11} color="var(--amber)" /> Jump to Peak Drop
             </button>
           )}
-          <button
-            className={`btn btn-sm ${primaryAudio.duck_under_speech ? "btn-primary" : ""}`}
-            onClick={() =>
-              onUpdateAudio({
-                ...primaryAudio,
-                duck_under_speech: !primaryAudio.duck_under_speech,
-              })
-            }
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 11.5,
+              color: "var(--text-2)",
+              padding: "0 4px",
+              cursor: "pointer",
+            }}
           >
-            Auto-Duck: {primaryAudio.duck_under_speech ? "On" : "Off"}
-          </button>
+            <span>Auto-Duck</span>
+            <StudioSwitch
+              checked={Boolean(primaryAudio.duck_under_speech)}
+              onChange={() =>
+                onUpdateAudio({
+                  ...primaryAudio,
+                  duck_under_speech: !primaryAudio.duck_under_speech,
+                })
+              }
+              ariaLabel="Auto-Duck under speech"
+            />
+          </label>
           <button
             className="btn btn-red btn-sm"
             onClick={() => {

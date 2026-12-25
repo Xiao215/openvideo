@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowUp,
   AtSign,
   Check,
   CheckCircle2,
@@ -19,7 +20,6 @@ import {
   Plug,
   Plus,
   ScanEye,
-  Send,
   Sparkles,
   Square,
   Trash2,
@@ -569,7 +569,7 @@ export function AgentPanel({
               {m.role === "assistant" && (
                 <div className="chat-role-meta">
                   <Sparkles size={11} color="var(--accent)" />
-                  <span>CutGraph Director</span>
+                  <span>OpenVideo Director</span>
                 </div>
               )}
               {m.attachments && m.attachments.length > 0 && (
@@ -1086,268 +1086,275 @@ export function AgentPanel({
           </div>
         )}
 
-        {/* Attached Files & Images Tray (Drag-and-Drop / Paste / + Files) */}
-        {(attachments.length > 0 || uploadingFiles) && (
-          <div className="chat-attachments-tray" data-testid="chat-attachments-tray">
-            {attachments.map((att) => (
-              <div key={att.id} className="chat-att-chip">
-                {att.kind === "image" && att.dataUrl ? (
-                  <img src={att.dataUrl} alt={att.name} className="chat-att-thumb" />
-                ) : att.kind === "image" ? (
-                  <ImageIcon size={12} color="var(--accent)" />
-                ) : (
-                  <FileText size={12} color="var(--accent)" />
-                )}
-                <span className="chat-att-name" title={att.name}>
-                  {att.name}
-                </span>
-                <span className="chat-att-size">
-                  {att.sizeBytes >= 1024 * 1024
-                    ? `${(att.sizeBytes / (1024 * 1024)).toFixed(1)}M`
-                    : `${Math.max(1, Math.round(att.sizeBytes / 1024))}K`}
-                </span>
-                <button
-                  type="button"
-                  className="chat-att-remove"
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((x) => x.id !== att.id))
-                  }
-                  aria-label={`Remove ${att.name}`}
-                >
-                  <X size={10} />
-                </button>
-              </div>
-            ))}
-            {uploadingFiles && (
-              <div className="chat-att-chip">
-                <Loader2 size={11} className="spin-live" />
-                <span className="chat-att-name">Attaching...</span>
-              </div>
-            )}
-          </div>
-        )}
+        <div className="composer-box">
+          {/* Attached Files & Images Tray (Drag-and-Drop / Paste / + Files) */}
+          {(attachments.length > 0 || uploadingFiles) && (
+            <div className="chat-attachments-tray" data-testid="chat-attachments-tray">
+              {attachments.map((att) => (
+                <div key={att.id} className="chat-att-chip">
+                  {att.kind === "image" && att.dataUrl ? (
+                    <img src={att.dataUrl} alt={att.name} className="chat-att-thumb" />
+                  ) : att.kind === "image" ? (
+                    <ImageIcon size={12} color="var(--accent)" />
+                  ) : (
+                    <FileText size={12} color="var(--accent)" />
+                  )}
+                  <span className="chat-att-name" title={att.name}>
+                    {att.name}
+                  </span>
+                  <span className="chat-att-size">
+                    {att.sizeBytes >= 1024 * 1024
+                      ? `${(att.sizeBytes / (1024 * 1024)).toFixed(1)}M`
+                      : `${Math.max(1, Math.round(att.sizeBytes / 1024))}K`}
+                  </span>
+                  <button
+                    type="button"
+                    className="chat-att-remove"
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                    }
+                    aria-label={`Remove ${att.name}`}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
+              {uploadingFiles && (
+                <div className="chat-att-chip">
+                  <Loader2 size={11} className="spin-live" />
+                  <span className="chat-att-name">Attaching...</span>
+                </div>
+              )}
+            </div>
+          )}
 
-        <textarea
-          rows={2}
-          placeholder={
-            busy
-              ? "Type a follow-up or drop files to queue next..."
-              : hasClips
-              ? "Direct your cut, drop images/CSVs/briefs, or paste a screenshot..."
-              : "Describe your video or drop CSVs, briefs & footage here..."
-          }
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          onPaste={(e) => {
-            const items = Array.from(e.clipboardData?.items || []);
-            const pastedFiles = items
-              .filter((it) => it.kind === "file")
-              .map((it) => it.getAsFile())
-              .filter((f): f is File => Boolean(f));
-            if (pastedFiles.length > 0) {
-              e.preventDefault();
-              void ingestFileList(pastedFiles);
+          <textarea
+            rows={2}
+            placeholder={
+              busy
+                ? "Type a follow-up or drop files to queue next…"
+                : hasClips
+                ? "Direct your cut, drop briefs/CSVs, or paste a screenshot…"
+                : "Describe your video or drop CSVs, briefs & footage…"
             }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              handleSend();
-            }
-          }}
-          data-testid="agent-prompt-input"
-        />
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items || []);
+              const pastedFiles = items
+                .filter((it) => it.kind === "file")
+                .map((it) => it.getAsFile())
+                .filter((f): f is File => Boolean(f));
+              if (pastedFiles.length > 0) {
+                e.preventDefault();
+                void ingestFileList(pastedFiles);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            data-testid="agent-prompt-input"
+          />
 
-        <div className="composer-footer">
-          <div className="add-context-wrap" ref={contextWrapRef}>
-            <button
-              type="button"
-              className={`add-context-btn ${contextMenuOpen ? "open" : ""}`}
-              onClick={() => {
-                setMentionPickerOpen(false);
-                setContextMenuOpen((o) => !o);
-              }}
-              title="Add Context (Files, Folder, Mentions, Drive, Gmail, MCP)"
-              aria-label="Add Context"
-              data-testid="add-context-btn"
-            >
-              <Plus size={15} />
-            </button>
+          <div className="composer-footer">
+            <div className="add-context-wrap" ref={contextWrapRef}>
+              <button
+                type="button"
+                className={`add-context-btn ${contextMenuOpen ? "open" : ""}`}
+                onClick={() => {
+                  setMentionPickerOpen(false);
+                  setContextMenuOpen((o) => !o);
+                }}
+                title="Add Context (Files, Folder, Mentions, Drive, Gmail, MCP)"
+                aria-label="Add Context"
+                data-testid="add-context-btn"
+              >
+                <Plus size={14} />
+              </button>
 
-            {contextMenuOpen && (
-              <div className="add-context-menu" data-testid="add-context-menu">
-                <div className="add-context-header">Add Context</div>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    fileInputRef.current?.click();
-                  }}
-                >
-                  <Paperclip size={14} className="add-context-icon" />
-                  <span>Files</span>
-                </button>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    onOpenFolder();
-                  }}
-                >
-                  <FolderOpen size={14} className="add-context-icon" />
-                  <span>Folder</span>
-                </button>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    setMentionPickerOpen(true);
-                  }}
-                >
-                  <AtSign size={14} className="add-context-icon" />
-                  <span>Mentions</span>
-                </button>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setShowQuickActions((v) => !v);
-                    setContextMenuOpen(false);
-                  }}
-                >
-                  <Zap size={14} className="add-context-icon" />
-                  <span>Actions</span>
-                  <span className="add-context-meta">
-                    {showQuickActions ? "Shown" : "Hidden"}
-                  </span>
-                </button>
-                <div className="add-context-divider" />
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    onOpenConnectors("gdrive");
-                  }}
-                  data-testid="context-gdrive-btn"
-                >
-                  <HardDrive size={14} className="add-context-icon" />
-                  <span>Drive</span>
-                  <span
-                    className={`add-context-status ${
-                      gdriveConn?.status === "connected" ? "connected" : ""
-                    }`}
+              {contextMenuOpen && (
+                <div className="add-context-menu" data-testid="add-context-menu">
+                  <div className="add-context-header">Add Context</div>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
                   >
-                    {gdriveConn?.status === "connected" ? "Connected" : "Set up"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    onOpenConnectors("gmail");
-                  }}
-                  data-testid="context-gmail-btn"
-                >
-                  <Mail size={14} className="add-context-icon" />
-                  <span>Gmail</span>
-                  <span
-                    className={`add-context-status ${
-                      gmailConn?.status === "connected" ? "connected" : ""
-                    }`}
+                    <Paperclip size={14} className="add-context-icon" />
+                    <span>Files</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      onOpenFolder();
+                    }}
                   >
-                    {gmailConn?.status === "connected" ? "Connected" : "Set up"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="add-context-item"
-                  onClick={() => {
-                    setContextMenuOpen(false);
-                    onOpenConnectors("mcp");
-                  }}
-                  data-testid="context-mcp-btn"
-                >
-                  <Plug size={14} className="add-context-icon" />
-                  <span>MCP Servers</span>
-                  <span
-                    className={`add-context-status ${
-                      activeCustomMcpCount > 0 ? "connected" : ""
-                    }`}
+                    <FolderOpen size={14} className="add-context-icon" />
+                    <span>Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      setMentionPickerOpen(true);
+                    }}
                   >
-                    {activeCustomMcpCount > 0 ? `${activeCustomMcpCount} active` : "Set up"}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            {mentionPickerOpen && (
-              <div className="add-context-menu" style={{ width: 250 }} data-testid="mentions-menu">
-                <div className="add-context-header">Mention Asset (@)</div>
-                <div style={{ maxHeight: 200, overflowY: "auto" }}>
-                  {assets.slice(0, 14).map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      className="add-context-item"
-                      onClick={() => {
-                        setPrompt((prev) =>
-                          `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${a.id} (${a.filename}) `
-                        );
-                        setMentionPickerOpen(false);
-                      }}
+                    <AtSign size={14} className="add-context-icon" />
+                    <span>Mentions</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setShowQuickActions((v) => !v);
+                      setContextMenuOpen(false);
+                    }}
+                  >
+                    <Zap size={14} className="add-context-icon" />
+                    <span>Actions</span>
+                    <span className="add-context-meta">
+                      {showQuickActions ? "Shown" : "Hidden"}
+                    </span>
+                  </button>
+                  <div className="add-context-divider" />
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      onOpenConnectors("gdrive");
+                    }}
+                    data-testid="context-gdrive-btn"
+                  >
+                    <HardDrive size={14} className="add-context-icon" />
+                    <span>Drive</span>
+                    <span
+                      className={`add-context-status ${
+                        gdriveConn?.status === "connected" ? "connected" : ""
+                      }`}
                     >
-                      <span style={{ color: "var(--accent)", fontWeight: 700, fontSize: 11 }}>
-                        @{a.id}
-                      </span>
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+                      {gdriveConn?.status === "connected" ? "Connected" : "Set up"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      onOpenConnectors("gmail");
+                    }}
+                    data-testid="context-gmail-btn"
+                  >
+                    <Mail size={14} className="add-context-icon" />
+                    <span>Gmail</span>
+                    <span
+                      className={`add-context-status ${
+                        gmailConn?.status === "connected" ? "connected" : ""
+                      }`}
+                    >
+                      {gmailConn?.status === "connected" ? "Connected" : "Set up"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    onClick={() => {
+                      setContextMenuOpen(false);
+                      onOpenConnectors("mcp");
+                    }}
+                    data-testid="context-mcp-btn"
+                  >
+                    <Plug size={14} className="add-context-icon" />
+                    <span>MCP Servers</span>
+                    <span
+                      className={`add-context-status ${
+                        activeCustomMcpCount > 0 ? "connected" : ""
+                      }`}
+                    >
+                      {activeCustomMcpCount > 0 ? `${activeCustomMcpCount} active` : "Set up"}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {mentionPickerOpen && (
+                <div className="add-context-menu" style={{ width: 250 }} data-testid="mentions-menu">
+                  <div className="add-context-header">Mention Asset (@)</div>
+                  <div style={{ maxHeight: 200, overflowY: "auto" }}>
+                    {assets.slice(0, 14).map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className="add-context-item"
+                        onClick={() => {
+                          setPrompt((prev) =>
+                            `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${a.id} (${a.filename}) `
+                          );
+                          setMentionPickerOpen(false);
                         }}
                       >
-                        {a.filename}
-                      </span>
-                    </button>
-                  ))}
+                        <span style={{ color: "var(--accent)", fontWeight: 700, fontSize: 11 }}>
+                          @{a.id}
+                        </span>
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {a.filename}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            <span style={{ fontSize: 11, color: "var(--text-3)" }}>
-              {busy
-                ? "Agent running · Enter queues"
-                : aiConnected
-                ? "Multi-turn AI ready"
-                : "Offline deterministic mode"}
-            </span>
-          </div>
+              <span className="composer-status-hint">
+                {busy
+                  ? "Running · Enter queues"
+                  : aiConnected
+                  ? "Ready"
+                  : "Offline mode"}
+              </span>
+            </div>
 
-          <div style={{ display: "flex", gap: 5 }}>
-            {busy && (
+            <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+              {busy && (
+                <button
+                  type="button"
+                  className="composer-stop-btn"
+                  onClick={onCancelCurrent}
+                  title="Stop generation"
+                  aria-label="Stop generation"
+                >
+                  <Square size={9} fill="currentColor" />
+                </button>
+              )}
               <button
-                className="btn btn-red btn-sm"
-                onClick={onCancelCurrent}
-                title="Stop current generation"
+                type="button"
+                className={`composer-send-btn ${
+                  prompt.trim() || attachments.length > 0 ? "ready" : ""
+                }`}
+                onClick={() => handleSend()}
+                disabled={!prompt.trim() && attachments.length === 0}
+                title={busy ? "Queue follow-up (Enter)" : "Send direction (Enter)"}
+                aria-label={busy ? "Queue follow-up" : "Send direction"}
+                data-testid="agent-send-btn"
               >
-                <Square size={10} fill="currentColor" />
-                Stop
+                <ArrowUp size={14} strokeWidth={2.4} />
               </button>
-            )}
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => handleSend()}
-              disabled={!prompt.trim() && attachments.length === 0}
-              data-testid="agent-send-btn"
-            >
-              <Send size={12} />
-              {busy ? "Queue" : "Direct"}
-            </button>
+            </div>
           </div>
         </div>
       </div>

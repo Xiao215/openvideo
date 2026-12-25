@@ -1,11 +1,9 @@
 import {
-  Cpu,
   Download,
   FolderOpen,
   HelpCircle,
   Plus,
   Redo2,
-  Settings,
   Undo2,
 } from "lucide-react";
 import type { AutonomyMode, Project } from "@video-editor/shared";
@@ -60,8 +58,21 @@ export function TopBar({
     <header className="topbar">
       <div className="topbar-left">
         <div className="brand">
-          <span className="brand-dot" />
-          <span>CutGraph</span>
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+              <rect
+                x="1.5"
+                y="2.5"
+                width="13"
+                height="11"
+                rx="2.6"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <path d="M6.6 5.6L10.8 8L6.6 10.4V5.6Z" fill="currentColor" />
+            </svg>
+          </span>
+          <span>OpenVideo</span>
         </div>
 
         {availableProjects.length > 0 ? (
@@ -169,24 +180,24 @@ export function TopBar({
         </button>
 
         <button
-          className="btn btn-sm"
+          className="btn btn-sm topbar-ai-btn"
           onClick={onOpenAiSettings}
+          title={aiConnected ? `AI connected (${aiModel}) — configure model & API` : "Configure AI model & API"}
           data-testid="ai-settings-btn"
         >
           <span className={`status-dot ${aiConnected ? "ok" : ""}`} />
-          <Cpu size={13} />
           <span>{aiConnected ? aiModel : "Connect AI"}</span>
-          <Settings size={12} color="var(--text-3)" />
         </button>
 
         <button
-          className="btn btn-primary btn-sm"
+          className="icon-action-btn topbar-export-btn"
           disabled={!activeTl || activeTl.video_clips.length === 0}
           onClick={onOpenExport}
+          title="Export MP4 / FCPXML (⌘E)"
+          aria-label="Export MP4"
           data-testid="export-mp4-btn"
         >
-          <Download size={13} />
-          Export MP4
+          <Download size={14} strokeWidth={2} />
         </button>
       </div>
     </header>
