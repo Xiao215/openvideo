@@ -257,3 +257,20 @@ export async function importFromConnector(params: {
       : "/api/connectors/gdrive/import";
   return postJson(endpoint, params);
 }
+
+export interface ReferenceVideoAnalysis {
+  ok: boolean;
+  url: string;
+  title?: string;
+  uploader?: string;
+  duration_sec?: number;
+  tags?: string[];
+  chapters?: Array<{ title: string; start_time: number; end_time: number }>;
+  description?: string;
+  thumbnailDataUrl?: string | null;
+  error?: string;
+}
+
+export async function analyzeReferenceVideo(url: string): Promise<ReferenceVideoAnalysis> {
+  return postJson("/api/reference/analyze", { url });
+}

@@ -510,6 +510,15 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
       * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
       * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Toronto" }, { x: 0.78, y: 0.32, label: "Tokyo" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title })
+    - Historical / Geography / Transit Documentary & Creator Primitives (Bilibili 历史地图 / 城市漫谈 / 科普 / Vlog Style):
+      * fx.docHeader("1731年7月", "和通泊之战", "二 · 雍正出兵", { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date stamp + top-right crimson chapter pill!
+      * fx.tacticalMap({ routes: [{ points: [[0.8,0.2],[0.5,0.5],[0.2,0.7]], color: "#d97706", dashed: true, arrow: true, label: "北路" }], border: { points: [[0.5,0.1],[0.5,0.9]], labelLeft: "西柏林", labelRight: "东柏林" }, markers: [{ x: 0.2, y: 0.7, label: "和通泊", kind: "battle"|"blockade"|"city"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title })
+      * fx.pictogramCard(x, y, cw, ch, { title: "北路清军", totalIcons: 10, activeIcons: 2, valueText: "10,000 → 2,000人", sublabel: "二十二天折损八成" }, progress, { theme: "paper"|"dark" })
+      * fx.flowDiagram([{ title: "策妄阿拉布坦", subtitle: "1727年去世", badge: "前任" }, { title: "噶尔丹策零", subtitle: "1727年继位", badge: "继任" }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
+      * fx.chapterPanel("第二章", "雍正出兵", ["1729年春，召集大臣议战", "分北路、西路两路进发伊犁"], progress, { quote: "趁没聚齐，先打！", speaker: "傅尔丹", theme: "paper"|"dark", assetId })
+      * fx.scaleCompare([{ label: "成年人", value: 1.7, unit: "m" }, { label: "青森市区", value: 6, unit: "m" }, { label: "八甲田山", value: 17, unit: "m", highlight: true }], x, y, cw, ch, progress, { title: "年降雪量对比", theme: "dark"|"paper" })
+      * fx.subtitleBar("沿着科布多河往西，走进了阿尔泰山", "Optional English line", { style: "capsule"|"bilingual"|"broadcast" })
+      * fx.badgePop("TOP 1", "WORLD'S 50 BEST", w*0.5, h*0.5, progress, { kind: "medallion"|"stamp", color: "#f5b642", dimBackdrop: true })
     - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
     - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
     - Animated Chronology Ribbon: fx.timelineRibbon([{ year: "2020", label: "Launch", highlight: true }], x, y, width, progress, { theme: "dark"|"paper", accentColor })
@@ -1042,19 +1051,32 @@ function sanitizeProposedTimeline(
                 (typeof o.text === "string" && o.text.trim().length > 0))
           )
           .map((o, i) => {
+            const rawObj = o as Record<string, unknown>;
             const hasCode =
               typeof o.render_code === "string" && o.render_code.trim().length > 10;
-            const rawKind = o.kind ?? (o as Record<string, unknown>).type;
+            const rawKind = o.kind ?? rawObj.type;
             const resolvedKind: OverlayKind = hasCode
               ? "custom_canvas"
               : sanitizeOverlayKind(rawKind);
+            const ovStart = Math.max(
+              0,
+              Number(o.timeline_start ?? rawObj.start ?? rawObj.start_time ?? 0) || 0
+            );
+            const rawOvDur =
+              o.duration !== undefined
+                ? Number(o.duration)
+                : rawObj.end !== undefined
+                ? Number(rawObj.end) - ovStart
+                : rawObj.end_time !== undefined
+                ? Number(rawObj.end_time) - ovStart
+                : 3.0;
             return {
               id: o.id || `ov${String(i + 1).padStart(2, "0")}`,
               kind: resolvedKind,
-              timeline_start: Math.max(0, Number(o.timeline_start) || 0),
+              timeline_start: ovStart,
               duration: Math.max(
                 resolvedKind === "custom_canvas" || resolvedKind === "stinger_wipe" ? 0.4 : 0.8,
-                Math.min(resolvedKind === "custom_canvas" ? 30 : 8, Number(o.duration) || 3.0)
+                Math.min(resolvedKind === "custom_canvas" ? 30 : 8, Number.isFinite(rawOvDur) && rawOvDur > 0 ? rawOvDur : 3.0)
               ),
               text: typeof o.text === "string" ? o.text.trim().slice(0, 80) : "",
               subtext: o.subtext ? String(o.subtext).slice(0, 80) : null,

@@ -648,7 +648,9 @@ export function TimelinePanel({
     fxPlaced.push({ ov, row, widthPx });
   }
   const fxRowCount = Math.max(1, fxRowEndPx.length);
-  const fxLaneHeight = fxRowCount * 28 + 4;
+  const fxRowPitch = fxRowCount >= 4 ? 23 : 28;
+  const fxPillH = fxRowCount >= 4 ? 19 : 24;
+  const fxLaneHeight = fxRowCount * fxRowPitch + 4;
 
   const handleCmdKSubmit = async () => {
     if (!inlinePrompt.trim()) return;
@@ -1836,8 +1838,8 @@ export function TimelinePanel({
                     <span
                       key={rIdx}
                       style={{
-                        height: 28,
-                        lineHeight: "24px",
+                        height: fxRowPitch,
+                        lineHeight: `${fxPillH}px`,
                         fontSize: 9.5,
                         color: rIdx === 0 ? "var(--text-2)" : "var(--text-3)",
                       }}
@@ -1862,7 +1864,7 @@ export function TimelinePanel({
                         position: "absolute",
                         left: 0,
                         right: 0,
-                        top: (rIdx + 1) * 28,
+                        top: (rIdx + 1) * fxRowPitch,
                         height: 1,
                         background: "rgba(255, 255, 255, 0.045)",
                         pointerEvents: "none",
@@ -1880,9 +1882,9 @@ export function TimelinePanel({
                     className={`clip-block ${selectedOverlayId === ov.id ? "selected" : ""}`}
                     style={{
                       left: dispStart * pxPerSec,
-                      top: 2 + row * 28,
+                      top: 2 + row * fxRowPitch,
                       bottom: "auto",
-                      height: 24,
+                      height: fxPillH,
                       width: fxWidthPx,
                       background: isLiveOv
                         ? "rgba(167, 139, 250, 0.24)"

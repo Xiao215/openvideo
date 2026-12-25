@@ -1182,6 +1182,62 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...imported });
     }
 
+    if (req.method === "POST" && pathname === "/api/reference/analyze") {
+      const body = await readJsonBody(req);
+      const rawUrl = String(body.url || "").trim();
+      if (!/^https?:\/\/\S+/i.test(rawUrl)) {
+        return sendJson(res, 400, { error: "Invalid reference video URL" });
+      }
+      try {
+        const { stdout } = await execFileAsync(
+          "yt-dlp",
+          ["--dump-json", "--no-download", "--no-playlist", rawUrl],
+          { timeout: 18000, maxBuffer: 10 * 1024 * 1024 }
+        );
+        const info = JSON.parse(stdout);
+        let thumbnailDataUrl = null;
+        if (typeof info.thumbnail === "string" && /^https?:\/\//i.test(info.thumbnail)) {
+          try {
+            const tRes = await fetch(info.thumbnail, {
+              headers: { Referer: "https://www.bilibili.com/" },
+            });
+            if (tRes.ok) {
+              const ab = await tRes.arrayBuffer();
+              if (ab.byteLength > 0 && ab.byteLength <= 3 * 1024 * 1024) {
+                const mime = tRes.headers.get("content-type") || "image/jpeg";
+                thumbnailDataUrl = `data:${mime};base64,${Buffer.from(ab).toString("base64")}`;
+              }
+            }
+          } catch {
+            // Optional thumbnail fetch
+          }
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          url: rawUrl,
+          title: String(info.title || ""),
+          uploader: String(info.uploader || info.channel || ""),
+          duration_sec: Number(info.duration) || 0,
+          tags: Array.isArray(info.tags) ? info.tags.map(String).slice(0, 14) : [],
+          chapters: Array.isArray(info.chapters)
+            ? info.chapters.slice(0, 14).map((c) => ({
+                title: String(c.title || ""),
+                start_time: Number(c.start_time) || 0,
+                end_time: Number(c.end_time) || 0,
+              }))
+            : [],
+          description: String(info.description || "").slice(0, 1200),
+          thumbnailDataUrl,
+        });
+      } catch (refErr) {
+        return sendJson(res, 200, {
+          ok: false,
+          url: rawUrl,
+          error: refErr instanceof Error ? refErr.message : String(refErr),
+        });
+      }
+    }
+
     sendJson(res, 404, { error: `Unknown route ${pathname}` });
   } catch (err) {
     console.error("[devServer error]", err);

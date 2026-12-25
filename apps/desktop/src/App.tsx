@@ -46,6 +46,7 @@ import {
 } from "@video-editor/shared";
 import {
   addAudioUrl,
+  analyzeReferenceVideo,
   createBlankProject,
   exportFcpxml,
   getHealth,
@@ -1007,6 +1008,52 @@ export default function App() {
             );
           }
         } else {
+          // Auto-analyze any pasted Bilibili / YouTube reference video URL so the Director sees its style, chapters & cover!
+          let effectiveAttachments: ChatAttachment[] = attachments ? [...attachments] : [];
+          const refUrlMatch = prompt.match(
+            /https?:\/\/(?:www\.)?(?:bilibili\.com\/video\/BV[A-Za-z0-9]+|b23\.tv\/[A-Za-z0-9]+|youtube\.com\/watch\?[^\s]+|youtu\.be\/[A-Za-z0-9_-]+)[^\s]*/i
+          );
+          if (refUrlMatch && !controller.signal.aborted) {
+            try {
+              setBusyLabel("Inspecting reference video style, chapters & cover...");
+              const refInfo = await analyzeReferenceVideo(refUrlMatch[0]);
+              if (refInfo.ok && refInfo.title) {
+                const chapterStr =
+                  refInfo.chapters && refInfo.chapters.length > 0
+                    ? `\nChapters:\n${refInfo.chapters
+                        .map(
+                          (c, i) =>
+                            `  ${i + 1}. ${c.title} (${Math.round(c.start_time)}s–${Math.round(
+                              c.end_time
+                            )}s)`
+                        )
+                        .join("\n")}`
+                    : "";
+                const refText = `REFERENCE VIDEO ANALYZED AUTOMATICALLY:\nURL: ${refInfo.url}\nTitle: ${refInfo.title}\nCreator: ${refInfo.uploader || "Unknown"}\nDuration: ${Math.round(refInfo.duration_sec || 0)}s\nTags: ${(refInfo.tags ?? []).join(", ")}${chapterStr}\nDescription:\n${refInfo.description || ""}`;
+                effectiveAttachments.push({
+                  id: `ref-meta-${Date.now()}`,
+                  name: "reference_video_style.txt",
+                  mimeType: "text/plain",
+                  kind: "document",
+                  sizeBytes: refText.length,
+                  textContent: refText,
+                });
+                if (refInfo.thumbnailDataUrl) {
+                  effectiveAttachments.push({
+                    id: `ref-thumb-${Date.now()}`,
+                    name: `${refInfo.title.slice(0, 32)}_cover.jpg`,
+                    mimeType: "image/jpeg",
+                    kind: "image",
+                    sizeBytes: Math.round((refInfo.thumbnailDataUrl.length * 3) / 4),
+                    dataUrl: refInfo.thumbnailDataUrl,
+                  });
+                }
+              }
+            } catch {
+              // Non-fatal: continue directing normally
+            }
+          }
+
           setBusyLabel(
             forceExecute
               ? "Building approved animations & Timeline Diff..."
@@ -1044,7 +1091,7 @@ export default function App() {
                   signal: controller.signal,
                   autonomy,
                   forceExecute,
-                  attachments,
+                  attachments: effectiveAttachments,
                 }
               )
             : {

@@ -3,13 +3,19 @@ import {
   createMotionEffectsPrimitives,
   type MotionEffectsPrimitives,
 } from "./motionEffectsToolkit";
+import {
+  createNarrativePrimitives,
+  type NarrativePrimitives,
+} from "./narrativeToolkit";
 
 const CJK_SANS =
   '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
 const EDITORIAL_SERIF =
   '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
 
-export interface EditorialMotionToolkit extends MotionEffectsPrimitives {
+export interface EditorialMotionToolkit
+  extends MotionEffectsPrimitives,
+    NarrativePrimitives {
   s: number;
   clamp: (v: number, lo?: number, hi?: number) => number;
   lerp: (a: number, b: number, t: number) => number;
@@ -1265,6 +1271,20 @@ function createToolkit(
     assetImages,
   });
 
+  const narrativePrimitives = createNarrativePrimitives({
+    ctx,
+    w,
+    h,
+    s,
+    accent,
+    clamp,
+    lerp,
+    easeOut,
+    easeInOut,
+    easeBack,
+    assetImages,
+  });
+
   return {
     s,
     clamp,
@@ -1288,6 +1308,7 @@ function createToolkit(
     chapterRail,
     drawEmblem,
     ...motionPrimitives,
+    ...narrativePrimitives,
   };
 }
 
