@@ -313,6 +313,7 @@ export async function renderCustomCanvasOverlayMov({
   height = 1080,
   fps = 30,
   viteUrl = "http://localhost:1425/?sceneRender=1",
+  assetUrls = {},
 }) {
   fs.mkdirSync(path.dirname(outMov), { recursive: true });
   const browser = await chromium.launch({
@@ -330,8 +331,8 @@ export async function renderCustomCanvasOverlayMov({
       timeout: 30_000,
     });
     await page.evaluate(
-      ({ ov, w, h }) => window.__initCutGraphOverlay(ov, w, h),
-      { ov: overlay, w: width, h: height }
+      async ({ ov, w, h, urls }) => await window.__initCutGraphOverlay(ov, w, h, urls),
+      { ov: overlay, w: width, h: height, urls: assetUrls }
     );
 
     const dur = Math.max(0.5, Number(overlay.duration) || 3.0);

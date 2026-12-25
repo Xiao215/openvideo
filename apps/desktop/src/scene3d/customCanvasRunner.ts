@@ -22,6 +22,7 @@ export interface EditorialMotionToolkit {
     cw: number,
     ch: number,
     opts?: {
+      assetId?: string;
       title?: string;
       subtitle?: string;
       angleDeg?: number;
@@ -32,6 +33,44 @@ export interface EditorialMotionToolkit {
       captionBg?: string;
       captionColor?: string;
     }
+  ) => void;
+  image: (
+    assetId: string,
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    opts?: { radius?: number; borderColor?: string; alpha?: number; fit?: "cover" | "contain" }
+  ) => boolean;
+  timelineRibbon: (
+    events: Array<{ year: string; label: string; highlight?: boolean }>,
+    x: number,
+    y: number,
+    width: number,
+    progress: number,
+    opts?: { theme?: "dark" | "paper"; accentColor?: string }
+  ) => void;
+  splitCard: (
+    left: { title: string; subtitle?: string; assetId?: string; bg?: string; badge?: string },
+    right: { title: string; subtitle?: string; assetId?: string; bg?: string; badge?: string },
+    progress: number,
+    opts?: { topMargin?: number; bottomMargin?: number; dividerColor?: string }
+  ) => void;
+  metricCallout: (
+    value: string,
+    label: string,
+    x: number,
+    y: number,
+    progress: number,
+    opts?: { sublabel?: string; color?: string; theme?: "dark" | "paper"; align?: CanvasTextAlign }
+  ) => void;
+  calloutArrow: (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    progress: number,
+    opts?: { color?: string; curve?: number; width?: number }
   ) => void;
   quoteStrips: (
     lines: string[],
@@ -174,7 +213,8 @@ function createToolkit(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  accent: string
+  accent: string,
+  assetImages?: Map<string, HTMLImageElement>
 ): EditorialMotionToolkit {
   const s = Math.min(w, h) / 1080;
   const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
@@ -473,7 +513,31 @@ function createToolkit(
     ctx.lineWidth = 1 * s;
     ctx.strokeRect(ix + 1, iy + 1, iw - 2, ih - 2);
 
-    if (opts.emblem) {
+    const drawCoverImage = (
+      img: HTMLImageElement,
+      dx: number,
+      dy: number,
+      dw: number,
+      dh: number
+    ) => {
+      const iw0 = img.naturalWidth || img.width;
+      const ih0 = img.naturalHeight || img.height;
+      if (iw0 <= 0 || ih0 <= 0) return;
+      const sc = Math.max(dw / iw0, dh / ih0);
+      const rw = iw0 * sc;
+      const rh = ih0 * sc;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(dx, dy, dw, dh);
+      ctx.clip();
+      ctx.drawImage(img, dx + (dw - rw) / 2, dy + (dh - rh) / 2, rw, rh);
+      ctx.restore();
+    };
+
+    const loadedPhoto = opts.assetId ? assetImages?.get(opts.assetId) : undefined;
+    if (loadedPhoto && loadedPhoto.complete && loadedPhoto.naturalWidth > 0) {
+      drawCoverImage(loadedPhoto, ix, iy, iw, ih);
+    } else if (opts.emblem) {
       drawEmblem(
         opts.emblem,
         ix + iw / 2,
@@ -877,12 +941,12 @@ function createToolkit(
     ctx.fillStyle = acc;
     ctx.fillRect(0, railY, w * clamp(overallProgress), 3.5 * s);
 
-    const marginX = 64 * s;
+    const marginX = 56 * s;
     const usableW = w - marginX * 2;
-    const step = chapters.length > 1 ? usableW / (chapters.length - 1) : 0;
+    const slotW = usableW / chapters.length;
 
     chapters.forEach((label, idx) => {
-      const cx = chapters.length > 1 ? marginX + idx * step : w / 2;
+      const cx = marginX + idx * slotW + slotW * 0.12;
       const cy = railY + railH * 0.54;
       const isActive = idx === activeIndex;
       const isDone = idx < activeIndex;
@@ -916,6 +980,272 @@ function createToolkit(
     ctx.restore();
   };
 
+  const image: EditorialMotionToolkit["image"] = (
+    assetId,
+    x,
+    y,
+    cw,
+    ch,
+    opts = {}
+  ) => {
+    const img = assetImages?.get(assetId);
+    if (!img || !img.complete || img.naturalWidth <= 0) return false;
+    const rad = (opts.radius ?? 8) * s;
+    const iw0 = img.naturalWidth;
+    const ih0 = img.naturalHeight;
+    const sc =
+      opts.fit === "contain"
+        ? Math.min(cw / iw0, ch / ih0)
+        : Math.max(cw / iw0, ch / ih0);
+    const rw = iw0 * sc;
+    const rh = ih0 * sc;
+    ctx.save();
+    if (opts.alpha !== undefined) ctx.globalAlpha *= clamp(opts.alpha);
+    ctx.beginPath();
+    ctx.roundRect(x, y, cw, ch, rad);
+    ctx.clip();
+    ctx.drawImage(img, x + (cw - rw) / 2, y + (ch - rh) / 2, rw, rh);
+    ctx.restore();
+    if (opts.borderColor) {
+      ctx.save();
+      ctx.strokeStyle = opts.borderColor;
+      ctx.lineWidth = 2 * s;
+      ctx.beginPath();
+      ctx.roundRect(x, y, cw, ch, rad);
+      ctx.stroke();
+      ctx.restore();
+    }
+    return true;
+  };
+
+  const timelineRibbon: EditorialMotionToolkit["timelineRibbon"] = (
+    events,
+    x,
+    y,
+    width,
+    progress,
+    opts = {}
+  ) => {
+    if (!events.length) return;
+    const isPaper = opts.theme === "paper";
+    const acc = opts.accentColor || accent;
+    const fg = isPaper ? "#18181b" : "#f4f4f5";
+    const sub = isPaper ? "#52525b" : "#a1a1aa";
+    const track = isPaper ? "rgba(24,24,27,0.16)" : "rgba(255,255,255,0.16)";
+    const prog = easeOut(clamp(progress));
+
+    ctx.save();
+    // Base horizontal rail + animated filled line
+    ctx.fillStyle = track;
+    ctx.fillRect(x, y - 2 * s, width, 4 * s);
+    ctx.fillStyle = acc;
+    ctx.fillRect(x, y - 2 * s, width * prog, 4 * s);
+
+    const n = events.length;
+    const step = n > 1 ? width / (n - 1) : 0;
+    events.forEach((ev, idx) => {
+      const nx = n > 1 ? x + idx * step : x + width / 2;
+      const threshold = n > 1 ? idx / (n - 1) : 0;
+      const ep = easeOut(clamp((prog - threshold * 0.72) / 0.28));
+      if (ep <= 0.01) return;
+
+      const isHi = Boolean(ev.highlight);
+      const r = (isHi ? 10 : 7) * s * (0.6 + 0.4 * ep);
+      ctx.save();
+      ctx.globalAlpha *= ep;
+      if (isHi) {
+        ctx.fillStyle = acc;
+        ctx.globalAlpha = ep * 0.25;
+        ctx.beginPath();
+        ctx.arc(nx, y, r * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = ep;
+      }
+      ctx.fillStyle = isHi ? acc : fg;
+      ctx.beginPath();
+      ctx.arc(nx, y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Year badge above node
+      ctx.font = `800 ${Math.round((isHi ? 28 : 22) * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isHi ? acc : fg;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(ev.year, nx, y - 20 * s);
+
+      // Event label below node
+      ctx.font = `600 ${Math.round(18 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isHi ? fg : sub;
+      ctx.textBaseline = "top";
+      ctx.fillText(ev.label, nx, y + 20 * s);
+      ctx.restore();
+    });
+    ctx.restore();
+  };
+
+  const splitCard: EditorialMotionToolkit["splitCard"] = (
+    left,
+    right,
+    progress,
+    opts = {}
+  ) => {
+    const prog = easeOut(clamp(progress));
+    const topM = (opts.topMargin ?? 60) * s;
+    const botM = (opts.bottomMargin ?? 80) * s;
+    const cardH = h - topM - botM;
+    const halfW = w / 2;
+    const drawSide = (
+      side: { title: string; subtitle?: string; assetId?: string; bg?: string; badge?: string },
+      sx: number,
+      offsetX: number
+    ) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sx, topM, halfW, cardH);
+      ctx.clip();
+      ctx.translate(offsetX, 0);
+      ctx.fillStyle = side.bg || "#151821";
+      ctx.fillRect(sx, topM, halfW, cardH);
+      if (side.assetId) {
+        image(side.assetId, sx, topM, halfW, cardH, { radius: 0, alpha: 0.72 });
+        const veil = ctx.createLinearGradient(0, topM, 0, topM + cardH);
+        veil.addColorStop(0, "rgba(8,10,14,0.22)");
+        veil.addColorStop(1, "rgba(8,10,14,0.82)");
+        ctx.fillStyle = veil;
+        ctx.fillRect(sx, topM, halfW, cardH);
+      }
+      if (side.badge) {
+        ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
+        const bw = ctx.measureText(side.badge).width + 26 * s;
+        ctx.fillStyle = "rgba(9,9,11,0.78)";
+        ctx.beginPath();
+        ctx.roundRect(sx + 34 * s, topM + 28 * s, bw, 34 * s, 6 * s);
+        ctx.fill();
+        ctx.fillStyle = "#f4f4f5";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(side.badge, sx + 47 * s, topM + 45 * s);
+      }
+      ctx.font = `800 ${Math.round(42 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(side.title, sx + 34 * s, topM + cardH - (side.subtitle ? 64 : 34) * s);
+      if (side.subtitle) {
+        ctx.font = `500 ${Math.round(22 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = "rgba(244,244,245,0.78)";
+        ctx.fillText(side.subtitle, sx + 34 * s, topM + cardH - 30 * s);
+      }
+      ctx.restore();
+    };
+
+    drawSide(left, 0, (1 - prog) * -40 * s);
+    drawSide(right, halfW, (1 - prog) * 40 * s);
+
+    // Crisp center divider line
+    ctx.save();
+    ctx.fillStyle = opts.dividerColor || "rgba(255,255,255,0.8)";
+    ctx.fillRect(halfW - 1.5 * s, topM, 3 * s, cardH * prog);
+    ctx.restore();
+  };
+
+  const metricCallout: EditorialMotionToolkit["metricCallout"] = (
+    value,
+    label,
+    x,
+    y,
+    progress,
+    opts = {}
+  ) => {
+    const prog = easeOut(clamp(progress));
+    if (prog <= 0.01) return;
+    const isPaper = opts.theme === "paper";
+    const align = opts.align || "left";
+    const numMatch = value.match(/^([^0-9.-]*)(-?[0-9][0-9,]*(?:\.[0-9]+)?)(.*)$/);
+    let shown = value;
+    if (numMatch) {
+      const prefix = numMatch[1] || "";
+      const rawNum = Number((numMatch[2] || "0").replace(/,/g, ""));
+      const suffix = numMatch[3] || "";
+      const hasDec = (numMatch[2] || "").includes(".");
+      const cur = rawNum * prog;
+      shown = `${prefix}${
+        hasDec ? cur.toFixed(1) : Math.round(cur).toLocaleString("en-US")
+      }${suffix}`;
+    }
+
+    ctx.save();
+    ctx.globalAlpha *= prog;
+    ctx.textAlign = align;
+    ctx.textBaseline = "top";
+    ctx.font = `900 ${Math.round(86 * s)}px ${CJK_SANS}`;
+    ctx.fillStyle = opts.color || accent;
+    ctx.fillText(shown, x, y + (1 - prog) * 20 * s);
+
+    ctx.font = `700 ${Math.round(26 * s)}px ${CJK_SANS}`;
+    ctx.fillStyle = isPaper ? "#18181b" : "#f4f4f5";
+    ctx.fillText(label, x, y + 96 * s);
+
+    if (opts.sublabel) {
+      ctx.font = `500 ${Math.round(18 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isPaper ? "#52525b" : "#a1a1aa";
+      ctx.fillText(opts.sublabel, x, y + 132 * s);
+    }
+    ctx.restore();
+  };
+
+  const calloutArrow: EditorialMotionToolkit["calloutArrow"] = (
+    x0,
+    y0,
+    x1,
+    y1,
+    progress,
+    opts = {}
+  ) => {
+    const prog = easeOut(clamp(progress));
+    if (prog <= 0.01) return;
+    const col = opts.color || accent;
+    const lw = (opts.width ?? 4) * s;
+    const mx = (x0 + x1) / 2;
+    const my = (y0 + y1) / 2 + (opts.curve ?? -60) * s;
+
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = lw;
+    ctx.lineCap = "round";
+
+    const steps = 28;
+    const maxStep = Math.max(1, Math.round(steps * prog));
+    let px = x0;
+    let py = y0;
+    let prevX = x0;
+    let prevY = y0;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    for (let i = 1; i <= maxStep; i++) {
+      const u = i / steps;
+      const omt = 1 - u;
+      prevX = px;
+      prevY = py;
+      px = omt * omt * x0 + 2 * omt * u * mx + u * u * x1;
+      py = omt * omt * y0 + 2 * omt * u * my + u * u * y1;
+      ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Crisp arrowhead at current tip
+    const ang = Math.atan2(py - prevY, px - prevX);
+    const headLen = 16 * s;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px - headLen * Math.cos(ang - 0.45), py - headLen * Math.sin(ang - 0.45));
+    ctx.lineTo(px - headLen * Math.cos(ang + 0.45), py - headLen * Math.sin(ang + 0.45));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  };
+
   return {
     s,
     clamp,
@@ -926,6 +1256,11 @@ function createToolkit(
     stage,
     paperBg,
     photoCard,
+    image,
+    timelineRibbon,
+    splitCard,
+    metricCallout,
+    calloutArrow,
     quoteStrips,
     rotaryDial,
     stamp,
@@ -945,7 +1280,8 @@ export function runCustomCanvasOverlay(
   ov: OverlayClip,
   w: number,
   h: number,
-  localTime: number
+  localTime: number,
+  assetImages?: Map<string, HTMLImageElement>
 ): boolean {
   const code = ov.render_code;
   if (!code) return false;
@@ -956,7 +1292,7 @@ export function runCustomCanvasOverlay(
   const t = Math.max(0, Math.min(dur, localTime));
   const p = Math.max(0, Math.min(1, t / dur));
   const accent = ov.accent_color || "#38bdf8";
-  const fx = createToolkit(ctx, w, h, accent);
+  const fx = createToolkit(ctx, w, h, accent, assetImages);
 
   ctx.save();
   try {

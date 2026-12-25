@@ -2060,6 +2060,56 @@ export default function App() {
         }));
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
       }}
+      onRecordVoiceover={async (blob: Blob, startSec: number, durationSec: number) => {
+        const curProj = projectRef.current;
+        if (!curProj) return;
+        const ext = blob.type.includes("mp4") ? "m4a" : "webm";
+        const fname = `voiceover_${Math.round(startSec)}s.${ext}`;
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || ""));
+          r.onerror = reject;
+          r.readAsDataURL(blob);
+        });
+        const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+        const uploaded = await uploadProjectFile({
+          projectDir: curProj.project_dir,
+          filename: fname,
+          mimeType: blob.type || "audio/webm",
+          base64,
+        });
+        const nextProj = uploaded.project ?? curProj;
+        const asset = uploaded.asset;
+        if (asset) {
+          const tl = nextProj.branches[nextProj.active_branch];
+          if (tl) {
+            const voClip: AudioClip = {
+              id: `vo-${Date.now()}`,
+              asset_id: asset.id,
+              track: 2,
+              timeline_start: Math.max(0, Math.round(startSec * 10) / 10),
+              duration: Math.max(0.5, Math.round((asset.duration_sec || durationSec) * 10) / 10),
+              source_in: 0,
+              volume: 1.0,
+              fade_in: 0.15,
+              fade_out: 0.25,
+              duck_under_speech: false,
+            };
+            await persistProject({
+              ...nextProj,
+              branches: {
+                ...nextProj.branches,
+                [nextProj.active_branch]: {
+                  ...tl,
+                  voice_enhance: true,
+                  audio_clips: [voClip],
+                },
+              },
+            });
+            flashToast(`🎙 Added voiceover (${voClip.duration.toFixed(1)}s) + Studio Voice EQ`);
+          }
+        }
+      }}
       onDuplicateOverlay={(overlayId: string) => {
         const dupId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         void updateActiveTimeline((tl) => {

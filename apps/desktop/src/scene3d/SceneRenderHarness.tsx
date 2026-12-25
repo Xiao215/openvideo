@@ -14,8 +14,9 @@ declare global {
     __initCutGraphOverlay?: (
       overlay: OverlayClip,
       width: number,
-      height: number
-    ) => { ok: boolean };
+      height: number,
+      assetUrls?: Record<string, string>
+    ) => Promise<{ ok: boolean }>;
     __renderCutGraphOverlayFrame?: (localTimeSec: number) => boolean;
     __cutgraphHarnessMounted?: boolean;
   }
@@ -29,6 +30,7 @@ export function SceneRenderHarness() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<TravelGlobeRenderer | null>(null);
   const overlayRef = useRef<OverlayClip | null>(null);
+  const overlayImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   useEffect(() => {
     window.__initCutGraphScene = async (config, width, height) => {
@@ -63,7 +65,7 @@ export function SceneRenderHarness() {
       return true;
     };
 
-    window.__initCutGraphOverlay = (overlay, width, height) => {
+    window.__initCutGraphOverlay = async (overlay, width, height, assetUrls) => {
       const canvas = canvasRef.current;
       if (!canvas) throw new Error("Render canvas missing");
       canvas.width = width;
@@ -71,6 +73,26 @@ export function SceneRenderHarness() {
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       overlayRef.current = overlay;
+      const imgMap = new Map<string, HTMLImageElement>();
+      if (assetUrls) {
+        await Promise.all(
+          Object.entries(assetUrls).map(
+            ([id, url]) =>
+              new Promise<void>((resolve) => {
+                const img = new Image();
+                img.crossOrigin = "anonymous";
+                img.onload = () => {
+                  imgMap.set(id, img);
+                  resolve();
+                };
+                img.onerror = () => resolve();
+                img.src = url;
+              })
+          )
+        );
+      }
+      overlayImagesRef.current = imgMap;
+      await (document.fonts?.ready?.catch(() => {}) ?? Promise.resolve());
       return { ok: true };
     };
 
@@ -81,7 +103,14 @@ export function SceneRenderHarness() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return false;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return runCustomCanvasOverlay(ctx, ov, canvas.width, canvas.height, localTimeSec);
+      return runCustomCanvasOverlay(
+        ctx,
+        ov,
+        canvas.width,
+        canvas.height,
+        localTimeSec,
+        overlayImagesRef.current
+      );
     };
 
     window.__cutgraphHarnessMounted = true;

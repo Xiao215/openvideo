@@ -489,7 +489,12 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     Provide a crisp short label in "text" (e.g. "Policy Dial Turning") AND set "render_code": a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx) where ctx is CanvasRenderingContext2D, w & h are pixel dimensions, t is local seconds (0..dur), p is progress (0..1), accent is hex color, and \`fx\` is OpenVideo's BUILT-IN EDITORIAL MOTION DESIGN TOOLKIT:
     - Timing & Easing: fx.s (scale = min(w,h)/1080), fx.clamp(v,lo,hi), fx.lerp(a,b,x), fx.easeOut(x), fx.easeInOut(x), fx.easeBack(x), fx.stage(t, startSec, durSec) -> 0..1
     - Tactile Documentary Backgrounds: fx.paperBg("charcoal" | "emerald_dark" | "warm_paper" | "editorial_navy" | "crimson_noir") — radial studio lighting, drafting grid & paper grain!
-    - Tilted Polaroid / Archival Card: fx.photoCard(x, y, cw, ch, { title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
+    - Tilted Polaroid / Archival Card (supports REAL project photos via assetId!): fx.photoCard(x, y, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
+    - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
+    - Animated Chronology Ribbon: fx.timelineRibbon([{ year: "2020", label: "Launch", highlight: true }], x, y, width, progress, { theme: "dark"|"paper", accentColor })
+    - Split Comparison Card (Before/After or A vs B, supports real assetId photos!): fx.splitCard({ title, subtitle, assetId, badge }, { title, subtitle, assetId, badge }, progress, { dividerColor })
+    - Hero Metric Counter Callout: fx.metricCallout("+340%", "Growth", x, y, progress, { sublabel, color, theme: "dark"|"paper", align })
+    - Curved Editorial Pointer Arrow: fx.calloutArrow(x0, y0, x1, y1, progress, { color, curve, width })
     - Newspaper Quote Highlight Strips: fx.quoteStrips(linesArray, x, y, progress, { fontSize, highlightColor, paperColor, textColor, angleDeg })
     - Skeuomorphic Machined Rotary Dial: fx.rotaryDial(cx, cy, radius, { angleDeg, ticks, labels: [{ angleDeg, text, active, danger }], glowColor })
     - Spring-Slammed Legal/Editorial Stamp: fx.stamp(text, x, y, progress, { color, bgColor, angleDeg, fontSize })

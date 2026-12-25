@@ -21,6 +21,7 @@ import {
   saveGoogleOAuthApp,
 } from "./googleOAuth.mjs";
 import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
+import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -413,6 +414,7 @@ const server = http.createServer(async (req, res) => {
         const audioAsset = primaryAudio
           ? (proj?.assets ?? []).find((a) => a.id === primaryAudio.asset_id)
           : null;
+        let sfxWavToClean = null;
         if (primaryAudio && audioAsset && fs.existsSync(audioAsset.path)) {
           const aStart = Math.max(0, Number(primaryAudio.source_in) || 0);
           const aVol = Math.max(0, Math.min(2, Number(primaryAudio.volume ?? 0.75)));
@@ -443,6 +445,22 @@ const server = http.createServer(async (req, res) => {
             "-b:a",
             "192k"
           );
+        } else if (activeTl?.sound_fx !== false) {
+          // Synthesize crisp documentary Foley SFX + subtle editorial pulse bed so pure-motion exports never feel dead silent!
+          sfxWavToClean = path.join(path.dirname(baseOut), `.sfx_${Date.now()}.wav`);
+          synthesizeMotionSfxWav(sfxWavToClean, activeTl, totalDur, true);
+          baseArgs.push(
+            "-i",
+            sfxWavToClean,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k"
+          );
         }
         baseArgs.push(
           "-c:v",
@@ -454,7 +472,11 @@ const server = http.createServer(async (req, res) => {
           "-shortest",
           baseOut
         );
-        await execFileAsync("ffmpeg", baseArgs, { maxBuffer: 25 * 1024 * 1024 });
+        try {
+          await execFileAsync("ffmpeg", baseArgs, { maxBuffer: 25 * 1024 * 1024 });
+        } finally {
+          if (sfxWavToClean) fs.rmSync(sfxWavToClean, { force: true });
+        }
         result = { output: outPath, mode: "pure_motion_canvas", duration_sec: totalDur };
       } else {
         const args = [
@@ -477,6 +499,16 @@ const server = http.createServer(async (req, res) => {
         const tmpDir = path.join(body.projectDir, "exports", `.custom_ov_${Date.now()}`);
         fs.mkdirSync(tmpDir, { recursive: true });
         try {
+          // Build local media URLs for project photos/video thumbs so custom_canvas (`fx.photoCard({ assetId })`) renders real user photos!
+          const assetUrls = {};
+          for (const a of proj?.assets ?? []) {
+            if (a && (a.kind === "photo" || a.kind === "video")) {
+              const p = a.kind === "video" ? a.thumb_path : a.proxy_path || a.thumb_path || a.path;
+              if (p && fs.existsSync(p)) {
+                assetUrls[a.id] = `http://127.0.0.1:${PORT}/api/media?path=${encodeURIComponent(p)}`;
+              }
+            }
+          }
           const movs = [];
           for (let i = 0; i < customOverlays.length; i++) {
             const ov = customOverlays[i];
@@ -487,6 +519,7 @@ const server = http.createServer(async (req, res) => {
               width: w,
               height: h,
               fps,
+              assetUrls,
             });
             movs.push({ ov, movPath });
           }

@@ -8,6 +8,7 @@ import {
   FlipHorizontal,
   LayoutGrid,
   Magnet,
+  Mic,
   Minus,
   MoreHorizontal,
   Palette,
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Snowflake,
+  Square,
   Trash2,
   Volume2,
   VolumeX,
@@ -74,6 +76,7 @@ interface TimelinePanelProps {
   onSplitAtPlayhead: () => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onAddGraphic: (atTime: number) => void;
+  onRecordVoiceover?: (blob: Blob, startSec: number, durationSec: number) => Promise<void>;
   onDuplicateOverlay?: (overlayId: string) => void;
   onUpdateOverlay: (ov: OverlayClip) => void;
   onDeleteOverlay: (overlayId: string) => void;
@@ -124,6 +127,7 @@ export function TimelinePanel({
   onSplitAtPlayhead,
   onMoveClip,
   onAddGraphic,
+  onRecordVoiceover,
   onDuplicateOverlay,
   onUpdateOverlay,
   onDeleteOverlay,
@@ -194,6 +198,11 @@ export function TimelinePanel({
   const [draggingBinKind, setDraggingBinKind] = useState<string | null>(null);
   const [liveV2, setLiveV2] = useState<{ id: string; start: number; duration: number } | null>(null);
   const [liveAudioDur, setLiveAudioDur] = useState<number | null>(null);
+  const [recordingVo, setRecordingVo] = useState(false);
+  const [voElapsed, setVoElapsed] = useState(0);
+  const voRecorderRef = useRef<MediaRecorder | null>(null);
+  const voChunksRef = useRef<Blob[]>([]);
+  const voStartMetaRef = useRef<{ atSec: number; startedMs: number }>({ atSec: 0, startedMs: 0 });
   const v2DragRef = useRef<{ clip: VideoClip; mode: "move" | "resize"; startX: number } | null>(null);
   const v2DidDragRef = useRef(false);
   const overlayDidDragRef = useRef(false);
@@ -320,6 +329,64 @@ export function TimelinePanel({
     window.addEventListener("cutgraph:bin-drag", onBinDrag);
     return () => window.removeEventListener("cutgraph:bin-drag", onBinDrag);
   }, []);
+
+  useEffect(() => {
+    if (!recordingVo) {
+      setVoElapsed(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setVoElapsed((Date.now() - voStartMetaRef.current.startedMs) / 1000);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [recordingVo]);
+
+  const handleToggleVoiceover = async () => {
+    if (recordingVo) {
+      voRecorderRef.current?.stop();
+      setRecordingVo(false);
+      return;
+    }
+    if (!onRecordVoiceover) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", { detail: "Mic recording unavailable in this browser" })
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      voChunksRef.current = [];
+      voStartMetaRef.current = { atSec: currentTime, startedMs: Date.now() };
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) voChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const durSec = Math.max(0.5, (Date.now() - voStartMetaRef.current.startedMs) / 1000);
+        const blob = new Blob(voChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size > 0) {
+          void onRecordVoiceover(blob, voStartMetaRef.current.atSec, durSec);
+        }
+      };
+      voRecorderRef.current = recorder;
+      recorder.start(250);
+      setRecordingVo(true);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", { detail: "● Recording voiceover — click Stop when done" })
+      );
+    } catch {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", { detail: "Microphone permission denied" })
+      );
+    }
+  };
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -679,7 +746,7 @@ export function TimelinePanel({
           <button
             className="btn btn-sm"
             onClick={() => onToggleCmdK(!cmdKOpen)}
-            disabled={!timeline || v1.length === 0}
+            disabled={!timeline}
             data-testid="cmdk-btn"
           >
             <Command size={12} />
@@ -689,12 +756,39 @@ export function TimelinePanel({
           <button
             className="btn btn-sm"
             onClick={() => onAddGraphic(currentTime)}
-            disabled={!timeline || v1.length === 0}
-            title="Add programmatic animated graphic at playhead"
+            disabled={!timeline}
+            title="Add programmatic animated graphic at playhead (T)"
           >
             <Plus size={12} />
             Graphic
           </button>
+
+          {onRecordVoiceover && (
+            <button
+              type="button"
+              className={`btn btn-sm ${recordingVo ? "btn-red vo-recording-btn" : ""}`}
+              disabled={!timeline}
+              onClick={() => void handleToggleVoiceover()}
+              title={
+                recordingVo
+                  ? "Stop voiceover recording and attach to timeline"
+                  : "Record live microphone voiceover onto the audio track"
+              }
+              data-testid="record-vo-btn"
+            >
+              {recordingVo ? (
+                <>
+                  <Square size={9} fill="currentColor" />
+                  <span>{voElapsed.toFixed(1)}s</span>
+                </>
+              ) : (
+                <>
+                  <Mic size={11} />
+                  <span>VO</span>
+                </>
+              )}
+            </button>
+          )}
 
           {viewMode === "tracks" && (
             <div className="pill-group" title="Zoom timeline">
@@ -772,7 +866,7 @@ export function TimelinePanel({
             </div>
           )}
 
-          {timeline && v1.length > 0 && (
+          {timeline && (v1.length > 0 || (timeline.overlays?.length ?? 0) > 0) && (
             <>
               {/* Single Clean Style Popover replacing 5 cluttered finishing buttons */}
               <div ref={styleRef} style={{ position: "relative" }}>

@@ -287,6 +287,21 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
+    // Also preload project photos/thumbs so `custom_canvas` (`fx.photoCard({ assetId })`) can composite real user photos!
+    for (const asset of assets) {
+      if (asset.kind !== "photo" && asset.kind !== "video") continue;
+      const targetPath =
+        asset.kind === "video"
+          ? asset.thumb_path
+          : asset.proxy_path || asset.thumb_path || asset.path;
+      const src = mediaUrl(targetPath);
+      if (!src || imgCacheRef.current.has(src)) continue;
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => setImgLoadTick((n) => n + 1);
+      img.src = src;
+      imgCacheRef.current.set(src, img);
+    }
   }, [timeline, assets]);
 
   // Playback loop (60fps requestAnimationFrame)
@@ -1096,9 +1111,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         continue;
       }
 
-      // 0. Universal Programmable Custom Canvas2D Animation (flying whale, particles, waveforms, etc.!)
+      // 0. Universal Programmable Custom Canvas2D Animation (flying whale, editorial explainers with real photos, charts, etc.!)
       if (ov.kind === "custom_canvas" && ov.render_code) {
-        runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed);
+        const assetImgMap = new Map<string, HTMLImageElement>();
+        for (const a of assets) {
+          if (a.kind !== "photo" && a.kind !== "video") continue;
+          const tp =
+            a.kind === "video" ? a.thumb_path : a.proxy_path || a.thumb_path || a.path;
+          const loaded = tp ? imgCacheRef.current.get(mediaUrl(tp)) : undefined;
+          if (loaded && loaded.complete && loaded.naturalWidth > 0) {
+            assetImgMap.set(a.id, loaded);
+          }
+        }
+        runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed, assetImgMap);
         ctx.restore();
         continue;
       }
