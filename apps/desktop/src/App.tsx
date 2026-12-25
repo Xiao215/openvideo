@@ -103,7 +103,7 @@ export default function App() {
   undoStackRef.current = undoStack;
   redoStackRef.current = redoStack;
   const [autonomy, setAutonomy] = useState<AutonomyMode>("copilot");
-  const [skill, setSkill] = useState<SkillId>("travel_montage");
+  const [skill, setSkill] = useState<SkillId>("custom");
   const [aiConfig, setAiConfig] = useState<OpenAiConfig>(loadSavedAiConfig);
   const [aiConnected, setAiConnected] = useState(false);
 

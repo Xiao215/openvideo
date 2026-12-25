@@ -73,10 +73,10 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
   },
   custom: {
     id: "custom",
-    name: "Custom Director",
-    tagline: "Open-ended creative direction following your exact prompt & invariants",
+    name: "Auto (General)",
+    tagline: "Follows your prompt & footage naturally without locking into a genre template",
     defaultDurationSec: 35,
-    systemDirectives: `EDITING SKILL: CUSTOM DIRECTOR
+    systemDirectives: `EDITING SKILL: AUTO GENERAL DIRECTOR
 - Follow the user's creative prompt closely while enforcing core filmmaking craft: zero black gaps, no culled/blurry shots, no back-to-back duplicate scene_groups, smooth audio fades, and readable typography.`,
   },
 };
@@ -84,6 +84,9 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
 export function recommendSkill(assets: MediaAsset[]): SkillId {
   const photos = assets.filter((a) => a.kind === "photo" && !a.signals.culled);
   const videos = assets.filter((a) => a.kind === "video" && !a.signals.culled);
+  if (photos.length === 0 && videos.length === 0) {
+    return "custom";
+  }
   if (photos.length >= videos.length * 2 && photos.length >= 4) {
     return "travel_montage";
   }
@@ -93,5 +96,5 @@ export function recommendSkill(assets: MediaAsset[]): SkillId {
   if (hasSpeechVideo && videos.length <= 4) {
     return "talking_head";
   }
-  return "travel_montage";
+  return "custom";
 }

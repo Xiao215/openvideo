@@ -210,6 +210,7 @@ export function AgentPanel({
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(null);
   const [popoverIdx, setPopoverIdx] = useState(0);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -278,15 +279,26 @@ export function AgentPanel({
   }, [prompt]);
 
   useEffect(() => {
-    if (!contextMenuOpen) return;
+    if (!contextMenuOpen && !styleMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       if (contextWrapRef.current && !contextWrapRef.current.contains(e.target as Node)) {
         setContextMenuOpen(false);
+        setStyleMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setContextMenuOpen(false);
+        setStyleMenuOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [contextMenuOpen]);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenuOpen, styleMenuOpen]);
 
   const ingestFileList = async (files: File[]) => {
     if (files.length === 0) return;
@@ -554,62 +566,26 @@ export function AgentPanel({
               className="btn btn-ghost btn-sm"
               disabled={busy || !aiConnected}
               onClick={() => void onCritiqueCut()}
-              title="Render & watch actual composited output frames with the 5-axis VLM Visual Critic"
+              title="Render & inspect actual composited frames with the 5-axis Visual Critic"
               data-testid="vlm-critique-btn"
             >
               <ScanEye size={12} />
               Watch
             </button>
           )}
-          <button
-            className="btn btn-ghost btn-sm"
-            disabled={busy || keptCount === 0 || !aiConnected}
-            onClick={() => void onVisualIndex()}
-            title="Let the multimodal VLM visually inspect and caption your kept shots"
-            data-testid="visual-index-btn"
-          >
-            <Eye size={12} />
-            See ({captionedCount}/{keptCount})
-          </button>
-        </div>
-      </div>
-
-      {/* Editing Skills Bar + Closed-Loop Auto-Review Toggle (single sleek row) */}
-      <div className="skill-bar" style={{ gap: 3, flexWrap: "nowrap", overflowX: "auto" }}>
-        {(Object.keys(BUILTIN_SKILLS) as SkillId[]).map((id) => {
-          const shortLabel =
-            id === "talking_head"
-              ? "Talk"
-              : id === "editorial_explainer"
-              ? "Explain"
-              : id === "product_launch"
-              ? "Launch"
-              : id === "screen_demo"
-              ? "Demo"
-              : BUILTIN_SKILLS[id].name.split(" ")[0];
-          return (
+          {keptCount > 0 && (
             <button
-              key={id}
-              className={`skill-chip ${skill === id ? "active" : ""}`}
-              style={{ padding: "3px 5px", fontSize: 10, whiteSpace: "nowrap" }}
-              onClick={() => onSkillChange(id)}
-              title={BUILTIN_SKILLS[id].tagline}
+              className="btn btn-ghost btn-sm"
+              disabled={busy || !aiConnected}
+              onClick={() => void onVisualIndex()}
+              title="Let the multimodal VLM visually inspect and caption your kept shots"
+              data-testid="visual-index-btn"
             >
-              {shortLabel}
+              <Eye size={12} />
+              See ({captionedCount}/{keptCount})
             </button>
-          );
-        })}
-        <button
-          type="button"
-          className={`skill-chip auto-review-chip ${autoReview ? "active" : ""}`}
-          style={{ padding: "3px 5.5px", fontSize: 10, whiteSpace: "nowrap", flexShrink: 0 }}
-          onClick={onToggleAutoReview}
-          title="Closed-Loop Visual Self-Review: AI renders & watches its own output frames after editing and automatically refines any visual defects"
-          data-testid="auto-review-toggle"
-        >
-          <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
-          Review
-        </button>
+          )}
+        </div>
       </div>
 
       <div className="panel-scroll">
@@ -1594,6 +1570,7 @@ export function AgentPanel({
                 className={`add-context-btn ${contextMenuOpen ? "open" : ""}`}
                 onClick={() => {
                   setActiveTrigger(null);
+                  setStyleMenuOpen(false);
                   setContextMenuOpen((o) => !o);
                 }}
                 title="Add Context (Files, Folder, @ Mentions, / Actions, Drive, Gmail, MCP)"
@@ -1741,13 +1718,99 @@ export function AgentPanel({
                 )}
               </button>
 
-              <span className="composer-status-hint">
-                {busy
-                  ? "Running · ↵ queues"
-                  : aiConnected
-                  ? "⇧⇥ mode"
-                  : "Offline"}
-              </span>
+              <button
+                type="button"
+                className={`composer-mode-pill ${styleMenuOpen ? "open" : ""}`}
+                onClick={() => {
+                  setContextMenuOpen(false);
+                  setActiveTrigger(null);
+                  setStyleMenuOpen((o) => !o);
+                }}
+                title="Choose an optional video editing style preset & toggle automatic visual self-review"
+                data-testid="director-style-btn"
+              >
+                <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
+                <span>
+                  {skill === "custom"
+                    ? "Auto"
+                    : skill === "editorial_explainer"
+                    ? "Explainer"
+                    : skill === "product_launch"
+                    ? "Launch"
+                    : skill === "talking_head"
+                    ? "Talk"
+                    : skill === "screen_demo"
+                    ? "Demo"
+                    : "Travel"}
+                </span>
+                <ChevronDown size={10} style={{ opacity: 0.65 }} />
+              </button>
+
+              {styleMenuOpen && (
+                <div
+                  className="add-context-menu director-style-menu"
+                  data-testid="director-style-menu"
+                >
+                  <div className="add-context-header">Video Style Preset</div>
+                  {(
+                    [
+                      "custom",
+                      "travel_montage",
+                      "editorial_explainer",
+                      "product_launch",
+                      "talking_head",
+                      "screen_demo",
+                    ] as SkillId[]
+                  ).map((id) => {
+                    const info = BUILTIN_SKILLS[id];
+                    const active = skill === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`director-style-item ${active ? "active" : ""}`}
+                        onClick={() => {
+                          onSkillChange(id);
+                          setStyleMenuOpen(false);
+                        }}
+                      >
+                        <div className="director-style-row">
+                          <span className="director-style-name">{info.name}</span>
+                          {active && <Check size={12} color="var(--accent)" />}
+                        </div>
+                        <div className="director-style-desc">{info.tagline}</div>
+                      </button>
+                    );
+                  })}
+                  <div className="add-context-divider" />
+                  <button
+                    type="button"
+                    className="director-style-item"
+                    onClick={onToggleAutoReview}
+                    data-testid="auto-review-toggle"
+                  >
+                    <div className="director-style-row">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
+                        <span className="director-style-name">Auto Visual Review</span>
+                      </span>
+                      <span className={`add-context-status ${autoReview ? "connected" : ""}`}>
+                        {autoReview ? "On" : "Off"}
+                      </span>
+                    </div>
+                    <div className="director-style-desc">
+                      Automatically inspects rendered frames after edits and fixes visual defects
+                    </div>
+                  </button>
+                </div>
+              )}
+
+              {busy && (
+                <span className="composer-status-hint">↵ queues</span>
+              )}
+              {!busy && !aiConnected && (
+                <span className="composer-status-hint">Offline</span>
+              )}
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
