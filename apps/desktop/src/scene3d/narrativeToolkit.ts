@@ -41,7 +41,11 @@ export interface NarrativePrimitives {
     cw: number,
     ch: number,
     progress: number,
-    opts?: { style?: "parchment" | "transit" | "dark"; title?: string }
+    opts?: {
+      style?: "parchment" | "transit" | "dark";
+      title?: string;
+      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" };
+    }
   ) => void;
   pictogramCard: (
     x: number,
@@ -222,8 +226,47 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     rrect(ctx, x, y, cw, ch, rad);
     ctx.clip();
 
-    // Stylized relief terrain / river / street backdrop
-    if (style === "parchment") {
+    // Optional real retina CartoDB tile backdrop when `geo: { lat, lon, zoom, style }` is provided!
+    let drewGeoBackdrop = false;
+    if (opts.geo && assetImages) {
+      const gLat = clamp(Number(opts.geo.lat) || 43.653, -80, 80);
+      const gLon = clamp(Number(opts.geo.lon) || -79.383, -180, 180);
+      const gZ = Math.round(clamp(Number(opts.geo.zoom ?? 11), 3, 15));
+      const gSt =
+        opts.geo.style === "dark" || opts.geo.style === "light" ? opts.geo.style : "voyager";
+      const gImg = assetImages.get(`__map_${gLat.toFixed(2)}_${gLon.toFixed(2)}_z${gZ}_${gSt}`);
+      if (gImg && gImg.complete && gImg.naturalWidth > 0) {
+        const iw = gImg.naturalWidth || 1;
+        const ih = gImg.naturalHeight || 1;
+        const srcR = iw / ih;
+        const dstR = cw / Math.max(1, ch);
+        let sx = 0,
+          sy = 0,
+          sw = iw,
+          sh = ih;
+        if (srcR > dstR) {
+          sw = ih * dstR;
+          sx = (iw - sw) / 2;
+        } else {
+          sh = iw / dstR;
+          sy = (ih - sh) / 2;
+        }
+        ctx.drawImage(gImg, sx, sy, sw, sh, x, y, cw, ch);
+        if (style === "parchment") {
+          ctx.fillStyle = "rgba(223, 205, 168, 0.34)";
+          ctx.fillRect(x, y, cw, ch);
+        } else if (style === "dark") {
+          ctx.fillStyle = "rgba(10, 15, 26, 0.24)";
+          ctx.fillRect(x, y, cw, ch);
+        }
+        drewGeoBackdrop = true;
+      }
+    }
+
+    // Stylized relief terrain / river / street backdrop (fallback when no real geo backdrop is loaded)
+    if (drewGeoBackdrop) {
+      // Real CartoDB street/coastline tiles rendered cleanly underneath!
+    } else if (style === "parchment") {
       // Soft relief mountain shading & stylized rivers
       for (let i = 0; i < 8; i++) {
         const cx = x + cw * (0.14 + (i * 0.12) % 0.8);

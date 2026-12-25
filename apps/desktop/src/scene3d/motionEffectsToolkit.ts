@@ -124,7 +124,13 @@ export interface MotionEffectsPrimitives {
     cw: number,
     ch: number,
     progress: number,
-    opts?: { theme?: "dark" | "paper"; accentColor?: string; title?: string; routeTag?: string }
+    opts?: {
+      theme?: "dark" | "paper";
+      accentColor?: string;
+      title?: string;
+      routeTag?: string;
+      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" };
+    }
   ) => void;
 }
 
@@ -1247,21 +1253,39 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     drawRoundedRectPath(ctx, x, y, cw, ch, rad);
     ctx.clip();
 
-    // Stylized topographic contour ellipses
-    ctx.strokeStyle = isPaper ? "rgba(92,78,56,0.12)" : "rgba(148,163,184,0.09)";
-    ctx.lineWidth = 1.3 * s;
-    for (let i = 0; i < 6; i++) {
-      ctx.beginPath();
-      ctx.ellipse(
-        x + cw * (0.22 + i * 0.13),
-        y + ch * (0.35 + ((i * 37) % 30) / 100),
-        cw * (0.18 + (i % 3) * 0.08),
-        ch * (0.14 + (i % 2) * 0.09),
-        0.3 * i,
-        0,
-        Math.PI * 2
-      );
-      ctx.stroke();
+    // Optional real retina CartoDB map tile backdrop when `geo: { lat, lon, zoom, style }` is provided
+    let drewGeoMap = false;
+    if (opts.geo && assetImages) {
+      const gLat = clamp(Number(opts.geo.lat) || 43.653, -80, 80);
+      const gLon = clamp(Number(opts.geo.lon) || -79.383, -180, 180);
+      const gZ = Math.round(clamp(Number(opts.geo.zoom ?? 11), 3, 15));
+      const gSt = opts.geo.style === "dark" || opts.geo.style === "light" ? opts.geo.style : "voyager";
+      const gImg = assetImages.get(`__map_${gLat.toFixed(2)}_${gLon.toFixed(2)}_z${gZ}_${gSt}`);
+      if (gImg && gImg.complete && gImg.naturalWidth > 0) {
+        drawCoverImage(ctx, gImg, x, y, cw, ch);
+        ctx.fillStyle = isPaper ? "rgba(235,228,212,0.16)" : "rgba(8,12,22,0.22)";
+        ctx.fillRect(x, y, cw, ch);
+        drewGeoMap = true;
+      }
+    }
+
+    // Stylized topographic contour ellipses (fallback when no real geo backdrop is loaded)
+    if (!drewGeoMap) {
+      ctx.strokeStyle = isPaper ? "rgba(92,78,56,0.12)" : "rgba(148,163,184,0.09)";
+      ctx.lineWidth = 1.3 * s;
+      for (let i = 0; i < 6; i++) {
+        ctx.beginPath();
+        ctx.ellipse(
+          x + cw * (0.22 + i * 0.13),
+          y + ch * (0.35 + ((i * 37) % 30) / 100),
+          cw * (0.18 + (i % 3) * 0.08),
+          ch * (0.14 + (i % 2) * 0.09),
+          0.3 * i,
+          0,
+          Math.PI * 2
+        );
+        ctx.stroke();
+      }
     }
 
     // Lat/Lon cartographic graticule

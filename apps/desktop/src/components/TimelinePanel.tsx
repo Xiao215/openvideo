@@ -508,7 +508,11 @@ export function TimelinePanel({
       (h) => h.kind === "remove_clip" && h.status === "pending" && h.before_clip
     ) ?? [];
 
-  const primaryAudio = timeline?.audio_clips[0];
+  const voiceAudio = timeline?.audio_clips.find((a) => a.track === 1);
+  const voiceAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
+  const primaryAudio =
+    timeline?.audio_clips.find((a) => a.track !== 1) ??
+    (voiceAudio ? undefined : timeline?.audio_clips[0]);
   const audioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
     : undefined;
@@ -2466,6 +2470,66 @@ export function TimelinePanel({
                 })}
               </div>
             </div>
+
+            {voiceAudio && voiceAsset && (
+              <div className="track-row" style={{ height: 42 }}>
+                <div className="track-label" style={{ color: "#38bdf8" }}>A1 VO</div>
+                <div
+                  className="track-lane"
+                  style={{ width: laneWidth, cursor: "ew-resize" }}
+                  data-testid="a1-voiceover-lane"
+                  onPointerDown={handleEmptyLanePointerDown}
+                  onPointerMove={handleEmptyLanePointerMove}
+                  onPointerUp={handleEmptyLanePointerUp}
+                >
+                  <div
+                    className="clip-block"
+                    style={{
+                      left: voiceAudio.timeline_start * pxPerSec,
+                      width: Math.max(48, voiceAudio.duration * pxPerSec),
+                      top: 2,
+                      bottom: 2,
+                      background: "linear-gradient(180deg, rgba(56, 189, 248, 0.2), rgba(14, 116, 144, 0.14))",
+                      borderColor: "rgba(56, 189, 248, 0.45)",
+                      padding: 0,
+                      overflow: "hidden",
+                    }}
+                    title={`Voiceover: ${voiceAsset.filename} (${voiceAudio.duration.toFixed(1)}s) · Right-click to remove`}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onDeleteAudio?.(voiceAudio.id);
+                    }}
+                  >
+                    <AudioWaveformCanvas
+                      audioUrl={mediaUrl(voiceAsset.path)}
+                      widthPx={Math.max(48, voiceAudio.duration * pxPerSec)}
+                      heightPx={36}
+                      sourceIn={voiceAudio.source_in}
+                      duration={voiceAudio.duration}
+                      volume={voiceAudio.volume}
+                      variant="speech"
+                    />
+                    <span
+                      style={{
+                        position: "absolute",
+                        left: 6,
+                        bottom: 3,
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color: "#e0f2fe",
+                        background: "rgba(7, 13, 24, 0.78)",
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        pointerEvents: "none",
+                      }}
+                    >
+                      🎙 {voiceAsset.filename} · {voiceAudio.duration.toFixed(1)}s
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="track-row" style={{ height: 54 }}>
               <div className="track-label">A2 ♪</div>

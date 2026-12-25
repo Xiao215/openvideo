@@ -22,6 +22,8 @@ import {
 } from "./googleOAuth.mjs";
 import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
+import { synthesizeVoiceoverTrack } from "./ttsSynth.mjs";
+import { getMapSnapshotPng } from "./mapSnapshot.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -418,36 +420,59 @@ const server = http.createServer(async (req, res) => {
           "-i",
           `color=c=0x0c0d10:s=${w}x${h}:r=${fps}:d=${totalDur.toFixed(3)}`,
         ];
-        const primaryAudio = activeTl?.audio_clips?.[0];
-        const audioAsset = primaryAudio
-          ? (proj?.assets ?? []).find((a) => a.id === primaryAudio.asset_id)
-          : null;
+        const audioClips = Array.isArray(activeTl?.audio_clips) ? activeTl.audio_clips : [];
+        const resolvedAudio = audioClips
+          .map((ac) => {
+            const asset = (proj?.assets ?? []).find((a) => a.id === ac.asset_id);
+            return asset && fs.existsSync(asset.path) ? { ac, asset } : null;
+          })
+          .filter(Boolean);
+        const hasVoiceover = resolvedAudio.some(({ ac }) => ac.track === 1);
         let sfxWavToClean = null;
-        if (primaryAudio && audioAsset && fs.existsSync(audioAsset.path)) {
-          const aStart = Math.max(0, Number(primaryAudio.source_in) || 0);
-          const aVol = Math.max(0, Math.min(2, Number(primaryAudio.volume ?? 0.75)));
-          const fIn = Math.max(0, Number(primaryAudio.fade_in) || 0);
-          const fOut = Math.max(0, Number(primaryAudio.fade_out) || 0);
-          const af = [`volume=${aVol.toFixed(3)}`];
-          if (fIn > 0.05) af.push(`afade=t=in:st=0:d=${fIn.toFixed(2)}`);
-          if (fOut > 0.05) {
-            af.push(
-              `afade=t=out:st=${Math.max(0, totalDur - fOut).toFixed(2)}:d=${fOut.toFixed(2)}`
-            );
+        if (resolvedAudio.length > 0) {
+          const ffFilterParts = [];
+          const mixLabels = [];
+          let inIdx = 1;
+          for (const { ac, asset } of resolvedAudio) {
+            const aStart = Math.max(0, Number(ac.source_in) || 0);
+            const tlStartMs = Math.max(0, Math.round((Number(ac.timeline_start) || 0) * 1000));
+            const aDur = Math.max(0.5, Number(ac.duration) || totalDur);
+            const baseVol = Math.max(0, Math.min(2, Number(ac.volume ?? 0.85)));
+            const duckMul = hasVoiceover && ac.track !== 1 && ac.duck_under_speech !== false ? 0.26 : 1.0;
+            const effVol = baseVol * duckMul;
+            const fIn = Math.max(0, Number(ac.fade_in) || 0);
+            const fOut = Math.max(0, Number(ac.fade_out) || 0);
+            const af = [`volume=${effVol.toFixed(3)}`];
+            if (fIn > 0.05) af.push(`afade=t=in:st=0:d=${fIn.toFixed(2)}`);
+            if (fOut > 0.05) {
+              af.push(`afade=t=out:st=${Math.max(0, Math.min(aDur, totalDur) - fOut).toFixed(2)}:d=${fOut.toFixed(2)}`);
+            }
+            if (tlStartMs > 0) af.push(`adelay=${tlStartMs}|${tlStartMs}`);
+            baseArgs.push("-ss", aStart.toFixed(3), "-t", Math.min(aDur, totalDur).toFixed(3), "-i", asset.path);
+            ffFilterParts.push(`[${inIdx}:a]${af.join(",")}[am${inIdx}]`);
+            mixLabels.push(`[am${inIdx}]`);
+            inIdx++;
           }
+          // Add crisp transition Foley SFX subtly alongside voiceover/music when sound_fx is enabled
+          if (activeTl?.sound_fx) {
+            sfxWavToClean = path.join(path.dirname(baseOut), `.sfx_${Date.now()}.wav`);
+            synthesizeMotionSfxWav(sfxWavToClean, activeTl, totalDur, !hasVoiceover && resolvedAudio.length === 0);
+            baseArgs.push("-i", sfxWavToClean);
+            ffFilterParts.push(`[${inIdx}:a]volume=${hasVoiceover ? "0.52" : "0.75"}[am${inIdx}]`);
+            mixLabels.push(`[am${inIdx}]`);
+            inIdx++;
+          }
+          const mixComplex =
+            mixLabels.length === 1
+              ? `${ffFilterParts[0]};${mixLabels[0]}alimiter=limit=0.95[aout]`
+              : `${ffFilterParts.join(";")};${mixLabels.join("")}amix=inputs=${mixLabels.length}:duration=longest:normalize=0,alimiter=limit=0.95[aout]`;
           baseArgs.push(
-            "-ss",
-            aStart.toFixed(3),
-            "-t",
-            totalDur.toFixed(3),
-            "-i",
-            audioAsset.path,
-            "-af",
-            af.join(","),
+            "-filter_complex",
+            mixComplex,
             "-map",
             "0:v",
             "-map",
-            "1:a",
+            "[aout]",
             "-c:a",
             "aac",
             "-b:a",
@@ -515,6 +540,24 @@ const server = http.createServer(async (req, res) => {
               if (p && fs.existsSync(p)) {
                 assetUrls[a.id] = `http://127.0.0.1:${PORT}/api/media?path=${encodeURIComponent(p)}`;
               }
+            }
+          }
+          // Preload any real CartoDB geo map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas!
+          const geoRe =
+            /geo\s*:\s*\{\s*[^}]*lat\s*:\s*(-?\d+(?:\.\d+)?)[^}]*lon\s*:\s*(-?\d+(?:\.\d+)?)[^}]*\}/g;
+          for (const ov of customOverlays) {
+            const code = String(ov.render_code || "");
+            let m;
+            while ((m = geoRe.exec(code)) !== null) {
+              const block = m[0];
+              const lat = Number(m[1]);
+              const lon = Number(m[2]);
+              const zm = block.match(/zoom\s*:\s*(\d+(?:\.\d+)?)/);
+              const sm = block.match(/style\s*:\s*['"](dark|light|voyager)['"]/);
+              const z = Math.round(Math.max(3, Math.min(15, Number(zm?.[1] ?? 11))));
+              const st = sm?.[1] || "voyager";
+              const key = `__map_${lat.toFixed(2)}_${lon.toFixed(2)}_z${z}_${st}`;
+              assetUrls[key] = `http://127.0.0.1:${PORT}/api/map/snapshot?lat=${lat}&lon=${lon}&zoom=${z}&style=${st}`;
             }
           }
           const movs = [];
@@ -1180,6 +1223,88 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, asset, project, content: imported.content });
       }
       return sendJson(res, 200, { ok: true, ...imported });
+    }
+
+    if (req.method === "GET" && pathname === "/api/map/snapshot") {
+      const lat = Number(url.searchParams.get("lat") || 43.653);
+      const lon = Number(url.searchParams.get("lon") || -79.383);
+      const zoom = Number(url.searchParams.get("zoom") || 11);
+      const style = url.searchParams.get("style") || "voyager";
+      const pngPath = await getMapSnapshotPng({ lat, lon, zoom, style });
+      const data = fs.readFileSync(pngPath);
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": String(data.byteLength),
+        "Cache-Control": "public, max-age=86400",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(data);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/tts") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const pfile = path.join(projectDir, "project.json");
+      if (!projectDir || !fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Missing or invalid projectDir" });
+      }
+      const tts = await synthesizeVoiceoverTrack({
+        projectDir,
+        segments: body.segments,
+        voice: body.voice || "auto",
+        speed: body.speed || 1.0,
+        openaiBaseUrl: body.openaiBaseUrl,
+        openaiApiKey: body.openaiApiKey,
+      });
+      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const audioCount = (proj.assets || []).filter((a) => a.kind === "audio").length + 1;
+      const assetId = `a_vo_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
+      const asset = {
+        id: assetId,
+        path: tts.filePath,
+        filename: tts.filename,
+        kind: "audio",
+        width: 0,
+        height: 0,
+        duration_sec: tts.totalDurationSec,
+        fps: 0,
+        has_audio: true,
+        proxy_path: "",
+        thumb_path: "",
+        keyframes: [],
+        captured_at: null,
+        data_preview: null,
+        scene_config: null,
+        signals: {
+          sharpness: 100,
+          brightness: 0.5,
+          contrast: 0.5,
+          saturation: 0.5,
+          quality_score: 100,
+          orientation: "landscape",
+          scene_group: 0,
+          culled: false,
+          cull_reason: null,
+          dominant_hex: "#38bdf8",
+          beats: [],
+          bpm: null,
+          energy_curve: [],
+          speech_segments: tts.cues.map((c) => [c.start_sec, c.end_sec]),
+          transcript: tts.cues.map((c) => c.text).join(" "),
+          visual_caption: `AI Voiceover (${tts.cues.length} cues, ${tts.totalDurationSec.toFixed(1)}s)`,
+          tags: ["audio", "voiceover", "tts"],
+        },
+      };
+      proj.assets = [...(proj.assets || []), asset];
+      fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+      return sendJson(res, 200, {
+        ok: true,
+        asset,
+        project: proj,
+        total_duration_sec: tts.totalDurationSec,
+        cues: tts.cues,
+      });
     }
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {

@@ -24,9 +24,12 @@ import {
   type Timeline,
   type TravelGlobeSceneConfig,
 } from "@video-editor/shared";
-import { mediaUrl } from "../api/studioApi";
+import { mapSnapshotUrl, mediaUrl } from "../api/studioApi";
 import { TravelGlobeRenderer } from "../scene3d/TravelGlobeRenderer";
-import { runCustomCanvasOverlay } from "../scene3d/customCanvasRunner";
+import {
+  extractGeoMapRequests,
+  runCustomCanvasOverlay,
+} from "../scene3d/customCanvasRunner";
 import { getCachedWaveform } from "../utils/audioWaveformCache";
 
 export interface CapturedStripResult {
@@ -148,6 +151,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const lastFrameCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -181,7 +185,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   >(null);
 
   const totalDur = timeline ? Math.max(timelineDuration(timeline), 0.1) : 0;
-  const primaryAudio = timeline?.audio_clips[0] ?? null;
+  const voiceAudio = timeline?.audio_clips.find((a) => a.track === 1) ?? null;
+  const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
+  const primaryAudio =
+    timeline?.audio_clips.find((a) => a.track !== 1) ??
+    (voiceAudio ? null : timeline?.audio_clips[0] ?? null);
   const primaryAudioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
     : undefined;
@@ -302,6 +310,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
+    // Preload any real retina CartoDB map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas!
+    for (const ov of timeline.overlays) {
+      if (ov.kind !== "custom_canvas" || !ov.render_code) continue;
+      for (const req of extractGeoMapRequests(ov.render_code)) {
+        const src = mapSnapshotUrl(req.lat, req.lon, req.zoom, req.style);
+        if (imgCacheRef.current.has(src)) continue;
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => setImgLoadTick((n) => n + 1);
+        img.src = src;
+        imgCacheRef.current.set(src, img);
+      }
+    }
   }, [timeline, assets]);
 
   // Playback loop (60fps requestAnimationFrame)
@@ -358,6 +379,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       activeClipNow.volume > 0.05
   );
 
+  const computeVoiceActive = (t: number): boolean => {
+    if (!voiceAudio || !voiceAudioAsset) return false;
+    const rel = t - voiceAudio.timeline_start;
+    return rel >= 0 && rel <= voiceAudio.duration;
+  };
+
   const computeLiveAudioGain = (t: number): number => {
     if (!primaryAudio) return 0;
     const rel = t - primaryAudio.timeline_start;
@@ -370,44 +397,57 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (primaryAudio.fade_out > 0.02 && rem < primaryAudio.fade_out) {
       env *= Math.max(0, rem / primaryAudio.fade_out);
     }
-    const duckFactor = v1HasLiveSpeech && primaryAudio.duck_under_speech ? 0.25 : 1.0;
+    const speechActive = v1HasLiveSpeech || computeVoiceActive(t);
+    const duckFactor = speechActive && primaryAudio.duck_under_speech ? 0.25 : 1.0;
     return Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor * env));
   };
 
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !primaryAudio || !primaryAudioAsset) return;
-    el.muted = muted;
-    el.volume = computeLiveAudioGain(currentTime);
-  }, [muted, masterVol, primaryAudio, primaryAudioAsset, v1HasLiveSpeech, currentTime]);
+    if (el && primaryAudio && primaryAudioAsset) {
+      el.muted = muted;
+      el.volume = computeLiveAudioGain(currentTime);
+    }
+    const vel = voiceAudioRef.current;
+    if (vel && voiceAudio && voiceAudioAsset) {
+      vel.muted = muted;
+      vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
+    }
+  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, v1HasLiveSpeech, currentTime]);
 
   useEffect(() => {
-    const el = audioRef.current;
-    if (!el || !primaryAudio || !primaryAudioAsset) return;
-    const relTime = currentTime - primaryAudio.timeline_start;
-    const inAudioWindow = relTime >= 0 && relTime <= primaryAudio.duration;
-    const targetAudioTime = Math.max(0, relTime + primaryAudio.source_in);
-    if (isPlaying && inAudioWindow) {
-      if (Math.abs(el.currentTime - targetAudioTime) > 0.45) {
-        try {
-          el.currentTime = targetAudioTime;
-        } catch {
-          // ignore before metadata load
+    const syncTrackEl = (
+      el: HTMLAudioElement | null,
+      clip: NonNullable<typeof primaryAudio> | null,
+      asset: NonNullable<typeof primaryAudioAsset> | null | undefined
+    ) => {
+      if (!el || !clip || !asset) return;
+      const relTime = currentTime - clip.timeline_start;
+      const inWindow = relTime >= 0 && relTime <= clip.duration;
+      const targetT = Math.max(0, relTime + clip.source_in);
+      if (isPlaying && inWindow) {
+        if (Math.abs(el.currentTime - targetT) > 0.45) {
+          try {
+            el.currentTime = targetT;
+          } catch {
+            // ignore before metadata load
+          }
+        }
+        if (el.paused) void el.play().catch(() => {});
+      } else {
+        if (!el.paused) el.pause();
+        if (inWindow && Math.abs(el.currentTime - targetT) > 0.2) {
+          try {
+            el.currentTime = targetT;
+          } catch {
+            // ignore
+          }
         }
       }
-      if (el.paused) {
-        void el.play().catch(() => {});
-      }
-    } else {
-      if (!el.paused) el.pause();
-      if (inAudioWindow && Math.abs(el.currentTime - targetAudioTime) > 0.2) {
-        try {
-          el.currentTime = targetAudioTime;
-        } catch {
-          // ignore
-        }
-      }
-    }
+    };
+    syncTrackEl(audioRef.current, primaryAudio, primaryAudioAsset);
+    syncTrackEl(voiceAudioRef.current, voiceAudio, voiceAudioAsset);
+
     // Pause any non-active cached <video> elements so audio never bleeds across cuts
     const activeSrc =
       activeClipAsset?.kind === "video"
@@ -419,30 +459,39 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         vid.muted = true;
       }
     }
-  }, [isPlaying, currentTime, primaryAudio, primaryAudioAsset, activeClipAsset]);
+  }, [isPlaying, currentTime, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, activeClipAsset]);
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
     const nextPlaying = !isPlaying;
     if (nextPlaying) {
+      const tPlay = currentTime >= totalDur ? 0 : currentTime;
       const el = audioRef.current;
       if (el && primaryAudio && primaryAudioAsset) {
-        const target = Math.max(
-          0,
-          (currentTime >= totalDur ? 0 : currentTime) -
-            primaryAudio.timeline_start +
-            primaryAudio.source_in
-        );
+        const target = Math.max(0, tPlay - primaryAudio.timeline_start + primaryAudio.source_in);
         try {
           el.currentTime = target;
         } catch {
           // ignore
         }
         el.muted = muted;
-        const tPlay = currentTime >= totalDur ? 0 : currentTime;
         el.volume = computeLiveAudioGain(tPlay);
         if (tPlay >= primaryAudio.timeline_start && tPlay <= primaryAudio.timeline_start + primaryAudio.duration) {
           void el.play().catch(() => {});
+        }
+      }
+      const vel = voiceAudioRef.current;
+      if (vel && voiceAudio && voiceAudioAsset) {
+        const vTarget = Math.max(0, tPlay - voiceAudio.timeline_start + voiceAudio.source_in);
+        try {
+          vel.currentTime = vTarget;
+        } catch {
+          // ignore
+        }
+        vel.muted = muted;
+        vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
+        if (tPlay >= voiceAudio.timeline_start && tPlay <= voiceAudio.timeline_start + voiceAudio.duration) {
+          void vel.play().catch(() => {});
         }
       }
       if (activeClipNow && activeClipAsset?.kind === "video") {
@@ -456,6 +505,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
     } else {
       audioRef.current?.pause();
+      voiceAudioRef.current?.pause();
       for (const vid of videoCacheRef.current.values()) {
         vid.pause();
       }
@@ -1132,6 +1182,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const loaded = tp ? imgCacheRef.current.get(mediaUrl(tp)) : undefined;
           if (loaded && loaded.complete && loaded.naturalWidth > 0) {
             assetImgMap.set(a.id, loaded);
+          }
+        }
+        for (const req of extractGeoMapRequests(ov.render_code)) {
+          const loaded = imgCacheRef.current.get(
+            mapSnapshotUrl(req.lat, req.lon, req.zoom, req.style)
+          );
+          if (loaded && loaded.complete && loaded.naturalWidth > 0) {
+            assetImgMap.set(req.key, loaded);
           }
         }
         runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed, assetImgMap);
@@ -1962,6 +2020,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         <audio
           ref={audioRef}
           src={mediaUrl(primaryAudioAsset.path)}
+          preload="auto"
+        />
+      )}
+      {voiceAudioAsset && (
+        <audio
+          ref={voiceAudioRef}
+          src={mediaUrl(voiceAudioAsset.path)}
           preload="auto"
         />
       )}

@@ -37,6 +37,7 @@ import {
   type Project,
   type SkillId,
   type SpatialPin,
+  type Timeline,
   type TimeRange,
   type TransitionKind,
   type VideoClip,
@@ -57,6 +58,7 @@ import {
   readThumbBase64,
   renderMp4,
   saveProject,
+  synthesizeVoiceover,
   uploadProjectFile,
   type ProjectSummary,
 } from "./api/studioApi";
@@ -1109,7 +1111,68 @@ export default function App() {
             pushMsg("assistant", res.reply, undefined, { proposal: res.proposal });
           } else {
             let finalRes = res;
-            let finalProj: Project = { ...curProj, pending_diff: res.diff };
+            let workingProj: Project = curProj;
+            // Auto-synthesize spoken Voiceover (TTS) onto track A1 + auto-duck A2 music whenever the Director includes voiceover segments!
+            if (
+              res.voiceover &&
+              res.voiceover.segments.length > 0 &&
+              !controller.signal.aborted
+            ) {
+              try {
+                setBusyLabel(
+                  `Synthesizing ${res.voiceover.segments.length}-cue broadcast voiceover...`
+                );
+                const ttsOut = await synthesizeVoiceover({
+                  projectDir: workingProj.project_dir,
+                  segments: res.voiceover.segments,
+                  voice: res.voiceover.voice,
+                  speed: res.voiceover.speed,
+                  openaiBaseUrl: aiConfig.baseUrl,
+                  openaiApiKey: aiConfig.apiKey,
+                });
+                if (ttsOut.ok && ttsOut.asset) {
+                  workingProj = {
+                    ...workingProj,
+                    assets: ttsOut.project.assets,
+                  };
+                  const existingNonVo = finalRes.proposed.audio_clips
+                    .filter((a) => a.track !== 1)
+                    .map((a) => ({
+                      ...a,
+                      duck_under_speech: true,
+                    }));
+                  const voClip: AudioClip = {
+                    id: `au_vo_${Date.now().toString(36).slice(-4)}`,
+                    asset_id: ttsOut.asset.id,
+                    track: 1,
+                    timeline_start: 0,
+                    duration: ttsOut.total_duration_sec,
+                    source_in: 0,
+                    volume: 1.0,
+                    fade_in: 0.08,
+                    fade_out: 0.2,
+                    duck_under_speech: false,
+                  };
+                  const nextProposed: Timeline = {
+                    ...finalRes.proposed,
+                    audio_clips: [voClip, ...existingNonVo],
+                  };
+                  finalRes = {
+                    ...finalRes,
+                    proposed: nextProposed,
+                    diff: computeTimelineDiff(
+                      `diff-vo-${Date.now()}`,
+                      prompt,
+                      curBaseTl!,
+                      nextProposed
+                    ),
+                  };
+                }
+              } catch (voErr) {
+                console.warn("[Voiceover TTS] skipped:", voErr);
+              }
+            }
+            let finalProj: Project = { ...workingProj, pending_diff: finalRes.diff };
             setDiffPreviewMode("after");
             await persistProject(finalProj);
 

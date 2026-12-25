@@ -274,3 +274,40 @@ export interface ReferenceVideoAnalysis {
 export async function analyzeReferenceVideo(url: string): Promise<ReferenceVideoAnalysis> {
   return postJson("/api/reference/analyze", { url });
 }
+
+export interface VoiceoverCue {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+}
+
+export async function synthesizeVoiceover(params: {
+  projectDir: string;
+  segments: Array<{ text: string; start_sec?: number; voice?: string }>;
+  voice?: string;
+  speed?: number;
+  openaiBaseUrl?: string;
+  openaiApiKey?: string;
+}): Promise<{
+  ok: boolean;
+  asset: MediaAsset;
+  project: Project;
+  total_duration_sec: number;
+  cues: VoiceoverCue[];
+}> {
+  return postJson("/api/audio/tts", params);
+}
+
+export function mapSnapshotUrl(
+  lat: number,
+  lon: number,
+  zoom = 11,
+  style: "dark" | "voyager" | "light" = "voyager"
+): string {
+  return `/api/map/snapshot?lat=${encodeURIComponent(
+    String(lat)
+  )}&lon=${encodeURIComponent(String(lon))}&zoom=${encodeURIComponent(
+    String(zoom)
+  )}&style=${encodeURIComponent(style)}`;
+}

@@ -366,6 +366,12 @@ export interface InlineEditOptions {
   attachments?: ChatAttachment[];
 }
 
+export interface VoiceoverRequest {
+  voice?: string;
+  speed?: number;
+  segments: Array<{ start_sec: number; text: string }>;
+}
+
 export interface AgentTurnResult {
   mode: "edit" | "clarify" | "propose";
   proposed: Timeline;
@@ -373,6 +379,7 @@ export interface AgentTurnResult {
   reply: string;
   clarify?: ClarifyQuestion[];
   proposal?: DirectionProposal;
+  voiceover?: VoiceoverRequest;
 }
 
 /**
@@ -509,10 +516,10 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
       * fx.wordPop(["STOP", "USING", "BORING", "CUTS"], x, y, t, { wordDur, fontSize, accentColor, textColor })
     - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
       * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
-      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Toronto" }, { x: 0.78, y: 0.32, label: "Tokyo" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title })
+      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Toronto" }, { x: 0.78, y: 0.32, label: "Tokyo" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title, geo: { lat: 43.65, lon: -79.38, zoom: 11, style: "dark"|"voyager"|"light" } })
     - Historical / Geography / Transit Documentary & Creator Primitives (Bilibili 历史地图 / 城市漫谈 / 科普 / Vlog Style):
       * fx.docHeader("1731年7月", "和通泊之战", "二 · 雍正出兵", { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date stamp + top-right crimson chapter pill!
-      * fx.tacticalMap({ routes: [{ points: [[0.8,0.2],[0.5,0.5],[0.2,0.7]], color: "#d97706", dashed: true, arrow: true, label: "北路" }], border: { points: [[0.5,0.1],[0.5,0.9]], labelLeft: "西柏林", labelRight: "东柏林" }, markers: [{ x: 0.2, y: 0.7, label: "和通泊", kind: "battle"|"blockade"|"city"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title })
+      * fx.tacticalMap({ routes: [{ points: [[0.8,0.2],[0.5,0.5],[0.2,0.7]], color: "#d97706", dashed: true, arrow: true, label: "北路" }], border: { points: [[0.5,0.1],[0.5,0.9]], labelLeft: "西柏林", labelRight: "东柏林" }, markers: [{ x: 0.2, y: 0.7, label: "和通泊", kind: "battle"|"blockade"|"city"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat: 52.52, lon: 13.405, zoom: 11, style: "voyager"|"dark"|"light" } }) — pass optional \`geo\` for REAL retina CartoDB streets/coastlines underneath your routes whenever depicting a real city or region!
       * fx.pictogramCard(x, y, cw, ch, { title: "北路清军", totalIcons: 10, activeIcons: 2, valueText: "10,000 → 2,000人", sublabel: "二十二天折损八成" }, progress, { theme: "paper"|"dark" })
       * fx.flowDiagram([{ title: "策妄阿拉布坦", subtitle: "1727年去世", badge: "前任" }, { title: "噶尔丹策零", subtitle: "1727年继位", badge: "继任" }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
       * fx.chapterPanel("第二章", "雍正出兵", ["1729年春，召集大臣议战", "分北路、西路两路进发伊犁"], progress, { quote: "趁没聚齐，先打！", speaker: "傅尔丹", theme: "paper"|"dark", assetId })
@@ -547,6 +554,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * sound_fx: boolean (procedural DSP transition whooshes, title sub-bass hits, callout/stinger pops!)
   * voice_enhance: boolean (studio vocal EQ & compression!)
   * audio_clips: control soundtrack volume (0..1.5), fade_in (0..8s, set 0 for instant drop!), fade_out (0..8s), source_in (offset into song in seconds), timeline_start, duck_under_speech (true/false), or return audio_clips: [] to remove background music completely!
+  * voiceover (BUILT-IN SPOKEN NARRATION / TTS!): When the user asks for voiceover, narration, 配音, or 旁白, include optional "voiceover": {"voice": "auto"|"narrator", "segments": [{"start_sec": 0.2, "text": "Concise narration line matching scene 1"}, {"start_sec": 5.2, "text": "Narration line matching scene 2"}]} in your "mode": "edit" JSON! OpenVideo automatically synthesizes broadcast-EQ narration onto track A1, auto-ducks music on A2, and syncs cleanly with your scenes!
 
 RULES FOR "mode": "edit":
 - Keep clip IDs stable for unchanged clips so the Timeline Diff highlights ONLY what changed!
@@ -592,6 +600,7 @@ RULES FOR "mode": "edit":
     video_clips?: Array<Record<string, unknown>>;
     overlays?: Partial<OverlayClip>[];
     audio_clips?: Partial<AudioClip>[];
+    voiceover?: VoiceoverRequest;
   }>(cfg, messages, { maxTokens: 12000, signal: options?.signal });
 
   // Handle Collaborative "clarify" mode (ask user concise questions with clickable options)
@@ -669,11 +678,29 @@ RULES FOR "mode": "edit":
       : null;
   const proposed = sanitizeProposedTimeline(workingBase, project.assets, planShim, raw);
   const diff = computeTimelineDiff(`diff-${Date.now()}`, instruction, committedBase, proposed);
+  const cleanVoSegments = Array.isArray(raw.voiceover?.segments)
+    ? raw.voiceover!.segments
+        .map((s) => ({
+          start_sec: Math.max(0, Number(s?.start_sec) || 0),
+          text: String(s?.text || "").trim(),
+        }))
+        .filter((s) => s.text.length > 0)
+        .slice(0, 20)
+    : [];
+
   return {
     mode: "edit",
     proposed,
     diff,
     reply: raw.reply || `Prepared ${diff.hunks.length} timeline diff hunks for your review.`,
+    voiceover:
+      cleanVoSegments.length > 0
+        ? {
+            voice: raw.voiceover?.voice || "auto",
+            speed: raw.voiceover?.speed,
+            segments: cleanVoSegments,
+          }
+        : undefined,
   };
 }
 

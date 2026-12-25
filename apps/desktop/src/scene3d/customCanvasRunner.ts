@@ -1312,6 +1312,50 @@ function createToolkit(
   };
 }
 
+export interface GeoMapRequest {
+  key: string;
+  lat: number;
+  lon: number;
+  zoom: number;
+  style: "dark" | "voyager" | "light";
+}
+
+export function geoMapCacheKey(geo: {
+  lat: number;
+  lon: number;
+  zoom?: number;
+  style?: "dark" | "voyager" | "light";
+}): string {
+  const lat = Math.max(-80, Math.min(80, Number(geo.lat) || 43.653));
+  const lon = Math.max(-180, Math.min(180, Number(geo.lon) || -79.383));
+  const z = Math.round(Math.max(3, Math.min(15, Number(geo.zoom ?? 11))));
+  const st = geo.style === "dark" || geo.style === "light" ? geo.style : "voyager";
+  return `__map_${lat.toFixed(2)}_${lon.toFixed(2)}_z${z}_${st}`;
+}
+
+export function extractGeoMapRequests(renderCode: string): GeoMapRequest[] {
+  const found: GeoMapRequest[] = [];
+  const seen = new Set<string>();
+  const re =
+    /geo\s*:\s*\{\s*[^}]*lat\s*:\s*(-?\d+(?:\.\d+)?)[^}]*lon\s*:\s*(-?\d+(?:\.\d+)?)[^}]*\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(renderCode)) !== null) {
+    const block = m[0];
+    const lat = Math.max(-80, Math.min(80, Number(m[1])));
+    const lon = Math.max(-180, Math.min(180, Number(m[2])));
+    const zm = block.match(/zoom\s*:\s*(\d+(?:\.\d+)?)/);
+    const sm = block.match(/style\s*:\s*['"](dark|light|voyager)['"]/);
+    const zoom = Math.round(Math.max(3, Math.min(15, Number(zm?.[1] ?? 11))));
+    const style = (sm?.[1] as "dark" | "voyager" | "light") || "voyager";
+    const key = geoMapCacheKey({ lat, lon, zoom, style });
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push({ key, lat, lon, zoom, style });
+    }
+  }
+  return found;
+}
+
 /**
  * Safely execute a deterministic AI-authored Canvas2D animation overlay (`kind: "custom_canvas"`).
  * Used identically by both live 60fps PreviewCanvas and headless 1080p MP4 alpha-overlay export!
