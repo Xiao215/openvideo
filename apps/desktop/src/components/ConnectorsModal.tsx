@@ -548,7 +548,7 @@ export function ConnectorsModal({
                       data-testid="google-oauth-setup-box"
                     >
                       <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                        Because CutGraph runs locally on your machine, add a free Google Cloud
+                        Because OpenVideo runs locally on your machine, add a free Google Cloud
                         OAuth Client ID once (or upload Google’s{" "}
                         <code>credentials.json</code>) with this Authorized Redirect URI:
                       </div>

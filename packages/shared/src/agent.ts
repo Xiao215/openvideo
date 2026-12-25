@@ -165,7 +165,7 @@ export async function generateStoryPlan(
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are CutGraph, an award-winning Video Director Agent.
+      content: `You are OpenVideo, an award-winning Video Director Agent.
 ${skill.systemDirectives}
 
 Your task is Pass 1 (Story Plan): design a tight, emotionally resonant Beat Sheet BEFORE assembling the timeline so the human can review and steer it in 10 seconds.
@@ -261,7 +261,7 @@ export async function assembleTimelineFromPlan(
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are CutGraph, an expert Video Assembly Agent.
+      content: `You are OpenVideo, an expert Video Assembly Agent.
 ${skill.systemDirectives}
 
 Your task is Pass 2 (Timeline Assembly): convert the approved Story Plan into a frame-accurate, rhythmically compelling Timeline JSON PLUS 1-3 Close-Call Duel Cards for genuinely competitive alternate shots.
@@ -470,7 +470,7 @@ You can choose one of 3 response modes based on how clear the user's intended vi
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: `You are CutGraph, an award-winning Video Director & Motion Graphics Agent.
+      content: `You are OpenVideo, an award-winning Video Director & Motion Graphics Agent.
 ${skill.systemDirectives}
 
 STRICT LANGUAGE RULE: Match the EXACT language of the user's INSTRUCTION below — if INSTRUCTION is written in English, EVERY field (reply, clarify, proposal, execution_prompt) MUST be in English; if INSTRUCTION is written in Chinese, respond in natural Chinese.
@@ -1236,7 +1236,7 @@ export async function critiqueTimelineWithVlm(
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a senior film editor and motion designer reviewing a live cut from CutGraph (${tl?.width ?? 1920}x${tl?.height ?? 1080}, look=${tl?.color_look ?? "natural"}, letterbox=${Boolean(tl?.letterbox)}, ${tl?.video_clips.length ?? 0} clips, ${tl?.overlays.length ?? 0} overlays).
+      text: `You are a senior film editor and motion designer reviewing a live cut from OpenVideo (${tl?.width ?? 1920}x${tl?.height ?? 1080}, look=${tl?.color_look ?? "natural"}, letterbox=${Boolean(tl?.letterbox)}, ${tl?.video_clips.length ?? 0} clips, ${tl?.overlays.length ?? 0} overlays).
 Inspect the sampled preview frames below for:
 1. Typography & graphic legibility (any text overflow, awkward placement, or clutter?)
 2. Visual rhythm, framing, and color cohesion across shots

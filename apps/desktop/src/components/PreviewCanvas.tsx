@@ -2117,7 +2117,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             );
           })()}
 
-          {/* Friendly Getting Started Dropzone whenever timeline has 0 clips AND 0 overlays */}
+          {/* Clean Studio Empty-State Dropzone whenever timeline has 0 clips AND 0 overlays */}
           {(!timeline ||
             (timeline.video_clips.length === 0 && timeline.overlays.length === 0)) && (
             <div
@@ -2127,17 +2127,18 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             >
               <div className="stage-empty-card">
                 <div className="stage-empty-icon">
-                  <Sparkles size={20} color="var(--accent)" />
+                  <Sparkles size={18} color="var(--accent)" />
                 </div>
-                <div className="stage-empty-title">Start Your Cut in Seconds</div>
+                <div className="stage-empty-title">New Studio Cut</div>
                 <div className="stage-empty-sub">
-                  Drop videos, photos, audio, or CSVs right here — or pick a starter below.
+                  Drop videos, photos, or audio here — or describe an animated video in the panel on the right.
                 </div>
                 <div className="stage-empty-actions">
                   {onQuickUploadFiles && (
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-sm clarify-rec-all-btn"
+                      style={{ width: "auto", padding: "6px 12px" }}
                       onClick={() => stageFileInputRef.current?.click()}
                     >
                       <Upload size={13} /> Upload Media
@@ -2147,26 +2148,25 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                     <button
                       type="button"
                       className="btn btn-sm"
+                      style={{ padding: "6px 12px" }}
                       onClick={onQuickOpenFolder}
                     >
-                      <FolderOpen size={13} /> Open Local Folder
+                      <FolderOpen size={13} /> Open Folder
                     </button>
                   )}
                 </div>
-                {onQuickPrompt && (
+                {onQuickPrompt && assets.length > 0 && (
                   <div className="stage-starter-prompts">
                     <button
                       type="button"
                       className="quick-chip"
                       onClick={() =>
                         onQuickPrompt(
-                          assets.length > 0
-                            ? "Assemble a 20s highlight cut from my media with beat-synced cuts and a kinetic intro."
-                            : "Create a 6-second custom_canvas animation of a glowing blue whale gliding over a starry night sky."
+                          "Assemble a 20s highlight cut from my media with beat-synced cuts and a clean opening title."
                         )
                       }
                     >
-                      ✨ {assets.length > 0 ? "Auto-Assemble Highlight Cut" : "Try: Animate a Flying Whale"}
+                      Auto-Assemble Highlight Cut
                     </button>
                   </div>
                 )}
