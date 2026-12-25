@@ -58,6 +58,7 @@ interface TimelinePanelProps {
   onSeek: (t: number) => void;
   onSwapAlt: (clipId: string) => void;
   onAdjustClipDuration: (clipId: string, delta: number) => void;
+  onTrimClipStart?: (clipId: string, deltaStartSec: number) => void;
   onSetClipTransition: (clipId: string, kind: TransitionKind) => void;
   onSetClipSpeed: (clipId: string, speed: number) => void;
   onSetClipVolume: (clipId: string, volume: number) => void;
@@ -107,6 +108,7 @@ export function TimelinePanel({
   onSeek,
   onSwapAlt,
   onAdjustClipDuration,
+  onTrimClipStart,
   onSetClipTransition,
   onSetClipSpeed,
   onSetClipVolume,
@@ -217,7 +219,11 @@ export function TimelinePanel({
     volume: number;
   } | null>(null);
   liveAudioRef.current = liveAudioEdit;
-  const [liveTrim, setLiveTrim] = useState<{ clipId: string; deltaSec: number } | null>(null);
+  const [liveTrim, setLiveTrim] = useState<{
+    clipId: string;
+    side: "left" | "right";
+    deltaSec: number;
+  } | null>(null);
   const [liveOverlay, setLiveOverlay] = useState<{
     id: string;
     start: number;
@@ -236,9 +242,13 @@ export function TimelinePanel({
     clipWidthPx: number;
     clipDuration: number;
   } | null>(null);
-  const trimDragRef = useRef<{ clipId: string; startX: number; baseDur: number } | null>(
-    null
-  );
+  const trimDragRef = useRef<{
+    clipId: string;
+    side: "left" | "right";
+    startX: number;
+    baseDur: number;
+    baseSourceIn: number;
+  } | null>(null);
   const overlayDragRef = useRef<{
     ov: OverlayClip;
     mode: "move" | "resize";
@@ -1247,7 +1257,7 @@ export function TimelinePanel({
             onChange={(e) =>
               onUpdateOverlay({ ...selectedOverlay, text: e.target.value })
             }
-            style={{ width: 145, padding: "3px 7px", fontSize: 11.5 }}
+            style={{ flex: "1 1 160px", maxWidth: 230, minWidth: 120, padding: "3px 7px", fontSize: 11.5 }}
           />
           <input
             aria-label="Overlay subtitle"
@@ -1256,7 +1266,7 @@ export function TimelinePanel({
             onChange={(e) =>
               onUpdateOverlay({ ...selectedOverlay, subtext: e.target.value || null })
             }
-            style={{ width: 135, padding: "3px 7px", fontSize: 11.5 }}
+            style={{ flex: "1 1 190px", maxWidth: 300, minWidth: 130, padding: "3px 7px", fontSize: 11.5 }}
           />
           <StudioSelect
             ariaLabel="Overlay kind"
@@ -2045,8 +2055,14 @@ export function TimelinePanel({
                       ? "diff-modified"
                       : "";
                   const isTrimmingThis = liveTrim?.clipId === clip.id;
+                  const dispStart =
+                    isTrimmingThis && liveTrim.side === "left"
+                      ? Math.max(0, clip.timeline_start + liveTrim.deltaSec)
+                      : clip.timeline_start;
                   const dispDuration = isTrimmingThis
-                    ? Math.max(0.8, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
+                    ? liveTrim.side === "left"
+                      ? Math.max(0.6, Math.round((clip.duration - liveTrim.deltaSec) * 10) / 10)
+                      : Math.max(0.8, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
                     : clip.duration;
                   const clipWidthPx = Math.max(42, dispDuration * pxPerSec - 2);
                   const hasVideoAudio =
@@ -2060,7 +2076,7 @@ export function TimelinePanel({
                         selectedClipId === clip.id ? "selected" : ""
                       }`}
                       style={{
-                        left: clip.timeline_start * pxPerSec,
+                        left: dispStart * pxPerSec,
                         width: clipWidthPx,
                         opacity: draggedClipId === clip.id ? 0.5 : 1,
                         paddingBottom: hasVideoAudio ? 15 : 0,
@@ -2148,6 +2164,53 @@ export function TimelinePanel({
                             : ""}
                         </div>
                       </div>
+                      {!hunk && onTrimClipStart && (
+                        <div
+                          title="Drag left edge to trim clip start (in-point)"
+                          className="v1-trim-handle-left"
+                          data-testid={`v1-trim-left-${clip.id}`}
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            trimDragRef.current = {
+                              clipId: clip.id,
+                              side: "left",
+                              startX: e.clientX,
+                              baseDur: clip.duration,
+                              baseSourceIn: clip.source_in,
+                            };
+                          }}
+                          onPointerMove={(e) => {
+                            const drag = trimDragRef.current;
+                            if (!drag || drag.clipId !== clip.id || drag.side !== "left") return;
+                            e.stopPropagation();
+                            const rawDelta = (e.clientX - drag.startX) / pxPerSec;
+                            const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -(drag.baseDur * 0.5);
+                            const maxDelta = drag.baseDur - 0.6;
+                            const clamped = Math.max(minDelta, Math.min(maxDelta, rawDelta));
+                            setLiveTrim({
+                              clipId: clip.id,
+                              side: "left",
+                              deltaSec: Math.round(clamped * 10) / 10,
+                            });
+                          }}
+                          onPointerUp={(e) => {
+                            e.stopPropagation();
+                            const drag = trimDragRef.current;
+                            trimDragRef.current = null;
+                            setLiveTrim(null);
+                            if (!drag || drag.side !== "left") return;
+                            const rawDelta = (e.clientX - drag.startX) / pxPerSec;
+                            if (Math.abs(rawDelta) > 0.08) {
+                              const minDelta = asset?.kind === "video" ? -drag.baseSourceIn : -(drag.baseDur * 0.5);
+                              const maxDelta = drag.baseDur - 0.6;
+                              const clamped = Math.max(minDelta, Math.min(maxDelta, rawDelta));
+                              onTrimClipStart(drag.clipId, Math.round(clamped * 100) / 100);
+                            }
+                          }}
+                        />
+                      )}
                       {!hunk && (
                         <div
                           title="Drag right edge to trim duration"
@@ -2158,20 +2221,26 @@ export function TimelinePanel({
                             e.currentTarget.setPointerCapture(e.pointerId);
                             trimDragRef.current = {
                               clipId: clip.id,
+                              side: "right",
                               startX: e.clientX,
                               baseDur: clip.duration,
+                              baseSourceIn: clip.source_in,
                             };
                           }}
                           onPointerMove={(e) => {
                             const drag = trimDragRef.current;
-                            if (!drag || drag.clipId !== clip.id) return;
+                            if (!drag || drag.clipId !== clip.id || drag.side !== "right") return;
                             e.stopPropagation();
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
                             const rawEnd = clip.timeline_start + Math.max(0.8, drag.baseDur + rawDelta);
                             const snap = snapTime(rawEnd, clip.timeline_start + drag.baseDur);
                             setSnapGuideTime(snap.snapped ? snap.time : null);
                             const snappedDur = Math.max(0.8, snap.time - clip.timeline_start);
-                            setLiveTrim({ clipId: clip.id, deltaSec: snappedDur - drag.baseDur });
+                            setLiveTrim({
+                              clipId: clip.id,
+                              side: "right",
+                              deltaSec: snappedDur - drag.baseDur,
+                            });
                           }}
                           onPointerUp={(e) => {
                             e.stopPropagation();
@@ -2179,7 +2248,7 @@ export function TimelinePanel({
                             trimDragRef.current = null;
                             setLiveTrim(null);
                             setSnapGuideTime(null);
-                            if (!drag) return;
+                            if (!drag || drag.side !== "right") return;
                             const rawDelta = (e.clientX - drag.startX) / pxPerSec;
                             if (Math.abs(rawDelta) > 0.08) {
                               const rawEnd = clip.timeline_start + Math.max(0.8, drag.baseDur + rawDelta);
@@ -2389,7 +2458,7 @@ export function TimelinePanel({
                           ? "rgba(52, 211, 153, 0.8)"
                           : "rgba(52, 211, 153, 0.26)",
                         overflow: "visible",
-                        alignItems: "flex-start",
+                        alignItems: "flex-end",
                         padding: "3px 6px",
                         cursor: "ew-resize",
                       }}

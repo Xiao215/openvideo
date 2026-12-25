@@ -164,9 +164,12 @@ export default function App() {
   const [timelineHeight, setTimelineHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("cutgraph.timelineHeight"));
-      return Number.isFinite(saved) && saved >= 190 && saved <= 440 ? saved : 266;
+      if (Number.isFinite(saved) && saved >= 190 && saved <= 440) {
+        return saved === 266 ? 298 : saved;
+      }
+      return 298;
     } catch {
-      return 266;
+      return 298;
     }
   });
 
@@ -1741,6 +1744,20 @@ export default function App() {
           ),
         }));
       }}
+      onMovePip={(clipId, x, y) => {
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  motion: { ...c.motion, start_x: x, end_x: x, start_y: y, end_y: y },
+                }
+              : c
+          ),
+        }));
+        flashToast("Repositioned PiP");
+      }}
       onQuickUploadFiles={async (files) => {
         const added = await handleAttachFiles(files);
         if (added.length > 0) {
@@ -1827,6 +1844,23 @@ export default function App() {
                 ? { ...c, duration: Math.max(0.8, c.duration + delta) }
                 : c
             ),
+          })
+        )
+      }
+      onTrimClipStart={(clipId, deltaStartSec) =>
+        void updateActiveTimeline((tl) =>
+          repackV1Timeline({
+            ...tl,
+            video_clips: tl.video_clips.map((c) => {
+              if (c.id !== clipId) return c;
+              const asset = project?.assets.find((a) => a.id === c.asset_id);
+              const nextDur = Math.max(0.6, Math.round((c.duration - deltaStartSec) * 100) / 100);
+              const nextSourceIn =
+                asset?.kind === "video"
+                  ? Math.max(0, Math.round((c.source_in + deltaStartSec * (c.speed || 1)) * 100) / 100)
+                  : c.source_in;
+              return { ...c, duration: nextDur, source_in: nextSourceIn };
+            }),
           })
         )
       }

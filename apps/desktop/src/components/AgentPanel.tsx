@@ -191,6 +191,7 @@ export function AgentPanel({
   }, [busy, busyLabel]);
 
   useEffect(() => {
+    if (messages.length <= 1 && !busy && !pendingDiff) return;
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length, busy, pendingDiff?.id]);
 

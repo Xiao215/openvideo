@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Download, FileCode2, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 import { listOpenAiModels, type OpenAiConfig } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
@@ -315,9 +315,30 @@ export function ExportModal({
 }) {
   const [crf, setCrf] = useState(19);
   const [busy, setBusy] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [renderedPath, setRenderedPath] = useState("");
   const [xmlPath, setXmlPath] = useState("");
   const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (!busy) {
+      setElapsedSec(0);
+      return;
+    }
+    const t0 = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - t0) / 1000);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [busy]);
+
+  const renderStage =
+    elapsedSec < 2.5
+      ? "Preparing timeline & encoding V1 segments…"
+      : elapsedSec < 7
+      ? "Compositing transitions, FX overlays & audio mix…"
+      : "Encoding H.264 MP4 & optimizing faststart container…";
+  const renderPct = Math.min(94, Math.round(12 + (1 - Math.exp(-elapsedSec / 8)) * 82));
 
   const handleRender = async (acceptPendingFirst = false) => {
     setBusy(true);
@@ -406,6 +427,20 @@ export function ExportModal({
             minMenuWidth={360}
           />
         </div>
+
+        {busy && (
+          <div className="export-progress-box" data-testid="export-progress-box">
+            <div className="export-progress-head">
+              <span>{renderStage}</span>
+              <span style={{ fontVariantNumeric: "tabular-nums", color: "var(--text-2)" }}>
+                {renderPct}% · {elapsedSec.toFixed(1)}s
+              </span>
+            </div>
+            <div className="export-progress-track">
+              <div className="export-progress-fill" style={{ width: `${renderPct}%` }} />
+            </div>
+          </div>
+        )}
 
         {err && <div style={{ color: "var(--red)", fontSize: 12, marginBottom: 10 }}>{err}</div>}
 
@@ -517,8 +552,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       title: "Timeline & Direct Editing",
       rows: [
         ["⌘B / S", "Blade — Split clip cleanly at playhead"],
-        ["⌘D", "Duplicate selected clip"],
-        ["[ / ]", "Trim selected clip duration ±0.2s"],
+        ["⌘D", "Duplicate selected clip or FX graphic"],
+        ["[ / ]  ·  Edge Drag", "Trim selected clip left/right edges (±0.2s)"],
         ["Delete / ⌫", "Remove selected clip, FX graphic, or soundtrack"],
         ["+ / −  ·  ⌘Wheel", "Zoom timeline in / out (or trackpad pinch)"],
         ["⇧Z", "Zoom to Fit entire timeline"],
@@ -598,13 +633,13 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
                     <span
                       style={{
                         fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: "var(--accent)",
-                        background: "var(--bg-1)",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        color: "var(--text-1)",
+                        background: "rgba(255, 255, 255, 0.06)",
                         padding: "2px 7px",
                         borderRadius: 5,
-                        border: "1px solid var(--border)",
+                        border: "1px solid rgba(255, 255, 255, 0.14)",
                         whiteSpace: "nowrap",
                       }}
                     >

@@ -58,6 +58,7 @@ interface PreviewCanvasProps {
   onApplyPinZoom: (pin: SpatialPin) => void;
   onOpenPinPrompt: (pin: SpatialPin) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
+  onMovePip?: (clipId: string, x: number, y: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
   onQuickOpenFolder?: () => void;
   onQuickPrompt?: (prompt: string) => void;
@@ -138,6 +139,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onApplyPinZoom,
     onOpenPinPrompt,
     onMoveOverlay,
+    onMovePip,
     onQuickUploadFiles,
     onQuickOpenFolder,
     onQuickPrompt,
@@ -153,15 +155,23 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const pendingSeekRef = useRef<Map<string, number>>(new Map());
   const cropCacheRef = useRef<Map<string, BakedCropBox | null>>(new Map());
   const overlayHitsRef = useRef<OverlayHitBox[]>([]);
-  const dragOverlayRef = useRef<{ id: string } | null>(null);
+  const pipHitRef = useRef<OverlayHitBox | null>(null);
+  const dragOverlayRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const dragPipRef = useRef<{ id: string; x: number; y: number } | null>(null);
   const globeRendererRef = useRef<TravelGlobeRenderer | null>(null);
   const globeConfigSigRef = useRef<string>("");
   const [pinMode, setPinMode] = useState(false);
   const [imgLoadTick, setImgLoadTick] = useState(0);
   const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
+  mutedRef.current = muted;
   const [masterVol, setMasterVol] = useState(0.85);
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
+  const [liveOverlayPos, setLiveOverlayPos] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [draggingPipId, setDraggingPipId] = useState<string | null>(null);
+  const [livePipPos, setLivePipPos] = useState<{ id: string; x: number; y: number } | null>(null);
   const [hoveredOverlayBox, setHoveredOverlayBox] = useState<OverlayHitBox | null>(null);
+  const [hoveredPipBox, setHoveredPipBox] = useState<OverlayHitBox | null>(null);
   const [splitPos, setSplitPos] = useState(0.5);
   const [stageDragOver, setStageDragOver] = useState(false);
   const stageFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -935,14 +945,27 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             const s = Math.min(0.55, Math.max(0.22, v2Clip.motion.end_scale || 0.34));
             const pipW = Math.round(cw * s);
             const pipH = Math.round(pipW * (v2H / v2W));
+            const effPipX =
+              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.x : v2Clip.motion.end_x;
+            const effPipY =
+              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.y : v2Clip.motion.end_y;
             const pipX = Math.max(
               12,
-              Math.min(cw - pipW - 12, Math.round(v2Clip.motion.end_x * cw - pipW / 2))
+              Math.min(cw - pipW - 12, Math.round(effPipX * cw - pipW / 2))
             );
             const pipY = Math.max(
               12,
-              Math.min(ch - pipH - 12, Math.round(v2Clip.motion.end_y * ch - pipH / 2))
+              Math.min(ch - pipH - 12, Math.round(effPipY * ch - pipH / 2))
             );
+            if (!captureMode) {
+              pipHitRef.current = {
+                id: v2Clip.id,
+                x0: pipX / cw,
+                y0: pipY / ch,
+                x1: (pipX + pipW) / cw,
+                y1: (pipY + pipH) / ch,
+              };
+            }
             ctx.save();
             ctx.shadowColor = "rgba(0,0,0,0.55)";
             ctx.shadowBlur = 18;
@@ -1014,9 +1037,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
 
     // Render active programmatic animated overlays (100% matching graphics.rs!)
+    if (!captureMode && !v2Clip) pipHitRef.current = null;
     const activeOverlays = findActiveOverlaysAt(timeline, currentTime);
     const nextHits: OverlayHitBox[] = [];
-    for (const ov of activeOverlays) {
+    for (const rawOv of activeOverlays) {
+      const ov =
+        liveOverlayPos && liveOverlayPos.id === rawOv.id
+          ? { ...rawOv, x: liveOverlayPos.x, y: liveOverlayPos.y }
+          : rawOv;
       const elapsed = currentTime - ov.timeline_start;
       const remain = ov.timeline_start + ov.duration - currentTime;
       const inP = 1 - Math.pow(1 - Math.min(1, Math.max(0, elapsed / 0.45)), 3);
@@ -1621,7 +1649,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     const canvas = canvasRef.current;
     if (!canvas || !timeline) return;
     renderSceneOnCanvas(canvas, timeline, currentTime, false);
-  }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos]);
+  }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, livePipPos]);
 
   // Expose real-pixel composited strip capture for CutGraph's Closed-Loop VLM Visual Critic!
   useImperativeHandle(
@@ -1743,11 +1771,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         };
       },
       toggleMute: () => {
-        let nextMuted = false;
-        setMuted((prev) => {
-          nextMuted = !prev;
-          return nextMuted;
-        });
+        const nextMuted = !mutedRef.current;
+        mutedRef.current = nextMuted;
+        setMuted(nextMuted);
         return nextMuted;
       },
     }),
@@ -1778,9 +1804,18 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         .reverse()
         .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
       if (hit) {
-        dragOverlayRef.current = { id: hit.id };
+        dragOverlayRef.current = { id: hit.id, x: nx, y: ny };
         setDraggingOverlayId(hit.id);
         window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: hit.id }));
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+    if (onMovePip && pipHitRef.current) {
+      const pb = pipHitRef.current;
+      if (nx >= pb.x0 && nx <= pb.x1 && ny >= pb.y0 && ny <= pb.y1) {
+        dragPipRef.current = { id: pb.id, x: nx, y: ny };
+        setDraggingPipId(pb.id);
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
       }
@@ -1801,26 +1836,56 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (drag && onMoveOverlay) {
       const nx = Math.round(Math.min(0.9, Math.max(0.1, (e.clientX - rect.left) / rect.width)) * 100) / 100;
       const ny = Math.round(Math.min(0.9, Math.max(0.1, (e.clientY - rect.top) / rect.height)) * 100) / 100;
-      onMoveOverlay(drag.id, nx, ny);
+      drag.x = nx;
+      drag.y = ny;
+      setLiveOverlayPos({ id: drag.id, x: nx, y: ny });
       const hit = overlayHitsRef.current.find((b) => b.id === drag.id) ?? null;
       setHoveredOverlayBox(hit);
       return;
     }
-    if (onMoveOverlay && !pinMode) {
+    const pipDrag = dragPipRef.current;
+    if (pipDrag && onMovePip) {
+      const nx = Math.round(Math.min(0.86, Math.max(0.14, (e.clientX - rect.left) / rect.width)) * 100) / 100;
+      const ny = Math.round(Math.min(0.86, Math.max(0.14, (e.clientY - rect.top) / rect.height)) * 100) / 100;
+      pipDrag.x = nx;
+      pipDrag.y = ny;
+      setLivePipPos({ id: pipDrag.id, x: nx, y: ny });
+      setHoveredPipBox(pipHitRef.current);
+      return;
+    }
+    if (!pinMode) {
       const nx = (e.clientX - rect.left) / rect.width;
       const ny = (e.clientY - rect.top) / rect.height;
-      const hit = [...overlayHitsRef.current]
-        .reverse()
-        .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
+      const hit = onMoveOverlay
+        ? [...overlayHitsRef.current]
+            .reverse()
+            .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1)
+        : undefined;
       setHoveredOverlayBox(hit ?? null);
+      if (!hit && onMovePip && pipHitRef.current) {
+        const pb = pipHitRef.current;
+        setHoveredPipBox(nx >= pb.x0 && nx <= pb.x1 && ny >= pb.y0 && ny <= pb.y1 ? pb : null);
+      } else {
+        setHoveredPipBox(null);
+      }
     }
   };
 
   const handleCanvasPointerUp = () => {
     draggingSplitRef.current = false;
     if (dragOverlayRef.current) {
+      const finalDrag = dragOverlayRef.current;
       dragOverlayRef.current = null;
       setDraggingOverlayId(null);
+      setLiveOverlayPos(null);
+      if (onMoveOverlay) onMoveOverlay(finalDrag.id, finalDrag.x, finalDrag.y);
+    }
+    if (dragPipRef.current) {
+      const finalPip = dragPipRef.current;
+      dragPipRef.current = null;
+      setDraggingPipId(null);
+      setLivePipPos(null);
+      if (onMovePip) onMovePip(finalPip.id, finalPip.x, finalPip.y);
     }
   };
 
@@ -1899,9 +1964,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             width: isVertical ? undefined : "min(100%, 820px)",
             cursor: pinMode
               ? "crosshair"
-              : draggingOverlayId
+              : draggingOverlayId || draggingPipId
               ? "grabbing"
-              : hoveredOverlayBox
+              : hoveredOverlayBox || hoveredPipBox
               ? "grab"
               : timeline && timeline.video_clips.length > 0
               ? "pointer"
@@ -1913,27 +1978,39 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           onDoubleClick={handleCanvasDoubleClick}
           onPointerLeave={() => {
             if (!dragOverlayRef.current) setHoveredOverlayBox(null);
+            if (!dragPipRef.current) setHoveredPipBox(null);
           }}
         >
           <canvas ref={canvasRef} width={canvasW} height={canvasH} />
 
-          {/* Direct Canvas Overlay Hover/Drag Bounding Guide */}
-          {hoveredOverlayBox && !pinMode && (
-            <div
-              className="canvas-overlay-guide"
-              style={{
-                left: `${hoveredOverlayBox.x0 * 100}%`,
-                top: `${hoveredOverlayBox.y0 * 100}%`,
-                width: `${Math.max(4, (hoveredOverlayBox.x1 - hoveredOverlayBox.x0) * 100)}%`,
-                height: `${Math.max(4, (hoveredOverlayBox.y1 - hoveredOverlayBox.y0) * 100)}%`,
-              }}
-              data-testid="canvas-overlay-guide"
-            >
-              <span className="canvas-overlay-guide-pill">
-                {draggingOverlayId ? "Moving graphic..." : "Drag to move · Double-click to edit"}
-              </span>
-            </div>
-          )}
+          {/* Direct Canvas Overlay / PiP Hover & Drag Bounding Guide */}
+          {(hoveredOverlayBox || hoveredPipBox) && !pinMode && (() => {
+            const box = hoveredOverlayBox || hoveredPipBox!;
+            const isPipGuide = !hoveredOverlayBox && Boolean(hoveredPipBox);
+            return (
+              <div
+                className="canvas-overlay-guide"
+                style={{
+                  left: `${box.x0 * 100}%`,
+                  top: `${box.y0 * 100}%`,
+                  width: `${Math.max(4, (box.x1 - box.x0) * 100)}%`,
+                  height: `${Math.max(4, (box.y1 - box.y0) * 100)}%`,
+                  borderColor: isPipGuide ? "rgba(251, 191, 36, 0.85)" : undefined,
+                }}
+                data-testid="canvas-overlay-guide"
+              >
+                <span className="canvas-overlay-guide-pill">
+                  {draggingPipId
+                    ? "Moving PiP…"
+                    : isPipGuide
+                    ? "Drag PiP to reposition"
+                    : draggingOverlayId
+                    ? "Moving graphic…"
+                    : "Drag to move · Double-click to edit"}
+                </span>
+              </div>
+            );
+          })()}
 
           {/* Friendly Getting Started Dropzone whenever timeline has 0 clips */}
           {(!timeline || timeline.video_clips.length === 0) && (
