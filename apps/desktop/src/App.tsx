@@ -1900,6 +1900,8 @@ export default function App() {
       }}
       autoReview={autoReview}
       onToggleAutoReview={() => setAutoReview((v) => !v)}
+      autonomy={autonomy}
+      onAutonomyChange={setAutonomy}
       critique={vlmCritique}
       hasClips={
         (displayTimeline?.video_clips.length ?? 0) > 0 ||
@@ -2287,8 +2289,6 @@ export default function App() {
             setCurrentTime(0);
           });
         }}
-        autonomy={autonomy}
-        onAutonomyChange={setAutonomy}
         onOpenFolder={() => setShowOpenModal(true)}
         onCreateBlankProject={() => void handleCreateBlankProject("Untitled Cut")}
         onSwitchBranch={(b) => {

@@ -31,6 +31,7 @@ import {
   assetById,
   BUILTIN_SKILLS,
   type AgentMessage,
+  type AutonomyMode,
   type ChatAttachment,
   type ConnectorConfig,
   type DuelCard,
@@ -77,6 +78,8 @@ interface AgentPanelProps {
   onSeekToTime?: (t: number) => void;
   autoReview: boolean;
   onToggleAutoReview: () => void;
+  autonomy: AutonomyMode;
+  onAutonomyChange: (mode: AutonomyMode) => void;
   critique: VlmCritiqueResult | null;
   hasClips: boolean;
   busy: boolean;
@@ -127,6 +130,8 @@ export function AgentPanel({
   onSeekToTime,
   autoReview,
   onToggleAutoReview,
+  autonomy,
+  onAutonomyChange,
   critique,
   hasClips,
   busy,
@@ -1325,6 +1330,32 @@ export function AgentPanel({
                   </div>
                 </div>
               )}
+
+              <button
+                type="button"
+                className={`composer-mode-pill ${autonomy === "autopilot" ? "turbo" : ""}`}
+                onClick={() =>
+                  onAutonomyChange(autonomy === "autopilot" ? "copilot" : "autopilot")
+                }
+                title={
+                  autonomy === "autopilot"
+                    ? "Turbo mode: skips clarifying questions & builds immediately (click to switch to Plan)"
+                    : "Plan mode: asks visual clarifying questions & proposes Timeline Diffs (click to switch to Turbo)"
+                }
+                data-testid="composer-mode-toggle"
+              >
+                {autonomy === "autopilot" ? (
+                  <>
+                    <Zap size={11} />
+                    Turbo
+                  </>
+                ) : (
+                  <>
+                    <Sparkles size={11} />
+                    Plan
+                  </>
+                )}
+              </button>
 
               <span className="composer-status-hint">
                 {busy

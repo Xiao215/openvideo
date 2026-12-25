@@ -1510,6 +1510,33 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: transparent;
 }
 
+.composer-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.composer-mode-pill:hover {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--text-1);
+}
+
+.composer-mode-pill.turbo {
+  background: rgba(245, 182, 66, 0.13);
+  border-color: rgba(245, 182, 66, 0.36);
+  color: #f8d27a;
+}
+
 .composer-status-hint {
   font-size: 11px;
   color: var(--text-3);

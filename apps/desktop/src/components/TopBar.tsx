@@ -6,7 +6,7 @@ import {
   Redo2,
   Undo2,
 } from "lucide-react";
-import type { AutonomyMode, Project } from "@video-editor/shared";
+import type { Project } from "@video-editor/shared";
 import type { ProjectSummary } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
@@ -14,8 +14,6 @@ interface TopBarProps {
   project: Project | null;
   availableProjects: ProjectSummary[];
   onSwitchProject: (projectDir: string) => void;
-  autonomy: AutonomyMode;
-  onAutonomyChange: (mode: AutonomyMode) => void;
   onOpenFolder: () => void;
   onCreateBlankProject: () => void;
   onSwitchBranch: (name: string) => void;
@@ -35,8 +33,6 @@ export function TopBar({
   project,
   availableProjects,
   onSwitchProject,
-  autonomy,
-  onAutonomyChange,
   onOpenFolder,
   onCreateBlankProject,
   onSwitchBranch,
@@ -130,31 +126,6 @@ export function TopBar({
             minMenuWidth={195}
           />
         )}
-      </div>
-
-      <div className="topbar-center">
-        <div className="pill-group" role="group" aria-label="Autonomy mode">
-          {(["autopilot", "copilot", "manual"] as AutonomyMode[]).map((m) => (
-            <button
-              key={m}
-              className={`pill-btn ${autonomy === m ? "active" : ""}`}
-              onClick={() => onAutonomyChange(m)}
-              title={
-                m === "autopilot"
-                  ? "Agent builds and auto-accepts safe edits"
-                  : m === "copilot"
-                  ? "Agent proposes Timeline Diffs + Close-Call Duels for review"
-                  : "Manual timeline editing with inline Cmd+K agent"
-              }
-            >
-              {m === "autopilot"
-                ? "Autopilot"
-                : m === "copilot"
-                ? "Co-Pilot"
-                : "Manual"}
-            </button>
-          ))}
-        </div>
       </div>
 
       <div className="topbar-right">
