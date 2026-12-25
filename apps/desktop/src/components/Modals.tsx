@@ -565,12 +565,15 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
     {
       title: "Studio & AI Director",
       rows: [
+        ["/  in Chat", "Open Slash Actions (/plan, /turbo, /review, /voiceover, /compact…)"],
+        ["@  in Chat", "Mention playhead (@now), selected clip, FX overlays, or media"],
+        ["⇧Tab  in Chat", "Toggle Plan ↔ Turbo mode instantly"],
+        ["↑ / ↓  in Chat", "Recall previous sent prompts"],
         ["⌘K", "Inline AI edit on selected clip or range"],
         ["⌘Z / ⌘⇧Z", "Undo / Redo timeline edits"],
-        ["⌘S", "Save project immediately"],
-        ["⌘E", "Open Export MP4 / FCPXML modal"],
+        ["⌘S / ⌘E", "Save project / Open Export MP4 & FCPXML modal"],
         ["?  or  ⌘/", "Toggle this Keyboard Shortcuts sheet"],
-        ["Esc", "Close modal / deselect active clip or pin"],
+        ["Esc", "Stop generation (in chat) / Close modal or popover"],
       ],
     },
   ];

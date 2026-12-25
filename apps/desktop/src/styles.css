@@ -1498,16 +1498,157 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: transparent;
   border: none;
   border-radius: 0;
-  padding: 1px 2px 3px;
+  padding: 2px 2px 3px;
   resize: none;
   line-height: 1.45;
   box-shadow: none;
   font-size: 12.5px;
+  min-height: 34px;
+  max-height: 132px;
+  overflow-y: auto;
 }
 
 .composer-box textarea:focus {
   border-color: transparent;
   background: transparent;
+}
+
+/* Inline `/` Actions & `@` Mentions Popover (AGY / Claude Code style) */
+.composer-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  background: rgba(18, 18, 22, 0.96);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 10px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.composer-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 6px;
+  line-height: 1.45;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-2);
+}
+
+.composer-popover-hint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.composer-popover-list {
+  max-height: 236px;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.composer-popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  text-align: left;
+  color: var(--text-1);
+  transition: background 0.09s ease;
+}
+
+.composer-popover-item:hover,
+.composer-popover-item.active {
+  background: rgba(255, 255, 255, 0.095);
+}
+
+.composer-popover-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.composer-popover-item.active .composer-popover-icon {
+  color: var(--text-1);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.composer-popover-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.composer-popover-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.composer-popover-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.composer-popover-cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.composer-popover-arg {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.composer-popover-desc {
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-popover-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-popover-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--text-3);
+  flex-shrink: 0;
 }
 
 .composer-mode-pill {

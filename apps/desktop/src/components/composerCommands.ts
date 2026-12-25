@@ -1,0 +1,323 @@
+import type { MediaAsset, Timeline } from "@video-editor/shared";
+
+export type SlashCategory = "mode" | "video" | "studio";
+
+export interface SlashCommandDef {
+  command: string; // e.g. "/review"
+  label: string;
+  description: string;
+  category: SlashCategory;
+  /** Executes immediately without needing extra arguments */
+  instant?: boolean;
+  /** Optional usage hint shown on the right, e.g. "[idea]" */
+  argHint?: string;
+}
+
+export const SLASH_COMMANDS: SlashCommandDef[] = [
+  {
+    command: "/plan",
+    label: "Plan Mode",
+    description: "Propose creative direction & clarify before editing",
+    category: "mode",
+    instant: true,
+    argHint: "[direction]",
+  },
+  {
+    command: "/turbo",
+    label: "Turbo Mode",
+    description: "Skip questions and build the edit immediately",
+    category: "mode",
+    instant: true,
+    argHint: "[direction]",
+  },
+  {
+    command: "/review",
+    label: "Visual Review",
+    description: "Render & inspect frames with the 5-axis Visual Critic",
+    category: "video",
+    instant: true,
+  },
+  {
+    command: "/see",
+    label: "See Media",
+    description: "Visually inspect & caption unanalyzed clips and photos",
+    category: "video",
+    instant: true,
+  },
+  {
+    command: "/voiceover",
+    label: "Voiceover (TTS)",
+    description: "Synthesize narration onto A1 VO with auto-ducking",
+    category: "video",
+    argHint: "[script or tone]",
+  },
+  {
+    command: "/stinger",
+    label: "Transition Stingers",
+    description: "Add motion stinger bridges & Sound FX between acts",
+    category: "video",
+    argHint: "[style]",
+  },
+  {
+    command: "/map",
+    label: "Animated Map",
+    description: "Add a real-tile route or tactical map graphic overlay",
+    category: "video",
+    argHint: "[location or route]",
+  },
+  {
+    command: "/title",
+    label: "Kinetic Title",
+    description: "Design an animated opening title or chapter graphic",
+    category: "video",
+    argHint: "[headline]",
+  },
+  {
+    command: "/branch",
+    label: "New Branch",
+    description: "Fork a non-destructive timeline branch (e.g. vertical)",
+    category: "studio",
+    instant: true,
+    argHint: "[name]",
+  },
+  {
+    command: "/export",
+    label: "Export Video",
+    description: "Open the 1080p MP4 / FCPXML export dialog",
+    category: "studio",
+    instant: true,
+  },
+  {
+    command: "/undo",
+    label: "Undo Edit",
+    description: "Revert the last timeline change",
+    category: "studio",
+    instant: true,
+  },
+  {
+    command: "/model",
+    label: "AI Model",
+    description: "Configure OpenAI-compatible provider & model",
+    category: "studio",
+    instant: true,
+  },
+  {
+    command: "/compact",
+    label: "Compact Chat",
+    description: "Summarize conversation into a clean context checkpoint",
+    category: "studio",
+    instant: true,
+  },
+  {
+    command: "/clear",
+    label: "Clear Chat",
+    description: "Start a fresh conversation thread (keeps timeline)",
+    category: "studio",
+    instant: true,
+  },
+];
+
+export interface MentionItem {
+  id: string;
+  token: string;
+  label: string;
+  meta: string;
+  group: "context" | "clip" | "overlay" | "asset";
+  searchKey: string;
+  thumbPath?: string;
+}
+
+export interface ActiveTrigger {
+  kind: "slash" | "mention";
+  query: string;
+  start: number;
+  end: number;
+}
+
+export function formatMentionTime(sec: number): string {
+  const s = Math.max(0, sec);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
+}
+
+/**
+ * Detect whether the cursor is currently typing a `/command` or `@mention` token.
+ */
+export function detectActiveTrigger(value: string, caret: number): ActiveTrigger | null {
+  const safeCaret = Math.max(0, Math.min(value.length, caret));
+  const before = value.slice(0, safeCaret);
+
+  // Slash command: only trigger at start of prompt (after optional leading whitespace)
+  const slashMatch = before.match(/^(\s*)\/([a-z0-9_-]*)$/i);
+  if (slashMatch) {
+    const start = slashMatch[1]!.length;
+    return {
+      kind: "slash",
+      query: (slashMatch[2] || "").toLowerCase(),
+      start,
+      end: safeCaret,
+    };
+  }
+
+  // @ mention: anywhere at start or preceded by whitespace / open paren / bracket
+  const mentionMatch = before.match(/(?:^|[\s([{"'])(@([^\s@]*))$/);
+  if (mentionMatch) {
+    const fullToken = mentionMatch[1]!;
+    const query = (mentionMatch[2] || "").toLowerCase();
+    const start = safeCaret - fullToken.length;
+    return {
+      kind: "mention",
+      query,
+      start,
+      end: safeCaret,
+    };
+  }
+
+  return null;
+}
+
+export function replaceTriggerToken(
+  value: string,
+  trigger: ActiveTrigger,
+  replacement: string
+): { nextValue: string; nextCaret: number } {
+  const before = value.slice(0, trigger.start);
+  const after = value.slice(trigger.end);
+  const needsTrailingSpace = !replacement.endsWith(" ") && !after.startsWith(" ");
+  const inserted = needsTrailingSpace ? `${replacement} ` : replacement;
+  return {
+    nextValue: `${before}${inserted}${after}`,
+    nextCaret: before.length + inserted.length,
+  };
+}
+
+export function filterSlashCommands(query: string): SlashCommandDef[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return SLASH_COMMANDS;
+  return SLASH_COMMANDS.filter((c) => {
+    const name = c.command.slice(1).toLowerCase();
+    return (
+      name.includes(q) ||
+      c.label.toLowerCase().includes(q) ||
+      c.description.toLowerCase().includes(q)
+    );
+  }).sort((a, b) => {
+    const aStarts = a.command.slice(1).toLowerCase().startsWith(q) ? 0 : 1;
+    const bStarts = b.command.slice(1).toLowerCase().startsWith(q) ? 0 : 1;
+    return aStarts - bStarts;
+  });
+}
+
+export function buildMentionItems(
+  assets: MediaAsset[],
+  timeline: Timeline | null,
+  currentTime: number,
+  selectedClipId: string | null
+): MentionItem[] {
+  const items: MentionItem[] = [];
+  const timeStr = formatMentionTime(currentTime);
+
+  items.push({
+    id: "ctx-now",
+    token: `@${timeStr}`,
+    label: `@now · ${timeStr}`,
+    meta: "Playhead",
+    group: "context",
+    searchKey: `now playhead time ${timeStr}`,
+  });
+
+  if (selectedClipId && timeline) {
+    const selClip = timeline.video_clips.find((c) => c.id === selectedClipId);
+    if (selClip) {
+      const endSec = selClip.timeline_start + selClip.duration;
+      items.push({
+        id: "ctx-selected",
+        token: `@${selClip.id}`,
+        label: `@selected · ${selClip.label || selClip.id}`,
+        meta: `${formatMentionTime(selClip.timeline_start)}–${formatMentionTime(endSec)}`,
+        group: "context",
+        searchKey: `selected ${selClip.id} ${selClip.label || ""}`,
+      });
+    }
+  }
+
+  if (timeline) {
+    for (const c of timeline.video_clips.slice(0, 16)) {
+      const endSec = c.timeline_start + c.duration;
+      const asset = assets.find((a) => a.id === c.asset_id);
+      items.push({
+        id: `clip-${c.id}`,
+        token: `@${c.id}`,
+        label: `@${c.id} · ${c.label || asset?.filename || "Clip"}`,
+        meta: `${formatMentionTime(c.timeline_start)}–${formatMentionTime(endSec)}`,
+        group: "clip",
+        searchKey: `clip ${c.id} ${c.label || ""} ${asset?.filename || ""}`,
+        thumbPath: asset?.thumb_path || undefined,
+      });
+    }
+
+    for (const ov of timeline.overlays.slice(0, 16)) {
+      const endSec = ov.timeline_start + ov.duration;
+      const previewText = (ov.text || ov.kind || "Graphic").slice(0, 28);
+      items.push({
+        id: `ov-${ov.id}`,
+        token: `@${ov.id}`,
+        label: `@${ov.id} · ${previewText}`,
+        meta: `FX · ${formatMentionTime(ov.timeline_start)}–${formatMentionTime(endSec)}`,
+        group: "overlay",
+        searchKey: `overlay fx graphic ${ov.id} ${ov.text || ""} ${ov.kind}`,
+      });
+    }
+  }
+
+  for (const a of assets.slice(0, 24)) {
+    items.push({
+      id: `asset-${a.id}`,
+      token: `@${a.id} (${a.filename})`,
+      label: `@${a.id} · ${a.filename}`,
+      meta: a.kind,
+      group: "asset",
+      searchKey: `asset media ${a.id} ${a.filename} ${a.kind}`,
+      thumbPath: a.thumb_path || undefined,
+    });
+  }
+
+  return items;
+}
+
+export function filterMentionItems(items: MentionItem[], query: string): MentionItem[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return items.slice(0, 12);
+  return items
+    .filter((it) => it.searchKey.toLowerCase().includes(q) || it.token.toLowerCase().includes(q))
+    .slice(0, 12);
+}
+
+/**
+ * Expand prompt-assisted slash commands (`/voiceover`, `/stinger`, `/map`, `/title`)
+ * into clear natural-language directions for the Video Director.
+ */
+export function expandPromptSlashCommand(command: string, args: string): string | null {
+  const rest = args.trim();
+  switch (command) {
+    case "/voiceover":
+      return rest
+        ? `Write and synthesize a tight spoken voiceover narration onto track A1 VO with automatic music ducking: ${rest}`
+        : "Write and synthesize a crisp, engaging spoken voiceover narration synced to the timeline on track A1 VO with automatic music ducking.";
+    case "/stinger":
+      return rest
+        ? `Add expressive transition stinger bridges and synchronized Sound FX between acts: ${rest}`
+        : "Add sleek motion transition stingers and subtle Sound FX between the major acts of this video.";
+    case "/map":
+      return rest
+        ? `Create an animated map graphic using real map tiles (geo) and clean route/marker callouts for: ${rest}`
+        : "Create an animated map graphic overlay using real map tiles with crisp route paths and location pins matching this video.";
+    case "/title":
+      return rest
+        ? `Design a high-craft kinetic title / chapter motion graphic: ${rest}`
+        : "Design a crisp, high-craft kinetic opening title animation that fits the mood and pacing of this video.";
+    default:
+      return null;
+  }
+}

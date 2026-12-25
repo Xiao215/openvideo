@@ -6,6 +6,7 @@ import {
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
+  BUILTIN_SKILLS,
   captionMediaBatch,
   commitDiffToProject,
   computeTimelineDiff,
@@ -209,7 +210,7 @@ export default function App() {
       role: "assistant",
       timestamp: Date.now(),
       content:
-        "Welcome to OpenVideo. Open a folder of videos/photos (and optional audio), then tell me what you want to make. I'll draft a Story Plan first, propose a non-destructive Timeline Diff, and surface Close-Call Duels for your taste.",
+        "Welcome to OpenVideo. Drop footage, audio, or briefs anywhere, then tell me what you want to make. Type @ to reference clips, FX, or timestamps, or / for quick studio actions.",
     },
   ]);
 
@@ -956,10 +957,16 @@ export default function App() {
   );
 
   const executePromptNow = useCallback(
-    async (prompt: string, forceExecute = false, attachments?: ChatAttachment[]) => {
+    async (
+      prompt: string,
+      forceExecute = false,
+      attachments?: ChatAttachment[],
+      autonomyOverride?: AutonomyMode
+    ) => {
       const curProj = projectRef.current;
       if (!curProj) return;
       const curBaseTl = curProj.branches[curProj.active_branch] ?? null;
+      const effectiveAutonomy = autonomyOverride ?? autonomy;
 
       pushMsg(
         "user",
@@ -984,7 +991,7 @@ export default function App() {
             : buildDeterministicStoryPlan(curProj, prompt, skill);
 
           let next: Project = { ...curProj, story_plan: plan };
-          if (autonomy === "autopilot") {
+          if (effectiveAutonomy === "autopilot") {
             setBusyLabel("Pass 2 (Autopilot): Assembling & beat-snapping cut...");
             const res = aiConnected
               ? await assembleTimelineFromPlan(aiConfig, next, plan, prompt, controller.signal)
@@ -1091,8 +1098,8 @@ export default function App() {
                   skillId: skill,
                   history: recentHistory,
                   signal: controller.signal,
-                  autonomy,
-                  forceExecute,
+                  autonomy: effectiveAutonomy,
+                  forceExecute: forceExecute || effectiveAutonomy === "autopilot",
                   attachments: effectiveAttachments,
                 }
               )
@@ -1374,7 +1381,7 @@ export default function App() {
   }, [busy, queuedPrompts, executePromptNow]);
 
   const handleSendPrompt = useCallback(
-    (prompt: string, attachments?: ChatAttachment[]) => {
+    (prompt: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) => {
       if (!projectRef.current) return;
       if (busyRef.current) {
         setQueuedPrompts((q) => [
@@ -1383,9 +1390,76 @@ export default function App() {
         ]);
         return;
       }
-      void executePromptNow(prompt, false, attachments);
+      void executePromptNow(prompt, false, attachments, autonomyOverride);
     },
     [executePromptNow]
+  );
+
+  const handleCompactChat = useCallback(() => {
+    const turns = messagesRef.current.filter((m) => m.id !== "welcome");
+    if (turns.length === 0) {
+      window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat is already compact" }));
+      return;
+    }
+    const userTurns = turns.filter((m) => m.role === "user").slice(-4);
+    const tl = displayTimeline;
+    const stats = tl
+      ? `${tl.video_clips.length} clips · ${tl.overlays.length} FX · ${tl.audio_clips.length} audio · ${timelineDuration(tl).toFixed(1)}s`
+      : "Empty timeline";
+    const summarySteps = [
+      `Timeline state: ${stats} (skill: ${BUILTIN_SKILLS[skill].name})`,
+      ...(projectRef.current?.story_plan
+        ? [`Story Plan: ${projectRef.current.story_plan.title} (${projectRef.current.story_plan.beats.length} beats)`]
+        : []),
+      ...userTurns.map((u) => `Direction: ${u.content.slice(0, 110)}${u.content.length > 110 ? "…" : ""}`),
+    ];
+    setMessages([
+      {
+        id: `compact-${Date.now()}`,
+        role: "assistant",
+        content: `Compacted ${turns.length} messages into a clean context checkpoint. Your timeline & assets are preserved.`,
+        steps: summarySteps,
+        timestamp: Date.now(),
+      },
+    ]);
+    window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: `Compacted ${turns.length} messages` }));
+  }, [displayTimeline, skill]);
+
+  const handleClearChat = useCallback(() => {
+    setMessages([
+      {
+        id: "welcome",
+        role: "assistant",
+        content:
+          "Conversation cleared. Ask anything, type @ to reference clips/overlays/timestamps, or type / for quick studio actions.",
+        timestamp: Date.now(),
+      },
+    ]);
+    setVlmCritique(null);
+    window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat cleared" }));
+  }, []);
+
+  const handleCreateNamedBranch = useCallback(
+    (rawName?: string) => {
+      const curProj = projectRef.current;
+      if (!curProj) return;
+      const cleaned = (rawName || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "-");
+      const existingCount = Object.keys(curProj.branches).length;
+      const name = cleaned || `alt-${existingCount + 1}`;
+      const isVertical = /9x16|9:16|vertical|shorts|reel/i.test(rawName || "");
+      const branched = createTimelineBranch(
+        curProj,
+        name,
+        isVertical ? { width: 1080, height: 1920 } : undefined
+      );
+      void persistProject(branched);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: `Created branch "${name}"${isVertical ? " (9:16)" : ""}`,
+        })
+      );
+    },
+    [persistProject]
   );
 
   const handleRefineFromReview = useCallback(
@@ -1924,6 +1998,9 @@ export default function App() {
   const agentEl = (
     <AgentPanel
       assets={project?.assets ?? []}
+      timeline={displayTimeline}
+      currentTime={currentTime}
+      selectedClipId={selectedClipId}
       skill={skill}
       onSkillChange={setSkill}
       storyPlan={project?.story_plan ?? null}
@@ -1949,6 +2026,13 @@ export default function App() {
       onSendPrompt={handleSendPrompt}
       onAttachFiles={handleAttachFiles}
       onOpenFolder={() => setShowOpenModal(true)}
+      onOpenExport={() => setShowExportModal(true)}
+      onOpenAiSettings={() => setShowAiModal(true)}
+      onUndo={handleUndo}
+      canUndo={undoStack.length > 0}
+      onCreateBranch={handleCreateNamedBranch}
+      onCompactChat={handleCompactChat}
+      onClearChat={handleClearChat}
       connectors={connectors}
       onOpenConnectors={(tab) => setConnectorsModalTab(tab)}
       onApproveProposal={handleApproveProposal}

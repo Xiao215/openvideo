@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
@@ -7,22 +7,32 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
+  Download,
+  Eraser,
   Eye,
   FileText,
   Film,
   FolderOpen,
+  GitBranch,
   GitCompare,
   HardDrive,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Mail,
+  MapPin,
+  Mic,
+  Minimize2,
   Paperclip,
   Plug,
   Plus,
+  RotateCcw,
   ScanEye,
   Sparkles,
   Square,
   Trash2,
+  Type,
   Wand2,
   X,
   Zap,
@@ -38,11 +48,23 @@ import {
   type MediaAsset,
   type SkillId,
   type StoryPlan,
+  type Timeline,
   type TimelineDiff,
   type VisualReviewReport,
   type VlmCritiqueResult,
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
+import {
+  buildMentionItems,
+  detectActiveTrigger,
+  expandPromptSlashCommand,
+  filterMentionItems,
+  filterSlashCommands,
+  replaceTriggerToken,
+  type ActiveTrigger,
+  type MentionItem,
+  type SlashCommandDef,
+} from "./composerCommands";
 import {
   inferAccentColor,
   inferMotionPreview,
@@ -51,6 +73,9 @@ import {
 
 interface AgentPanelProps {
   assets: MediaAsset[];
+  timeline: Timeline | null;
+  currentTime: number;
+  selectedClipId: string | null;
   skill: SkillId;
   onSkillChange: (s: SkillId) => void;
   storyPlan: StoryPlan | null;
@@ -64,9 +89,20 @@ interface AgentPanelProps {
   onRejectAllDiff: () => void;
   messages: AgentMessage[];
   queuedPrompts: Array<{ id: string; text: string; attachments?: ChatAttachment[] }>;
-  onSendPrompt: (prompt: string, attachments?: ChatAttachment[]) => void;
+  onSendPrompt: (
+    prompt: string,
+    attachments?: ChatAttachment[],
+    autonomyOverride?: AutonomyMode
+  ) => void;
   onAttachFiles: (files: File[]) => Promise<ChatAttachment[]>;
   onOpenFolder: () => void;
+  onOpenExport: () => void;
+  onOpenAiSettings: () => void;
+  onUndo: () => void;
+  canUndo: boolean;
+  onCreateBranch: (name?: string) => void;
+  onCompactChat: () => void;
+  onClearChat: () => void;
   connectors: ConnectorConfig[];
   onOpenConnectors: (tab: "gdrive" | "gmail" | "mcp") => void;
   onApproveProposal: (messageId: string, executionPrompt: string) => void;
@@ -87,22 +123,46 @@ interface AgentPanelProps {
   aiConnected: boolean;
 }
 
-const QUICK_PROMPTS_WITH_CUT = [
-  { label: "Kinetic Intro", prompt: "Design a punchy opening brand animation and ask me what style I prefer before building it." },
-  { label: "Stinger Bridges", prompt: "Add sleek geometric stinger wipe and route progress bridging animations between the major acts with Sound FX." },
-  { label: "REC + Shake FX", prompt: "Add a camera REC viewfinder HUD on the opening clips plus rhythmic impact zoom punch and RGB glitch on the beat drop." },
-  { label: "Split-Screen", prompt: "Create a 50/50 side-by-side split-screen comparison from 0:04 to 0:09 pairing a night clip on the right half over the daytime shot." },
-  { label: "Propose Direction", prompt: "Propose a complete visual, motion graphics, and effects direction for this video and ask for my approval before editing." },
-];
-
-const QUICK_PROMPTS_EMPTY = [
-  { label: "Auto-Cut Highlight", prompt: "Create a beat-synced 30s highlight montage with clean titles and smooth Ken Burns motion." },
-  { label: "15s Vertical Reel", prompt: "Make a high-energy 15-second 9:16 vertical reel from the sharpest distinct scenes." },
-  { label: "Walkthrough Cut", prompt: "Assemble a crisp walkthrough highlighting the main segments with chapter callouts." },
-];
+function slashIcon(command: string) {
+  switch (command) {
+    case "/plan":
+      return <Sparkles size={13} />;
+    case "/turbo":
+      return <Zap size={13} />;
+    case "/review":
+      return <ScanEye size={13} />;
+    case "/see":
+      return <Eye size={13} />;
+    case "/voiceover":
+      return <Mic size={13} />;
+    case "/stinger":
+      return <Wand2 size={13} />;
+    case "/map":
+      return <MapPin size={13} />;
+    case "/title":
+      return <Type size={13} />;
+    case "/branch":
+      return <GitBranch size={13} />;
+    case "/export":
+      return <Download size={13} />;
+    case "/undo":
+      return <RotateCcw size={13} />;
+    case "/model":
+      return <Cpu size={13} />;
+    case "/compact":
+      return <Minimize2 size={13} />;
+    case "/clear":
+      return <Eraser size={13} />;
+    default:
+      return <Sparkles size={13} />;
+  }
+}
 
 export function AgentPanel({
   assets,
+  timeline,
+  currentTime,
+  selectedClipId,
   skill,
   onSkillChange,
   storyPlan,
@@ -119,6 +179,13 @@ export function AgentPanel({
   onSendPrompt,
   onAttachFiles,
   onOpenFolder,
+  onOpenExport,
+  onOpenAiSettings,
+  onUndo,
+  canUndo,
+  onCreateBranch,
+  onCompactChat,
+  onClearChat,
   connectors,
   onOpenConnectors,
   onApproveProposal,
@@ -143,27 +210,83 @@ export function AgentPanel({
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
-  const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
-  const [showQuickActions, setShowQuickActions] = useState(false);
+  const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(null);
+  const [popoverIdx, setPopoverIdx] = useState(0);
+  const [historyIdx, setHistoryIdx] = useState(-1);
+  const [draftBeforeHistory, setDraftBeforeHistory] = useState("");
   const [planOpen, setPlanOpen] = useState(!hasClips);
   const [duelsOpen, setDuelsOpen] = useState(!hasClips);
   const [elapsedSec, setElapsedSec] = useState(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextWrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverListRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
 
+  const userHistory = useMemo(
+    () =>
+      messages
+        .filter((m) => m.role === "user" && m.content.trim().length > 0)
+        .map((m) => m.content)
+        .reverse(),
+    [messages]
+  );
+
+  const allMentionItems = useMemo(
+    () => buildMentionItems(assets, timeline, currentTime, selectedClipId),
+    [assets, timeline, currentTime, selectedClipId]
+  );
+
+  const filteredSlash = useMemo(
+    () => (activeTrigger?.kind === "slash" ? filterSlashCommands(activeTrigger.query) : []),
+    [activeTrigger]
+  );
+
+  const filteredMentions = useMemo(
+    () =>
+      activeTrigger?.kind === "mention"
+        ? filterMentionItems(allMentionItems, activeTrigger.query)
+        : [],
+    [activeTrigger, allMentionItems]
+  );
+
+  const popoverItemsCount =
+    activeTrigger?.kind === "slash"
+      ? filteredSlash.length
+      : activeTrigger?.kind === "mention"
+      ? filteredMentions.length
+      : 0;
+
   useEffect(() => {
-    if (!contextMenuOpen && !mentionPickerOpen) return;
+    setPopoverIdx(0);
+  }, [activeTrigger?.kind, activeTrigger?.query]);
+
+  useEffect(() => {
+    const list = popoverListRef.current;
+    if (!list) return;
+    const activeEl = list.querySelector<HTMLElement>(`[data-pop-idx="${popoverIdx}"]`);
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [popoverIdx]);
+
+  // Auto-grow textarea cleanly from 1 to 6 lines like AGY / Claude Code
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(132, Math.max(34, ta.scrollHeight))}px`;
+  }, [prompt]);
+
+  useEffect(() => {
+    if (!contextMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       if (contextWrapRef.current && !contextWrapRef.current.contains(e.target as Node)) {
         setContextMenuOpen(false);
-        setMentionPickerOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
     return () => window.removeEventListener("mousedown", onDown);
-  }, [contextMenuOpen, mentionPickerOpen]);
+  }, [contextMenuOpen]);
 
   const ingestFileList = async (files: File[]) => {
     if (files.length === 0) return;
@@ -206,19 +329,159 @@ export function AgentPanel({
   ).length;
   const openDuels = duelCards.filter((d) => !d.resolved);
   const pendingHunks = pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [];
-  const quickChips = hasClips ? QUICK_PROMPTS_WITH_CUT : QUICK_PROMPTS_EMPTY;
+
+  const focusComposerWithCaret = (nextVal: string, caretPos: number) => {
+    setPrompt(nextVal);
+    setActiveTrigger(detectActiveTrigger(nextVal, caretPos));
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      ta.setSelectionRange(caretPos, caretPos);
+    });
+  };
+
+  const runSlashCommand = (cmd: string, args: string, curAtts: ChatAttachment[]): boolean => {
+    const lc = cmd.toLowerCase();
+    switch (lc) {
+      case "/plan": {
+        onAutonomyChange("copilot");
+        if (args.trim()) {
+          onSendPrompt(
+            args.trim(),
+            curAtts.length > 0 ? curAtts : undefined,
+            "copilot"
+          );
+        } else {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", { detail: "Plan mode — clarifies before editing" })
+          );
+        }
+        return true;
+      }
+      case "/turbo": {
+        onAutonomyChange("autopilot");
+        if (args.trim()) {
+          onSendPrompt(
+            args.trim(),
+            curAtts.length > 0 ? curAtts : undefined,
+            "autopilot"
+          );
+        } else {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", { detail: "Turbo mode — builds immediately" })
+          );
+        }
+        return true;
+      }
+      case "/review": {
+        if (!hasClips) {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", { detail: "Add clips or graphics before running /review" })
+          );
+        } else {
+          void onCritiqueCut();
+        }
+        return true;
+      }
+      case "/see": {
+        if (keptCount === 0) {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", { detail: "Import photos or videos first to run /see" })
+          );
+        } else {
+          void onVisualIndex();
+        }
+        return true;
+      }
+      case "/export":
+        onOpenExport();
+        return true;
+      case "/model":
+        onOpenAiSettings();
+        return true;
+      case "/undo":
+        if (canUndo) {
+          onUndo();
+        } else {
+          window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Nothing to undo" }));
+        }
+        return true;
+      case "/branch":
+        onCreateBranch(args.trim() || undefined);
+        return true;
+      case "/compact":
+        onCompactChat();
+        return true;
+      case "/clear":
+        onClearChat();
+        return true;
+      default: {
+        const expanded = expandPromptSlashCommand(lc, args);
+        if (expanded) {
+          onSendPrompt(expanded, curAtts.length > 0 ? curAtts : undefined);
+          return true;
+        }
+        return false;
+      }
+    }
+  };
+
+  const applySlashSelection = (item: SlashCommandDef) => {
+    setActiveTrigger(null);
+    if (item.instant && !item.argHint) {
+      setPrompt("");
+      const curAtts = attachments;
+      setAttachments([]);
+      runSlashCommand(item.command, "", curAtts);
+      return;
+    }
+    if (item.instant && (item.command === "/plan" || item.command === "/turbo")) {
+      setPrompt("");
+      const curAtts = attachments;
+      setAttachments([]);
+      runSlashCommand(item.command, "", curAtts);
+      return;
+    }
+    if (item.command === "/branch") {
+      setPrompt("");
+      runSlashCommand("/branch", "", []);
+      return;
+    }
+    const nextVal = `${item.command} `;
+    focusComposerWithCaret(nextVal, nextVal.length);
+  };
+
+  const applyMentionSelection = (item: MentionItem) => {
+    if (!activeTrigger) return;
+    const { nextValue, nextCaret } = replaceTriggerToken(prompt, activeTrigger, item.token);
+    focusComposerWithCaret(nextValue, nextCaret);
+  };
 
   const handleSend = (override?: string) => {
     const text = (override ?? prompt).trim();
     const curAtts = override ? [] : attachments;
     if (!text && curAtts.length === 0) return;
-    const finalPrompt =
-      text ||
-      `Analyze and use the attached ${curAtts.map((a) => a.name).join(", ")} for this video.`;
+
+    setActiveTrigger(null);
+    setHistoryIdx(-1);
+    setDraftBeforeHistory("");
+
     if (!override) {
       setPrompt("");
       setAttachments([]);
     }
+
+    // Parse leading /command [args]
+    const slashMatch = text.match(/^(\/[a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
+    if (slashMatch) {
+      const handled = runSlashCommand(slashMatch[1]!, slashMatch[2] || "", curAtts);
+      if (handled) return;
+    }
+
+    const finalPrompt =
+      text ||
+      `Analyze and use the attached ${curAtts.map((a) => a.name).join(", ")} for this video.`;
     onSendPrompt(finalPrompt, curAtts.length > 0 ? curAtts : undefined);
   };
 
@@ -1073,31 +1336,92 @@ export function AgentPanel({
           </div>
         )}
 
-        {showQuickActions && (
-          <div
-            style={{
-              display: "flex",
-              gap: 4,
-              flexWrap: "wrap",
-              marginBottom: 2,
-            }}
-            data-testid="quick-prompt-chips"
-          >
-            {quickChips.map((chip) => (
-              <button
-                key={chip.label}
-                type="button"
-                className="quick-prompt-chip"
-                onClick={() => handleSend(chip.prompt)}
-                title={chip.prompt}
-              >
-                {chip.label}
-              </button>
-            ))}
-          </div>
-        )}
+        <div className="composer-box" style={{ position: "relative" }}>
+          {/* Live Inline `/` Actions & `@` Mentions Popover (AGY / Claude Code style) */}
+          {activeTrigger && popoverItemsCount > 0 && (
+            <div
+              className="composer-popover"
+              role="listbox"
+              aria-label={activeTrigger.kind === "slash" ? "Slash actions" : "Mentions"}
+              data-testid={
+                activeTrigger.kind === "slash" ? "slash-command-menu" : "inline-mention-menu"
+              }
+            >
+              <div className="composer-popover-header">
+                <span>
+                  {activeTrigger.kind === "slash" ? "Actions (/)" : "Mention (@)"}
+                </span>
+                <span className="composer-popover-hint">↑↓ · ↵ · esc</span>
+              </div>
+              <div className="composer-popover-list" ref={popoverListRef}>
+                {activeTrigger.kind === "slash"
+                  ? filteredSlash.map((cmd, idx) => (
+                      <button
+                        key={cmd.command}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === popoverIdx}
+                        data-pop-idx={idx}
+                        className={`composer-popover-item ${idx === popoverIdx ? "active" : ""}`}
+                        onMouseEnter={() => setPopoverIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applySlashSelection(cmd);
+                        }}
+                      >
+                        <span className="composer-popover-icon">{slashIcon(cmd.command)}</span>
+                        <span className="composer-popover-main">
+                          <span className="composer-popover-title-row">
+                            <span className="composer-popover-cmd">{cmd.command}</span>
+                            {cmd.argHint && (
+                              <span className="composer-popover-arg">{cmd.argHint}</span>
+                            )}
+                          </span>
+                          <span className="composer-popover-desc">{cmd.description}</span>
+                        </span>
+                      </button>
+                    ))
+                  : filteredMentions.map((item, idx) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === popoverIdx}
+                        data-pop-idx={idx}
+                        className={`composer-popover-item ${idx === popoverIdx ? "active" : ""}`}
+                        onMouseEnter={() => setPopoverIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMentionSelection(item);
+                        }}
+                      >
+                        <span className="composer-popover-icon">
+                          {item.thumbPath ? (
+                            <img
+                              src={mediaUrl(item.thumbPath)}
+                              alt=""
+                              className="composer-popover-thumb"
+                            />
+                          ) : item.group === "context" ? (
+                            <Clock size={13} />
+                          ) : item.group === "overlay" ? (
+                            <Layers size={13} />
+                          ) : item.group === "clip" ? (
+                            <Film size={13} />
+                          ) : (
+                            <AtSign size={13} />
+                          )}
+                        </span>
+                        <span className="composer-popover-main">
+                          <span className="composer-popover-label">{item.label}</span>
+                        </span>
+                        <span className="composer-popover-meta">{item.meta}</span>
+                      </button>
+                    ))}
+              </div>
+            </div>
+          )}
 
-        <div className="composer-box">
           {/* Attached Files & Images Tray (Drag-and-Drop / Paste / + Files) */}
           {(attachments.length > 0 || uploadingFiles) && (
             <div className="chat-attachments-tray" data-testid="chat-attachments-tray">
@@ -1140,16 +1464,32 @@ export function AgentPanel({
           )}
 
           <textarea
-            rows={2}
+            ref={textareaRef}
+            rows={1}
             placeholder={
               busy
-                ? "Type a follow-up or drop files to queue next…"
-                : hasClips
-                ? "Direct your cut, drop briefs/CSVs, or paste a screenshot…"
-                : "Describe your video or drop CSVs, briefs & footage…"
+                ? "Ask a follow-up to queue, or Esc to stop"
+                : "Ask anything, @ to mention, / for actions"
             }
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPrompt(val);
+              setHistoryIdx(-1);
+              setActiveTrigger(detectActiveTrigger(val, e.target.selectionStart ?? val.length));
+            }}
+            onClick={(e) => {
+              const ta = e.currentTarget;
+              setActiveTrigger(detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length));
+            }}
+            onKeyUp={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                const ta = e.currentTarget;
+                setActiveTrigger(
+                  detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length)
+                );
+              }
+            }}
             onPaste={(e) => {
               const items = Array.from(e.clipboardData?.items || []);
               const pastedFiles = items
@@ -1162,6 +1502,83 @@ export function AgentPanel({
               }
             }}
             onKeyDown={(e) => {
+              // 1. Live `/` or `@` popover navigation
+              if (activeTrigger && popoverItemsCount > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setPopoverIdx((i) => (i + 1) % popoverItemsCount);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setPopoverIdx((i) => (i - 1 + popoverItemsCount) % popoverItemsCount);
+                  return;
+                }
+                if (!e.shiftKey && (e.key === "Tab" || e.key === "Enter")) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (activeTrigger.kind === "slash") {
+                    const picked = filteredSlash[popoverIdx];
+                    if (picked) applySlashSelection(picked);
+                  } else {
+                    const picked = filteredMentions[popoverIdx];
+                    if (picked) applyMentionSelection(picked);
+                  }
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setActiveTrigger(null);
+                  return;
+                }
+              }
+
+              // 2. Shift+Tab toggles Plan <-> Turbo mode (Claude Code muscle memory)
+              if (e.key === "Tab" && e.shiftKey) {
+                e.preventDefault();
+                const nextMode: AutonomyMode = autonomy === "autopilot" ? "copilot" : "autopilot";
+                onAutonomyChange(nextMode);
+                window.dispatchEvent(
+                  new CustomEvent("cutgraph:toast", {
+                    detail:
+                      nextMode === "autopilot"
+                        ? "Turbo mode — builds immediately"
+                        : "Plan mode — clarifies before editing",
+                  })
+                );
+                return;
+              }
+
+              // 3. Escape stops active generation when no popover is open
+              if (e.key === "Escape" && busy) {
+                e.preventDefault();
+                onCancelCurrent();
+                return;
+              }
+
+              // 4. Up/Down arrow recalls previous prompts when empty or browsing history
+              if (
+                e.key === "ArrowUp" &&
+                userHistory.length > 0 &&
+                (prompt === "" || historyIdx >= 0) &&
+                (e.currentTarget.selectionStart ?? 0) === 0
+              ) {
+                e.preventDefault();
+                if (historyIdx < 0) setDraftBeforeHistory(prompt);
+                const nextIdx = Math.min(userHistory.length - 1, historyIdx + 1);
+                setHistoryIdx(nextIdx);
+                setPrompt(userHistory[nextIdx] || "");
+                return;
+              }
+              if (e.key === "ArrowDown" && historyIdx >= 0) {
+                e.preventDefault();
+                const nextIdx = historyIdx - 1;
+                setHistoryIdx(nextIdx);
+                setPrompt(nextIdx < 0 ? draftBeforeHistory : userHistory[nextIdx] || "");
+                return;
+              }
+
+              // 5. Enter submits
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 handleSend();
@@ -1176,10 +1593,10 @@ export function AgentPanel({
                 type="button"
                 className={`add-context-btn ${contextMenuOpen ? "open" : ""}`}
                 onClick={() => {
-                  setMentionPickerOpen(false);
+                  setActiveTrigger(null);
                   setContextMenuOpen((o) => !o);
                 }}
-                title="Add Context (Files, Folder, Mentions, Drive, Gmail, MCP)"
+                title="Add Context (Files, Folder, @ Mentions, / Actions, Drive, Gmail, MCP)"
                 aria-label="Add Context"
                 data-testid="add-context-btn"
               >
@@ -1216,25 +1633,26 @@ export function AgentPanel({
                     className="add-context-item"
                     onClick={() => {
                       setContextMenuOpen(false);
-                      setMentionPickerOpen(true);
+                      const sep = prompt && !prompt.endsWith(" ") ? " " : "";
+                      const next = `${prompt}${sep}@`;
+                      focusComposerWithCaret(next, next.length);
                     }}
                   >
                     <AtSign size={14} className="add-context-icon" />
                     <span>Mentions</span>
+                    <span className="add-context-meta">@</span>
                   </button>
                   <button
                     type="button"
                     className="add-context-item"
                     onClick={() => {
-                      setShowQuickActions((v) => !v);
                       setContextMenuOpen(false);
+                      focusComposerWithCaret("/", 1);
                     }}
                   >
                     <Zap size={14} className="add-context-icon" />
                     <span>Actions</span>
-                    <span className="add-context-meta">
-                      {showQuickActions ? "Shown" : "Hidden"}
-                    </span>
+                    <span className="add-context-meta">/</span>
                   </button>
                   <div className="add-context-divider" />
                   <button
@@ -1297,40 +1715,6 @@ export function AgentPanel({
                 </div>
               )}
 
-              {mentionPickerOpen && (
-                <div className="add-context-menu" style={{ width: 250 }} data-testid="mentions-menu">
-                  <div className="add-context-header">Mention Asset (@)</div>
-                  <div style={{ maxHeight: 200, overflowY: "auto" }}>
-                    {assets.slice(0, 14).map((a) => (
-                      <button
-                        key={a.id}
-                        type="button"
-                        className="add-context-item"
-                        onClick={() => {
-                          setPrompt((prev) =>
-                            `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${a.id} (${a.filename}) `
-                          );
-                          setMentionPickerOpen(false);
-                        }}
-                      >
-                        <span style={{ color: "var(--accent)", fontWeight: 700, fontSize: 11 }}>
-                          @{a.id}
-                        </span>
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {a.filename}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <button
                 type="button"
                 className={`composer-mode-pill ${autonomy === "autopilot" ? "turbo" : ""}`}
@@ -1339,8 +1723,8 @@ export function AgentPanel({
                 }
                 title={
                   autonomy === "autopilot"
-                    ? "Turbo mode: skips clarifying questions & builds immediately (click to switch to Plan)"
-                    : "Plan mode: asks visual clarifying questions & proposes Timeline Diffs (click to switch to Turbo)"
+                    ? "Turbo mode: skips clarifying questions & builds immediately (⇧Tab to switch to Plan)"
+                    : "Plan mode: asks visual clarifying questions & proposes Timeline Diffs (⇧Tab to switch to Turbo)"
                 }
                 data-testid="composer-mode-toggle"
               >
@@ -1359,10 +1743,10 @@ export function AgentPanel({
 
               <span className="composer-status-hint">
                 {busy
-                  ? "Running · Enter queues"
+                  ? "Running · ↵ queues"
                   : aiConnected
-                  ? "Ready"
-                  : "Offline mode"}
+                  ? "⇧⇥ mode"
+                  : "Offline"}
               </span>
             </div>
 
