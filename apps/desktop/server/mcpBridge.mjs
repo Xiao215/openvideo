@@ -108,7 +108,7 @@ export async function testMcpServer(mcpUrl, authToken = "") {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "CutGraph", version: "0.1.0" },
+        clientInfo: { name: "OpenVideo", version: "0.1.0" },
       },
       authToken
     );

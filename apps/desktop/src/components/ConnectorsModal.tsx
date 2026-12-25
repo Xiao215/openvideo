@@ -663,7 +663,7 @@ export function ConnectorsModal({
                       type="text"
                       placeholder={
                         active.kind === "gdrive"
-                          ? "e.g. Travel 2026 or Script.md..."
+                          ? "e.g. Script.md or Data.csv..."
                           : "e.g. flight OR OnexBus OR itinerary 2026"
                       }
                       value={importQuery}

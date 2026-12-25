@@ -524,7 +524,7 @@ const server = http.createServer(async (req, res) => {
         result = await runCli(args);
       }
 
-      // Composite any AI-authored `custom_canvas` animations (flying whale, particles, etc.) with full alpha!
+      // Composite any AI-authored `custom_canvas` animations (motion graphics, maps, stingers, VFX) with full alpha!
       if (customOverlays.length > 0 && fs.existsSync(baseOut)) {
         const w = Number(activeTl?.width) || 1920;
         const h = Number(activeTl?.height) || 1080;
@@ -542,7 +542,7 @@ const server = http.createServer(async (req, res) => {
               }
             }
           }
-          // Preload any real CartoDB geo map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas!
+          // Preload any real geo map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas
           const geoRe =
             /geo\s*:\s*\{\s*[^}]*lat\s*:\s*(-?\d+(?:\.\d+)?)[^}]*lon\s*:\s*(-?\d+(?:\.\d+)?)[^}]*\}/g;
           for (const ov of customOverlays) {
@@ -553,7 +553,7 @@ const server = http.createServer(async (req, res) => {
               const lat = Number(m[1]);
               const lon = Number(m[2]);
               const zm = block.match(/zoom\s*:\s*(\d+(?:\.\d+)?)/);
-              const sm = block.match(/style\s*:\s*['"](dark|light|voyager)['"]/);
+              const sm = block.match(/style\s*:\s*['"](dark|light|voyager|terrain)['"]/);
               const z = Math.round(Math.max(3, Math.min(15, Number(zm?.[1] ?? 11))));
               const st = sm?.[1] || "voyager";
               const key = `__map_${lat.toFixed(2)}_${lon.toFixed(2)}_z${z}_${st}`;

@@ -121,5 +121,5 @@ pub fn run() {
             export_xml,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running CutGraph Studio");
+        .expect("error while running OpenVideo Studio");
 }

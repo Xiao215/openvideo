@@ -424,7 +424,7 @@ export function drawTravelGlobeHud(
     ctx.shadowColor = "rgba(0,0,0,0.65)";
     ctx.shadowBlur = 24 * scale;
 
-    // Top name line ("Shirley's" in expressive warm script for Wrapped/Journal, or tracked Editorial)
+    // Top display title line (expressive warm script or tracked editorial)
     if (pal.useWrappedLayout) {
       const topPx = Math.round(132 * scale);
       ctx.font = `700 ${topPx}px ${pal.script}`;

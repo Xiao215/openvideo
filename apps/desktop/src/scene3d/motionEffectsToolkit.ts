@@ -129,7 +129,7 @@ export interface MotionEffectsPrimitives {
       accentColor?: string;
       title?: string;
       routeTag?: string;
-      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" };
+      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" | "terrain" };
     }
   ) => void;
 }
@@ -1253,13 +1253,16 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     drawRoundedRectPath(ctx, x, y, cw, ch, rad);
     ctx.clip();
 
-    // Optional real retina CartoDB map tile backdrop when `geo: { lat, lon, zoom, style }` is provided
+    // Optional real map tile backdrop when `geo: { lat, lon, zoom, style }` is provided
     let drewGeoMap = false;
     if (opts.geo && assetImages) {
-      const gLat = clamp(Number(opts.geo.lat) || 43.653, -80, 80);
-      const gLon = clamp(Number(opts.geo.lon) || -79.383, -180, 180);
+      const gLat = clamp(Number.isFinite(Number(opts.geo.lat)) ? Number(opts.geo.lat) : 0, -80, 80);
+      const gLon = clamp(Number.isFinite(Number(opts.geo.lon)) ? Number(opts.geo.lon) : 0, -180, 180);
       const gZ = Math.round(clamp(Number(opts.geo.zoom ?? 11), 3, 15));
-      const gSt = opts.geo.style === "dark" || opts.geo.style === "light" ? opts.geo.style : "voyager";
+      const gSt =
+        opts.geo.style === "dark" || opts.geo.style === "light" || opts.geo.style === "terrain"
+          ? opts.geo.style
+          : "voyager";
       const gImg = assetImages.get(`__map_${gLat.toFixed(2)}_${gLon.toFixed(2)}_z${gZ}_${gSt}`);
       if (gImg && gImg.complete && gImg.naturalWidth > 0) {
         drawCoverImage(ctx, gImg, x, y, cw, ch);

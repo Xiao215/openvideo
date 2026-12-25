@@ -9,7 +9,7 @@ use video_core::signals::analyze_all_signals;
 use video_core::{index_project_folder, load_project, save_project};
 
 #[derive(Parser)]
-#[command(name = "video-cli", version, about = "CutGraph Video Auto Editor CLI")]
+#[command(name = "video-cli", version, about = "OpenVideo CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

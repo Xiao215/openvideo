@@ -298,7 +298,7 @@ Return ONLY valid JSON (use compact motion preset strings "zoom_in" | "zoom_out"
       "kind": "title",
       "timeline_start": 0.4,
       "duration": 3.0,
-      "text": "WINTER MEMORIES",
+      "text": "OPENING TITLE",
       "x": 0.5,
       "y": 0.78,
       "font_size": 56
@@ -494,12 +494,12 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * motion (works on BOTH photos AND videos!): "zoom_in"|"zoom_out"|"pan_left"|"pan_right" OR MotionSpec {start_scale,end_scale,start_x,start_y,end_x,end_y,easing}
   * transition_in: "cut"|"crossfade"|"dip_black"|"slide_left"|"slide_up"|"wipe_right"|"zoom_in"|"flash_white"|"circle_open"|"radial"|"pixelize", transition_sec: 0.35-0.55
 - Programmatic Motion Graphics & Bridging Micro-Animations:
-  * "kinetic_intro": Full-frame opening brand/logo animation (expanding geometric rings + corner brackets + elastic overshoot slam of text + subtext! Ideal for opening animations like "XIAO"!)
+  * "kinetic_intro": Full-frame opening brand/logo animation (expanding geometric rings + corner brackets + elastic overshoot slam of text + subtext)
   * "stinger_wipe": 0.7-1.0s 3-layer diagonal colored ribbon sweep across the cut (bridging stinger micro-animation + optional center bridge text!)
   * "chapter_bumper": 1.4-2.2s full-width frosted chapter card with live filling progress rule bridging acts
   * "route_progress": Animated multi-node story roadmap bar (text separated by " · " or " -> ", e.g. "DAY · DUSK · NIGHT", animating glowing progress dot-to-dot!)
   * "viewfinder": Camera REC viewfinder HUD (corner brackets, pulsing red ● REC, live ticking timecode, lens info in text!)
-  * "custom_canvas": UNIVERSAL PROGRAMMABLE MOTION-DESIGN ENGINE! Use this for ANY bespoke animation, editorial documentary explainer (Vox / Johnny Harris / 分不清大小王 style), tactile dial/gauge, newspaper quote clipping, animated data chart, creature, particle system, or full-screen zero-footage motion-graphic video!
+  * "custom_canvas": UNIVERSAL PROGRAMMABLE MOTION-DESIGN ENGINE! Use this for bespoke animations, editorial explainers, tactile dials/gauges, quote clippings, animated charts, maps, UI showcases, particle systems, or full-screen zero-footage motion-graphic videos!
     Provide a crisp short label in "text" (e.g. "Policy Dial Turning") AND set "render_code": a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx) where ctx is CanvasRenderingContext2D, w & h are pixel dimensions, t is local seconds (0..dur), p is progress (0..1), accent is hex color, and \`fx\` is OpenVideo's BUILT-IN EDITORIAL MOTION DESIGN TOOLKIT:
     - Timing & Easing: fx.s (scale = min(w,h)/1080), fx.clamp(v,lo,hi), fx.lerp(a,b,x), fx.easeOut(x), fx.easeInOut(x), fx.easeBack(x), fx.stage(t, startSec, durSec) -> 0..1
     - Tactile Documentary Backgrounds: fx.paperBg("charcoal" | "emerald_dark" | "warm_paper" | "editorial_navy" | "crimson_noir") — radial studio lighting, drafting grid & paper grain!
@@ -516,17 +516,17 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
       * fx.wordPop(["STOP", "USING", "BORING", "CUTS"], x, y, t, { wordDur, fontSize, accentColor, textColor })
     - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
       * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
-      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Toronto" }, { x: 0.78, y: 0.32, label: "Tokyo" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title, geo: { lat: 43.65, lon: -79.38, zoom: 11, style: "dark"|"voyager"|"light" } })
-    - Historical / Geography / Transit Documentary & Creator Primitives (Bilibili 历史地图 / 城市漫谈 / 科普 / Vlog Style):
-      * fx.docHeader("1731年7月", "和通泊之战", "二 · 雍正出兵", { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date stamp + top-right crimson chapter pill!
-      * fx.tacticalMap({ routes: [{ points: [[0.8,0.2],[0.5,0.5],[0.2,0.7]], color: "#d97706", dashed: true, arrow: true, label: "北路" }], border: { points: [[0.5,0.1],[0.5,0.9]], labelLeft: "西柏林", labelRight: "东柏林" }, markers: [{ x: 0.2, y: 0.7, label: "和通泊", kind: "battle"|"blockade"|"city"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat: 52.52, lon: 13.405, zoom: 11, style: "voyager"|"dark"|"light" } }) — pass optional \`geo\` for REAL retina CartoDB streets/coastlines underneath your routes whenever depicting a real city or region!
-      * fx.pictogramCard(x, y, cw, ch, { title: "北路清军", totalIcons: 10, activeIcons: 2, valueText: "10,000 → 2,000人", sublabel: "二十二天折损八成" }, progress, { theme: "paper"|"dark" })
-      * fx.flowDiagram([{ title: "策妄阿拉布坦", subtitle: "1727年去世", badge: "前任" }, { title: "噶尔丹策零", subtitle: "1727年继位", badge: "继任" }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
-      * fx.chapterPanel("第二章", "雍正出兵", ["1729年春，召集大臣议战", "分北路、西路两路进发伊犁"], progress, { quote: "趁没聚齐，先打！", speaker: "傅尔丹", theme: "paper"|"dark", assetId })
-      * fx.scaleCompare([{ label: "成年人", value: 1.7, unit: "m" }, { label: "青森市区", value: 6, unit: "m" }, { label: "八甲田山", value: 17, unit: "m", highlight: true }], x, y, cw, ch, progress, { title: "年降雪量对比", theme: "dark"|"paper" })
-      * fx.subtitleBar("沿着科布多河往西，走进了阿尔泰山", "Optional English line", { style: "capsule"|"bilingual"|"broadcast" })
-      * fx.badgePop("TOP 1", "WORLD'S 50 BEST", w*0.5, h*0.5, progress, { kind: "medallion"|"stamp", color: "#f5b642", dimBackdrop: true })
-    - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", emblemColor })
+      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Origin" }, { x: 0.78, y: 0.32, label: "Destination" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title, geo: { lat, lon, zoom, style: "dark"|"voyager"|"light"|"terrain" } })
+    - Documentary, Map, Diagram & Subtitle Primitives:
+      * fx.docHeader(dateStr, subtitle, chapterPill, { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date/context stamp + optional top-right chapter pill!
+      * fx.tacticalMap({ routes: [{ points: [[x0,y0],[x1,y1]], color, dashed, arrow, label }], border: { points, labelLeft, labelRight, color }, markers: [{ x, y, label, kind: "city"|"battle"|"blockade"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat, lon, zoom, style: "voyager"|"dark"|"light"|"terrain" } }) — pass optional \`geo\` for real street/dark/terrain map tiles underneath your routes when depicting real locations!
+      * fx.pictogramCard(x, y, cw, ch, { title, totalIcons, activeIcons, valueText, sublabel }, progress, { theme: "paper"|"dark" })
+      * fx.flowDiagram([{ title, subtitle, badge, accent }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
+      * fx.chapterPanel(chapterNum, title, bodyLines, progress, { quote, speaker, theme: "paper"|"dark", assetId })
+      * fx.scaleCompare([{ label, value, unit, color, highlight }], x, y, cw, ch, progress, { title, theme: "dark"|"paper" })
+      * fx.subtitleBar(primaryText, optionalSecondaryLine, { style: "capsule"|"bilingual"|"broadcast" })
+      * fx.badgePop(title, subtitle, cx, cy, progress, { kind: "medallion"|"stamp", color, dimBackdrop })
+    - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", emblemColor })
     - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
     - Animated Chronology Ribbon: fx.timelineRibbon([{ year: "2020", label: "Launch", highlight: true }], x, y, width, progress, { theme: "dark"|"paper", accentColor })
     - Split Comparison Card (Before/After or A vs B, supports real assetId photos!): fx.splitCard({ title, subtitle, assetId, badge }, { title, subtitle, assetId, badge }, progress, { dividerColor })
@@ -538,8 +538,8 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     - Staged Editorial Typography: fx.editorialText([{ text, delay, size, weight, color, serif, highlight }], x, y, t, { align, lineGap })
     - Animated Documentary Data Chart: fx.dataChart(x, y, cw, ch, { title, subtitle, unit, items: [{ label, value, highlight }], progress, theme: "dark"|"paper", barColor, highlightColor })
     - Persistent Bottom Chapter Rail: fx.chapterRail(chaptersArray, activeIdx, overallProgress, { theme: "dark"|"paper", accentColor })
-    - Crisp Geometric Editorial Emblems: fx.drawEmblem("wolf"|"horse"|"gavel"|"eu_stars"|"shield"|"scale"|"map_eu", cx, cy, size, color)
-    STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 Vox / Johnny Harris / Apple Motion / 分不清大小王 polish, NEVER flat crude clip-art or broken shadows!):
+    - Crisp Geometric Editorial Emblems: fx.drawEmblem("globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", cx, cy, size, color)
+    STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 broadcast motion-design polish, NEVER flat crude clip-art or broken shadows!):
     - PREFER BUILT-IN \`fx.*\` HELPERS FIRST (CRITICAL!): ALWAYS call fx.mapRoute(...), fx.stinger("film_burn"|"whip_pan"|"paper_tear"|"shutter_wipe"|"glitch_slice"|"iris_portal"|"ink_sweep", p), fx.vfx(...), fx.photoStack(...), fx.photoCard(...), fx.browserWindow(...), fx.terminalCard(...), fx.bentoGrid(...), fx.kineticTitle(...), fx.wordPop(...), fx.dataChart(...) instead of hand-rolling raw ctx.arc/ctx.shadowBlur/ctx.fillText code! Built-in \`fx.*\` helpers are guaranteed state-isolated, DPI-scaled, and razor-sharp.
     - CANVAS2D SHADOW HYGIENE (CRITICAL!): If you EVER write raw ctx.shadowColor or ctx.shadowOffsetY/X, ALWAYS isolate it inside its own ctx.save(); ... ctx.restore(); block — NEVER leave ctx.shadowColor or ctx.shadowOffsetY active after setting ctx.shadowBlur = 0 (that creates ugly sharp colored double-ghosted text and pins!).
     - For full-screen animated explainers (including 0-footage projects!), ALWAYS call fx.paperBg(...) or fx.auroraBg(...) first, choreograph 3-4 progressive beats using fx.stage(t, start, dur), keep focal elements generously spaced with zero text overlap, and include fx.chapterRail(...) along the bottom when telling a multi-act story!
@@ -1224,7 +1224,7 @@ export interface VlmCritiqueResult {
 
 /**
  * Pass 3 (Self-Critique): Send 3-5 sampled preview frames + timeline summary to the Vision model
- * so CutGraph can visually audit its own cut (framing, typography legibility, pacing, color)
+ * so OpenVideo can visually audit its own cut (framing, typography legibility, pacing, color)
  * and suggest a targeted 1-click polish prompt!
  */
 export async function critiqueTimelineWithVlm(

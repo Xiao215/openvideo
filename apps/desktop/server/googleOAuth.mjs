@@ -206,7 +206,7 @@ export function renderOAuthCallbackHtml({ ok, connectorKind, email, error }) {
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>CutGraph — Google Sign-In</title>
+  <title>OpenVideo — Google Sign-In</title>
   <style>
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0f19; color:#eef2ff; display:flex; align-items:center; justify-content:center; height:100vh; }
     .card { background:#131926; border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:26px 28px; max-width:380px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,0.6); }
@@ -217,7 +217,7 @@ export function renderOAuthCallbackHtml({ ok, connectorKind, email, error }) {
 </head>
 <body>
   <div class="card">
-    <h2 class="${ok ? "ok" : "err"}">${ok ? "Connected to CutGraph" : "Sign-In Failed"}</h2>
+    <h2 class="${ok ? "ok" : "err"}">${ok ? "Connected to OpenVideo" : "Sign-In Failed"}</h2>
     <p>${
       ok
         ? `Authorized ${connectorKind === "gmail" ? "Gmail" : "Google Drive"}${

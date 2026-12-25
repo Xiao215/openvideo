@@ -38,7 +38,7 @@ export interface EditorialMotionToolkit
       angleDeg?: number;
       progress?: number;
       bg?: string;
-      emblem?: "wolf" | "horse" | "gavel" | "eu_stars" | "shield" | "scale" | "map_eu";
+      emblem?: "globe" | "pin" | "spark" | "shield" | "scale" | "gavel" | "chart" | "play";
       emblemColor?: string;
       captionBg?: string;
       captionColor?: string;
@@ -157,7 +157,7 @@ export interface EditorialMotionToolkit
     opts?: { theme?: "dark" | "paper"; accentColor?: string }
   ) => void;
   drawEmblem: (
-    kind: "wolf" | "horse" | "gavel" | "eu_stars" | "shield" | "scale" | "map_eu",
+    kind: "globe" | "pin" | "spark" | "shield" | "scale" | "gavel" | "chart" | "play",
     cx: number,
     cy: number,
     size: number,
@@ -261,65 +261,60 @@ function createToolkit(
     ctx.lineCap = "round";
     const r = size * 0.5;
 
-    if (kind === "eu_stars") {
-      // Circle of 12 crisp 5-point gold stars (EU emblem)
-      for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
-        const sx = Math.cos(a) * r * 0.78;
-        const sy = Math.sin(a) * r * 0.78;
-        const sr = r * 0.14;
-        ctx.beginPath();
-        for (let k = 0; k < 10; k++) {
-          const rad = k % 2 === 0 ? sr : sr * 0.42;
-          const ang = (k * Math.PI) / 5 - Math.PI / 2;
-          const px = sx + Math.cos(ang) * rad;
-          const py = sy + Math.sin(ang) * rad;
-          if (k === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.closePath();
-        ctx.fill();
+    if (kind === "globe") {
+      ctx.lineWidth = Math.max(2, r * 0.1);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.82, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r * 0.42, r * 0.82, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.82, 0);
+      ctx.lineTo(r * 0.82, 0);
+      ctx.moveTo(-r * 0.68, -r * 0.42);
+      ctx.lineTo(r * 0.68, -r * 0.42);
+      ctx.moveTo(-r * 0.68, r * 0.42);
+      ctx.lineTo(r * 0.68, r * 0.42);
+      ctx.stroke();
+    } else if (kind === "pin") {
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.24, r * 0.52, Math.PI, 0, false);
+      ctx.quadraticCurveTo(r * 0.52, r * 0.22, 0, r * 0.86);
+      ctx.quadraticCurveTo(-r * 0.52, r * 0.22, -r * 0.52, -r * 0.24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#0b0d14";
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.24, r * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (kind === "spark") {
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const rad = i % 2 === 0 ? r * 0.88 : r * 0.26;
+        const ang = (i * Math.PI) / 4 - Math.PI / 2;
+        const px = Math.cos(ang) * rad;
+        const py = Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
       }
-    } else if (kind === "wolf") {
-      // Sharp geometric documentary wolf head silhouette
-      ctx.beginPath();
-      ctx.moveTo(-r * 0.62, r * 0.75);
-      ctx.lineTo(-r * 0.72, -r * 0.08);
-      ctx.lineTo(-r * 0.56, -r * 0.88); // left ear
-      ctx.lineTo(-r * 0.22, -r * 0.48);
-      ctx.lineTo(r * 0.22, -r * 0.48);
-      ctx.lineTo(r * 0.56, -r * 0.88); // right ear
-      ctx.lineTo(r * 0.72, -r * 0.08);
-      ctx.lineTo(r * 0.42, r * 0.36);
-      ctx.lineTo(r * 0.14, r * 0.86); // snout
-      ctx.lineTo(-r * 0.14, r * 0.86);
-      ctx.lineTo(-r * 0.42, r * 0.36);
       ctx.closePath();
       ctx.fill();
-      // Piercing eyes
-      ctx.fillStyle = "#f59e0b";
+    } else if (kind === "chart") {
+      const bars = [0.42, 0.72, 0.56, 0.92];
+      const bw = r * 0.28;
+      bars.forEach((hFrac, idx) => {
+        const bx = -r * 0.74 + idx * r * 0.4;
+        const bh = r * 1.4 * hFrac;
+        ctx.beginPath();
+        ctx.roundRect(bx, r * 0.74 - bh, bw, bh, r * 0.06);
+        ctx.fill();
+      });
+    } else if (kind === "play") {
       ctx.beginPath();
-      ctx.moveTo(-r * 0.36, -r * 0.08);
-      ctx.lineTo(-r * 0.14, -r * 0.01);
-      ctx.lineTo(-r * 0.28, r * 0.08);
-      ctx.closePath();
-      ctx.moveTo(r * 0.36, -r * 0.08);
-      ctx.lineTo(r * 0.14, -r * 0.01);
-      ctx.lineTo(r * 0.28, r * 0.08);
-      ctx.closePath();
-      ctx.fill();
-    } else if (kind === "horse") {
-      // Crisp editorial horse profile silhouette
-      ctx.beginPath();
-      ctx.moveTo(-r * 0.55, r * 0.82);
-      ctx.bezierCurveTo(-r * 0.62, r * 0.1, -r * 0.36, -r * 0.52, -r * 0.1, -r * 0.82);
-      ctx.lineTo(r * 0.02, -r * 0.62);
-      ctx.lineTo(r * 0.18, -r * 0.84);
-      ctx.lineTo(r * 0.24, -r * 0.54);
-      ctx.bezierCurveTo(r * 0.52, -r * 0.36, r * 0.72, -r * 0.04, r * 0.68, r * 0.16);
-      ctx.lineTo(r * 0.46, r * 0.24);
-      ctx.bezierCurveTo(r * 0.32, r * 0.08, r * 0.18, r * 0.12, r * 0.14, r * 0.32);
-      ctx.lineTo(r * 0.26, r * 0.82);
+      ctx.moveTo(-r * 0.42, -r * 0.62);
+      ctx.lineTo(r * 0.66, 0);
+      ctx.lineTo(-r * 0.42, r * 0.62);
       ctx.closePath();
       ctx.fill();
     } else if (kind === "gavel") {
@@ -367,29 +362,6 @@ function createToolkit(
         ctx.arc(px, r * 0.12, r * 0.24, 0, Math.PI);
         ctx.fill();
       }
-    } else if (kind === "map_eu") {
-      // Stylized geometric Western/Central Europe silhouette with Germany highlight dot
-      ctx.beginPath();
-      ctx.moveTo(-r * 0.75, r * 0.55);
-      ctx.lineTo(-r * 0.55, r * 0.05);
-      ctx.lineTo(-r * 0.2, -r * 0.35);
-      ctx.lineTo(r * 0.15, -r * 0.75);
-      ctx.lineTo(r * 0.62, -r * 0.48);
-      ctx.lineTo(r * 0.82, r * 0.08);
-      ctx.lineTo(r * 0.48, r * 0.62);
-      ctx.lineTo(r * 0.08, r * 0.44);
-      ctx.lineTo(-r * 0.32, r * 0.72);
-      ctx.closePath();
-      ctx.globalAlpha *= 0.28;
-      ctx.fill();
-      ctx.globalAlpha = 1;
-      ctx.lineWidth = Math.max(1.5, r * 0.05);
-      ctx.stroke();
-      // Glowing focal marker
-      ctx.fillStyle = "#ef4444";
-      ctx.beginPath();
-      ctx.arc(r * 0.08, -r * 0.06, r * 0.12, 0, Math.PI * 2);
-      ctx.fill();
     }
 
     ctx.restore();
@@ -644,7 +616,7 @@ function createToolkit(
     ctx.save();
     ctx.translate(cx, cy);
 
-    // Outer calibrated arc & tick marks (matching Bilibili documentary dial!)
+    // Outer calibrated arc & tick marks
     for (let i = 0; i < ticks; i++) {
       const a = -Math.PI * 1.15 + (i / Math.max(1, ticks - 1)) * Math.PI * 1.3;
       const isMajor = i % 6 === 0;
@@ -1317,19 +1289,22 @@ export interface GeoMapRequest {
   lat: number;
   lon: number;
   zoom: number;
-  style: "dark" | "voyager" | "light";
+  style: "dark" | "voyager" | "light" | "terrain";
 }
 
 export function geoMapCacheKey(geo: {
   lat: number;
   lon: number;
   zoom?: number;
-  style?: "dark" | "voyager" | "light";
+  style?: "dark" | "voyager" | "light" | "terrain";
 }): string {
-  const lat = Math.max(-80, Math.min(80, Number(geo.lat) || 43.653));
-  const lon = Math.max(-180, Math.min(180, Number(geo.lon) || -79.383));
+  const lat = Math.max(-80, Math.min(80, Number.isFinite(Number(geo.lat)) ? Number(geo.lat) : 0));
+  const lon = Math.max(-180, Math.min(180, Number.isFinite(Number(geo.lon)) ? Number(geo.lon) : 0));
   const z = Math.round(Math.max(3, Math.min(15, Number(geo.zoom ?? 11))));
-  const st = geo.style === "dark" || geo.style === "light" ? geo.style : "voyager";
+  const st =
+    geo.style === "dark" || geo.style === "light" || geo.style === "terrain"
+      ? geo.style
+      : "voyager";
   return `__map_${lat.toFixed(2)}_${lon.toFixed(2)}_z${z}_${st}`;
 }
 
@@ -1344,9 +1319,9 @@ export function extractGeoMapRequests(renderCode: string): GeoMapRequest[] {
     const lat = Math.max(-80, Math.min(80, Number(m[1])));
     const lon = Math.max(-180, Math.min(180, Number(m[2])));
     const zm = block.match(/zoom\s*:\s*(\d+(?:\.\d+)?)/);
-    const sm = block.match(/style\s*:\s*['"](dark|light|voyager)['"]/);
+    const sm = block.match(/style\s*:\s*['"](dark|light|voyager|terrain)['"]/);
     const zoom = Math.round(Math.max(3, Math.min(15, Number(zm?.[1] ?? 11))));
-    const style = (sm?.[1] as "dark" | "voyager" | "light") || "voyager";
+    const style = (sm?.[1] as "dark" | "voyager" | "light" | "terrain") || "voyager";
     const key = geoMapCacheKey({ lat, lon, zoom, style });
     if (!seen.has(key)) {
       seen.add(key);

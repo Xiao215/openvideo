@@ -303,7 +303,7 @@ export function mapSnapshotUrl(
   lat: number,
   lon: number,
   zoom = 11,
-  style: "dark" | "voyager" | "light" = "voyager"
+  style: "dark" | "voyager" | "light" | "terrain" = "voyager"
 ): string {
   return `/api/map/snapshot?lat=${encodeURIComponent(
     String(lat)

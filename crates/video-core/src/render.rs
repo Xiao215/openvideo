@@ -88,7 +88,7 @@ pub fn render_timeline_to_mp4(
     let total_dur = stitched_dur.max(0.5);
     let mut graphic_assets: Vec<(AnimatedGraphicAsset, f64, f64)> = Vec::new();
     for (idx, ov) in timeline.overlays.iter().enumerate() {
-        // CustomCanvas overlays are rendered by CutGraph's WebGL/Canvas2D alpha exporter in devServer
+        // CustomCanvas overlays are rendered by OpenVideo's WebGL/Canvas2D alpha exporter in devServer
         if ov.kind == OverlayKind::CustomCanvas {
             continue;
         }
@@ -1040,7 +1040,7 @@ pub fn export_fcpxml(timeline: &Timeline, assets: &[MediaAsset], out_path: &Path
             if a.has_audio { 1 } else { 0 }
         ));
     }
-    xml.push_str("  </resources>\n  <library>\n    <event name=\"CutGraph Export\">\n");
+    xml.push_str("  </resources>\n  <library>\n    <event name=\"OpenVideo Export\">\n");
     xml.push_str(&format!(
         "      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{total_frames}/{fps}s\">\n          <spine>\n",
         xml_escape(&timeline.name)

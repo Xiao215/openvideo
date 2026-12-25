@@ -562,7 +562,7 @@ export function buildTravelGlobeConfigFromCsv(
     });
   }
 
-  let mostVisitedCity = { name: "Toronto", arrivals: 0 };
+  let mostVisitedCity = { name: "Home", arrivals: 0 };
   for (const [name, arrivals] of arrivalCounts.entries()) {
     if (arrivals > mostVisitedCity.arrivals) {
       mostVisitedCity = { name, arrivals };

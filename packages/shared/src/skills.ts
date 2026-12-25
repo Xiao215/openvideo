@@ -30,7 +30,7 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
     name: "Editorial Explainer",
     tagline: "Vox / Johnny Harris / documentary motion graphics: paper desks, map routes, quote strips, dials, charts & paper-tear stingers",
     defaultDurationSec: 28,
-    systemDirectives: `EDITING SKILL: EDITORIAL / DOCUMENTARY MOTION-GRAPHIC EXPLAINER (Vox / Johnny Harris / 分不清大小王 Style)
+    systemDirectives: `EDITING SKILL: EDITORIAL / DOCUMENTARY MOTION-GRAPHIC EXPLAINER (Broadcast Documentary Style)
 - Think like a documentary motion designer, NOT an iMovie slideshow! Use multi-scene full-frame "custom_canvas" scenes leveraging the built-in \`fx\` Motion Design Toolkit (fx.paperBg, fx.photoCard, fx.photoStack, fx.mapRoute, fx.quoteStrips, fx.rotaryDial, fx.stamp, fx.editorialText, fx.kineticTitle, fx.dataChart, fx.timelineRibbon, fx.splitCard, fx.metricCallout, fx.calloutArrow, fx.chapterRail, fx.stinger("paper_tear" | "ink_sweep")).
 - Structure every explainer into 3-5 distinct visual acts (4-7s each) with deliberate palette shifts across acts (e.g., charcoal dark intro -> emerald_dark tactile rotary dial -> warm_paper archival desk & data chart -> editorial_navy animated map route -> crimson_noir conclusion), bridged by crisp 0.5-0.8s fx.stinger("paper_tear") or fx.stinger("ink_sweep") transitions!
 - Vary visual metaphors across scenes: NEVER repeat the same layout twice!

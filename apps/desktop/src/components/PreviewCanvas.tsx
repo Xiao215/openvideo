@@ -310,7 +310,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
-    // Preload any real retina CartoDB map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas!
+    // Preload any real map backdrops referenced via `geo: { lat, lon, zoom, style }` in custom_canvas
     for (const ov of timeline.overlays) {
       if (ov.kind !== "custom_canvas" || !ov.render_code) continue;
       for (const req of extractGeoMapRequests(ov.render_code)) {
@@ -1172,7 +1172,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         continue;
       }
 
-      // 0. Universal Programmable Custom Canvas2D Animation (flying whale, editorial explainers with real photos, charts, etc.!)
+      // 0. Universal Programmable Custom Canvas2D Animation (motion graphics, explainers, charts, maps, VFX)
       if (ov.kind === "custom_canvas" && ov.render_code) {
         const assetImgMap = new Map<string, HTMLImageElement>();
         for (const a of assets) {
@@ -1745,7 +1745,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     renderSceneOnCanvas(canvas, timeline, currentTime, false);
   }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, livePipPos]);
 
-  // Expose real-pixel composited strip capture for CutGraph's Closed-Loop VLM Visual Critic!
+  // Expose real-pixel composited strip capture for OpenVideo's Closed-Loop VLM Visual Critic!
   useImperativeHandle(
     ref,
     () => ({

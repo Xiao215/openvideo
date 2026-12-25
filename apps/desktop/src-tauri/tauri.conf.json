@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CutGraph Studio",
+  "productName": "OpenVideo Studio",
   "version": "0.1.0",
-  "identifier": "com.cutgraph.videoautoeditor",
+  "identifier": "com.openvideo.studio",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1425",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "CutGraph — Agent-Native Video Studio",
+        "title": "OpenVideo — Agent-Native Video Studio",
         "width": 1440,
         "height": 900,
         "minWidth": 1080,

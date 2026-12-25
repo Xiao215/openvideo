@@ -44,7 +44,7 @@ export interface NarrativePrimitives {
     opts?: {
       style?: "parchment" | "transit" | "dark";
       title?: string;
-      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" };
+      geo?: { lat: number; lon: number; zoom?: number; style?: "dark" | "voyager" | "light" | "terrain" };
     }
   ) => void;
   pictogramCard: (
@@ -226,14 +226,16 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     rrect(ctx, x, y, cw, ch, rad);
     ctx.clip();
 
-    // Optional real retina CartoDB tile backdrop when `geo: { lat, lon, zoom, style }` is provided!
+    // Optional real map tile backdrop when `geo: { lat, lon, zoom, style }` is provided
     let drewGeoBackdrop = false;
     if (opts.geo && assetImages) {
-      const gLat = clamp(Number(opts.geo.lat) || 43.653, -80, 80);
-      const gLon = clamp(Number(opts.geo.lon) || -79.383, -180, 180);
+      const gLat = clamp(Number.isFinite(Number(opts.geo.lat)) ? Number(opts.geo.lat) : 0, -80, 80);
+      const gLon = clamp(Number.isFinite(Number(opts.geo.lon)) ? Number(opts.geo.lon) : 0, -180, 180);
       const gZ = Math.round(clamp(Number(opts.geo.zoom ?? 11), 3, 15));
       const gSt =
-        opts.geo.style === "dark" || opts.geo.style === "light" ? opts.geo.style : "voyager";
+        opts.geo.style === "dark" || opts.geo.style === "light" || opts.geo.style === "terrain"
+          ? opts.geo.style
+          : "voyager";
       const gImg = assetImages.get(`__map_${gLat.toFixed(2)}_${gLon.toFixed(2)}_z${gZ}_${gSt}`);
       if (gImg && gImg.complete && gImg.naturalWidth > 0) {
         const iw = gImg.naturalWidth || 1;
@@ -265,7 +267,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
     // Stylized relief terrain / river / street backdrop (fallback when no real geo backdrop is loaded)
     if (drewGeoBackdrop) {
-      // Real CartoDB street/coastline tiles rendered cleanly underneath!
+      // Real street/coastline map tiles rendered cleanly underneath
     } else if (style === "parchment") {
       // Soft relief mountain shading & stylized rivers
       for (let i = 0; i < 8; i++) {
@@ -292,7 +294,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.bezierCurveTo(x + cw * 0.34, y + ch * 0.36, x + cw * 0.62, y + ch * 0.56, x + cw * 0.96, y + ch * 0.42);
       ctx.stroke();
     } else if (style === "transit") {
-      // Clean Berlin/OpenStreetMap pastel land + park + river polygons
+      // Stylized pastel transit land, parks & river polygons
       ctx.fillStyle = "rgba(182, 206, 176, 0.42)";
       ctx.beginPath();
       ctx.ellipse(x + cw * 0.24, y + ch * 0.62, cw * 0.22, ch * 0.18, -0.2, 0, Math.PI * 2);
@@ -316,7 +318,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         ctx.lineTo(x + cw, gy);
         ctx.stroke();
       }
-      // Spree river ribbon
+      // Stylized river ribbon
       ctx.strokeStyle = "rgba(132, 184, 214, 0.72)";
       ctx.lineWidth = 8 * s;
       ctx.beginPath();
@@ -340,7 +342,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       }
     }
 
-    // Optional border / wall / mountain divide line (e.g. West Berlin | East Berlin)
+    // Optional border / divide line
     if (config.border && config.border.points.length >= 2) {
       const bpts = config.border.points.map(([nx, ny]) => toPx(nx, ny));
       ctx.save();

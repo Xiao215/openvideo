@@ -1148,11 +1148,25 @@ export class TravelGlobeRenderer {
     const projectedPins: ProjectedCityPin[] = [];
     if (!isIntro) {
       if (isOutro) {
-        const hubs = ["Toronto", "Vancouver", "Tokyo", "Los Angeles", "San Francisco", "Honolulu", "Guangzhou", "Zhengzhou", "Orlando", "New York"];
+        // Dynamically pick the top 10 most-visited cities from the user's actual dataset
+        const counts = new Map<string, number>();
+        for (const lv of this.legVisuals) {
+          counts.set(lv.leg.from.name, (counts.get(lv.leg.from.name) ?? 0) + 1);
+          counts.set(lv.leg.to.name, (counts.get(lv.leg.to.name) ?? 0) + 1);
+        }
+        const topHubs = Array.from(counts.entries())
+          .sort((a, b) => {
+            if (a[0] === cfg.summary.mostVisitedCity.name) return -1;
+            if (b[0] === cfg.summary.mostVisitedCity.name) return 1;
+            return b[1] - a[1];
+          })
+          .slice(0, 10)
+          .map(([name]) => name);
         const seen = new Set<string>();
         for (const lv of this.legVisuals) {
           for (const pt of [lv.leg.from, lv.leg.to]) {
-            if (seen.has(pt.name) || !hubs.includes(pt.name)) continue;
+            const hubIdx = topHubs.indexOf(pt.name);
+            if (seen.has(pt.name) || hubIdx < 0) continue;
             seen.add(pt.name);
             const scr = this.projectToScreen(pt);
             if (!scr) continue;
@@ -1162,7 +1176,7 @@ export class TravelGlobeRenderer {
               country: pt.country,
               x: scr.x,
               y: scr.y,
-              priority: isMost ? 100 : 50 - hubs.indexOf(pt.name),
+              priority: isMost ? 100 : 50 - hubIdx,
               highlight: isMost,
               ring: isMost,
             });

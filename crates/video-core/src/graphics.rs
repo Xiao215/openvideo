@@ -1661,8 +1661,8 @@ mod tests {
             Some(("".into(), 2.4, 1, "x FASTER".into()))
         );
         assert_eq!(
-            extract_stat_number("TORONTO 43.6N"),
-            Some(("TORONTO ".into(), 43.6, 1, "N".into()))
+            extract_stat_number("NORTH 43.6N"),
+            Some(("NORTH ".into(), 43.6, 1, "N".into()))
         );
     }
 
@@ -1675,7 +1675,7 @@ mod tests {
             kind: OverlayKind::Title,
             timeline_start: 0.5,
             duration: 1.0,
-            text: "TORONTO AUTUMN".into(),
+            text: "AUTUMN LIGHT".into(),
             subtext: Some("GOLDEN HOUR".into()),
             x: 0.5,
             y: 0.78,
@@ -1702,7 +1702,7 @@ mod tests {
             kind: OverlayKind::KineticIntro,
             timeline_start: 0.0,
             duration: 1.0,
-            text: "XIAO · 启程".into(),
+            text: "STUDIO · 启程".into(),
             subtext: Some("CITY LIGHTS".into()),
             x: 0.5,
             y: 0.5,
