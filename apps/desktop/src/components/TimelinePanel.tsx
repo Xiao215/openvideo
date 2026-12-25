@@ -2710,13 +2710,6 @@ export function TimelinePanel({
               className="playhead-line"
               style={{ left: 66 + currentTime * pxPerSec }}
             >
-              {isScrubbing && (
-                <div className="playhead-tc-pill">
-                  {`${String(Math.floor(currentTime / 60)).padStart(2, "0")}:${(currentTime % 60)
-                    .toFixed(1)
-                    .padStart(4, "0")}`}
-                </div>
-              )}
               <div
                 className="playhead-handle"
                 title="Drag playhead to scrub"
@@ -2738,7 +2731,20 @@ export function TimelinePanel({
                   scrubbingRef.current = false;
                   setIsScrubbing(false);
                 }}
-              />
+              >
+                {isScrubbing && (
+                  <div
+                    className={`playhead-tc-pill ${
+                      currentTime * pxPerSec > laneWidth - 90 ? "flip-left" : ""
+                    }`}
+                    data-testid="playhead-tc-pill"
+                  >
+                    {`${String(Math.floor(currentTime / 60)).padStart(2, "0")}:${(currentTime % 60)
+                      .toFixed(1)
+                      .padStart(4, "0")}`}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}
