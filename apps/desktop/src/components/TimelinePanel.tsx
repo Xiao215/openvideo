@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  BarChart2,
   Check,
   ChevronLeft,
   ChevronRight,
   Command,
   Copy,
   FlipHorizontal,
+  Layers,
   LayoutGrid,
   Magnet,
+  MapPin,
   Mic,
   Minus,
   MoreHorizontal,
@@ -19,8 +22,10 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Snowflake,
+  Sparkles,
   Square,
   Trash2,
+  Type,
   Volume2,
   VolumeX,
   X,
@@ -46,8 +51,27 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
+import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
+import { MotionPreviewThumb } from "./MotionPreviewThumb";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
+
+function fxCategoryIcon(category: FxCategory) {
+  switch (category) {
+    case "stinger":
+      return <Zap size={10} style={{ flexShrink: 0 }} />;
+    case "vfx":
+      return <Sparkles size={10} style={{ flexShrink: 0 }} />;
+    case "title":
+      return <Type size={10} style={{ flexShrink: 0 }} />;
+    case "map":
+      return <MapPin size={10} style={{ flexShrink: 0 }} />;
+    case "data":
+      return <BarChart2 size={10} style={{ flexShrink: 0 }} />;
+    default:
+      return <Layers size={10} style={{ flexShrink: 0 }} />;
+  }
+}
 
 interface TimelinePanelProps {
   timeline: Timeline | null;
@@ -208,6 +232,11 @@ export function TimelinePanel({
     | null
   >(null);
   const [draggingBinKind, setDraggingBinKind] = useState<string | null>(null);
+  const [hoveredFx, setHoveredFx] = useState<{
+    ov: OverlayClip;
+    x: number;
+    y: number;
+  } | null>(null);
   const [liveV2, setLiveV2] = useState<{ id: string; start: number; duration: number } | null>(null);
   const [liveAudioDur, setLiveAudioDur] = useState<number | null>(null);
   const [recordingVo, setRecordingVo] = useState(false);
@@ -1976,32 +2005,43 @@ export function TimelinePanel({
                   const isLiveOv = liveOverlay?.id === ov.id;
                   const dispStart = isLiveOv ? liveOverlay.start : ov.timeline_start;
                   const dispDur = isLiveOv ? liveOverlay.duration : ov.duration;
-                  const fxWidthPx = Math.max(28, dispDur * pxPerSec - 2);
+                  const fxWidthPx = Math.max(24, dispDur * pxPerSec - 2);
+                  const fxMeta = classifyFxOverlay(ov);
+                  const showFxText = fxWidthPx >= 46;
                   return (
                   <div
                     key={ov.id}
-                    className={`clip-block ${selectedOverlayId === ov.id ? "selected" : ""}`}
+                    className={`clip-block fx-pill ${selectedOverlayId === ov.id ? "selected" : ""}`}
+                    data-testid={`fx-pill-${ov.id}`}
                     style={{
                       left: dispStart * pxPerSec,
                       top: 2 + row * fxRowPitch,
                       bottom: "auto",
                       height: fxPillH,
                       width: fxWidthPx,
-                      background: isLiveOv
-                        ? "rgba(167, 139, 250, 0.24)"
-                        : "linear-gradient(180deg, rgba(167, 139, 250, 0.15), rgba(139, 92, 246, 0.09))",
-                      borderColor: isLiveOv
-                        ? "rgba(221, 214, 254, 0.72)"
-                        : "rgba(196, 181, 253, 0.28)",
+                      padding: showFxText ? "0 6px" : "0 2px",
+                      justifyContent: showFxText ? "flex-start" : "center",
+                      gap: showFxText ? 4 : 0,
+                      background: isLiveOv ? fxMeta.bgActive : fxMeta.bg,
+                      borderColor: isLiveOv ? fxMeta.borderActive : fxMeta.border,
+                      color: fxMeta.badgeColor,
                       cursor: isLiveOv ? "grabbing" : "grab",
                       zIndex: isLiveOv ? 10 : undefined,
                     }}
-                    title="Click to inspect · Drag to move timing · Drag right edge to resize duration"
+                    onMouseEnter={(e) => {
+                      if (overlayDragRef.current) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setHoveredFx({ ov, x: rect.left + rect.width / 2, y: rect.top });
+                    }}
+                    onMouseLeave={() => {
+                      setHoveredFx((cur) => (cur?.ov.id === ov.id ? null : cur));
+                    }}
                     onClick={() => {
                       if (overlayDidDragRef.current) {
                         overlayDidDragRef.current = false;
                         return;
                       }
+                      setHoveredFx(null);
                       onSelectClip(null);
                       setAudioSelected(false);
                       setSelectedOverlayId(ov.id);
@@ -2010,6 +2050,7 @@ export function TimelinePanel({
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
+                      setHoveredFx(null);
                       onSelectClip(null);
                       setAudioSelected(false);
                       setSelectedOverlayId(ov.id);
@@ -2018,6 +2059,7 @@ export function TimelinePanel({
                     onPointerDown={(e) => {
                       if ((e.target as HTMLElement).dataset.resize === "1") return;
                       e.stopPropagation();
+                      setHoveredFx(null);
                       overlayDidDragRef.current = false;
                       e.currentTarget.setPointerCapture(e.pointerId);
                       overlayDragRef.current = { ov, mode: "move", startX: e.clientX };
@@ -2047,17 +2089,20 @@ export function TimelinePanel({
                       }
                     }}
                   >
-                    <span className="clip-name">
-                      ✦ {ov.text || ov.kind}
-                      {isLiveOv ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""}
-                    </span>
+                    {fxCategoryIcon(fxMeta.category)}
+                    {showFxText && (
+                      <span className="clip-name" style={{ color: "var(--text-1)" }}>
+                        {ov.text || fxMeta.categoryLabel}
+                        {isLiveOv ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""}
+                      </span>
+                    )}
                     <div
                       data-resize="1"
                       className="fx-resize-handle"
-                      title="Drag right edge to resize overlay duration"
                       onClick={(e) => e.stopPropagation()}
                       onPointerDown={(e) => {
                         e.stopPropagation();
+                        setHoveredFx(null);
                         e.currentTarget.setPointerCapture(e.pointerId);
                         overlayDragRef.current = { ov, mode: "resize", startX: e.clientX };
                       }}
@@ -2266,10 +2311,10 @@ export function TimelinePanel({
               </div>
             )}
 
-            <div className="track-row" style={{ height: 56 }}>
+            <div className="track-row" style={{ height: 60 }}>
               <div className="track-label">V1</div>
               <div
-                className={`track-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
+                className={`track-lane v1-filmstrip-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
                 style={{ width: laneWidth, cursor: "ew-resize" }}
                 data-testid="v1-track-lane"
                 onPointerDown={handleEmptyLanePointerDown}
@@ -2309,15 +2354,19 @@ export function TimelinePanel({
                       ? Math.max(0.6, Math.round((clip.duration - liveTrim.deltaSec) * 10) / 10)
                       : Math.max(0.8, Math.round((clip.duration + liveTrim.deltaSec) * 10) / 10)
                     : clip.duration;
-                  const clipWidthPx = Math.max(8, dispDuration * pxPerSec - 2);
+                  const clipWidthPx = Math.max(8, dispDuration * pxPerSec - 1);
                   const hasVideoAudio =
                     asset?.kind === "video" &&
                     asset.has_audio &&
                     clip.volume > 0.05;
+                  const keyframes =
+                    asset?.keyframes && asset.keyframes.length > 1
+                      ? asset.keyframes.slice(0, Math.max(2, Math.min(6, Math.ceil(clipWidthPx / 64))))
+                      : null;
                   return (
                     <div
                       key={clip.id}
-                      className={`clip-block ${diffCls} ${
+                      className={`clip-block v1-filmstrip ${diffCls} ${
                         selectedClipId === clip.id ? "selected" : ""
                       } ${
                         reorderHover?.clipId === clip.id
@@ -2330,10 +2379,8 @@ export function TimelinePanel({
                         left: dispStart * pxPerSec,
                         width: clipWidthPx,
                         opacity: draggedClipId === clip.id ? 0.45 : 1,
-                        paddingBottom: hasVideoAudio ? 15 : 0,
-                        paddingLeft: clipWidthPx < 36 ? 2 : undefined,
-                        paddingRight: clipWidthPx < 36 ? 2 : undefined,
                       }}
+                      title={`${clip.label || asset?.filename || clip.asset_id} · ${dispDuration.toFixed(1)}s`}
                       draggable={!hunk}
                       onDragStart={(e) => {
                         if (hunk) return;
@@ -2388,6 +2435,52 @@ export function TimelinePanel({
                         setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
                       }}
                     >
+                      {/* Full-bleed iMovie-style filmstrip visual frames */}
+                      {keyframes ? (
+                        <div className="v1-filmstrip-frames" style={hunk ? { opacity: 0.78 } : undefined}>
+                          {keyframes.map((kf, kIdx) => (
+                            <img
+                              key={`${clip.id}-kf-${kIdx}`}
+                              src={mediaUrl(kf.thumb_path)}
+                              alt=""
+                              draggable={false}
+                              className="v1-filmstrip-frame"
+                            />
+                          ))}
+                        </div>
+                      ) : asset?.thumb_path ? (
+                        <img
+                          className="v1-filmstrip-cover"
+                          src={mediaUrl(asset.thumb_path)}
+                          alt=""
+                          draggable={false}
+                          style={hunk ? { opacity: 0.78 } : undefined}
+                        />
+                      ) : null}
+
+                      {/* Subtle bottom scrim label (unobtrusive over the filmstrip, iMovie/FCP style) */}
+                      {clipWidthPx >= 54 && (
+                        <div
+                          className="v1-filmstrip-scrim"
+                          style={hasVideoAudio ? { bottom: 15 } : undefined}
+                        >
+                          <span className="v1-filmstrip-label">
+                            {clip.label || asset?.filename || clip.asset_id}
+                          </span>
+                          <span className="v1-filmstrip-dur">
+                            {dispDuration.toFixed(1)}s
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Crisp transition indicator dot at left cut seam when non-cut */}
+                      {clip.transition_in !== "cut" && (
+                        <div
+                          className="v1-transition-badge"
+                          title={`Transition: ${clip.transition_in.replace("_", " ")} (${clip.transition_sec.toFixed(1)}s)`}
+                        />
+                      )}
+
                       {hasVideoAudio && asset && (
                         <div
                           title={`Embedded clip audio (${Math.round(clip.volume * 100)}%)`}
@@ -2396,45 +2489,24 @@ export function TimelinePanel({
                             left: 0,
                             right: 0,
                             bottom: 0,
-                            height: 17,
-                            background: "rgba(0, 0, 0, 0.45)",
-                            borderTop: "1px solid rgba(110, 168, 254, 0.22)",
+                            height: 15,
+                            background: "rgba(0, 0, 0, 0.56)",
+                            borderTop: "1px solid rgba(110, 168, 254, 0.25)",
                             pointerEvents: "none",
                             overflow: "hidden",
+                            zIndex: 2,
                           }}
                         >
                           <AudioWaveformCanvas
                             audioUrl={mediaUrl(asset.proxy_path || asset.path)}
                             widthPx={clipWidthPx}
-                            heightPx={17}
+                            heightPx={15}
                             sourceIn={clip.source_in}
                             duration={clip.duration}
                             speed={clip.speed || 1}
                             volume={clip.volume}
                             variant="speech"
                           />
-                        </div>
-                      )}
-                      {asset?.thumb_path && clipWidthPx >= 32 && (
-                        <img
-                          className="clip-thumb-mini"
-                          src={mediaUrl(asset.thumb_path)}
-                          alt=""
-                          draggable={false}
-                          style={hunk ? { opacity: 0.72 } : undefined}
-                        />
-                      )}
-                      {clipWidthPx >= 56 && (
-                        <div className="clip-text">
-                          <div className="clip-name">{clip.label || clip.asset_id}</div>
-                          <div className="clip-dur">
-                            {dispDuration.toFixed(1)}s
-                            {isTrimmingThis
-                              ? " (trimming)"
-                              : clip.transition_in !== "cut"
-                              ? ` · ${clip.transition_in.replace("_", " ")}`
-                              : ""}
-                          </div>
                         </div>
                       )}
                       {!hunk && onTrimClipStart && (
@@ -3281,6 +3353,53 @@ export function TimelinePanel({
           )}
         </div>
       )}
+
+      {/* Rich Animated FX Hover Preview Popover (replaces generic browser tooltip) */}
+      {hoveredFx && !ctxMenu && !liveOverlay && (() => {
+        const meta = classifyFxOverlay(hoveredFx.ov);
+        const startT = hoveredFx.ov.timeline_start;
+        const endT = startT + hoveredFx.ov.duration;
+        const cardW = 224;
+        const left = Math.max(
+          10,
+          Math.min(
+            (typeof window !== "undefined" ? window.innerWidth : 1440) - cardW - 10,
+            hoveredFx.x - cardW / 2
+          )
+        );
+        const top = Math.max(52, hoveredFx.y - 196);
+        return (
+          <div
+            className="fx-hover-card"
+            style={{ left, top, width: cardW }}
+            data-testid="fx-hover-preview"
+          >
+            <div className="fx-hover-thumb">
+              <MotionPreviewThumb kind={meta.previewKind} accent={meta.accent} />
+            </div>
+            <div className="fx-hover-body">
+              <div className="fx-hover-meta-row">
+                <span
+                  className="fx-hover-badge"
+                  style={{ background: meta.badgeBg, color: meta.badgeColor }}
+                >
+                  {fxCategoryIcon(meta.category)}
+                  {meta.categoryLabel}
+                </span>
+                <span className="fx-hover-time">
+                  {startT.toFixed(1)}s–{endT.toFixed(1)}s ({hoveredFx.ov.duration.toFixed(1)}s)
+                </span>
+              </div>
+              <div className="fx-hover-title">
+                {hoveredFx.ov.text || meta.categoryLabel}
+              </div>
+              <div className="fx-hover-sub">
+                {hoveredFx.ov.subtext || meta.summary}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 }
