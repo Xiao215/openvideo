@@ -300,11 +300,15 @@ export function AiSettingsModal({
 
 export function ExportModal({
   branchName,
+  pendingDiffCount = 0,
+  onAcceptAllDiff,
   onRenderMp4,
   onExportXml,
   onClose,
 }: {
   branchName: string;
+  pendingDiffCount?: number;
+  onAcceptAllDiff?: () => Promise<void>;
   onRenderMp4: (crf: number) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
@@ -315,10 +319,13 @@ export function ExportModal({
   const [xmlPath, setXmlPath] = useState("");
   const [err, setErr] = useState("");
 
-  const handleRender = async () => {
+  const handleRender = async (acceptPendingFirst = false) => {
     setBusy(true);
     setErr("");
     try {
+      if (acceptPendingFirst && onAcceptAllDiff) {
+        await onAcceptAllDiff();
+      }
       const out = await onRenderMp4(crf);
       setRenderedPath(out);
     } catch (e) {
@@ -351,6 +358,40 @@ export function ExportModal({
           </button>
         </div>
 
+        {pendingDiffCount > 0 && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--amber-bg)",
+              border: "1px solid rgba(251, 191, 36, 0.32)",
+              fontSize: 11.5,
+              color: "var(--amber)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+            data-testid="export-pending-diff-warning"
+          >
+            <span>
+              {pendingDiffCount} uncommitted AI edit{pendingDiffCount === 1 ? "" : "s"} in preview won&apos;t be included unless accepted first.
+            </span>
+            {onAcceptAllDiff && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void handleRender(true)}
+                style={{ flexShrink: 0, color: "#fef3c7", borderColor: "rgba(251, 191, 36, 0.45)" }}
+              >
+                Accept &amp; Render
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="field-row">
           <label className="field-label">MP4 Quality Preset</label>
           <StudioSelect
@@ -370,8 +411,36 @@ export function ExportModal({
 
         {renderedPath && (
           <div style={{ marginBottom: 12 }}>
-            <div style={{ fontSize: 11.5, color: "var(--green)", marginBottom: 6 }}>
-              ✓ Rendered MP4: {renderedPath}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                marginBottom: 6,
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--green)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={renderedPath}
+              >
+                ✓ Rendered MP4: {renderedPath.split("/").pop()}
+              </span>
+              <a
+                href={`${mediaUrl(renderedPath)}&download=1`}
+                download={renderedPath.split("/").pop() || "openvideo_export.mp4"}
+                className="btn btn-sm"
+                style={{ textDecoration: "none", flexShrink: 0 }}
+                data-testid="download-rendered-mp4-link"
+              >
+                <Download size={12} /> Download MP4
+              </a>
             </div>
             <video
               controls
@@ -382,8 +451,28 @@ export function ExportModal({
         )}
 
         {xmlPath && (
-          <div style={{ fontSize: 11.5, color: "var(--accent)", marginBottom: 10 }}>
-            ✓ Exported FCPXML (Resolve / FCP / Premiere): {xmlPath}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              fontSize: 11.5,
+              color: "var(--accent)",
+              marginBottom: 10,
+            }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={xmlPath}>
+              ✓ Exported FCPXML: {xmlPath.split("/").pop()}
+            </span>
+            <a
+              href={`${mediaUrl(xmlPath)}&download=1`}
+              download={xmlPath.split("/").pop() || "openvideo_export.fcpxml"}
+              className="btn btn-sm"
+              style={{ textDecoration: "none", flexShrink: 0 }}
+            >
+              <Download size={12} /> Download
+            </a>
           </div>
         )}
 
@@ -398,7 +487,7 @@ export function ExportModal({
             <button
               className="btn btn-primary"
               disabled={busy}
-              onClick={() => void handleRender()}
+              onClick={() => void handleRender(false)}
               data-testid="confirm-render-mp4-btn"
             >
               <Download size={13} />

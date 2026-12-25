@@ -325,6 +325,12 @@ export function MediaBin({
                   );
                   e.dataTransfer.setData("text/plain", a.id);
                   e.dataTransfer.effectAllowed = "copy";
+                  window.dispatchEvent(
+                    new CustomEvent("cutgraph:bin-drag", { detail: { kind: a.kind } })
+                  );
+                }}
+                onDragEnd={() => {
+                  window.dispatchEvent(new CustomEvent("cutgraph:bin-drag", { detail: null }));
                 }}
                 style={{ cursor: a.signals.culled ? undefined : "grab" }}
               >

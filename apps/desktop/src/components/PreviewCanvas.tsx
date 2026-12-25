@@ -284,7 +284,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (!isPlaying || !timeline || totalDur <= 0.1) return;
     let raf = 0;
     let last = performance.now();
-    let localTime = currentTime >= totalDur ? 0 : currentTime;
+    let localTime = currentTime >= totalDur - 0.08 ? 0 : currentTime;
 
     const tick = (now: number) => {
       const dt = (now - last) / 1000;

@@ -94,6 +94,10 @@ export default function App() {
   const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
   const [undoStack, setUndoStack] = useState<Project[]>([]);
   const [redoStack, setRedoStack] = useState<Project[]>([]);
+  const undoStackRef = useRef<Project[]>([]);
+  const redoStackRef = useRef<Project[]>([]);
+  undoStackRef.current = undoStack;
+  redoStackRef.current = redoStack;
   const [autonomy, setAutonomy] = useState<AutonomyMode>("copilot");
   const [skill, setSkill] = useState<SkillId>("travel_montage");
   const [aiConfig, setAiConfig] = useState<OpenAiConfig>(loadSavedAiConfig);
@@ -256,13 +260,16 @@ export default function App() {
 
   const persistProject = useCallback(
     async (next: Project, recordUndo = true) => {
-      setProject((prev) => {
-        if (recordUndo && prev) {
-          setUndoStack((stack) => [...stack.slice(-19), prev]);
-          setRedoStack([]);
-        }
-        return next;
-      });
+      const prev = projectRef.current;
+      if (recordUndo && prev) {
+        const nextUndo = [...undoStackRef.current.slice(-19), prev];
+        undoStackRef.current = nextUndo;
+        redoStackRef.current = [];
+        setUndoStack(nextUndo);
+        setRedoStack([]);
+      }
+      projectRef.current = next;
+      setProject(next);
       try {
         await saveProject(next);
       } catch {
@@ -273,35 +280,46 @@ export default function App() {
   );
 
   const handleUndo = useCallback(() => {
-    setUndoStack((stack) => {
-      if (stack.length === 0) return stack;
-      const previous = stack[stack.length - 1]!;
-      if (project) setRedoStack((r) => [...r.slice(-19), project]);
-      void persistProject(previous, false);
-      return stack.slice(0, -1);
-    });
-  }, [persistProject, project]);
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const previous = stack[stack.length - 1]!;
+    const nextUndo = stack.slice(0, -1);
+    undoStackRef.current = nextUndo;
+    setUndoStack(nextUndo);
+    if (projectRef.current) {
+      const nextRedo = [...redoStackRef.current.slice(-19), projectRef.current];
+      redoStackRef.current = nextRedo;
+      setRedoStack(nextRedo);
+    }
+    void persistProject(previous, false);
+  }, [persistProject]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((stack) => {
-      if (stack.length === 0) return stack;
-      const nextProj = stack[stack.length - 1]!;
-      if (project) setUndoStack((u) => [...u.slice(-19), project]);
-      void persistProject(nextProj, false);
-      return stack.slice(0, -1);
-    });
-  }, [persistProject, project]);
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const nextProj = stack[stack.length - 1]!;
+    const nextRedo = stack.slice(0, -1);
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
+    if (projectRef.current) {
+      const nextUndo = [...undoStackRef.current.slice(-19), projectRef.current];
+      undoStackRef.current = nextUndo;
+      setUndoStack(nextUndo);
+    }
+    void persistProject(nextProj, false);
+  }, [persistProject]);
 
   const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
 
-  const handleSplitAtPlayhead = useCallback(() => {
-    if (!project || !activeBaseTimeline) return;
+  const handleSplitAtPlayhead = useCallback((): boolean => {
+    if (!project || !activeBaseTimeline) return false;
     const split = splitClipAtTime(activeBaseTimeline, currentTime, project.assets);
-    if (!split) return;
+    if (!split) return false;
     void persistProject({
       ...project,
       branches: { ...project.branches, [project.active_branch]: split },
     });
+    return true;
   }, [project, activeBaseTimeline, currentTime, persistProject]);
 
   // Pro NLE Global Keyboard Shortcuts (iMovie / FCPX / Premiere / CapCut muscle memory)
@@ -411,8 +429,12 @@ export default function App() {
       // Cmd/Ctrl+B or S: Blade / Split clip at playhead
       if ((mod && key === "b") || (!mod && key === "s")) {
         e.preventDefault();
-        handleSplitAtPlayhead();
-        flashToast(`✂ Split clip at ${currentTime.toFixed(1)}s`);
+        const didSplit = handleSplitAtPlayhead();
+        flashToast(
+          didSplit
+            ? `✂ Split clip at ${currentTime.toFixed(1)}s`
+            : "Move playhead inside a clip to split"
+        );
         return;
       }
 
@@ -523,7 +545,7 @@ export default function App() {
         flashToast(`Trimmed clip ${delta > 0 ? "+0.2s" : "−0.2s"}`);
       } else if (!mod && key === "t" && project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
         e.preventDefault();
-        const id = `ov-${Date.now()}`;
+        const id = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         void persistProject({
           ...project,
           branches: {
@@ -551,6 +573,7 @@ export default function App() {
             },
           },
         });
+        window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
         flashToast(`✦ Added graphic at ${currentTime.toFixed(1)}s (T)`);
       } else if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
@@ -660,17 +683,50 @@ export default function App() {
     setBusyAudio(true);
     try {
       const added = await addAudioUrl(project.project_dir, url);
+      const activeTl = project.branches[project.active_branch];
+      let nextBranches = project.branches;
+      let autoPlaced = false;
+      if (activeTl && activeTl.audio_clips.length === 0) {
+        const videoEnd = activeTl.video_clips
+          .filter((c) => c.track === 1)
+          .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 20);
+        const targetDur =
+          added.duration_sec > 0 ? Math.min(Math.max(videoEnd, 10), added.duration_sec) : Math.max(videoEnd, 10);
+        nextBranches = {
+          ...project.branches,
+          [project.active_branch]: {
+            ...activeTl,
+            audio_clips: [
+              {
+                id: `au-${Date.now()}`,
+                asset_id: added.id,
+                track: 2,
+                timeline_start: 0,
+                duration: Math.round(targetDur * 10) / 10,
+                source_in: 0,
+                volume: 0.75,
+                fade_in: 0.8,
+                fade_out: 1.5,
+                duck_under_speech: true,
+              },
+            ],
+          },
+        };
+        autoPlaced = true;
+      }
       const next: Project = {
         ...project,
         assets: [...project.assets, added],
+        branches: nextBranches,
       };
       await persistProject(next);
       pushMsg(
         "assistant",
         `Added soundtrack "${added.filename}" (${Math.round(
           added.signals.bpm ?? 0
-        )} BPM, ${added.signals.beats.length} detected beats).`
+        )} BPM, ${added.signals.beats.length} detected beats)${autoPlaced ? " and placed it on A2." : "."}`
       );
+      if (autoPlaced) flashToast(`♪ Added "${added.filename}" to A2`);
     } catch (e) {
       pushMsg(
         "assistant",
@@ -1336,16 +1392,21 @@ export default function App() {
     if (!project || !activeBaseTimeline) return;
     const tl = { ...activeBaseTimeline };
     if (asset.kind === "audio") {
+      const targetDur = Math.max(
+        tl.video_clips
+          .filter((c) => c.track === 1)
+          .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 20),
+        10
+      );
+      const clampedDur =
+        asset.duration_sec > 0 ? Math.min(targetDur, asset.duration_sec) : targetDur;
       tl.audio_clips = [
         {
-          id: "au01",
+          id: `au-${Date.now()}`,
           asset_id: asset.id,
           track: 2,
           timeline_start: 0,
-          duration: Math.max(
-            tl.video_clips.reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 20),
-            10
-          ),
+          duration: Math.round(clampedDur * 10) / 10,
           source_in: 0,
           volume: 0.85,
           fade_in: 0.6,
@@ -1354,18 +1415,17 @@ export default function App() {
         },
       ];
     } else {
-      const end = tl.video_clips.reduce(
-        (m, c) => Math.max(m, c.timeline_start + c.duration),
-        0
-      );
+      const end = tl.video_clips
+        .filter((c) => c.track === 1)
+        .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 0);
       tl.video_clips = [
         ...tl.video_clips,
         {
-          id: `c${String(tl.video_clips.length + 1).padStart(2, "0")}`,
+          id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           asset_id: asset.id,
           track: 1,
           timeline_start: Math.round(end * 100) / 100,
-          duration: asset.kind === "photo" ? 2.8 : Math.min(4, asset.duration_sec),
+          duration: asset.kind === "photo" ? 2.8 : Math.min(4, Math.max(1.2, asset.duration_sec)),
           source_in: 0,
           motion: {
             start_scale: 1.0,
@@ -1417,7 +1477,7 @@ export default function App() {
 
     if (track === "v2") {
       const targetTime = Math.max(0, Math.round((atTime ?? currentTime) * 10) / 10);
-      const clipId = `v2-${String(activeBaseTimeline.video_clips.length + 1).padStart(2, "0")}`;
+      const clipId = `v2-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       const tl = {
         ...activeBaseTimeline,
         video_clips: [
@@ -1571,7 +1631,7 @@ export default function App() {
 
   const handleAddAssetAsPip = async (asset: MediaAsset) => {
     if (!project || !activeBaseTimeline || asset.kind === "audio") return;
-    const clipId = `v2-${String(activeBaseTimeline.video_clips.length + 1).padStart(2, "0")}`;
+    const clipId = `v2-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const tl = {
       ...activeBaseTimeline,
       video_clips: [
@@ -1899,13 +1959,14 @@ export default function App() {
           return repackV1Timeline({ ...tl, video_clips: [...v1, ...other] }, true);
         })
       }
-      onAddGraphic={(atTime: number) =>
+      onAddGraphic={(atTime: number) => {
+        const newId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         void updateActiveTimeline((tl) => ({
           ...tl,
           overlays: [
             ...tl.overlays,
             {
-              id: `ov${String(tl.overlays.length + 1).padStart(2, "0")}`,
+              id: newId,
               kind: "lower_third",
               animation: "slide_up",
               timeline_start: Math.round(atTime * 10) / 10,
@@ -1920,8 +1981,29 @@ export default function App() {
               accent_color: "#6c8cff",
             },
           ],
-        }))
-      }
+        }));
+        window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
+      }}
+      onDuplicateOverlay={(overlayId: string) => {
+        const dupId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        void updateActiveTimeline((tl) => {
+          const src = tl.overlays.find((o) => o.id === overlayId);
+          if (!src) return tl;
+          return {
+            ...tl,
+            overlays: [
+              ...tl.overlays,
+              {
+                ...src,
+                id: dupId,
+                timeline_start: Math.round((src.timeline_start + Math.min(1.5, src.duration)) * 10) / 10,
+              },
+            ],
+          };
+        });
+        window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: dupId }));
+        flashToast("Duplicated graphic (⌘D)");
+      }}
       onUpdateOverlay={(ov: OverlayClip) =>
         void updateActiveTimeline((tl) => ({
           ...tl,
@@ -2036,7 +2118,13 @@ export default function App() {
         onAutonomyChange={setAutonomy}
         onOpenFolder={() => setShowOpenModal(true)}
         onCreateBlankProject={() => void handleCreateBlankProject("Untitled Cut")}
-        onSwitchBranch={(b) => project && setProject({ ...project, active_branch: b })}
+        onSwitchBranch={(b) => {
+          if (!project || project.active_branch === b) return;
+          setIsPlaying(false);
+          setSelectedClipId(null);
+          setCurrentTime(0);
+          void persistProject({ ...project, active_branch: b }, false);
+        }}
         onCreateVerticalBranch={() => {
           if (!project) return;
           const branched = createTimelineBranch(project, "shorts-9x16", {
@@ -2160,14 +2248,18 @@ export default function App() {
       {showExportModal && project && (
         <ExportModal
           branchName={project.active_branch}
+          pendingDiffCount={project.pending_diff?.hunks.length ?? 0}
+          onAcceptAllDiff={handleAcceptAllDiff}
           onRenderMp4={async (crf) => {
-            await saveProject(project);
-            const res = await renderMp4({ projectDir: project.project_dir, crf });
+            const latest = projectRef.current ?? project;
+            await saveProject(latest);
+            const res = await renderMp4({ projectDir: latest.project_dir, crf });
             return res.output;
           }}
           onExportXml={async () => {
-            await saveProject(project);
-            const res = await exportFcpxml({ projectDir: project.project_dir });
+            const latest = projectRef.current ?? project;
+            await saveProject(latest);
+            const res = await exportFcpxml({ projectDir: latest.project_dir });
             return res.output;
           }}
           onClose={() => setShowExportModal(false)}

@@ -112,7 +112,7 @@ function mimeForPath(filePath) {
   return map[ext] || "application/octet-stream";
 }
 
-function serveMediaFile(req, res, filePath) {
+function serveMediaFile(req, res, filePath, download = false) {
   if (!filePath || !fs.existsSync(filePath)) {
     res.writeHead(404);
     res.end("Not found");
@@ -122,12 +122,14 @@ function serveMediaFile(req, res, filePath) {
   const stat = fs.statSync(realPath);
   const mime = mimeForPath(realPath);
   const range = req.headers.range;
+  const safeDownloadName = path.basename(realPath).replace(/["\\\r\n]/g, "_");
   const baseHeaders = {
     "Content-Type": mime,
     "Accept-Ranges": "bytes",
     "Access-Control-Allow-Origin": resolveCorsOrigin(req),
     "Vary": "Origin",
     "Cache-Control": "no-cache",
+    ...(download ? { "Content-Disposition": `attachment; filename="${safeDownloadName}"` } : {}),
   };
 
   if (range) {
@@ -240,7 +242,8 @@ const server = http.createServer(async (req, res) => {
 
     if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/media") {
       const target = url.searchParams.get("path");
-      return serveMediaFile(req, res, target);
+      const download = url.searchParams.get("download") === "1";
+      return serveMediaFile(req, res, target, download);
     }
 
     if (req.method === "GET" && pathname === "/api/thumb-base64") {
@@ -526,7 +529,7 @@ const server = http.createServer(async (req, res) => {
 
       const isImage =
         mime.startsWith("image/") ||
-        ["png", "jpg", "jpeg", "webp", "gif", "heic"].includes(ext);
+        ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"].includes(ext);
       const isAudio =
         mime.startsWith("audio/") ||
         ["mp3", "wav", "m4a", "aac", "flac", "ogg"].includes(ext);
@@ -534,24 +537,93 @@ const server = http.createServer(async (req, res) => {
         mime.startsWith("video/") ||
         ["mp4", "mov", "m4v", "mkv", "webm"].includes(ext);
 
+      const nextUniqueAssetId = (prefix) => {
+        const existing = new Set((project.assets || []).map((a) => a.id));
+        let n = (project.assets || []).filter((a) => a.id?.startsWith(prefix)).length + 1;
+        while (existing.has(`${prefix}${String(n).padStart(2, "0")}`)) n++;
+        return `${prefix}${String(n).padStart(2, "0")}`;
+      };
+
+      const probeMedia = async (targetPath) => {
+        try {
+          const { stdout } = await execFileAsync(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-show_entries",
+              "format=duration:stream=codec_type,width,height,r_frame_rate",
+              "-of",
+              "json",
+              targetPath,
+            ],
+            { maxBuffer: 5 * 1024 * 1024 }
+          );
+          const parsed = JSON.parse(stdout);
+          const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+          const vStream = streams.find((s) => s.codec_type === "video");
+          const aStream = streams.find((s) => s.codec_type === "audio");
+          let fps = 30;
+          if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes("/")) {
+            const [num, den] = String(vStream.r_frame_rate).split("/").map(Number);
+            if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+          }
+          const duration = Number(parsed.format?.duration);
+          return {
+            width: Number(vStream?.width) || 0,
+            height: Number(vStream?.height) || 0,
+            duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+            fps: Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : 30,
+            hasAudio: Boolean(aStream),
+          };
+        } catch {
+          return { width: 0, height: 0, duration: 0, fps: 30, hasAudio: false };
+        }
+      };
+
       let asset;
       let textExcerpt = "";
 
       if (isImage) {
-        const count = project.assets.filter((a) => a.kind === "photo").length + 1;
-        const id = `p${String(count).padStart(2, "0")}`;
+        const id = nextUniqueAssetId("p");
+        let proxyPath = filePath;
+        let thumbPath = filePath;
+        if (ext === "heic" || ext === "heif") {
+          const jpgOut = filePath.replace(/\.(heic|heif)$/i, ".jpg");
+          try {
+            await execFileAsync("sips", ["-s", "format", "jpeg", "-s", "formatOptions", "88", filePath, "--out", jpgOut]);
+            if (fs.existsSync(jpgOut)) {
+              proxyPath = jpgOut;
+              thumbPath = jpgOut;
+            }
+          } catch {
+            try {
+              await execFileAsync("ffmpeg", ["-y", "-loglevel", "error", "-i", filePath, "-q:v", "3", jpgOut]);
+              if (fs.existsSync(jpgOut)) {
+                proxyPath = jpgOut;
+                thumbPath = jpgOut;
+              }
+            } catch {
+              // keep original path if neither converter is available
+            }
+          }
+        }
+        const meta = await probeMedia(proxyPath);
+        const w = meta.width || Number(body.width) || 1920;
+        const h = meta.height || Number(body.height) || 1080;
+        const sceneNum = (project.assets || []).filter((a) => a.kind === "photo").length + 1;
         asset = {
           id,
-          path: filePath,
+          path: proxyPath,
           filename: rawName,
           kind: "photo",
-          width: Number(body.width) || 1920,
-          height: Number(body.height) || 1080,
+          width: w,
+          height: h,
           duration_sec: 3.0,
           fps: 30,
           has_audio: false,
-          proxy_path: filePath,
-          thumb_path: filePath,
+          proxy_path: proxyPath,
+          thumb_path: thumbPath,
           keyframes: [],
           captured_at: null,
           data_preview: null,
@@ -562,11 +634,8 @@ const server = http.createServer(async (req, res) => {
             contrast: 0.5,
             saturation: 0.5,
             quality_score: 90,
-            orientation:
-              (Number(body.height) || 1080) > (Number(body.width) || 1920)
-                ? "portrait"
-                : "landscape",
-            scene_group: count,
+            orientation: h > w ? "portrait" : "landscape",
+            scene_group: sceneNum,
             culled: false,
             cull_reason: null,
             dominant_hex: "#20242c",
@@ -575,64 +644,107 @@ const server = http.createServer(async (req, res) => {
             energy_curve: [],
             speech_segments: [],
             transcript: null,
-            visual_caption: `Uploaded image (${rawName}, ${(buf.length / 1024).toFixed(0)} KB)`,
+            visual_caption: `Uploaded image (${rawName}, ${w}×${h})`,
             tags: ["uploaded", "image", "reference"],
           },
         };
       } else if (isAudio) {
-        const count = project.assets.filter((a) => a.kind === "audio").length + 1;
-        const id = `a${String(count).padStart(2, "0")}`;
-        asset = {
-          id,
-          path: filePath,
-          filename: rawName,
-          kind: "audio",
-          width: 0,
-          height: 0,
-          duration_sec: 30.0,
-          fps: 0,
-          has_audio: true,
-          proxy_path: filePath,
-          thumb_path: "",
-          keyframes: [],
-          captured_at: null,
-          data_preview: null,
-          scene_config: null,
-          signals: {
-            sharpness: 0,
-            brightness: 0,
-            contrast: 0,
-            saturation: 0,
-            quality_score: 90,
-            orientation: "landscape",
-            scene_group: 0,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: `Uploaded audio (${rawName})`,
-            tags: ["uploaded", "audio"],
-          },
-        };
+        // Use Rust video-cli add-audio when available to get real duration, BPM, beats & energy curve!
+        try {
+          const analyzed = await runCli([
+            "add-audio",
+            "--file",
+            filePath,
+            "--project",
+            projectDir,
+          ]);
+          const updatedProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          return sendJson(res, 200, { asset: analyzed, project: updatedProj, textExcerpt: "" }, req);
+        } catch {
+          const meta = await probeMedia(filePath);
+          const id = nextUniqueAssetId("a");
+          asset = {
+            id,
+            path: filePath,
+            filename: rawName,
+            kind: "audio",
+            width: 0,
+            height: 0,
+            duration_sec: meta.duration || 30.0,
+            fps: 0,
+            has_audio: true,
+            proxy_path: filePath,
+            thumb_path: "",
+            keyframes: [],
+            captured_at: null,
+            data_preview: null,
+            scene_config: null,
+            signals: {
+              sharpness: 0,
+              brightness: 0,
+              contrast: 0,
+              saturation: 0,
+              quality_score: 90,
+              orientation: "landscape",
+              scene_group: 0,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: `Uploaded audio (${rawName}, ${(meta.duration || 30).toFixed(0)}s)`,
+              tags: ["uploaded", "audio"],
+            },
+          };
+        }
       } else if (isVideo) {
-        const count = project.assets.filter((a) => a.kind === "video").length + 1;
-        const id = `v${String(count).padStart(2, "0")}`;
+        const id = nextUniqueAssetId("v");
+        const meta = await probeMedia(filePath);
+        const w = meta.width || 1920;
+        const h = meta.height || 1080;
+        const dur = meta.duration || 10.0;
+        const thumbDir = path.join(projectDir, "thumbs");
+        fs.mkdirSync(thumbDir, { recursive: true });
+        const thumbOut = path.join(thumbDir, `${id}_${Date.now()}.jpg`);
+        let thumbPath = "";
+        try {
+          const seekSec = Math.min(0.5, Math.max(0, dur * 0.15)).toFixed(2);
+          await execFileAsync("ffmpeg", [
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            seekSec,
+            "-i",
+            filePath,
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=480:-2",
+            "-q:v",
+            "4",
+            thumbOut,
+          ]);
+          if (fs.existsSync(thumbOut)) thumbPath = thumbOut;
+        } catch {
+          // leave empty if ffmpeg frame extraction fails
+        }
+        const sceneNum = (project.assets || []).filter((a) => a.kind === "video").length + 1;
         asset = {
           id,
           path: filePath,
           filename: rawName,
           kind: "video",
-          width: 1920,
-          height: 1080,
-          duration_sec: 10.0,
-          fps: 30,
-          has_audio: true,
+          width: w,
+          height: h,
+          duration_sec: Math.round(dur * 100) / 100,
+          fps: meta.fps || 30,
+          has_audio: meta.hasAudio,
           proxy_path: filePath,
-          thumb_path: "",
+          thumb_path: thumbPath,
           keyframes: [],
           captured_at: null,
           data_preview: null,
@@ -643,8 +755,8 @@ const server = http.createServer(async (req, res) => {
             contrast: 0.5,
             saturation: 0.5,
             quality_score: 88,
-            orientation: "landscape",
-            scene_group: count,
+            orientation: h > w ? "portrait" : "landscape",
+            scene_group: sceneNum,
             culled: false,
             cull_reason: null,
             dominant_hex: "#20242c",
@@ -653,14 +765,13 @@ const server = http.createServer(async (req, res) => {
             energy_curve: [],
             speech_segments: [],
             transcript: null,
-            visual_caption: `Uploaded video (${rawName}, ${(buf.length / (1024 * 1024)).toFixed(1)} MB)`,
+            visual_caption: `Uploaded video (${rawName}, ${dur.toFixed(1)}s, ${w}×${h})`,
             tags: ["uploaded", "video"],
           },
         };
       } else {
         // Document / Data file (.csv, .md, .txt, .json, .pdf, .srt, etc.)
-        const count = project.assets.filter((a) => a.kind === "data").length + 1;
-        const id = `d${String(count).padStart(2, "0")}`;
+        const id = nextUniqueAssetId("d");
         let decoded = "";
         if (ext === "pdf") {
           // Extract readable ASCII/UTF-8 text runs from PDF cleanly without external binary deps

@@ -73,6 +73,7 @@ interface TimelinePanelProps {
   onSplitAtPlayhead: () => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onAddGraphic: (atTime: number) => void;
+  onDuplicateOverlay?: (overlayId: string) => void;
   onUpdateOverlay: (ov: OverlayClip) => void;
   onDeleteOverlay: (overlayId: string) => void;
   onColorLookChange: (look: ColorLook) => void;
@@ -121,6 +122,7 @@ export function TimelinePanel({
   onSplitAtPlayhead,
   onMoveClip,
   onAddGraphic,
+  onDuplicateOverlay,
   onUpdateOverlay,
   onDeleteOverlay,
   onColorLookChange,
@@ -184,8 +186,16 @@ export function TimelinePanel({
   const [ctxMenu, setCtxMenu] = useState<
     | { kind: "clip"; clip: VideoClip; x: number; y: number }
     | { kind: "overlay"; ov: OverlayClip; x: number; y: number }
+    | { kind: "audio"; audio: AudioClip; x: number; y: number }
     | null
   >(null);
+  const [draggingBinKind, setDraggingBinKind] = useState<string | null>(null);
+  const [liveV2, setLiveV2] = useState<{ id: string; start: number; duration: number } | null>(null);
+  const [liveAudioDur, setLiveAudioDur] = useState<number | null>(null);
+  const v2DragRef = useRef<{ clip: VideoClip; mode: "move" | "resize"; startX: number } | null>(null);
+  const v2DidDragRef = useRef(false);
+  const overlayDidDragRef = useRef(false);
+  const a2ResizeDragRef = useRef<{ startX: number; baseDur: number; maxDur: number } | null>(null);
   const clipMoreRef = useRef<HTMLDivElement | null>(null);
   const graphicTextInputRef = useRef<HTMLInputElement | null>(null);
   const resizeDragYRef = useRef<number | null>(null);
@@ -293,6 +303,15 @@ export function TimelinePanel({
   }, [onSelectClip]);
 
   useEffect(() => {
+    const onBinDrag = (e: Event) => {
+      const detail = (e as CustomEvent<{ kind?: string } | null>).detail;
+      setDraggingBinKind(detail?.kind ?? null);
+    };
+    window.addEventListener("cutgraph:bin-drag", onBinDrag);
+    return () => window.removeEventListener("cutgraph:bin-drag", onBinDrag);
+  }, []);
+
+  useEffect(() => {
     if (!ctxMenu) return;
     const close = () => setCtxMenu(null);
     window.addEventListener("mousedown", close);
@@ -351,6 +370,11 @@ export function TimelinePanel({
         setPxPerSec((z) => Math.max(14, z - 8));
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && key === "d" && selectedOverlayId && onDuplicateOverlay) {
+        e.preventDefault();
+        onDuplicateOverlay(selectedOverlayId);
+        return;
+      }
       if (e.key === "Delete" || e.key === "Backspace") {
         if (selectedOverlayId) {
           e.preventDefault();
@@ -367,7 +391,7 @@ export function TimelinePanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio]);
+  }, [timeline, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
 
   const totalDur = timeline ? Math.max(timelineDuration(timeline), 12) : 12;
   const laneWidth = Math.max(760, Math.ceil(totalDur * pxPerSec) + 80);
@@ -1722,10 +1746,14 @@ export function TimelinePanel({
                     }}
                     title="Click to inspect · Drag to move timing · Drag right edge to resize duration"
                     onClick={() => {
+                      if (overlayDidDragRef.current) {
+                        overlayDidDragRef.current = false;
+                        return;
+                      }
                       onSelectClip(null);
                       setAudioSelected(false);
                       setSelectedOverlayId(ov.id);
-                      onSeek(ov.timeline_start + 0.5);
+                      onSeek(ov.timeline_start + Math.min(0.4, ov.duration * 0.35));
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -1738,12 +1766,14 @@ export function TimelinePanel({
                     onPointerDown={(e) => {
                       if ((e.target as HTMLElement).dataset.resize === "1") return;
                       e.stopPropagation();
+                      overlayDidDragRef.current = false;
                       e.currentTarget.setPointerCapture(e.pointerId);
                       overlayDragRef.current = { ov, mode: "move", startX: e.clientX };
                     }}
                     onPointerMove={(e) => {
                       const drag = overlayDragRef.current;
                       if (!drag || drag.mode !== "move" || drag.ov.id !== ov.id) return;
+                      if (Math.abs(e.clientX - drag.startX) > 4) overlayDidDragRef.current = true;
                       const deltaSec = (e.clientX - drag.startX) / pxPerSec;
                       const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.ov.timeline_start + deltaSec));
                       const snap = snapTime(rawStart);
@@ -1758,6 +1788,7 @@ export function TimelinePanel({
                       if (!drag || drag.mode !== "move") return;
                       const deltaSec = (e.clientX - drag.startX) / pxPerSec;
                       if (Math.abs(deltaSec) > 0.08) {
+                        overlayDidDragRef.current = true;
                         const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.ov.timeline_start + deltaSec));
                         const snap = snapTime(rawStart);
                         onUpdateOverlay({ ...drag.ov, timeline_start: snap.time });
@@ -1811,8 +1842,8 @@ export function TimelinePanel({
               </div>
             </div>
 
-            {v2.length > 0 && (
-              <div className="track-row" style={{ height: 34 }}>
+            {(v2.length > 0 || (draggingBinKind && draggingBinKind !== "audio" && draggingBinKind !== "data")) && (
+              <div className="track-row" style={{ height: 36 }}>
                 <div className="track-label">V2</div>
                 <div
                   className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
@@ -1827,8 +1858,26 @@ export function TimelinePanel({
                       setBinDropTarget((cur) => (cur?.track === "v2" ? null : cur));
                     }
                   }}
-                  onDrop={(e) => handleTrackBinDrop("v2", e)}
+                  onDrop={(e) => {
+                    setDraggingBinKind(null);
+                    handleTrackBinDrop("v2", e);
+                  }}
                 >
+                  {v2.length === 0 && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        left: 12,
+                        top: "50%",
+                        transform: "translateY(-50%)",
+                        fontSize: 10.5,
+                        color: "var(--text-3)",
+                        pointerEvents: "none",
+                      }}
+                    >
+                      Drop photo or video here to layer as Picture-in-Picture / Split-Screen B-Roll
+                    </span>
+                  )}
                   {binDropTarget?.track === "v2" && (
                     <div
                       className="timeline-drop-indicator"
@@ -1837,20 +1886,74 @@ export function TimelinePanel({
                   )}
                   {v2.map((clip) => {
                     const asset = assetById(assets, clip.asset_id);
+                    const isLiveV2 = liveV2?.id === clip.id;
+                    const dispStart = isLiveV2 ? liveV2.start : clip.timeline_start;
+                    const dispDur = isLiveV2 ? liveV2.duration : clip.duration;
                     return (
                       <div
                         key={clip.id}
                         className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
                         style={{
-                          left: clip.timeline_start * pxPerSec,
-                          width: Math.max(42, clip.duration * pxPerSec - 2),
-                          background: "rgba(245, 182, 66, 0.18)",
-                          borderColor: "rgba(245, 182, 66, 0.45)",
+                          left: dispStart * pxPerSec,
+                          width: Math.max(46, dispDur * pxPerSec - 2),
+                          background: isLiveV2
+                            ? "rgba(245, 182, 66, 0.28)"
+                            : "rgba(245, 182, 66, 0.16)",
+                          borderColor: isLiveV2
+                            ? "rgba(251, 191, 36, 0.8)"
+                            : "rgba(245, 182, 66, 0.42)",
+                          cursor: isLiveV2 ? "grabbing" : "grab",
+                          zIndex: isLiveV2 ? 10 : undefined,
                         }}
+                        title="Click to inspect · Drag to reposition timing · Drag right edge to resize"
                         onClick={() => {
+                          if (v2DidDragRef.current) {
+                            v2DidDragRef.current = false;
+                            return;
+                          }
                           setSelectedOverlayId(null);
+                          setAudioSelected(false);
                           onSelectClip(clip.id);
                           onSeek(clip.timeline_start + 0.05);
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSelectedOverlayId(null);
+                          setAudioSelected(false);
+                          onSelectClip(clip.id);
+                          setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
+                        }}
+                        onPointerDown={(e) => {
+                          if ((e.target as HTMLElement).dataset.resize === "1") return;
+                          e.stopPropagation();
+                          v2DidDragRef.current = false;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          v2DragRef.current = { clip, mode: "move", startX: e.clientX };
+                        }}
+                        onPointerMove={(e) => {
+                          const drag = v2DragRef.current;
+                          if (!drag || drag.mode !== "move" || drag.clip.id !== clip.id) return;
+                          if (Math.abs(e.clientX - drag.startX) > 4) v2DidDragRef.current = true;
+                          const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                          const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.clip.timeline_start + deltaSec));
+                          const snap = snapTime(rawStart);
+                          setSnapGuideTime(snap.snapped ? snap.time : null);
+                          setLiveV2({ id: clip.id, start: snap.time, duration: drag.clip.duration });
+                        }}
+                        onPointerUp={(e) => {
+                          const drag = v2DragRef.current;
+                          v2DragRef.current = null;
+                          setLiveV2(null);
+                          setSnapGuideTime(null);
+                          if (!drag || drag.mode !== "move") return;
+                          const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                          if (Math.abs(deltaSec) > 0.08) {
+                            v2DidDragRef.current = true;
+                            const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.clip.timeline_start + deltaSec));
+                            const snap = snapTime(rawStart);
+                            onUpdateClip({ ...drag.clip, timeline_start: Math.round(snap.time * 10) / 10 });
+                          }
                         }}
                       >
                         {asset?.thumb_path && (
@@ -1862,7 +1965,45 @@ export function TimelinePanel({
                         )}
                         <span className="clip-name" style={{ color: "var(--amber)" }}>
                           PiP · {clip.label || clip.asset_id}
+                          {isLiveV2 ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""}
                         </span>
+                        <div
+                          data-resize="1"
+                          className="v2-resize-handle"
+                          title="Drag right edge to resize V2 clip duration"
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            v2DragRef.current = { clip, mode: "resize", startX: e.clientX };
+                          }}
+                          onPointerMove={(e) => {
+                            const drag = v2DragRef.current;
+                            if (!drag || drag.mode !== "resize" || drag.clip.id !== clip.id) return;
+                            e.stopPropagation();
+                            const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                            const rawEnd = drag.clip.timeline_start + Math.max(0.6, drag.clip.duration + deltaSec);
+                            const snap = snapTime(rawEnd, drag.clip.timeline_start + drag.clip.duration);
+                            setSnapGuideTime(snap.snapped ? snap.time : null);
+                            const nextDur = Math.max(0.6, Math.round((snap.time - drag.clip.timeline_start) * 10) / 10);
+                            setLiveV2({ id: clip.id, start: drag.clip.timeline_start, duration: nextDur });
+                          }}
+                          onPointerUp={(e) => {
+                            e.stopPropagation();
+                            const drag = v2DragRef.current;
+                            v2DragRef.current = null;
+                            setLiveV2(null);
+                            setSnapGuideTime(null);
+                            if (!drag || drag.mode !== "resize") return;
+                            const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                            if (Math.abs(deltaSec) > 0.08) {
+                              const rawEnd = drag.clip.timeline_start + Math.max(0.6, drag.clip.duration + deltaSec);
+                              const snap = snapTime(rawEnd, drag.clip.timeline_start + drag.clip.duration);
+                              const nextDur = Math.max(0.6, Math.round((snap.time - drag.clip.timeline_start) * 10) / 10);
+                              onUpdateClip({ ...drag.clip, duration: nextDur });
+                            }
+                          }}
+                        />
                       </div>
                     );
                   })}
@@ -2129,11 +2270,12 @@ export function TimelinePanel({
                 onDrop={(e) => handleTrackBinDrop("a2", e)}
               >
                 {primaryAudio && (() => {
-                  const audioWidthPx = Math.max(60, primaryAudio.duration * pxPerSec);
+                  const effAudioDur = liveAudioDur ?? primaryAudio.duration;
+                  const audioWidthPx = Math.max(60, effAudioDur * pxPerSec);
                   const effFadeIn = liveAudioEdit ? liveAudioEdit.fade_in : primaryAudio.fade_in;
                   const effFadeOut = liveAudioEdit ? liveAudioEdit.fade_out : primaryAudio.fade_out;
                   const effVol = liveAudioEdit ? liveAudioEdit.volume : primaryAudio.volume;
-                  const safeAudioDur = Math.max(0.05, primaryAudio.duration);
+                  const safeAudioDur = Math.max(0.05, effAudioDur);
                   const canvasH = 48;
                   const usableH = canvasH - 6;
                   const baseY = canvasH - 2;
@@ -2253,8 +2395,16 @@ export function TimelinePanel({
                         padding: "3px 6px",
                         cursor: "ew-resize",
                       }}
-                      title="Drag white dots for Fade In/Out · Drag white line up/down for Volume · Drag waveform to scrub"
+                      title="Drag white dots for Fade In/Out · Drag white line up/down for Volume · Drag right edge to trim · Right-click for options"
                       data-testid="a2-audio-clip"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSelectClip(null);
+                        setSelectedOverlayId(null);
+                        setAudioSelected(true);
+                        setCtxMenu({ kind: "audio", audio: primaryAudio, x: e.clientX, y: e.clientY });
+                      }}
                       onPointerDown={(e) => {
                         if ((e.target as HTMLElement).closest("[data-a2-handle='1']")) return;
                         e.stopPropagation();
@@ -2392,7 +2542,73 @@ export function TimelinePanel({
                           ? ` · ${Math.round(audioAsset.signals.bpm)} BPM`
                           : ""}
                         {effVol !== 1 ? ` · ${Math.round(effVol * 100)}%` : ""}
+                        {liveAudioDur !== null ? ` · ${liveAudioDur.toFixed(1)}s` : ""}
                       </span>
+
+                      <div
+                        data-a2-handle="1"
+                        data-testid="a2-trim-handle"
+                        className="a2-trim-handle"
+                        title="Drag right edge to trim or extend soundtrack length"
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          const maxDur =
+                            audioAsset && audioAsset.duration_sec > 0
+                              ? Math.max(1, audioAsset.duration_sec - primaryAudio.source_in)
+                              : Math.max(totalDur + 30, primaryAudio.duration + 30);
+                          a2ResizeDragRef.current = {
+                            startX: e.clientX,
+                            baseDur: primaryAudio.duration,
+                            maxDur,
+                          };
+                          setLiveAudioDur(primaryAudio.duration);
+                        }}
+                        onPointerMove={(e) => {
+                          const st = a2ResizeDragRef.current;
+                          if (!st) return;
+                          e.stopPropagation();
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          const rawEnd =
+                            primaryAudio.timeline_start +
+                            Math.max(1.0, Math.min(st.maxDur, st.baseDur + deltaSec));
+                          const snap = snapTime(rawEnd, primaryAudio.timeline_start + st.baseDur);
+                          setSnapGuideTime(snap.snapped ? snap.time : null);
+                          const nextDur = Math.max(
+                            1.0,
+                            Math.min(
+                              st.maxDur,
+                              Math.round((snap.time - primaryAudio.timeline_start) * 10) / 10
+                            )
+                          );
+                          setLiveAudioDur(nextDur);
+                        }}
+                        onPointerUp={(e) => {
+                          const st = a2ResizeDragRef.current;
+                          a2ResizeDragRef.current = null;
+                          setSnapGuideTime(null);
+                          if (!st) return;
+                          e.stopPropagation();
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          setLiveAudioDur(null);
+                          if (Math.abs(deltaSec) > 0.08) {
+                            const rawEnd =
+                              primaryAudio.timeline_start +
+                              Math.max(1.0, Math.min(st.maxDur, st.baseDur + deltaSec));
+                            const snap = snapTime(rawEnd, primaryAudio.timeline_start + st.baseDur);
+                            const nextDur = Math.max(
+                              1.0,
+                              Math.min(
+                                st.maxDur,
+                                Math.round((snap.time - primaryAudio.timeline_start) * 10) / 10
+                              )
+                            );
+                            onUpdateAudio({ ...primaryAudio, duration: nextDur });
+                          }
+                        }}
+                      />
                     </div>
                   );
                 })()}
@@ -2543,8 +2759,22 @@ export function TimelinePanel({
                 <kbd>⌫</kbd>
               </button>
             </>
-          ) : (
+          ) : ctxMenu.kind === "overlay" ? (
             <>
+              {onDuplicateOverlay && (
+                <button
+                  type="button"
+                  className="clip-context-item"
+                  onClick={() => {
+                    onDuplicateOverlay(ctxMenu.ov.id);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Copy size={12} />
+                  <span>Duplicate Graphic</span>
+                  <kbd>⌘D</kbd>
+                </button>
+              )}
               <button
                 type="button"
                 className="clip-context-item"
@@ -2557,6 +2787,7 @@ export function TimelinePanel({
                 <span>Edit Graphic with AI</span>
                 <kbd>⌘K</kbd>
               </button>
+              <div className="add-context-divider" />
               <button
                 type="button"
                 className="clip-context-item danger"
@@ -2568,6 +2799,58 @@ export function TimelinePanel({
               >
                 <Trash2 size={12} />
                 <span>Delete Graphic</span>
+                <kbd>⌫</kbd>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="clip-context-item"
+                onClick={() => {
+                  onUpdateAudio({
+                    ...ctxMenu.audio,
+                    duck_under_speech: !ctxMenu.audio.duck_under_speech,
+                  });
+                  setCtxMenu(null);
+                }}
+              >
+                <Volume2 size={12} />
+                <span>
+                  {ctxMenu.audio.duck_under_speech ? "Disable Auto-Duck" : "Enable Auto-Duck"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="clip-context-item"
+                onClick={() => {
+                  const v1End = v1.reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 10);
+                  const maxA =
+                    audioAsset && audioAsset.duration_sec > 0
+                      ? Math.max(1, audioAsset.duration_sec - ctxMenu.audio.source_in)
+                      : v1End;
+                  onUpdateAudio({
+                    ...ctxMenu.audio,
+                    duration: Math.round(Math.min(v1End, maxA) * 10) / 10,
+                  });
+                  setCtxMenu(null);
+                }}
+              >
+                <Scissors size={12} />
+                <span>Match Video Length</span>
+              </button>
+              <div className="add-context-divider" />
+              <button
+                type="button"
+                className="clip-context-item danger"
+                onClick={() => {
+                  onDeleteAudio(ctxMenu.audio.id);
+                  setAudioSelected(false);
+                  setCtxMenu(null);
+                }}
+              >
+                <Trash2 size={12} />
+                <span>Remove Soundtrack</span>
                 <kbd>⌫</kbd>
               </button>
             </>
