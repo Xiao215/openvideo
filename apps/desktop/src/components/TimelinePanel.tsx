@@ -52,8 +52,8 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
+import { FxLivePreviewCanvas } from "./FxLivePreviewCanvas";
 import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
-import { MotionPreviewThumb } from "./MotionPreviewThumb";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 
@@ -3589,12 +3589,17 @@ export function TimelinePanel({
         </div>
       )}
 
-      {/* Rich Animated FX Hover Preview Popover (replaces generic browser tooltip) */}
+      {/* Real 60fps Live-Rendered FX Hover Preview Popover (exact Canvas2D effect over underlying V1 frame!) */}
       {hoveredFx && !ctxMenu && !liveOverlay && (() => {
         const meta = classifyFxOverlay(hoveredFx.ov);
         const startT = hoveredFx.ov.timeline_start;
         const endT = startT + hoveredFx.ov.duration;
-        const cardW = 224;
+        const sampleT = startT + hoveredFx.ov.duration * 0.4;
+        const underClip =
+          v1.find((c) => sampleT >= c.timeline_start && sampleT <= c.timeline_start + c.duration) ??
+          v1[0];
+        const underAsset = underClip ? assetById(assets, underClip.asset_id) : undefined;
+        const cardW = 240;
         const left = Math.max(
           10,
           Math.min(
@@ -3602,7 +3607,7 @@ export function TimelinePanel({
             hoveredFx.x - cardW / 2
           )
         );
-        const top = Math.max(52, hoveredFx.y - 196);
+        const top = Math.max(52, hoveredFx.y - 206);
         return (
           <div
             className="fx-hover-card"
@@ -3610,7 +3615,12 @@ export function TimelinePanel({
             data-testid="fx-hover-preview"
           >
             <div className="fx-hover-thumb">
-              <MotionPreviewThumb kind={meta.previewKind} accent={meta.accent} />
+              <FxLivePreviewCanvas
+                overlay={hoveredFx.ov}
+                assets={assets}
+                backdropThumbPath={underAsset?.thumb_path ?? null}
+                accentColor={meta.accent}
+              />
             </div>
             <div className="fx-hover-body">
               <div className="fx-hover-meta-row">
