@@ -2249,6 +2249,83 @@ export default function App() {
           return repackV1Timeline({ ...tl, video_clips: [...v1, ...other] }, true);
         })
       }
+      onMoveClipTrack={(clipId: string, targetTrack: 1 | 2, atTime: number) => {
+        void updateActiveTimeline((tl) => {
+          const target = tl.video_clips.find((c) => c.id === clipId);
+          if (!target || target.track === targetTrack) return tl;
+          const cleanTime = Math.max(0, Math.round(atTime * 10) / 10);
+
+          if (targetTrack === 2) {
+            const promoted: VideoClip = {
+              ...target,
+              track: 2,
+              timeline_start: cleanTime,
+              layout: target.layout && target.layout !== "full" ? target.layout : "pip",
+              motion:
+                target.motion.start_scale >= 0.8
+                  ? {
+                      start_scale: 0.34,
+                      end_scale: 0.34,
+                      start_x: 0.8,
+                      start_y: 0.22,
+                      end_x: 0.8,
+                      end_y: 0.22,
+                      easing: "ease_in_out",
+                    }
+                  : target.motion,
+            };
+            const remaining = tl.video_clips.filter((c) => c.id !== clipId);
+            const repacked = repackV1Timeline({ ...tl, video_clips: [...remaining, promoted] }, true);
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail: `Moved to V2 (PiP) · ${target.label || target.asset_id}`,
+              })
+            );
+            return repacked;
+          }
+
+          // targetTrack === 1: bring V2 clip cleanly into V1 main filmstrip at dropped slot!
+          const v1Sorted = tl.video_clips
+            .filter((c) => c.track === 1 && c.id !== clipId)
+            .sort((a, b) => a.timeline_start - b.timeline_start);
+          const others = tl.video_clips.filter((c) => c.track !== 1 && c.id !== clipId);
+          let insertIdx = v1Sorted.findIndex(
+            (c) => c.timeline_start + c.duration * 0.5 > cleanTime
+          );
+          if (insertIdx < 0) insertIdx = v1Sorted.length;
+
+          const demoted: VideoClip = {
+            ...target,
+            track: 1,
+            layout: "full",
+            motion:
+              target.motion.start_scale < 0.8
+                ? {
+                    start_scale: 1.0,
+                    end_scale: 1.09,
+                    start_x: 0.48,
+                    start_y: 0.5,
+                    end_x: 0.52,
+                    end_y: 0.5,
+                    easing: "ease_in_out",
+                  }
+                : target.motion,
+          };
+          const nextV1 = [...v1Sorted];
+          nextV1.splice(insertIdx, 0, demoted);
+          const repacked = repackV1Timeline(
+            { ...tl, video_clips: [...nextV1, ...others] },
+            true
+          );
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail: `Moved to V1 (#${insertIdx + 1}) · ${target.label || target.asset_id}`,
+            })
+          );
+          return repacked;
+        });
+        setSelectedClipId(clipId);
+      }}
       onUpdateAudio={(audio: AudioClip) =>
         void updateActiveTimeline((tl) => ({
           ...tl,

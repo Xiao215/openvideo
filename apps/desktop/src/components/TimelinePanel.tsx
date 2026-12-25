@@ -95,6 +95,7 @@ interface TimelinePanelProps {
   onSetScene3dStyle?: (assetId: string, style: "wrapped" | "editorial" | "modern" | "journal") => void;
   onDuplicateClip: (clipId: string) => void;
   onReorderV1Clip: (draggedId: string, targetId: string) => void;
+  onMoveClipTrack?: (clipId: string, targetTrack: 1 | 2, atTime: number) => void;
   onUpdateAudio: (audio: AudioClip) => void;
   onDeleteAudio: (audioId: string) => void;
   onDeleteClip: (clipId: string) => void;
@@ -151,6 +152,7 @@ export function TimelinePanel({
   onSetScene3dStyle,
   onDuplicateClip,
   onReorderV1Clip,
+  onMoveClipTrack,
   onUpdateAudio,
   onDeleteAudio,
   onDeleteClip,
@@ -239,7 +241,13 @@ export function TimelinePanel({
     x: number;
     y: number;
   } | null>(null);
-  const [liveV2, setLiveV2] = useState<{ id: string; start: number; duration: number } | null>(null);
+  const [liveV2, setLiveV2] = useState<{
+    id: string;
+    start: number;
+    duration: number;
+    dropToV1?: boolean;
+  } | null>(null);
+  const v1LaneRef = useRef<HTMLDivElement | null>(null);
   const [liveAudioDur, setLiveAudioDur] = useState<number | null>(null);
   const [recordingVo, setRecordingVo] = useState(false);
   const [voElapsed, setVoElapsed] = useState(0);
@@ -677,10 +685,16 @@ export function TimelinePanel({
     track: "v1" | "v2" | "a2",
     e: React.DragEvent<HTMLDivElement>
   ) => {
-    // Support dropping a V1 clip onto the empty space of V1 to move it to the end
-    if (track === "v1" && isClipReorderDrag(e)) {
+    // Support dragging a V1 clip within V1 OR up onto V2!
+    if ((track === "v1" || track === "v2") && isClipReorderDrag(e)) {
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
+      if (track === "v2" && onMoveClipTrack) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
+        const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+        setBinDropTarget({ track: "v2", xPx, atTime });
+      }
       return;
     }
     const isBin = Boolean(onDropAssetOnTrack) && isBinAssetDrag(e);
@@ -701,6 +715,22 @@ export function TimelinePanel({
     setBinDropTarget(null);
     setDraggingOsFiles(false);
     timelineOsDragDepthRef.current = 0;
+
+    // V1 clip dragged up onto V2 track -> promote to V2 Picture-in-Picture / overlay!
+    if (track === "v2" && onMoveClipTrack && isClipReorderDrag(e)) {
+      const clipId = draggedClipId || e.dataTransfer.getData("application/x-cutgraph-clip");
+      if (clipId) {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = e.currentTarget.getBoundingClientRect();
+        const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
+        const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+        onMoveClipTrack(clipId, 2, atTime);
+      }
+      setDraggedClipId(null);
+      setReorderHover(null);
+      return;
+    }
 
     // Dropped a V1 clip on empty V1 lane space -> move clip to start or end based on position
     if (track === "v1" && draggedClipId && v1.length > 1) {
@@ -2199,44 +2229,41 @@ export function TimelinePanel({
               </div>
             </div>
 
-            {(v2.length > 0 ||
-              draggingOsFiles ||
-              (draggingBinKind && draggingBinKind !== "audio" && draggingBinKind !== "data")) && (
-              <div className="track-row" style={{ height: 38 }}>
-                <div className="track-label track-accent-v2">V2</div>
-                <div
-                  className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
-                  style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
-                  data-testid="v2-track-lane"
-                  onPointerDown={handleEmptyLanePointerDown}
-                  onPointerMove={handleEmptyLanePointerMove}
-                  onPointerUp={handleEmptyLanePointerUp}
-                  onDragOver={(e) => handleTrackBinDragOver("v2", e)}
-                  onDragLeave={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                      setBinDropTarget((cur) => (cur?.track === "v2" ? null : cur));
-                    }
-                  }}
-                  onDrop={(e) => {
-                    setDraggingBinKind(null);
-                    handleTrackBinDrop("v2", e);
-                  }}
-                >
-                  {v2.length === 0 && (
-                    <span
-                      style={{
-                        position: "absolute",
-                        left: 12,
-                        top: "50%",
-                        transform: "translateY(-50%)",
-                        fontSize: 10.5,
-                        color: "var(--text-3)",
-                        pointerEvents: "none",
-                      }}
-                    >
-                      Drop photo or video here to layer as Picture-in-Picture / Split-Screen B-Roll
-                    </span>
-                  )}
+            <div className="track-row" style={{ height: v2.length > 0 ? 38 : 28 }}>
+              <div className="track-label track-accent-v2">V2</div>
+              <div
+                className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
+                style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
+                data-testid="v2-track-lane"
+                onPointerDown={handleEmptyLanePointerDown}
+                onPointerMove={handleEmptyLanePointerMove}
+                onPointerUp={handleEmptyLanePointerUp}
+                onDragOver={(e) => handleTrackBinDragOver("v2", e)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setBinDropTarget((cur) => (cur?.track === "v2" ? null : cur));
+                  }
+                }}
+                onDrop={(e) => {
+                  setDraggingBinKind(null);
+                  handleTrackBinDrop("v2", e);
+                }}
+              >
+                {v2.length === 0 && (draggingBinKind || draggingOsFiles || draggedClipId) && (
+                  <span
+                    style={{
+                      position: "absolute",
+                      left: 12,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      fontSize: 10.5,
+                      color: "var(--text-3)",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    Drop here to layer as Picture-in-Picture / B-Roll
+                  </span>
+                )}
                   {binDropTarget?.track === "v2" && (
                     <div
                       className="timeline-drop-indicator"
@@ -2264,7 +2291,7 @@ export function TimelinePanel({
                           cursor: isLiveV2 ? "grabbing" : "grab",
                           zIndex: isLiveV2 ? 10 : undefined,
                         }}
-                        title="Click to inspect · Drag to reposition timing · Drag right edge to resize"
+                        title="Click to inspect · Drag horizontally to time or down onto V1 · Drag right edge to resize"
                         onClick={() => {
                           if (v2DidDragRef.current) {
                             v2DidDragRef.current = false;
@@ -2293,19 +2320,60 @@ export function TimelinePanel({
                         onPointerMove={(e) => {
                           const drag = v2DragRef.current;
                           if (!drag || drag.mode !== "move" || drag.clip.id !== clip.id) return;
-                          if (Math.abs(e.clientX - drag.startX) > 4) v2DidDragRef.current = true;
+                          const v1Rect = v1LaneRef.current?.getBoundingClientRect();
+                          const overV1 =
+                            Boolean(onMoveClipTrack) &&
+                            Boolean(v1Rect) &&
+                            e.clientY >= v1Rect!.top - 4 &&
+                            e.clientY <= v1Rect!.bottom + 14;
+                          if (Math.abs(e.clientX - drag.startX) > 4 || overV1) {
+                            v2DidDragRef.current = true;
+                          }
+                          if (overV1 && v1Rect) {
+                            const xPx = Math.max(0, Math.min(laneWidth, e.clientX - v1Rect.left));
+                            const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+                            setBinDropTarget({ track: "v1", xPx, atTime });
+                            setSnapGuideTime(null);
+                            setLiveV2({
+                              id: clip.id,
+                              start: atTime,
+                              duration: drag.clip.duration,
+                              dropToV1: true,
+                            });
+                            return;
+                          }
+                          setBinDropTarget((cur) => (cur?.track === "v1" ? null : cur));
                           const deltaSec = (e.clientX - drag.startX) / pxPerSec;
                           const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.clip.timeline_start + deltaSec));
                           const snap = snapTime(rawStart);
                           setSnapGuideTime(snap.snapped ? snap.time : null);
-                          setLiveV2({ id: clip.id, start: snap.time, duration: drag.clip.duration });
+                          setLiveV2({
+                            id: clip.id,
+                            start: snap.time,
+                            duration: drag.clip.duration,
+                            dropToV1: false,
+                          });
                         }}
                         onPointerUp={(e) => {
                           const drag = v2DragRef.current;
                           v2DragRef.current = null;
                           setLiveV2(null);
                           setSnapGuideTime(null);
+                          setBinDropTarget((cur) => (cur?.track === "v1" ? null : cur));
                           if (!drag || drag.mode !== "move") return;
+                          const v1Rect = v1LaneRef.current?.getBoundingClientRect();
+                          const droppedOnV1 =
+                            Boolean(onMoveClipTrack) &&
+                            Boolean(v1Rect) &&
+                            e.clientY >= v1Rect!.top - 4 &&
+                            e.clientY <= v1Rect!.bottom + 14;
+                          if (droppedOnV1 && v1Rect && onMoveClipTrack) {
+                            v2DidDragRef.current = true;
+                            const xPx = Math.max(0, Math.min(laneWidth, e.clientX - v1Rect.left));
+                            const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
+                            onMoveClipTrack(drag.clip.id, 1, atTime);
+                            return;
+                          }
                           const deltaSec = (e.clientX - drag.startX) / pxPerSec;
                           if (Math.abs(deltaSec) > 0.08) {
                             v2DidDragRef.current = true;
@@ -2324,8 +2392,11 @@ export function TimelinePanel({
                           />
                         )}
                         <span className="clip-name" style={{ color: "var(--amber)" }}>
-                          PiP · {clip.label || clip.asset_id}
-                          {isLiveV2 ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""}
+                          {isLiveV2 && liveV2.dropToV1
+                            ? `↓ Drop on V1 (${dispStart.toFixed(1)}s)`
+                            : `PiP · ${clip.label || clip.asset_id}${
+                                isLiveV2 ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""
+                              }`}
                         </span>
                         <div
                           data-resize="1"
@@ -2369,11 +2440,11 @@ export function TimelinePanel({
                   })}
                 </div>
               </div>
-            )}
 
             <div className="track-row" style={{ height: 66 }}>
               <div className="track-label track-accent-v1">V1</div>
               <div
+                ref={v1LaneRef}
                 className={`track-lane v1-filmstrip-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
                 style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
                 data-testid="v1-track-lane"
