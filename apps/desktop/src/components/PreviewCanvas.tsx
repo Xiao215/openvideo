@@ -2150,19 +2150,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         </div>
       </div>
 
-      <div className="transport-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      <div className={`transport-bar ${hasPendingDiff ? "has-diff" : ""}`}>
+        <div className="transport-left">
           <button
-            className={`btn btn-sm ${pinMode ? "toolbar-btn-active" : ""}`}
+            className={`btn btn-sm transport-pin ${pinMode ? "toolbar-btn-active" : ""}`}
             onClick={() => setPinMode((v) => !v)}
             title="Click anywhere on the video frame to zoom or direct the agent spatially"
           >
             <Crosshair size={13} />
-            {pinMode ? "Click Frame…" : "Spatial Pin"}
+            <span className="transport-pin-label">{pinMode ? "Click Frame…" : "Spatial Pin"}</span>
           </button>
 
           {hasPendingDiff && (
-            <div className="pill-group" role="group" aria-label="Diff before after preview">
+            <div className="pill-group transport-diff" role="group" aria-label="Diff before after preview">
               <button
                 className={`pill-btn ${diffPreviewMode === "before" ? "active" : ""}`}
                 onClick={() => onDiffPreviewModeChange("before")}
@@ -2218,97 +2218,99 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           </button>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button
-            className="btn btn-sm"
-            onClick={() => setMuted((m) => !m)}
-            title={muted ? "Unmute audio" : "Mute audio"}
-            aria-label={muted ? "Unmute audio" : "Mute audio"}
-          >
-            {muted ? <VolumeX size={13} color="var(--red)" /> : <Volume2 size={13} />}
-          </button>
-          <input
-            aria-label="Master volume"
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={muted ? 0 : masterVol}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setMasterVol(v);
-              if (v > 0 && muted) setMuted(false);
-            }}
-            style={{ width: 58, padding: 0, accentColor: "var(--accent)" }}
-          />
-          {(() => {
-            let level = 0;
-            if (!muted && timeline && isPlaying) {
-              // Sample exact cached PCM peak from soundtrack + active V1 video audio
-              if (primaryAudio && primaryAudioAsset && currentTime >= primaryAudio.timeline_start) {
-                const rel = currentTime - primaryAudio.timeline_start;
-                if (rel >= 0 && rel <= primaryAudio.duration) {
-                  const wf = getCachedWaveform(mediaUrl(primaryAudioAsset.path));
-                  if (wf && wf.peaks.length > 0) {
-                    const idx = Math.min(
-                      wf.peaks.length - 1,
-                      Math.max(0, Math.floor((primaryAudio.source_in + rel) * wf.bucketsPerSec))
-                    );
-                    const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
-                    let env = 1;
-                    if (primaryAudio.fade_in > 0 && rel < primaryAudio.fade_in) {
-                      env *= rel / primaryAudio.fade_in;
+        <div className="transport-right">
+          <div className="transport-audio">
+            <button
+              className="btn btn-sm"
+              onClick={() => setMuted((m) => !m)}
+              title={muted ? "Unmute audio" : "Mute audio"}
+              aria-label={muted ? "Unmute audio" : "Mute audio"}
+            >
+              {muted ? <VolumeX size={13} color="var(--red)" /> : <Volume2 size={13} />}
+            </button>
+            <input
+              aria-label="Master volume"
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : masterVol}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setMasterVol(v);
+                if (v > 0 && muted) setMuted(false);
+              }}
+              className="transport-vol-slider"
+            />
+            {(() => {
+              let level = 0;
+              if (!muted && timeline && isPlaying) {
+                // Sample exact cached PCM peak from soundtrack + active V1 video audio
+                if (primaryAudio && primaryAudioAsset && currentTime >= primaryAudio.timeline_start) {
+                  const rel = currentTime - primaryAudio.timeline_start;
+                  if (rel >= 0 && rel <= primaryAudio.duration) {
+                    const wf = getCachedWaveform(mediaUrl(primaryAudioAsset.path));
+                    if (wf && wf.peaks.length > 0) {
+                      const idx = Math.min(
+                        wf.peaks.length - 1,
+                        Math.max(0, Math.floor((primaryAudio.source_in + rel) * wf.bucketsPerSec))
+                      );
+                      const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
+                      let env = 1;
+                      if (primaryAudio.fade_in > 0 && rel < primaryAudio.fade_in) {
+                        env *= rel / primaryAudio.fade_in;
+                      }
+                      const rem = primaryAudio.duration - rel;
+                      if (primaryAudio.fade_out > 0 && rem < primaryAudio.fade_out) {
+                        env *= Math.max(0, rem / primaryAudio.fade_out);
+                      }
+                      level = Math.max(level, norm * primaryAudio.volume * env);
                     }
-                    const rem = primaryAudio.duration - rel;
-                    if (primaryAudio.fade_out > 0 && rem < primaryAudio.fade_out) {
-                      env *= Math.max(0, rem / primaryAudio.fade_out);
-                    }
-                    level = Math.max(level, norm * primaryAudio.volume * env);
                   }
                 }
-              }
-              const activeClip = findActiveClipAt(timeline, currentTime, 1);
-              if (activeClip && activeClip.volume > 0.05) {
-                const a = assetById(assets, activeClip.asset_id);
-                if (a?.kind === "video" && a.has_audio) {
-                  const wf = getCachedWaveform(mediaUrl(a.proxy_path || a.path));
-                  if (wf && wf.peaks.length > 0) {
-                    const srcT =
-                      activeClip.source_in +
-                      (currentTime - activeClip.timeline_start) * (activeClip.speed || 1);
-                    const idx = Math.min(
-                      wf.peaks.length - 1,
-                      Math.max(0, Math.floor(srcT * wf.bucketsPerSec))
-                    );
-                    const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
-                    level = Math.max(level, norm * activeClip.volume);
+                const activeClip = findActiveClipAt(timeline, currentTime, 1);
+                if (activeClip && activeClip.volume > 0.05) {
+                  const a = assetById(assets, activeClip.asset_id);
+                  if (a?.kind === "video" && a.has_audio) {
+                    const wf = getCachedWaveform(mediaUrl(a.proxy_path || a.path));
+                    if (wf && wf.peaks.length > 0) {
+                      const srcT =
+                        activeClip.source_in +
+                        (currentTime - activeClip.timeline_start) * (activeClip.speed || 1);
+                      const idx = Math.min(
+                        wf.peaks.length - 1,
+                        Math.max(0, Math.floor(srcT * wf.bucketsPerSec))
+                      );
+                      const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
+                      level = Math.max(level, norm * activeClip.volume);
+                    }
                   }
                 }
+                level = Math.min(1, level * masterVol);
               }
-              level = Math.min(1, level * masterVol);
-            }
-            const litCount = Math.round(level * 10);
-            return (
-              <div
-                className="vu-meter"
-                title={isPlaying ? `Live audio level · ${Math.round(level * 100)}%` : "Audio level meter (active during playback)"}
-                aria-label="Audio level meter"
-                data-testid="transport-vu-meter"
-                data-level={Math.round(level * 100)}
-              >
-                {Array.from({ length: 10 }).map((_, idx) => {
-                  const on = idx < litCount;
-                  const zone = idx >= 8 ? "hot" : idx >= 6 ? "warm" : "ok";
-                  return (
-                    <span
-                      key={idx}
-                      className={`vu-seg ${zone} ${on ? "on" : ""}`}
-                    />
-                  );
-                })}
-              </div>
-            );
-          })()}
+              const litCount = Math.round(level * 10);
+              return (
+                <div
+                  className="vu-meter"
+                  title={isPlaying ? `Live audio level · ${Math.round(level * 100)}%` : "Audio level meter (active during playback)"}
+                  aria-label="Audio level meter"
+                  data-testid="transport-vu-meter"
+                  data-level={Math.round(level * 100)}
+                >
+                  {Array.from({ length: 10 }).map((_, idx) => {
+                    const on = idx < litCount;
+                    const zone = idx >= 8 ? "hot" : idx >= 6 ? "warm" : "ok";
+                    return (
+                      <span
+                        key={idx}
+                        className={`vu-seg ${zone} ${on ? "on" : ""}`}
+                      />
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
           <div className="timecode">
             {formatTc(currentTime)} / {formatTc(totalDur)}
           </div>
