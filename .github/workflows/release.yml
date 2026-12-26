@@ -25,11 +25,11 @@ jobs:
           - label: macOS Apple Silicon
             platform: macos-latest
             rust_target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin --bundles dmg"
+            args: "--target aarch64-apple-darwin --bundles app,dmg"
           - label: macOS Intel
             platform: macos-latest
             rust_target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin --bundles dmg"
+            args: "--target x86_64-apple-darwin --bundles app,dmg"
           - label: Windows x64
             platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
@@ -81,14 +81,32 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Configure updater build arguments
+        id: updater-cfg
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_SIGNING_KEY" = "true" ]; then
+            echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and publish Tauri installer
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
           releaseName: "OpenVideo ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
           releaseBody: |
             ## OpenVideo Desktop Installers
 
@@ -108,4 +126,4 @@ jobs:
             > **Note (unsigned open-source build):** On macOS, if Gatekeeper warns that the app is from an unidentified developer, right-click **OpenVideo.app** → **Open** (or run `xattr -cr /Applications/OpenVideo.app`).
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.updater-cfg.outputs.extra_args }}

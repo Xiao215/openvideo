@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
   Check,
   Code2,
   Cpu,
+  Download,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   Loader2,
@@ -53,6 +56,7 @@ import {
 } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
+import type { AppUpdateState } from "../utils/appUpdater";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -75,6 +79,11 @@ interface SettingsModalProps {
   projectSettingsPath?: string;
   connectors: ConnectorConfig[];
   initialTab?: SettingsTabId;
+  updateState?: AppUpdateState;
+  onCheckForUpdates?: () => Promise<void> | void;
+  onDownloadUpdate?: () => Promise<void> | void;
+  onRestartToUpdate?: () => Promise<void> | void;
+  onOpenReleasePage?: () => Promise<void> | void;
   onSave: (nextUser: AppSettings, nextProject?: ProjectSettingsOverride) => Promise<void> | void;
   onOpenConnectors: (tab: "gdrive" | "gmail" | "mcp") => void;
   onClose: () => void;
@@ -85,7 +94,7 @@ const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Cpu }> = [
   { id: "director", label: "Director & Rules", icon: Sparkles },
   { id: "audio", label: "Voice & Captions", icon: Mic },
   { id: "studio", label: "Timeline & Export", icon: SlidersHorizontal },
-  { id: "integrations", label: "Integrations & Cache", icon: Plug },
+  { id: "integrations", label: "Integrations & App", icon: Plug },
 ];
 
 export function SettingsModal({
@@ -97,6 +106,11 @@ export function SettingsModal({
   projectSettingsPath,
   connectors,
   initialTab = "ai",
+  updateState,
+  onCheckForUpdates,
+  onDownloadUpdate,
+  onRestartToUpdate,
+  onOpenReleasePage,
   onSave,
   onOpenConnectors,
   onClose,
@@ -1321,6 +1335,169 @@ export function SettingsModal({
                       <Trash2 size={12} />
                       {clearingCache ? "Clearing..." : "Clear Render Cache"}
                     </button>
+                  </div>
+
+                  <div className="settings-divider" />
+
+                  <div className="settings-section-title">Software Updates</div>
+                  <div className="settings-section-desc">
+                    Automatically check for new OpenVideo releases and stage updates in the background for one-click restart.
+                  </div>
+
+                  {updateState && (
+                    <div className="settings-update-box" data-testid="settings-update-box">
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            OpenVideo v{updateState.currentVersion}
+                          </span>
+                          {updateState.phase === "ready_to_restart" && updateState.update && (
+                            <span className="settings-update-badge ready">
+                              v{updateState.update.version} ready to install
+                            </span>
+                          )}
+                          {updateState.phase === "downloading" && updateState.update && (
+                            <span className="settings-update-badge downloading">
+                              Downloading v{updateState.update.version}
+                              {updateState.downloadProgress !== null
+                                ? ` · ${updateState.downloadProgress}%`
+                                : "..."}
+                            </span>
+                          )}
+                          {updateState.phase === "available" && updateState.update && (
+                            <span className="settings-update-badge available">
+                              v{updateState.update.version} available
+                            </span>
+                          )}
+                          {updateState.phase === "up_to_date" && (
+                            <span className="settings-update-badge uptodate">Up to date</span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>
+                          {updateState.phase === "checking"
+                            ? "Checking GitHub Releases..."
+                            : updateState.phase === "installing"
+                            ? "Saving project, installing update, and restarting OpenVideo..."
+                            : updateState.phase === "ready_to_restart" && updateState.update
+                            ? `v${updateState.update.version} is downloaded and verified. Restart to apply.`
+                            : updateState.phase === "downloading"
+                            ? updateState.totalBytes
+                              ? `${formatBytes(updateState.downloadedBytes)} / ${formatBytes(updateState.totalBytes)}`
+                              : "Downloading update package in the background..."
+                            : updateState.phase === "available" && updateState.update
+                            ? updateState.update.canRestartToUpdate
+                              ? `OpenVideo v${updateState.update.version} is available to download and install.`
+                              : `OpenVideo v${updateState.update.version} is available on GitHub Releases.`
+                            : updateState.error
+                            ? updateState.error
+                            : updateState.lastCheckedAt
+                            ? `Last checked ${new Date(updateState.lastCheckedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                            : "Checks GitHub Releases for newer builds."}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                        {updateState.phase === "ready_to_restart" && onRestartToUpdate ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-green"
+                            onClick={() => void onRestartToUpdate()}
+                            data-testid="settings-restart-update-btn"
+                          >
+                            <ArrowUpCircle size={12} />
+                            Restart to Update
+                          </button>
+                        ) : updateState.phase === "available" && updateState.update ? (
+                          updateState.update.canRestartToUpdate && onDownloadUpdate ? (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              onClick={() => void onDownloadUpdate()}
+                              data-testid="settings-download-update-btn"
+                            >
+                              <Download size={12} />
+                              Download v{updateState.update.version}
+                            </button>
+                          ) : onOpenReleasePage ? (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              onClick={() => void onOpenReleasePage()}
+                              data-testid="settings-open-release-btn"
+                            >
+                              <ExternalLink size={12} />
+                              Get v{updateState.update.version}
+                            </button>
+                          ) : null
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={
+                              !onCheckForUpdates ||
+                              updateState.phase === "checking" ||
+                              updateState.phase === "downloading" ||
+                              updateState.phase === "installing"
+                            }
+                            onClick={() => void onCheckForUpdates?.()}
+                            data-testid="settings-check-updates-btn"
+                          >
+                            {updateState.phase === "checking" ||
+                            updateState.phase === "downloading" ||
+                            updateState.phase === "installing" ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                            {updateState.phase === "checking"
+                              ? "Checking..."
+                              : updateState.phase === "downloading"
+                              ? "Downloading..."
+                              : updateState.phase === "installing"
+                              ? "Restarting..."
+                              : "Check for Updates"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="settings-row" style={{ marginTop: 10 }}>
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Check for updates automatically</div>
+                      <div className="settings-row-hint">
+                        Silently check on startup and every few hours in the background.
+                      </div>
+                    </div>
+                    <StudioSwitch
+                      checked={draft.updates.autoCheck}
+                      onChange={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          updates: { ...d.updates, autoCheck: !d.updates.autoCheck },
+                        }))
+                      }
+                      ariaLabel="Check for updates automatically"
+                    />
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Download updates in background</div>
+                      <div className="settings-row-hint">
+                        Pre-download signed desktop updates so &ldquo;Restart to Update&rdquo; is ready instantly.
+                      </div>
+                    </div>
+                    <StudioSwitch
+                      checked={draft.updates.autoDownload}
+                      onChange={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          updates: { ...d.updates, autoDownload: !d.updates.autoDownload },
+                        }))
+                      }
+                      ariaLabel="Download updates in background"
+                    />
                   </div>
                 </div>
               )}

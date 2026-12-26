@@ -1,15 +1,19 @@
 import { memo } from "react";
 import {
+  ArrowUpCircle,
   Download,
   FolderOpen,
   HelpCircle,
+  Loader2,
   Plus,
   Redo2,
+  RotateCw,
   Settings,
   Undo2,
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
 import type { ProjectSummary } from "../api/studioApi";
+import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 import { StudioSelect } from "./StudioSelect";
 
@@ -31,6 +35,8 @@ interface TopBarProps {
   canRedo: boolean;
   onRedo: () => void;
   onOpenShortcuts: () => void;
+  updateState?: AppUpdateState;
+  onClickUpdate?: () => void;
 }
 
 export const TopBar = memo(function TopBar({
@@ -51,9 +57,19 @@ export const TopBar = memo(function TopBar({
   canRedo,
   onRedo,
   onOpenShortcuts,
+  updateState,
+  onClickUpdate,
 }: TopBarProps) {
   const branches = project ? Object.keys(project.branches) : [];
   const activeTl = project?.branches[project.active_branch];
+
+  const showUpdatePill =
+    !!updateState?.update &&
+    (updateState.phase === "ready_to_restart" ||
+      updateState.phase === "downloading" ||
+      updateState.phase === "installing" ||
+      (updateState.phase === "available" &&
+        updateState.dismissedVersion !== updateState.update.version));
 
   return (
     <header className="topbar">
@@ -123,6 +139,49 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <div className="topbar-right">
+        {showUpdatePill && updateState?.update && onClickUpdate && (
+          <button
+            className={`btn btn-sm topbar-update-btn ${
+              updateState.phase === "ready_to_restart"
+                ? "ready"
+                : updateState.phase === "downloading" || updateState.phase === "installing"
+                ? "downloading"
+                : "available"
+            }`}
+            disabled={updateState.phase === "installing"}
+            onClick={onClickUpdate}
+            title={
+              updateState.phase === "ready_to_restart"
+                ? `OpenVideo v${updateState.update.version} is ready — click to restart and update`
+                : updateState.phase === "downloading"
+                ? `Downloading OpenVideo v${updateState.update.version}...`
+                : updateState.phase === "installing"
+                ? `Installing OpenVideo v${updateState.update.version} and restarting...`
+                : `OpenVideo v${updateState.update.version} is available`
+            }
+            data-testid="topbar-update-btn"
+          >
+            {updateState.phase === "downloading" || updateState.phase === "installing" ? (
+              <Loader2 size={12} className="spin" />
+            ) : updateState.phase === "ready_to_restart" ? (
+              <RotateCw size={12} />
+            ) : (
+              <ArrowUpCircle size={12} />
+            )}
+            <span>
+              {updateState.phase === "installing"
+                ? "Restarting…"
+                : updateState.phase === "ready_to_restart"
+                ? "Restart to update"
+                : updateState.phase === "downloading"
+                ? updateState.downloadProgress !== null
+                  ? `Updating ${updateState.downloadProgress}%`
+                  : "Updating…"
+                : `Update v${updateState.update.version}`}
+            </span>
+          </button>
+        )}
+
         {canUndo && (
           <button className="btn btn-sm" onClick={onUndo} title="Undo last edit (⌘Z)">
             <Undo2 size={13} />

@@ -1,0 +1,134 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  compareSemver,
+  createAppUpdaterController,
+  isNewerVersion,
+  pickPlatformAssetUrl,
+  type GithubReleaseAsset,
+} from "./appUpdater";
+
+describe("appUpdater semver & asset helpers", () => {
+  it("compares semantic versions accurately including v-prefixes and prereleases", () => {
+    expect(compareSemver("v0.2.0", "0.1.0")).toBe(1);
+    expect(compareSemver("0.1.0", "0.1.0")).toBe(0);
+    expect(compareSemver("0.1.0", "0.2.0")).toBe(-1);
+    expect(compareSemver("1.0.0", "1.0.0-beta.1")).toBe(1);
+    expect(compareSemver("1.0.0-beta.2", "1.0.0-beta.1")).toBe(1);
+    expect(compareSemver("1.0.0-alpha.1", "1.0.0-beta.1")).toBe(-1);
+    expect(compareSemver("0.10.0", "0.9.9")).toBe(1);
+
+    expect(isNewerVersion("v0.1.1", "0.1.0")).toBe(true);
+    expect(isNewerVersion("0.1.0", "0.1.0")).toBe(false);
+    expect(isNewerVersion("0.0.9", "0.1.0")).toBe(false);
+  });
+
+  it("picks the right platform installer asset from GitHub Releases", () => {
+    const assets: GithubReleaseAsset[] = [
+      {
+        name: "OpenVideo_0.2.0_aarch64.dmg",
+        browser_download_url: "https://example.com/aarch64.dmg",
+      },
+      {
+        name: "OpenVideo_0.2.0_x64.dmg",
+        browser_download_url: "https://example.com/x64.dmg",
+      },
+      {
+        name: "OpenVideo_0.2.0_x64-setup.exe",
+        browser_download_url: "https://example.com/setup.exe",
+      },
+      {
+        name: "OpenVideo_0.2.0_amd64.AppImage",
+        browser_download_url: "https://example.com/appimage",
+      },
+    ];
+
+    expect(pickPlatformAssetUrl(assets, "macos", "aarch64")).toBe(
+      "https://example.com/aarch64.dmg"
+    );
+    expect(pickPlatformAssetUrl(assets, "macos", "x86_64")).toBe(
+      "https://example.com/x64.dmg"
+    );
+    expect(pickPlatformAssetUrl(assets, "windows", "x86_64")).toBe(
+      "https://example.com/setup.exe"
+    );
+    expect(pickPlatformAssetUrl(assets, "linux", "x86_64")).toBe(
+      "https://example.com/appimage"
+    );
+  });
+});
+
+describe("createAppUpdaterController", () => {
+  it("detects a newer release from GitHub Releases API and allows dismissing it", async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: "v0.2.0",
+          html_url: "https://github.com/Xiao215/openvideo/releases/tag/v0.2.0",
+          body: "Added restart-to-update support.",
+          published_at: "2026-12-26T00:00:00Z",
+          assets: [
+            {
+              name: "OpenVideo_0.2.0_aarch64.dmg",
+              browser_download_url: "https://github.com/Xiao215/openvideo/releases/download/v0.2.0/OpenVideo_0.2.0_aarch64.dmg",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const controller = createAppUpdaterController({ fetchImpl: mockFetch });
+    const phases: string[] = [];
+    const unsub = controller.subscribe((s) => phases.push(s.phase));
+
+    const result = await controller.checkForUpdates({ silent: false });
+    expect(result.phase).toBe("available");
+    expect(result.update?.version).toBe("0.2.0");
+    expect(result.update?.releaseNotes).toContain("restart-to-update");
+    expect(phases).toEqual(["checking", "available"]);
+
+    controller.dismissUpdate();
+    expect(controller.getState().dismissedVersion).toBe("0.2.0");
+
+    unsub();
+    await controller.dispose();
+  });
+
+  it("reports up_to_date when the latest release matches the current version", async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: "v0.1.0",
+          html_url: "https://github.com/Xiao215/openvideo/releases/tag/v0.1.0",
+          body: "Initial release",
+          assets: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const controller = createAppUpdaterController({ fetchImpl: mockFetch });
+    const result = await controller.checkForUpdates({ silent: false });
+    expect(result.phase).toBe("up_to_date");
+    expect(result.update).toBeNull();
+    await controller.dispose();
+  });
+
+  it("suppresses network errors during silent checks but reports them during manual checks", async () => {
+    const failingFetch = vi.fn(async () => {
+      throw new Error("Network offline");
+    }) as unknown as typeof fetch;
+
+    const controller = createAppUpdaterController({ fetchImpl: failingFetch });
+
+    const silentResult = await controller.checkForUpdates({ silent: true });
+    expect(silentResult.phase).toBe("idle");
+    expect(silentResult.error).toBeNull();
+
+    const manualResult = await controller.checkForUpdates({ silent: false });
+    expect(manualResult.phase).toBe("error");
+    expect(manualResult.error).toContain("Network offline");
+
+    await controller.dispose();
+  });
+});

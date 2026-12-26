@@ -34,11 +34,13 @@ import {
   listOpenAiModels,
   materializeDiff,
   needsResourceScout,
+  normalizeBaseUrl,
   pickInspectionTimestamps,
   planResourceScoutTasks,
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
   repackV1Timeline,
+  resolveActiveModelName,
   resolveAllHunks,
   resolveEffectiveSettings,
   sanitizeAppSettings,
@@ -48,6 +50,7 @@ import {
   settingsToOpenAiConfig,
   smartAutoReframeTimeline,
   splitClipAtTime,
+  subscribeObservedModel,
   swapClipAlternative,
   tightenSpeechTimeline,
   timelineDuration,
@@ -120,6 +123,12 @@ import { PreviewCanvas, type PreviewCanvasHandle } from "./components/PreviewCan
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
+import { UpdateModal } from "./components/UpdateModal";
+import {
+  createAppUpdaterController,
+  type AppUpdateState,
+  type AppUpdaterController,
+} from "./utils/appUpdater";
 
 function loadInitialSettingsFromStorage(): AppSettings {
   try {
@@ -229,6 +238,18 @@ export default function App() {
   }, []);
   const aiConfig = useMemo(() => settingsToOpenAiConfig(effectiveSettings), [effectiveSettings]);
   const [aiConnected, setAiConnected] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [observedModel, setObservedModel] = useState<string | null>(null);
+
+  const activeModelInfo = useMemo(
+    () =>
+      resolveActiveModelName({
+        configuredModel: aiConfig.model,
+        availableModels,
+        observedModel,
+      }),
+    [aiConfig.model, availableModels, observedModel]
+  );
 
   const [currentTime, setCurrentTime] = useState(0);
   const currentTimeRef = useRef(0);
@@ -377,14 +398,105 @@ export default function App() {
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [shortcutToast, setShortcutToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const updaterRef = useRef<AppUpdaterController | null>(null);
+  if (!updaterRef.current) {
+    updaterRef.current = createAppUpdaterController();
+  }
+  const [updateState, setUpdateState] = useState<AppUpdateState>(() =>
+    updaterRef.current!.getState()
+  );
+  const notifiedReadyVersionRef = useRef<string | null>(null);
 
   const flashToast = useCallback((text: string) => {
     setShortcutToast(text);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setShortcutToast(null), 1400);
   }, []);
+
+  useEffect(() => {
+    const controller = updaterRef.current;
+    if (!controller) return;
+    const unsub = controller.subscribe((next) => {
+      setUpdateState(next);
+      if (
+        next.phase === "ready_to_restart" &&
+        next.update &&
+        notifiedReadyVersionRef.current !== next.update.version
+      ) {
+        notifiedReadyVersionRef.current = next.update.version;
+        flashToast(`✦ OpenVideo v${next.update.version} ready — click Restart to update`);
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [flashToast]);
+
+  useEffect(() => {
+    const controller = updaterRef.current;
+    return () => {
+      void controller?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!appSettings.updates.autoCheck) return;
+    const controller = updaterRef.current;
+    if (!controller) return;
+    const runCheck = () => {
+      void controller.checkForUpdates({
+        silent: true,
+        autoDownload: effectiveSettingsRef.current.updates.autoDownload,
+      });
+    };
+    const startupTimer = window.setTimeout(runCheck, 5000);
+    const periodicTimer = window.setInterval(runCheck, 4 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [appSettings.updates.autoCheck]);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    const controller = updaterRef.current;
+    if (!controller) return;
+    const res = await controller.checkForUpdates({
+      silent: false,
+      autoDownload: effectiveSettingsRef.current.updates.autoDownload,
+    });
+    if (res.phase === "up_to_date") {
+      flashToast(`✓ OpenVideo v${res.currentVersion} is up to date`);
+    }
+  }, [flashToast]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    await updaterRef.current?.downloadUpdate();
+  }, []);
+
+  const handleRestartToUpdate = useCallback(async () => {
+    const controller = updaterRef.current;
+    if (!controller) return;
+    await controller.restartToUpdate(async () => {
+      const latest = projectRef.current;
+      if (latest) {
+        await saveProject(latest);
+      }
+    });
+  }, []);
+
+  const handleOpenReleasePage = useCallback(async () => {
+    await updaterRef.current?.openReleasePage();
+  }, []);
+
+  const handleDismissUpdate = useCallback(() => {
+    updaterRef.current?.dismissUpdate();
+  }, []);
+
+  const stableOpenUpdateModal = useCallback(() => setShowUpdateModal(true), []);
 
   useEffect(() => {
     const onToast = (e: Event) => {
@@ -472,8 +584,29 @@ export default function App() {
 
   // Auto-check AI endpoint, connectors & auto-load benchmark project if available
   useEffect(() => {
-    void listOpenAiModels(aiConfig).then((list) => setAiConnected(list.length > 0));
+    let cancelled = false;
+    setObservedModel(null);
+    void listOpenAiModels(aiConfig).then((list) => {
+      if (cancelled) return;
+      setAvailableModels(list);
+      setAiConnected(list.length > 0);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [aiConfig]);
+
+  // Capture the exact resolved model returned by the API on Director chat completions
+  useEffect(() => {
+    const targetBase = aiConfig.baseUrl.trim() ? normalizeBaseUrl(aiConfig.baseUrl) : "";
+    return subscribeObservedModel((evt) => {
+      if (evt.isOverride) return;
+      if (targetBase && evt.baseUrl !== targetBase) return;
+      if (evt.resolvedModel) {
+        setObservedModel(evt.resolvedModel);
+      }
+    });
+  }, [aiConfig.baseUrl]);
 
   // Hydrate unified user settings (~/.cutgraph/settings.json) once on mount
   useEffect(() => {
@@ -612,6 +745,10 @@ export default function App() {
 
       // Universal modal / overlay escape
       if (e.key === "Escape") {
+        if (showUpdateModal && updateState.phase !== "installing") {
+          setShowUpdateModal(false);
+          return;
+        }
         if (showShortcutsModal) {
           setShowShortcutsModal(false);
           return;
@@ -892,6 +1029,8 @@ export default function App() {
     selectedClipId,
     project,
     persistProject,
+    showUpdateModal,
+    updateState.phase,
     showShortcutsModal,
     showExportModal,
     settingsModalTab,
@@ -3594,7 +3733,6 @@ export default function App() {
         const hasV1 = (curTl?.video_clips.some((c) => c.track === 1) ?? false);
         void handleDropAssetOnTrack(assetId, hasV1 ? "v2" : "v1", hasV1 ? currentTime : 0);
       }}
-      onQuickOpenFolder={() => setShowOpenModal(true)}
       onQuickPrompt={(p) => handleSendPrompt(p)}
       duckMultiplier={duckingMultiplierForStrength(effectiveSettings.audio.duckingStrength)}
     />
@@ -3664,6 +3802,8 @@ export default function App() {
       busyLabel={busyLabel}
       liveThinking={liveThinking}
       aiConnected={aiConnected}
+      aiModel={activeModelInfo.name}
+      aiModelSource={activeModelInfo.source}
     />
   );
 
@@ -4143,12 +4283,14 @@ export default function App() {
         onOpenSettings={stableOpenStudioSettings}
         onOpenExport={stableOpenExport}
         aiConnected={aiConnected}
-        aiModel={aiConfig.model}
+        aiModel={activeModelInfo.name || aiConfig.model}
         canUndo={undoStack.length > 0}
         onUndo={handleUndo}
         canRedo={redoStack.length > 0}
         onRedo={handleRedo}
         onOpenShortcuts={stableOpenShortcuts}
+        updateState={updateState}
+        onClickUpdate={stableOpenUpdateModal}
       />
 
       {layoutMode === "compact" ? (
@@ -4236,9 +4378,26 @@ export default function App() {
           projectSettingsPath={projectSettingsPath}
           connectors={connectors}
           initialTab={settingsModalTab}
+          updateState={updateState}
+          onCheckForUpdates={handleCheckForUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onRestartToUpdate={handleRestartToUpdate}
+          onOpenReleasePage={handleOpenReleasePage}
           onSave={handleSaveSettings}
           onOpenConnectors={stableOpenConnectors}
           onClose={() => setSettingsModalTab(null)}
+        />
+      )}
+
+      {showUpdateModal && updateState.update && (
+        <UpdateModal
+          updateState={updateState}
+          hasActiveProject={Boolean(project)}
+          onDownload={handleDownloadUpdate}
+          onRestartToUpdate={handleRestartToUpdate}
+          onOpenReleasePage={handleOpenReleasePage}
+          onDismiss={handleDismissUpdate}
+          onClose={() => setShowUpdateModal(false)}
         />
       )}
 

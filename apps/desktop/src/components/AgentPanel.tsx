@@ -156,6 +156,8 @@ interface AgentPanelProps {
     reasoning: string;
   } | null;
   aiConnected: boolean;
+  aiModel?: string;
+  aiModelSource?: "api_response" | "models_list" | "config";
 }
 
 function fmtThoughtDur(ms: number): string {
@@ -326,6 +328,8 @@ export const AgentPanel = memo(function AgentPanel({
   busyLabel,
   liveThinking,
   aiConnected,
+  aiModel,
+  aiModelSource,
 }: AgentPanelProps) {
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -787,10 +791,26 @@ export const AgentPanel = memo(function AgentPanel({
         data-testid="agent-file-input"
       />
       <div className="panel-header">
-        <span style={{ display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
-          <Sparkles size={13} color="var(--accent)" />
-          Video Agent
-        </span>
+        <button
+          type="button"
+          className="agent-model-trigger"
+          onClick={onOpenAiSettings}
+          title={
+            aiConnected && aiModel
+              ? aiModelSource === "api_response"
+                ? `Active model: ${aiModel} (reported by API) — click to configure`
+                : aiModelSource === "models_list"
+                ? `Active model: ${aiModel} (from /v1/models) — click to configure`
+                : `Configured model: ${aiModel} — click to configure`
+              : "No AI model connected — click to configure API & model"
+          }
+          data-testid="agent-model-header"
+        >
+          <Sparkles size={13} color={aiConnected ? "var(--accent)" : "var(--text-3)"} style={{ flexShrink: 0 }} />
+          <span className="agent-model-name">
+            {aiConnected && aiModel ? aiModel : "No Model Connected"}
+          </span>
+        </button>
         <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
           {hasClips && (
             <button

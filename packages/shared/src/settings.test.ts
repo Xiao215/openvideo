@@ -40,6 +40,10 @@ describe("AppSettings schema & helpers", () => {
       integrations: {
         pexelsApiKey: " px_123 ",
       },
+      updates: {
+        autoCheck: false,
+        autoDownload: false,
+      },
     });
 
     expect(clean.ai.baseUrl).toBe("https://api.example.com/v1");
@@ -61,6 +65,8 @@ describe("AppSettings schema & helpers", () => {
     expect(clean.studio.defaultPhotoDurationSec).toBe(10);
     expect(clean.studio.defaultTransition).toBe("crossfade");
     expect(clean.integrations.pexelsApiKey).toBe("px_123");
+    expect(clean.updates.autoCheck).toBe(false);
+    expect(clean.updates.autoDownload).toBe(false);
   });
 
   it("falls back to defaults on invalid enum values", () => {

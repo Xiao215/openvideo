@@ -1,13 +1,11 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import {
   Crosshair,
-  FolderOpen,
   Pause,
   Play,
   SkipBack,
   SkipForward,
   Sparkles,
-  Upload,
   Volume2,
   VolumeX,
   ZoomIn,
@@ -67,7 +65,6 @@ interface PreviewCanvasProps {
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
   onDropAssetOnStage?: (assetId: string) => void;
-  onQuickOpenFolder?: () => void;
   onQuickPrompt?: (prompt: string) => void;
   duckMultiplier?: number;
 }
@@ -152,7 +149,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onMovePip,
     onQuickUploadFiles,
     onDropAssetOnStage,
-    onQuickOpenFolder,
     onQuickPrompt,
     duckMultiplier = 0.26,
   },
@@ -197,7 +193,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const [splitPos, setSplitPos] = useState(0.5);
   const [stageDragKind, setStageDragKind] = useState<"files" | "asset" | null>(null);
   const stageDragDepthRef = useRef(0);
-  const stageFileInputRef = useRef<HTMLInputElement | null>(null);
   const draggingSplitRef = useRef(false);
   const renderSceneRef = useRef<
     ((canvas: HTMLCanvasElement, tl: Timeline, atTime: number, captureMode: boolean) => void) | null
@@ -2210,18 +2205,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }
         }}
       >
-        <input
-          ref={stageFileInputRef}
-          type="file"
-          multiple
-          accept="image/*,video/*,audio/*,.csv,.md,.txt,.json,.pdf"
-          style={{ display: "none" }}
-          onChange={(e) => {
-            const files = Array.from(e.target.files || []);
-            e.target.value = "";
-            if (files.length > 0 && onQuickUploadFiles) void onQuickUploadFiles(files);
-          }}
-        />
         <div
           className={`canvas-frame ${stageDragKind ? "drag-active" : ""}`}
           style={{
@@ -2289,7 +2272,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             );
           })()}
 
-          {/* Clean Studio Empty-State Dropzone whenever timeline has 0 clips AND 0 overlays */}
+          {/* Minimal Studio Empty-State Canvas whenever timeline has 0 clips AND 0 overlays */}
           {(!timeline ||
             (timeline.video_clips.length === 0 && timeline.overlays.length === 0)) && (
             <div
@@ -2297,35 +2280,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               onPointerDown={(e) => e.stopPropagation()}
               data-testid="stage-getting-started"
             >
-              <div className="stage-empty-card">
-                <div className="stage-empty-icon">
+              <div className="stage-empty-minimal">
+                <div className="stage-empty-mark" aria-hidden="true">
                   <OpenVideoLogo size={26} />
                 </div>
-                <div className="stage-empty-title">New Studio Cut</div>
                 <div className="stage-empty-sub">
-                  Drop videos, photos, or audio here — or describe an animated video in the panel on the right.
-                </div>
-                <div className="stage-empty-actions">
-                  {onQuickUploadFiles && (
-                    <button
-                      type="button"
-                      className="btn btn-sm clarify-rec-all-btn"
-                      style={{ width: "auto", padding: "6px 12px" }}
-                      onClick={() => stageFileInputRef.current?.click()}
-                    >
-                      <Upload size={13} /> Upload Media
-                    </button>
-                  )}
-                  {onQuickOpenFolder && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ padding: "6px 12px" }}
-                      onClick={onQuickOpenFolder}
-                    >
-                      <FolderOpen size={13} /> Open Folder
-                    </button>
-                  )}
+                  Drop media here or describe a cut
                 </div>
                 {onQuickPrompt && assets.length > 0 && (
                   <div className="stage-starter-prompts">

@@ -126,14 +126,25 @@ pnpm dev
 pnpm site
 ```
 
-### 3. Cutting a GitHub Release
+### 3. Cutting a GitHub Release (with In-App "Restart to Update")
 
 Push a version tag to automatically build and publish macOS, Windows, and Linux installers via [`.github/workflows/release.yml`](./.github/workflows/release.yml):
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
+
+To enable signed in-app **Restart to Update** packages (`latest.json` + `.sig` signatures), generate a Tauri signing keypair once and add the repository secrets:
+
+```bash
+pnpm --filter @video-editor/desktop tauri signer generate -w ~/.tauri/openvideo.key
+```
+
+Add these GitHub Actions secrets in **Settings → Secrets and variables → Actions**:
+- `TAURI_SIGNING_PRIVATE_KEY`: contents of `~/.tauri/openvideo.key`
+- `TAURI_SIGNING_PUBLIC_KEY`: contents of `~/.tauri/openvideo.key.pub`
+- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` *(optional)*: key password if you set one
 
 ### 4. Connect Your AI Model
 Click the model pill in the top-right bar to configure any OpenAI-compatible provider:

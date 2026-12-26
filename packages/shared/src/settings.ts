@@ -52,6 +52,10 @@ export interface AppSettings {
     pexelsApiKey: string;
     pixabayApiKey: string;
   };
+  updates: {
+    autoCheck: boolean;
+    autoDownload: boolean;
+  };
 }
 
 export interface ProjectSettingsOverride {
@@ -151,6 +155,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     pexelsApiKey: "",
     pixabayApiKey: "",
   },
+  updates: {
+    autoCheck: true,
+    autoDownload: true,
+  },
 };
 
 const VALID_SKILLS = new Set<SkillId>([
@@ -187,6 +195,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
   const audio = asRec(root.audio);
   const studio = asRec(root.studio);
   const integrations = asRec(root.integrations);
+  const updates = asRec(root.updates);
 
   const rawFps = Number(studio.defaultFps);
   const defaultFps: 24 | 30 | 60 =
@@ -299,6 +308,16 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
           ? integrations.pixabayApiKey.trim()
           : DEFAULT_APP_SETTINGS.integrations.pixabayApiKey,
     },
+    updates: {
+      autoCheck:
+        typeof updates.autoCheck === "boolean"
+          ? updates.autoCheck
+          : DEFAULT_APP_SETTINGS.updates.autoCheck,
+      autoDownload:
+        typeof updates.autoDownload === "boolean"
+          ? updates.autoDownload
+          : DEFAULT_APP_SETTINGS.updates.autoDownload,
+    },
   };
 }
 
@@ -404,6 +423,7 @@ export function resolveEffectiveSettings(
       ...(p.studio ?? {}),
     },
     integrations: { ...user.integrations },
+    updates: { ...user.updates },
     projectStyleRules: projectRules,
     effectiveStyleRules,
   };

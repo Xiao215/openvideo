@@ -253,6 +253,21 @@ export function TimelinePanel({
     return () => onScrubbingChange?.(false);
   }, [onScrubbingChange]);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
+  const timelineBodyRef = useRef<HTMLDivElement | null>(null);
+  const [viewportLaneWidth, setViewportLaneWidth] = useState<number>(1200);
+  useEffect(() => {
+    const el = timelineBodyRef.current;
+    if (!el) return;
+    const update = () => {
+      const next = Math.max(600, Math.floor(el.clientWidth - 72));
+      setViewportLaneWidth((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("cutgraph.snapEnabled");
@@ -561,8 +576,9 @@ export function TimelinePanel({
       }
       if (e.shiftKey && key === "z" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
-        const dur = timeline ? Math.max(timelineDuration(timeline), 8) : 12;
-        setPxPerSec(Math.max(14, Math.min(80, Math.round(920 / dur))));
+        const actualDur = timeline ? timelineDuration(timeline) : 0;
+        const dur = actualDur > 0 ? Math.max(actualDur, 8) : 30;
+        setPxPerSec(Math.max(14, Math.min(80, Math.round(viewportLaneWidth / dur))));
         window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Zoom to Fit (⇧Z)" }));
         return;
       }
@@ -597,13 +613,18 @@ export function TimelinePanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
+  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
 
-  const totalDur = useMemo(
-    () => (timeline ? Math.max(timelineDuration(timeline), 12) : 12),
+  const contentDur = useMemo(
+    () => (timeline ? timelineDuration(timeline) : 0),
     [timeline]
   );
-  const laneWidth = Math.max(760, Math.ceil(totalDur * pxPerSec) + 80);
+  const laneWidth = Math.max(
+    viewportLaneWidth,
+    contentDur > 0 ? Math.ceil(contentDur * pxPerSec) + 120 : viewportLaneWidth
+  );
+  const rulerDur = Math.max(contentDur, laneWidth / pxPerSec);
+  const totalDur = rulerDur;
 
   const v1 = useMemo(
     () =>
@@ -1093,9 +1114,10 @@ export function TimelinePanel({
               <button
                 className="pill-btn"
                 style={{ padding: "3px 7px", fontSize: 10.5 }}
-                onClick={() =>
-                  setPxPerSec(Math.max(16, Math.min(72, Math.round(920 / Math.max(8, totalDur)))))
-                }
+                onClick={() => {
+                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
+                  setPxPerSec(Math.max(16, Math.min(72, Math.round(viewportLaneWidth / dur))));
+                }}
                 title="Fit timeline to window"
               >
                 Fit
@@ -1986,7 +2008,7 @@ export function TimelinePanel({
                 onUpdateAudio({
                   ...primaryAudio,
                   source_in: Math.min(
-                    Math.max(0, (audioAsset?.duration_sec ?? 60) - totalDur),
+                    Math.max(0, (audioAsset?.duration_sec ?? 60) - Math.max(contentDur, 1)),
                     Math.round((primaryAudio.source_in + 5) * 10) / 10
                   ),
                 })
@@ -2000,7 +2022,7 @@ export function TimelinePanel({
               className="btn btn-sm"
               onClick={() => {
                 const curve = audioAsset!.signals.energy_curve;
-                const maxStart = Math.max(1, Math.min(curve.length - 1, Math.floor((audioAsset!.duration_sec || curve.length) - totalDur)));
+                const maxStart = Math.max(1, Math.min(curve.length - 1, Math.floor((audioAsset!.duration_sec || curve.length) - Math.max(contentDur, 1))));
                 let peakIdx = 0;
                 let peakVal = -1;
                 for (let i = 0; i <= maxStart; i++) {
@@ -2063,6 +2085,7 @@ export function TimelinePanel({
       )}
 
       <div
+        ref={timelineBodyRef}
         className="timeline-body"
         onWheel={(e) => {
           if (e.ctrlKey || e.metaKey) {
@@ -2187,7 +2210,7 @@ export function TimelinePanel({
                 {(() => {
                   const majorStep = rulerMajorStep;
                   const minorDivs = majorStep === 1 ? 4 : majorStep === 2 ? 4 : 5;
-                  const count = Math.ceil(totalDur / majorStep) + 1;
+                  const count = Math.ceil(rulerDur / majorStep) + 1;
                   const fmtRuler = (s: number) => {
                     const m = Math.floor(s / 60);
                     const rem = s % 60;

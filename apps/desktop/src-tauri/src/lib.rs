@@ -48,6 +48,15 @@ struct RemoveAssetResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdaterStatus {
+    current_version: String,
+    native_updater_configured: bool,
+    platform: String,
+    arch: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct ReferenceChapter {
     title: String,
     start_time: f64,
@@ -634,12 +643,75 @@ fn export_xml(project_dir: String, out_path: String) -> Result<String, String> {
     Ok(out_path)
 }
 
+fn configured_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
+    if let Some(pk) = option_env!("TAURI_SIGNING_PUBLIC_KEY") {
+        let trimmed = pk.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+#[tauri::command]
+fn get_updater_status(app: tauri::AppHandle) -> UpdaterStatus {
+    UpdaterStatus {
+        current_version: app.package_info().version.to_string(),
+        native_updater_configured: configured_updater_pubkey(&app).is_some(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) URLs can be opened externally".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(trimmed).status();
+    #[cfg(target_os = "linux")]
+    let status = Command::new("xdg-open").arg(trimmed).status();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("cmd").args(["/C", "start", "", trimmed]).status();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Failed to open URL (exit code {:?})", s.code())),
+        Err(e) => Err(format!("Failed to launch browser: {e}")),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     ensure_tool_path();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(desktop)]
+    let builder = {
+        let mut updater_builder = tauri_plugin_updater::Builder::new();
+        if let Some(pk) = option_env!("TAURI_SIGNING_PUBLIC_KEY") {
+            let trimmed = pk.trim();
+            if !trimmed.is_empty() {
+                updater_builder = updater_builder.pubkey(trimmed);
+            }
+        }
+        builder.plugin(updater_builder.build())
+    };
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_health,
             create_blank_project,
@@ -655,6 +727,8 @@ pub fn run() {
             lint_and_fix,
             render_mp4,
             export_xml,
+            get_updater_status,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenVideo");

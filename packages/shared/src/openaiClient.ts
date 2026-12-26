@@ -11,6 +11,64 @@ export interface ChatMessage {
   content: string | ChatContentPart[];
 }
 
+export interface ObservedModelEvent {
+  requestedModel: string;
+  resolvedModel: string;
+  baseUrl: string;
+  isOverride: boolean;
+}
+
+export type ActiveModelSource = "api_response" | "models_list" | "config";
+
+export interface ActiveModelInfo {
+  name: string;
+  source: ActiveModelSource;
+}
+
+type ObservedModelListener = (event: ObservedModelEvent) => void;
+const observedModelListeners = new Set<ObservedModelListener>();
+
+export function subscribeObservedModel(listener: ObservedModelListener): () => void {
+  observedModelListeners.add(listener);
+  return () => {
+    observedModelListeners.delete(listener);
+  };
+}
+
+function notifyObservedModel(event: ObservedModelEvent): void {
+  for (const listener of observedModelListeners) {
+    try {
+      listener(event);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function resolveActiveModelName(params: {
+  configuredModel: string;
+  availableModels?: string[];
+  observedModel?: string | null;
+}): ActiveModelInfo {
+  const observed = (params.observedModel ?? "").trim();
+  if (observed) {
+    return { name: observed, source: "api_response" };
+  }
+  const configured = (params.configuredModel ?? "").trim();
+  const list = params.availableModels ?? [];
+  if (configured) {
+    const exact = list.find((m) => m.toLowerCase() === configured.toLowerCase());
+    if (exact) {
+      return { name: exact, source: "models_list" };
+    }
+    return { name: configured, source: "config" };
+  }
+  if (list.length > 0 && list[0]) {
+    return { name: list[0], source: "models_list" };
+  }
+  return { name: "", source: "config" };
+}
+
 export function normalizeBaseUrl(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (clean.endsWith("/v1")) return clean;
@@ -209,6 +267,7 @@ export async function chatCompletionText(
     }
 
     const body = (await res.json()) as {
+      model?: string;
       choices?: Array<{
         message?: {
           content?: string | null;
@@ -217,6 +276,19 @@ export async function chatCompletionText(
         };
       }>;
     };
+    const reportedModel =
+      (typeof body.model === "string" && body.model.trim()) ||
+      res.headers?.get("openai-model")?.trim() ||
+      res.headers?.get("x-model")?.trim() ||
+      "";
+    if (reportedModel) {
+      notifyObservedModel({
+        requestedModel: payload.model,
+        resolvedModel: reportedModel,
+        baseUrl: normalizeBaseUrl(cfg.baseUrl),
+        isOverride: Boolean(opts?.modelOverride && opts.modelOverride !== cfg.model),
+      });
+    }
     const msg = body.choices?.[0]?.message;
     const rawContent = msg?.content;
     if (!rawContent) {

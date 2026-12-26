@@ -503,3 +503,51 @@ export async function previewVoiceoverTts(params: {
 }> {
   return postJson("/api/audio/tts-preview", params);
 }
+
+export interface UpdaterStatusPayload {
+  currentVersion: string;
+  nativeUpdaterConfigured: boolean;
+  platform: string;
+  arch: string;
+}
+
+export async function getUpdaterStatus(fallbackVersion: string): Promise<UpdaterStatusPayload> {
+  if (isTauri()) {
+    try {
+      return await invoke<UpdaterStatusPayload>("get_updater_status");
+    } catch {
+      // fall through to client-side fallback
+    }
+  }
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const platform = /Mac/i.test(ua)
+    ? "macos"
+    : /Win/i.test(ua)
+    ? "windows"
+    : /Linux/i.test(ua)
+    ? "linux"
+    : "unknown";
+  const arch = /arm64|aarch64/i.test(ua) ? "aarch64" : "x86_64";
+  return {
+    currentVersion: fallbackVersion,
+    nativeUpdaterConfigured: false,
+    platform,
+    arch,
+  };
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  if (isTauri()) {
+    try {
+      await invoke("open_external_url", { url: trimmed });
+      return;
+    } catch {
+      // fall back to window.open
+    }
+  }
+  if (typeof window !== "undefined") {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+  }
+}

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   alignScriptToSpeechSegments,
   applySpatialPinZoom,
@@ -11,6 +11,7 @@ import {
   buildRefinementInstruction,
   buildTimelineTranscript,
   buildTravelGlobeConfigFromCsv,
+  chatCompletionText,
   commitDiffToProject,
   computeTimelineDiff,
   createTimelineBranch,
@@ -33,6 +34,8 @@ import {
   recommendSkill,
   removeFillerWordsFromTimeline,
   repackV1Timeline,
+  resolveActiveModelName,
+  subscribeObservedModel,
   setHunkStatus,
   shouldUseStoryPlanFlow,
   smartAutoReframeTimeline,
@@ -152,6 +155,90 @@ describe("openaiClient helpers", () => {
   it("extracts JSON from fenced markdown blocks", () => {
     const raw = 'Sure! Here is your plan:\n```json\n{"ok": true, "beats": [1, 2]}\n```';
     expect(JSON.parse(extractFirstJsonObject(raw)!)).toEqual({ ok: true, beats: [1, 2] });
+  });
+
+  it("resolves active model preferring API response > /v1/models match > config", () => {
+    expect(
+      resolveActiveModelName({
+        configuredModel: "gpt-4o",
+        availableModels: ["gpt-4o", "gpt-4o-mini"],
+        observedModel: "gpt-4o-2024-08-06",
+      })
+    ).toEqual({ name: "gpt-4o-2024-08-06", source: "api_response" });
+
+    expect(
+      resolveActiveModelName({
+        configuredModel: "qwen2.5:14b",
+        availableModels: ["Qwen2.5:14b"],
+        observedModel: null,
+      })
+    ).toEqual({ name: "Qwen2.5:14b", source: "models_list" });
+
+    expect(
+      resolveActiveModelName({
+        configuredModel: "sonnet",
+        availableModels: ["claude-sonnet-4-5"],
+        observedModel: null,
+      })
+    ).toEqual({ name: "sonnet", source: "config" });
+
+    expect(
+      resolveActiveModelName({
+        configuredModel: "",
+        availableModels: ["llama3.3:latest"],
+        observedModel: null,
+      })
+    ).toEqual({ name: "llama3.3:latest", source: "models_list" });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("emits observed model from /v1/chat/completions response and flags overrides", async () => {
+    const events: Array<{ requestedModel: string; resolvedModel: string; isOverride: boolean }> = [];
+    const unsub = subscribeObservedModel((evt) => {
+      events.push({
+        requestedModel: evt.requestedModel,
+        resolvedModel: evt.resolvedModel,
+        isOverride: evt.isOverride,
+      });
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      const resolved =
+        body.model === "haiku" ? "claude-haiku-4-5-20251001" : "claude-sonnet-4-5-20250929";
+      return new Response(
+        JSON.stringify({
+          model: resolved,
+          choices: [{ message: { content: "ok" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    try {
+      const cfg = { baseUrl: "http://127.0.0.1:8787/v1", apiKey: "", model: "sonnet" };
+      await chatCompletionText(cfg, [{ role: "user", content: "hi" }]);
+      await chatCompletionText(cfg, [{ role: "user", content: "caption" }], {
+        modelOverride: "haiku",
+      });
+      expect(events).toEqual([
+        {
+          requestedModel: "sonnet",
+          resolvedModel: "claude-sonnet-4-5-20250929",
+          isOverride: false,
+        },
+        {
+          requestedModel: "haiku",
+          resolvedModel: "claude-haiku-4-5-20251001",
+          isOverride: true,
+        },
+      ]);
+    } finally {
+      unsub();
+    }
   });
 });
 
