@@ -22,16 +22,19 @@ import {
   generateWordCaptions,
   materializeDiff,
   normalizeBaseUrl,
+  parseRelaxedJson,
   pickInspectionTimestamps,
   polishPacingWithDropsAndJLCuts,
   recommendSkill,
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   setHunkStatus,
+  shouldUseStoryPlanFlow,
   smartAutoReframeTimeline,
   snapTimelineToBeats,
   splitClipAtTime,
   stripThinkTags,
+  summarizeMediaForPrompt,
   swapClipAlternative,
   tightenSpeechTimeline,
   timelineDuration,
@@ -816,5 +819,138 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     for (let i = 1; i < distinctMoments.length; i++) {
       expect(Math.abs(distinctMoments[i]!.timeSec - distinctMoments[i - 1]!.timeSec)).toBeGreaterThanOrEqual(0.89);
     }
+  });
+
+  it("extracts and repairs relaxed JSON with backticks/newlines inside render_code", () => {
+    const fencedWithBackticks =
+      '```json\n{"mode":"edit","overlays":[{"id":"ov1","render_code":"// ```note```\nfx.chapterCard(\\"02\\",\\"Title\\",\\"CH\\",t,dur);",}],}\n```';
+    const extracted = extractFirstJsonObject(fencedWithBackticks);
+    expect(extracted).toBeTruthy();
+    const parsed = parseRelaxedJson<{ mode: string; overlays: Array<{ id: string; render_code: string }> }>(
+      extracted!
+    );
+    expect(parsed.mode).toBe("edit");
+    expect(parsed.overlays[0]?.id).toBe("ov1");
+    expect(parsed.overlays[0]?.render_code).toContain("fx.chapterCard");
+  });
+
+  it("exposes rich temporal tape metadata (lighting, safe_zone, focal, keyframes, music_drops) & smart routing", () => {
+    const videoAsset: MediaAsset = {
+      id: "v01",
+      path: "/v01.mp4",
+      filename: "broll_city.mp4",
+      kind: "video",
+      width: 1920,
+      height: 1080,
+      duration_sec: 18,
+      fps: 30,
+      has_audio: true,
+      proxy_path: "/p/v01.mp4",
+      thumb_path: "/t/v01.jpg",
+      keyframes: [
+        { time: 2.0, thumb_path: "/t/v01_kf0.jpg", caption: "Wide dark skyline establishing shot" },
+        { time: 8.5, thumb_path: "/t/v01_kf1.jpg", caption: "Close-up typing on glowing terminal" },
+      ],
+      signals: {
+        sharpness: 78,
+        brightness: 0.16,
+        contrast: 0.22,
+        saturation: 0.35,
+        quality_score: 88,
+        orientation: "landscape",
+        scene_group: 1,
+        culled: false,
+        dominant_hex: "#141824",
+        beats: [],
+        energy_curve: [],
+        speech_segments: [{ start: 1.2, end: 4.8 }],
+        transcript: "Markets shifted dramatically in the fourth quarter.",
+        focal_point: { x: 0.52, y: 0.44 },
+        visual_caption: "Moody twilight skyline with slow aerial push-in",
+        tags: ["city", "night", "moody"],
+        safe_zone: "top",
+      },
+    };
+    const musicAsset: MediaAsset = {
+      id: "a01",
+      path: "/a01.mp3",
+      filename: "pulse.mp3",
+      kind: "audio",
+      width: 0,
+      height: 0,
+      duration_sec: 20,
+      fps: 0,
+      has_audio: true,
+      proxy_path: "/a01.mp3",
+      thumb_path: "",
+      signals: {
+        sharpness: 50,
+        brightness: 0.5,
+        contrast: 0.5,
+        saturation: 0.4,
+        quality_score: 50,
+        orientation: "landscape",
+        scene_group: 0,
+        culled: false,
+        dominant_hex: "#20242c",
+        beats: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 6.0, 8.0, 10.0, 12.0],
+        bpm: 120,
+        energy_curve: [0.2, 0.22, 0.24, 0.23, 0.25, 0.85, 0.9, 0.88, 0.4, 0.35, 0.88, 0.92],
+        speech_segments: [],
+        tags: [],
+      },
+    };
+    const summaryJson = JSON.parse(summarizeMediaForPrompt([videoAsset, musicAsset])) as {
+      visual_assets: Array<{
+        id: string;
+        lighting: string;
+        safe_zone?: string;
+        focal?: number[];
+        keyframes?: Array<{ t: number; desc: string }>;
+        speech_sec?: number[][];
+        transcript?: string;
+      }>;
+      audio_assets: Array<{ id: string; music_drops_sec?: number[] }>;
+    };
+    const v = summaryJson.visual_assets[0]!;
+    expect(v.lighting).toBe("dark");
+    expect(v.safe_zone).toBe("top");
+    expect(v.focal).toEqual([0.52, 0.44]);
+    expect(v.keyframes?.length).toBe(2);
+    expect(v.keyframes?.[1]?.t).toBe(8.5);
+    expect(v.speech_sec).toEqual([[1.2, 4.8]]);
+    expect(v.transcript).toContain("Markets shifted");
+    expect(summaryJson.audio_assets[0]?.music_drops_sec?.length).toBeGreaterThan(0);
+
+    const emptyProj: Project = {
+      version: 1,
+      name: "Fresh",
+      root_dir: "/tmp",
+      project_dir: "/tmp/f.vproj",
+      assets: [videoAsset, musicAsset],
+      branches: {
+        main: {
+          id: "main",
+          name: "main",
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [],
+          markers: [],
+        },
+      },
+      active_branch: "main",
+      duel_cards: [],
+    };
+    expect(shouldUseStoryPlanFlow("Make a quick highlight recap", emptyProj, "custom")).toBe(true);
+    expect(
+      shouldUseStoryPlanFlow(
+        "做一个暗黑财经纪录片：含斜切分屏、柱状图对比和四步流程图",
+        emptyProj,
+        "custom"
+      )
+    ).toBe(false);
   });
 });

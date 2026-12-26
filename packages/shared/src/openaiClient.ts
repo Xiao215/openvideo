@@ -21,8 +21,13 @@ export function normalizeBaseUrl(baseUrl: string): string {
 }
 
 export function extractFirstJsonObject(text: string): string | null {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]! : text;
+  // Strip outer markdown fence if present at start/end, without breaking on backticks inside JSON strings
+  const trimmed = text.trim();
+  const candidate = trimmed.startsWith("```")
+    ? trimmed
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```\s*$/, "")
+    : text;
   const start = candidate.indexOf("{");
   if (start < 0) return null;
   let depth = 0;
@@ -44,6 +49,50 @@ export function extractFirstJsonObject(text: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Repair common LLM JSON formatting slips (literal newlines/tabs inside strings, trailing commas)
+ * without altering valid JSON strings.
+ */
+export function parseRelaxedJson<T>(raw: string): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Sanitize unescaped control characters inside quoted strings & strip trailing commas before } or ]
+    let out = "";
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (inStr) {
+        if (esc) {
+          out += ch;
+          esc = false;
+        } else if (ch === "\\") {
+          out += ch;
+          esc = true;
+        } else if (ch === '"') {
+          out += ch;
+          inStr = false;
+        } else if (ch === "\n") {
+          out += "\\n";
+        } else if (ch === "\r") {
+          out += "\\r";
+        } else if (ch === "\t") {
+          out += "\\t";
+        } else {
+          const code = ch.charCodeAt(0);
+          out += code < 0x20 ? " " : ch;
+        }
+      } else {
+        if (ch === '"') inStr = true;
+        out += ch;
+      }
+    }
+    const noTrailing = out.replace(/,\s*([}\]])/g, "$1");
+    return JSON.parse(noTrailing) as T;
+  }
 }
 
 function shouldUseLocalDevProxy(): boolean {
@@ -196,10 +245,34 @@ export async function chatCompletionJson<T>(
     onReasoning?: (reasoning: string) => void;
   }
 ): Promise<T> {
-  const text = await chatCompletionText(cfg, messages, opts);
-  const slice = extractFirstJsonObject(text);
-  if (!slice) {
-    throw new Error(`Model response did not contain valid JSON: ${text.slice(0, 200)}`);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptMessages: ChatMessage[] =
+      attempt === 0
+        ? messages
+        : [
+            ...messages,
+            {
+              role: "user",
+              content:
+                "IMPORTANT: Your previous response was truncated or had invalid JSON syntax. Return ONE compact, complete, strictly valid JSON object ONLY (no markdown fences). Keep custom_canvas render_code concise by calling built-in fx.* helpers instead of long raw Canvas2D loops.",
+            },
+          ];
+    try {
+      const text = await chatCompletionText(cfg, attemptMessages, opts);
+      const slice = extractFirstJsonObject(text);
+      if (!slice) {
+        throw new Error(`Model response did not contain valid JSON: ${text.slice(0, 200)}`);
+      }
+      return parseRelaxedJson<T>(slice);
+    } catch (err) {
+      lastErr = err;
+      if (opts?.signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable =
+        /valid JSON|Unexpected end|JSON|SyntaxError|empty response/i.test(msg);
+      if (!retryable || attempt === 1) throw err;
+    }
   }
-  return JSON.parse(slice) as T;
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }

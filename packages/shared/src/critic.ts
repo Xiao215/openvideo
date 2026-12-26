@@ -47,7 +47,10 @@ export function pickInspectionTimestamps(
     const isStinger = (o: Timeline["overlays"][number]) =>
       o.duration < 1.3 || /fx\.stinger\s*\(/.test(o.render_code ?? "") || /burn|stinger|wipe|flash/i.test(o.text ?? "");
     const isFullAmbient = (o: Timeline["overlays"][number]) =>
-      o.duration >= total * 0.8 && !/fx\.(paperBg|auroraBg|mapRoute|dataChart|bentoGrid|browserWindow|photoStack)\s*\(/.test(o.render_code ?? "");
+      o.duration >= total * 0.8 &&
+      !/fx\.(paperBg|auroraBg|mapRoute|dataChart|bentoGrid|browserWindow|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow)\s*\(/.test(
+        o.render_code ?? ""
+      );
 
     const heroCards = customOverlays.filter((o) => !isStinger(o) && !isFullAmbient(o));
     const ambientOvs = customOverlays.filter((o) => !isStinger(o) && isFullAmbient(o));
@@ -316,7 +319,7 @@ ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${staticAlertBlock}
 STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
 2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
-3. Texture / Map Pixelation or Crude Hand-Rolled Cards: blurry low-res terrain, awkward hand-coded cards/maps/burns when built-in fx.* helpers exist, or flat plastic shading -> mark severity "high" on graphics_craft (<72).
+3. Texture / Map Pixelation, Cheap Gradients, or Unnecessary Opaque Backdrops: blurry low-res terrain, dated glossy cylinder gradients, awkward hand-coded cards/charts/splits when built-in fx.* helpers exist, OR opaque fx.paperBg/fx.auroraBg completely covering real user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74).
 4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 
@@ -480,7 +483,7 @@ I rendered your Pass ${report.pass} cut and inspected the actual output pixels (
 ${issueLines || "- Elevate visual craft, contrast, depth, shading, and animation fluidity to broadcast quality."}
 ${keepLines}
 
-If this edit uses "custom_canvas" overlays, PREFER OpenVideo's built-in state-isolated fx.* helpers (fx.mapRoute, fx.stinger, fx.vfx, fx.photoStack, fx.browserWindow, fx.terminalCard, fx.bentoGrid, fx.kineticTitle, fx.wordPop, fx.dataChart) instead of hand-rolling raw ctx.shadowOffsetY/ctx.arc boilerplate! If writing any custom ctx shadows, ALWAYS wrap them in ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & icons stay razor-sharp with ZERO ghosted double-rendering, aiming for 90+/100 on Pass ${
+If this edit uses "custom_canvas" overlays, PREFER OpenVideo's built-in state-isolated fx.* helpers (fx.chapterCard, fx.diagonalSplit, fx.comparisonBars, fx.processFlow, fx.mapRoute, fx.stinger, fx.vfx, fx.photoStack, fx.browserWindow, fx.terminalCard, fx.bentoGrid, fx.kineticTitle, fx.wordCaption, fx.wordPop, fx.dataChart) instead of hand-rolling raw ctx.shadowOffsetY/ctx.arc boilerplate! When real footage exists on V1, keep B-roll alive underneath infographics via backdropDim instead of opaque fx.paperBg/fx.auroraBg. If writing any custom ctx shadows, ALWAYS wrap them in ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & icons stay razor-sharp with ZERO ghosted double-rendering, aiming for 90+/100 on Pass ${
     report.pass + 1
   }!`;
 }

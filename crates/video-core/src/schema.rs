@@ -80,6 +80,10 @@ pub struct AssetSignals {
     pub visual_caption: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub lighting: Option<String>,
+    #[serde(default)]
+    pub safe_zone: Option<String>,
 }
 
 impl Default for AssetSignals {
@@ -104,6 +108,8 @@ impl Default for AssetSignals {
             focal_point: None,
             visual_caption: None,
             tags: Vec::new(),
+            lighting: None,
+            safe_zone: None,
         }
     }
 }

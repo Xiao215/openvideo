@@ -218,10 +218,10 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
     asset.signals.quality_score = round2(quality);
     asset.signals.dominant_hex = dominant_hex;
 
-    if sharpness < 12.0 {
+    if sharpness < 6.5 || (sharpness < 11.0 && std_luma > 0.14) {
         asset.signals.culled = true;
         asset.signals.cull_reason = Some(format!("Severe blur (sharpness {:.0})", sharpness));
-    } else if mean_luma < 0.06 {
+    } else if mean_luma < 0.05 {
         asset.signals.culled = true;
         asset.signals.cull_reason = Some("Underexposed / pocket dark frame".to_string());
     } else if mean_luma > 0.95 && std_luma < 0.04 {

@@ -270,7 +270,11 @@ pub fn generate_video_proxies(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("vid");
-    let fractions = [0.12_f64, 0.36, 0.62, 0.85];
+    let fractions: &[f64] = if duration_sec >= 25.0 {
+        &[0.08, 0.24, 0.42, 0.58, 0.76, 0.90]
+    } else {
+        &[0.12, 0.36, 0.62, 0.85]
+    };
     let mut keyframes = Vec::new();
 
     for (idx, frac) in fractions.iter().enumerate() {

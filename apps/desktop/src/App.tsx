@@ -10,6 +10,8 @@ import {
   buildRefinementInstruction,
   BUILTIN_SKILLS,
   captionMediaBatch,
+  captionVideoKeyframes,
+  shouldUseStoryPlanFlow,
   commitDiffToProject,
   computeTimelineDiff,
   createTimelineBranch,
@@ -1000,7 +1002,7 @@ export default function App() {
       );
       const captions = await captionMediaBatch(aiConfig, payloads, 6);
       const map = new Map(captions.map((c) => [c.id, c]));
-      const next: Project = {
+      let next: Project = {
         ...project,
         assets: project.assets.map((a) => {
           const hit = map.get(a.id);
@@ -1011,10 +1013,64 @@ export default function App() {
               ...a.signals,
               visual_caption: hit.caption,
               tags: hit.tags,
+              lighting: hit.lighting ?? a.signals.lighting ?? null,
+              safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
+              focal_point:
+                a.signals.focal_point ??
+                (hit.focalPoint ? { x: hit.focalPoint.x, y: hit.focalPoint.y } : null),
             },
           };
         }),
       };
+      // Also log temporal keyframes for video clips so the Director can mine exact source_in sub-clips!
+      const unloggedVideos = next.assets.filter(
+        (a) =>
+          a.kind === "video" &&
+          !a.signals.culled &&
+          Array.isArray(a.keyframes) &&
+          a.keyframes.length > 0 &&
+          a.keyframes.some((kf) => !kf.caption && kf.thumb_path)
+      );
+      if (unloggedVideos.length > 0) {
+        setBusyLabel(`Logging temporal keyframes for ${unloggedVideos.length} video tape(s)...`);
+        const kfInputs = await Promise.all(
+          unloggedVideos.slice(0, 6).map(async (v) => ({
+            assetId: v.id,
+            filename: v.filename,
+            durationSec: v.duration_sec,
+            frames: await Promise.all(
+              (v.keyframes ?? [])
+                .filter((kf) => Boolean(kf.thumb_path))
+                .slice(0, 6)
+                .map(async (kf) => ({
+                  time: kf.time,
+                  thumbBase64: await readThumbBase64(kf.thumb_path),
+                }))
+            ),
+          }))
+        );
+        const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
+        if (kfResults.length > 0) {
+          const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
+          next = {
+            ...next,
+            assets: next.assets.map((a) => {
+              const caps = kfMap.get(a.id);
+              if (!caps || !a.keyframes) return a;
+              return {
+                ...a,
+                keyframes: a.keyframes.map((kf, idx) => ({
+                  ...kf,
+                  caption:
+                    caps.find((c) => Math.abs(c.time - kf.time) < 0.8)?.caption ??
+                    caps[idx]?.caption ??
+                    kf.caption,
+                })),
+              };
+            }),
+          };
+        }
+      }
       await persistProject(next);
       pushMsg(
         "assistant",
@@ -1162,7 +1218,19 @@ export default function App() {
                 assets: workingProjInit.assets.map((a) => {
                   const hit = capMap.get(a.id);
                   return hit
-                    ? { ...a, signals: { ...a.signals, visual_caption: hit.caption, tags: hit.tags } }
+                    ? {
+                        ...a,
+                        signals: {
+                          ...a.signals,
+                          visual_caption: hit.caption,
+                          tags: hit.tags,
+                          lighting: hit.lighting ?? a.signals.lighting ?? null,
+                          safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
+                          focal_point:
+                            a.signals.focal_point ??
+                            (hit.focalPoint ? { x: hit.focalPoint.x, y: hit.focalPoint.y } : null),
+                        },
+                      }
                     : a;
                 }),
               };
@@ -1173,11 +1241,62 @@ export default function App() {
           }
         }
 
-        const hasVisualAssets = workingProjInit.assets.some((a) => a.kind !== "audio" && !a.signals.culled);
-        const hasTimelineContent =
-          (curBaseTl?.video_clips.length ?? 0) > 0 || (curBaseTl?.overlays.length ?? 0) > 0;
-        const isPureMotionRequest = !hasVisualAssets || skill === "editorial_explainer";
-        if (!isPureMotionRequest && (!hasTimelineContent || !workingProjInit.story_plan)) {
+        // Temporal video keyframe indexing: log multi-timestamp beats inside video tapes so the Director can mine exact source_in sub-clips!
+        const unloggedVideos = workingProjInit.assets.filter(
+          (a) =>
+            a.kind === "video" &&
+            !a.signals.culled &&
+            Array.isArray(a.keyframes) &&
+            a.keyframes.length > 0 &&
+            a.keyframes.some((kf) => !kf.caption && kf.thumb_path)
+        );
+        if (aiConnected && unloggedVideos.length > 0 && !controller.signal.aborted) {
+          try {
+            stepThinking(`Logging keyframes across ${unloggedVideos.length} video tape(s)...`);
+            const kfInputs = await Promise.all(
+              unloggedVideos.slice(0, 4).map(async (v) => ({
+                assetId: v.id,
+                filename: v.filename,
+                durationSec: v.duration_sec,
+                frames: await Promise.all(
+                  (v.keyframes ?? [])
+                    .filter((kf) => Boolean(kf.thumb_path))
+                    .slice(0, 6)
+                    .map(async (kf) => ({
+                      time: kf.time,
+                      thumbBase64: await readThumbBase64(kf.thumb_path),
+                    }))
+                ),
+              }))
+            );
+            const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
+            if (kfResults.length > 0 && !controller.signal.aborted) {
+              const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
+              workingProjInit = {
+                ...workingProjInit,
+                assets: workingProjInit.assets.map((a) => {
+                  const caps = kfMap.get(a.id);
+                  if (!caps || !a.keyframes) return a;
+                  return {
+                    ...a,
+                    keyframes: a.keyframes.map((kf, idx) => ({
+                      ...kf,
+                      caption:
+                        caps.find((c) => Math.abs(c.time - kf.time) < 0.8)?.caption ??
+                        caps[idx]?.caption ??
+                        kf.caption,
+                    })),
+                  };
+                }),
+              };
+              await persistProject(workingProjInit, false);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        if (shouldUseStoryPlanFlow(prompt, workingProjInit, skill)) {
           setBusyLabel("Pass 1: Drafting Story Plan...");
           const plan = aiConnected
             ? await generateStoryPlan(

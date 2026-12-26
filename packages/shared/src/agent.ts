@@ -5,6 +5,7 @@ import {
   type ChatMessage,
 } from "./openaiClient";
 import { BUILTIN_SKILLS, recommendSkill } from "./skills";
+import { detectMusicDrops } from "./studioFeatures";
 import type {
   AudioClip,
   AutonomyMode,
@@ -33,11 +34,20 @@ export interface VisualCaptionResult {
   caption: string;
   tags: string[];
   hookScore: number;
+  lighting?: "dark" | "balanced" | "bright";
+  safeZone?: "top" | "bottom" | "left" | "right" | "center" | "full";
+  focalPoint?: { x: number; y: number };
+}
+
+export interface VideoKeyframeCaptionResult {
+  assetId: string;
+  captions: Array<{ time: number; caption: string }>;
 }
 
 /**
  * Pass 0: Multimodal VLM inspection of kept thumbnails in compact batches.
- * Gives the Video Agent real visual understanding of every shot!
+ * Extracts rich dailies metadata (caption, tags, lighting mood, safe text zone & focal point)
+ * in a single pass so the Director understands where graphics & cuts fit best.
  */
 export async function captionMediaBatch(
   cfg: OpenAiConfig,
@@ -50,8 +60,14 @@ export async function captionMediaBatch(
     const parts: ChatContentPart[] = [
       {
         type: "text",
-        text: `You are an assistant film editor logging visual dailies. For each numbered shot below, return a concise, vivid 1-sentence visual description, 2-4 lowercase tags (subject, setting, lighting, mood), and a hookScore (1-10 for opening visual impact).
-Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["..."], "hookScore": 8}]}`,
+        text: `You are an assistant film editor logging visual dailies. For each numbered shot below, return:
+- "caption": concise, vivid 1-sentence visual description
+- "tags": 2-4 lowercase tags (subject, setting, mood)
+- "hookScore": 1-10 opening visual impact
+- "lighting": "dark" | "balanced" | "bright" (overall luminance/mood for overlay contrast)
+- "safeZone": "top" | "bottom" | "left" | "right" | "center" | "full" (clearest open negative-space region where text/titles won't collide with the main subject)
+- "focal": [x, y] normalized 0..1 coordinates of the main subject/face (e.g. [0.5, 0.42])
+Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["..."], "hookScore": 8, "lighting": "dark", "safeZone": "top", "focal": [0.5, 0.45]}]}`,
       },
     ];
     for (const item of chunk) {
@@ -68,19 +84,46 @@ Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["...
       });
     }
 
-    const parsed = await chatCompletionJson<{ shots?: VisualCaptionResult[] }>(
-      cfg,
-      [{ role: "user", content: parts }],
-      { modelOverride: cfg.visionModel || cfg.model, maxTokens: 1600 }
-    );
+    const parsed = await chatCompletionJson<{
+      shots?: Array<
+        VisualCaptionResult & { focal?: [number, number] | number[] }
+      >;
+    }>(cfg, [{ role: "user", content: parts }], {
+      modelOverride: cfg.visionModel || cfg.model,
+      maxTokens: 1800,
+    });
     if (Array.isArray(parsed.shots)) {
       for (const s of parsed.shots) {
         if (s && typeof s.id === "string") {
+          const lit =
+            s.lighting === "dark" || s.lighting === "balanced" || s.lighting === "bright"
+              ? s.lighting
+              : undefined;
+          const sz =
+            s.safeZone === "top" ||
+            s.safeZone === "bottom" ||
+            s.safeZone === "left" ||
+            s.safeZone === "right" ||
+            s.safeZone === "center" ||
+            s.safeZone === "full"
+              ? s.safeZone
+              : undefined;
+          const focalArr = Array.isArray(s.focal) && s.focal.length >= 2 ? s.focal : null;
+          const focalPoint =
+            focalArr && Number.isFinite(Number(focalArr[0])) && Number.isFinite(Number(focalArr[1]))
+              ? {
+                  x: Math.round(clamp(Number(focalArr[0]), 0.05, 0.95) * 100) / 100,
+                  y: Math.round(clamp(Number(focalArr[1]), 0.05, 0.95) * 100) / 100,
+                }
+              : undefined;
           results.push({
             id: s.id,
             caption: String(s.caption || ""),
             tags: Array.isArray(s.tags) ? s.tags.map(String).slice(0, 5) : [],
             hookScore: Number(s.hookScore) || 5,
+            lighting: lit,
+            safeZone: sz,
+            focalPoint,
           });
         }
       }
@@ -89,21 +132,111 @@ Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["...
   return results;
 }
 
-function summarizeMediaForPrompt(assets: MediaAsset[]): string {
+/**
+ * Temporal Video Tape Logging: captions timed keyframes inside multi-second video clips
+ * so the Director knows what happens at each timestamp and can pick exact `source_in` sub-clips!
+ */
+export async function captionVideoKeyframes(
+  cfg: OpenAiConfig,
+  items: Array<{
+    assetId: string;
+    filename: string;
+    durationSec: number;
+    frames: Array<{ time: number; thumbBase64: string }>;
+  }>
+): Promise<VideoKeyframeCaptionResult[]> {
+  const results: VideoKeyframeCaptionResult[] = [];
+  for (const item of items) {
+    if (item.frames.length === 0) continue;
+    const parts: ChatContentPart[] = [
+      {
+        type: "text",
+        text: `You are logging temporal scene beats inside video clip "${item.filename}" (${item.durationSec.toFixed(1)}s total).
+For each timestamped frame below, write a crisp 5-10 word description of the action/subject/framing at that moment so an editor can pick the exact best source_in sub-clip.
+Return ONLY valid JSON: {"frames": [{"time": 1.2, "caption": "..."}]}`,
+      },
+    ];
+    for (const fr of item.frames.slice(0, 6)) {
+      parts.push({ type: "text", text: `Frame @ ${fr.time.toFixed(1)}s:` });
+      parts.push({
+        type: "image_url",
+        image_url: { url: `data:image/jpeg;base64,${fr.thumbBase64}`, detail: "low" },
+      });
+    }
+    try {
+      const parsed = await chatCompletionJson<{
+        frames?: Array<{ time?: number; caption?: string }>;
+      }>(cfg, [{ role: "user", content: parts }], {
+        modelOverride: cfg.visionModel || cfg.model,
+        maxTokens: 900,
+      });
+      if (Array.isArray(parsed.frames)) {
+        const captions = parsed.frames
+          .map((f, idx) => ({
+            time: Number.isFinite(Number(f.time)) ? Number(f.time) : item.frames[idx]?.time ?? 0,
+            caption: String(f.caption || "").trim(),
+          }))
+          .filter((f) => f.caption.length > 0);
+        if (captions.length > 0) {
+          results.push({ assetId: item.assetId, captions });
+        }
+      }
+    } catch {
+      // Non-fatal: continue with other video clips
+    }
+  }
+  return results;
+}
+
+function inferLightingTag(a: MediaAsset): "dark" | "balanced" | "bright" {
+  if (a.signals.lighting) return a.signals.lighting;
+  if (a.signals.brightness < 0.28) return "dark";
+  if (a.signals.brightness > 0.64) return "bright";
+  return "balanced";
+}
+
+export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
   const visual = assets
     .filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled)
-    .map((a) => ({
-      id: a.id,
-      file: a.filename,
-      kind: a.kind,
-      dur: a.kind === "video" || a.kind === "scene_3d" ? Number(a.duration_sec.toFixed(1)) : undefined,
-      orient: a.signals.orientation,
-      qual: Math.round(a.signals.quality_score),
-      scene: a.signals.scene_group,
-      color: a.signals.dominant_hex,
-      caption: a.signals.visual_caption || undefined,
-      tags: a.signals.tags.length > 0 ? a.signals.tags : undefined,
-    }));
+    .map((a) => {
+      const kfs =
+        a.kind === "video" && Array.isArray(a.keyframes) && a.keyframes.length > 0
+          ? a.keyframes
+              .filter((k) => Boolean(k.caption) || a.duration_sec >= 4)
+              .map((k) => ({
+                t: Number(k.time.toFixed(1)),
+                desc: k.caption || undefined,
+              }))
+          : undefined;
+      const speechSegs =
+        a.signals.speech_segments.length > 0
+          ? a.signals.speech_segments.slice(0, 8).map((s) => [s.start, s.end])
+          : undefined;
+      return {
+        id: a.id,
+        file: a.filename,
+        kind: a.kind,
+        res: a.width > 0 && a.height > 0 ? `${a.width}x${a.height}` : undefined,
+        dur: a.kind === "video" || a.kind === "scene_3d" ? Number(a.duration_sec.toFixed(1)) : undefined,
+        orient: a.signals.orientation,
+        qual: Math.round(a.signals.quality_score),
+        scene: a.signals.scene_group,
+        color: a.signals.dominant_hex,
+        lighting: inferLightingTag(a),
+        safe_zone: a.signals.safe_zone || undefined,
+        focal: a.signals.focal_point
+          ? [
+              Math.round(a.signals.focal_point.x * 100) / 100,
+              Math.round(a.signals.focal_point.y * 100) / 100,
+            ]
+          : undefined,
+        caption: a.signals.visual_caption || undefined,
+        tags: a.signals.tags.length > 0 ? a.signals.tags : undefined,
+        keyframes: kfs && kfs.length > 0 ? kfs : undefined,
+        speech_sec: speechSegs,
+        transcript: a.signals.transcript ? a.signals.transcript.slice(0, 260) : undefined,
+      };
+    });
 
   const data = assets
     .filter((a) => a.kind === "data")
@@ -116,15 +249,20 @@ function summarizeMediaForPrompt(assets: MediaAsset[]): string {
 
   const audio = assets
     .filter((a) => a.kind === "audio")
-    .map((a) => ({
-      id: a.id,
-      file: a.filename,
-      dur: Number(a.duration_sec.toFixed(1)),
-      bpm: a.signals.bpm,
-      beat_count: a.signals.beats.length,
-      sample_beats: a.signals.beats.slice(0, 24),
-      energy_peaks_sec: findEnergyPeaks(a.signals.energy_curve),
-    }));
+    .map((a) => {
+      const drops = detectMusicDrops(a);
+      return {
+        id: a.id,
+        file: a.filename,
+        dur: Number(a.duration_sec.toFixed(1)),
+        bpm: a.signals.bpm,
+        beat_count: a.signals.beats.length,
+        sample_beats: a.signals.beats.slice(0, 24),
+        music_drops_sec: drops.length > 0 ? drops : undefined,
+        energy_peaks_sec: findEnergyPeaks(a.signals.energy_curve),
+        transcript: a.signals.transcript ? a.signals.transcript.slice(0, 240) : undefined,
+      };
+    });
 
   return JSON.stringify(
     {
@@ -135,6 +273,34 @@ function summarizeMediaForPrompt(assets: MediaAsset[]): string {
     null,
     2
   );
+}
+
+/**
+ * Decide whether a fresh user prompt should enter the 2-pass Story Plan wizard
+ * or go directly into the full Director Agent (which supports custom_canvas, VFX,
+ * split-screen, charts, chapters, voiceover, attachments & Visual Self-Review).
+ */
+export function shouldUseStoryPlanFlow(
+  prompt: string,
+  project: Project,
+  skill: SkillId
+): boolean {
+  const tl = project.branches[project.active_branch];
+  const hasVisualAssets = project.assets.some(
+    (a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled
+  );
+  const hasTimelineContent =
+    (tl?.video_clips.length ?? 0) > 0 || (tl?.overlays.length ?? 0) > 0;
+  if (!hasVisualAssets || skill === "editorial_explainer" || hasTimelineContent) {
+    return false;
+  }
+  if (project.story_plan) return false;
+  // If user asks for specific graphics/effects/scenes/charts/split-screen/animations, route straight to full Director!
+  const requestsDirectedGraphics =
+    /split[\s-]?screen|diagonal|chart|bar\s*chart|graph|flowchart|process\s*flow|chapter\s*card|motion\s*graphic|animation|stinger|vfx|effect|radar|hud|subtitle|caption|voiceover|map\s*route|bento|terminal|分屏|斜切|柱状图|图表|流程图|章节|动画|特效|字幕|旁白|配音|数据|信息图|雷达|卡片/i.test(
+      prompt
+    );
+  return !requestsDirectedGraphics;
 }
 
 function findEnergyPeaks(curve: number[]): number[] {
@@ -531,7 +697,11 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
       * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
       * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Origin" }, { x: 0.78, y: 0.32, label: "Destination" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title, geo: { lat, lon, zoom, style: "dark"|"voyager"|"light"|"terrain" } })
-    - Documentary, Map, Diagram & Subtitle Primitives:
+    - Documentary, Editorial & Analytical Storytelling Primitives (BROADCAST-GRADE — keep render_code 1-3 lines instead of hand-rolling raw Canvas2D!):
+      * fx.chapterCard(num, title, eyebrow, t, dur, { backdropDim: 0.72, accentColor: "#d4af68", showRadar: true, showBaseline: true, subtitle }) — brushed metallic silver numeral + razor-thin vertical gold hairline + bilingual serif/eyebrow lockup + bottom-left blueprint radar arc HUD over translucent darkened V1 footage!
+      * fx.diagonalSplit({ title, eyebrow, subtitle, assetId: "p01" }, { title, eyebrow, subtitle, assetId: "p03" }, p, { angleDeg: 14, centerBadge: "VS", inactiveSide: "left" }) — ~75° glowing diagonal slash compositing 2 real Media Bin assets with automatic inactive-side dimming, Ken Burns drift, centered frosted pill badge & clean side labels!
+      * fx.comparisonBars([{ label: "2025", value: 20, unit: "%" }, { label: "2026", value: 40, unit: "%", highlight: true }], w*0.07, h*0.09, w*0.86, h*0.82, p, { title, subtitle, source, backdropDim: 0.74 }) — translucent frosted-glass vs brushed metallic steel-silver vertical comparison bars over darkened live B-roll with micro source citation & hairline grid!
+      * fx.processFlow([{ num: "01", title, subtitle, connector: "Then" }, { num: "02", title, subtitle, connector: "Next" }, { num: "03", title, subtitle }], p, { title, subtitle, caption, source, backdropDim: 0.74, showDots: true }) — 3-5 horizontal frosted-glass bilingual cards linked by animated vector double chevrons (»») + floating connector labels + subtle dot-matrix texture + optional unboxed bottom subtitle over darkened live B-roll!
       * fx.docHeader(dateStr, subtitle, chapterPill, { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date/context stamp + optional top-right chapter pill!
       * fx.tacticalMap({ routes: [{ points: [[x0,y0],[x1,y1]], color, dashed, arrow, label }], border: { points, labelLeft, labelRight, color }, markers: [{ x, y, label, kind: "city"|"battle"|"blockade"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat, lon, zoom, style: "voyager"|"dark"|"light"|"terrain" } }) — pass optional \`geo\` for real street/dark/terrain map tiles underneath your routes when depicting real locations!
       * fx.pictogramCard(x, y, cw, ch, { title, totalIcons, activeIcons, valueText, sublabel }, progress, { theme: "paper"|"dark" })
@@ -555,12 +725,17 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     - Persistent Bottom Chapter Rail: fx.chapterRail(chaptersArray, activeIdx, overallProgress, { theme: "dark"|"paper", accentColor })
     - Crisp Geometric Editorial Emblems: fx.drawEmblem("globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", cx, cy, size, color)
     STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 broadcast motion-design polish, NEVER flat crude clip-art or broken shadows!):
-    - PREFER BUILT-IN \`fx.*\` HELPERS FIRST (CRITICAL!): ALWAYS call fx.mapRoute(...), fx.stinger("film_burn"|"whip_pan"|"paper_tear"|"shutter_wipe"|"glitch_slice"|"iris_portal"|"ink_sweep", p), fx.vfx(...), fx.photoStack(...), fx.photoCard(...), fx.browserWindow(...), fx.terminalCard(...), fx.bentoGrid(...), fx.kineticTitle(...), fx.wordCaption(...), fx.wordPop(...), fx.dataChart(...) instead of hand-rolling raw ctx.arc/ctx.shadowBlur/ctx.fillText code! Built-in \`fx.*\` helpers are guaranteed state-isolated, DPI-scaled, and razor-sharp.
-    - ANTI-UGLINESS RULES: NEVER draw thick cartoon black strokeText outlines around letters, chunky opaque yellow highlighter boxes behind individual words, or loud neon outlines around cards. Use soft feathered shadows, translucent dark glass with 1px hairline rims, and restrained single-word emphasis.
+    - PREFER BUILT-IN \`fx.*\` HELPERS FIRST (CRITICAL!): ALWAYS call fx.chapterCard(...), fx.diagonalSplit(...), fx.comparisonBars(...), fx.processFlow(...), fx.mapRoute(...), fx.stinger(...), fx.vfx(...), fx.photoStack(...), fx.photoCard(...), fx.browserWindow(...), fx.terminalCard(...), fx.bentoGrid(...), fx.kineticTitle(...), fx.wordCaption(...), fx.wordPop(...), fx.dataChart(...) instead of hand-rolling raw Canvas2D loops! Built-in \`fx.*\` helpers keep render_code 1-4 lines, eliminate JSON truncation, and guarantee broadcast craft.
+    - KEEP REAL USER FOOTAGE ALIVE (CRITICAL!): When the project has visual assets on V1, DO NOT smother them under opaque fx.paperBg(...) or fx.auroraBg(...)! Use fx.chapterCard / fx.comparisonBars / fx.processFlow with their built-in translucent backdropDim (0.68-0.78) so the user's real moving B-roll breathes through underneath! Reserve opaque fx.paperBg / fx.auroraBg strictly for 0-footage projects or pure-motion requests.
+    - ANTI-UGLINESS RULES: NEVER draw thick cartoon black strokeText outlines around letters, chunky opaque yellow highlighter boxes behind individual words, harsh white-stripe cylinder gradients, or loud neon outlines around cards. Use soft feathered shadows, translucent dark glass with 1px hairline rims, and restrained editorial contrast.
     - CANVAS2D SHADOW HYGIENE (CRITICAL!): If you EVER write raw ctx.shadowColor or ctx.shadowOffsetY/X, ALWAYS isolate it inside its own ctx.save(); ... ctx.restore(); block — NEVER leave ctx.shadowColor or ctx.shadowOffsetY active after setting ctx.shadowBlur = 0 (that creates ugly sharp colored double-ghosted text and pins!).
-    - For full-screen animated explainers (including 0-footage projects!), ALWAYS call fx.paperBg(...) or fx.auroraBg(...) first, choreograph 3-4 progressive beats using fx.stage(t, start, dur), keep focal elements generously spaced with zero text overlap, and include fx.chapterRail(...) along the bottom when telling a multi-act story!
-    - For overlays on top of real video footage, leave the background transparent (do NOT call fx.paperBg/fx.auroraBg) and keep hero subjects bold (25-45% of frame) with smooth edge fade (Math.min(1, p / 0.12) * Math.min(1, (1 - p) / 0.12)).
     - Determinism & Safety: NEVER use Math.random() (use deterministic sin/cos hashing), NEVER access DOM/network, always balance every ctx.save()/ctx.restore()!
+- TAPE INTELLIGENCE & FOOTAGE USAGE RULES (USE AVAILABLE MEDIA SIGNALS SMARTLY!):
+  * TEMPORAL VIDEO MINING: When a video asset includes \`keyframes\` (e.g. \`[{t: 1.4, desc: "..."}, {t: 6.8, desc: "..."}]\`) or \`speech_sec\`, pick the EXACT best \`source_in\` + \`duration\` window for each narrative beat — you may cut multiple highlight sub-clips from different timestamps of the same long video rather than always starting at \`source_in: 0\`!
+  * LIGHTING & CONTRAST MATCHING: Pair \`lighting: "dark"\` / low-brightness B-roll under chapters, comparison charts, and process flows for effortless legibility; use warmer/brighter shots for active reveals or the illuminated side of \`fx.diagonalSplit\`.
+  * ZERO DUPLICATE ADJACENT SCENES: NEVER place two V1 clips with the same \`scene\` group number back-to-back! Interleave distinct scene groups across consecutive cuts.
+  * SAFE-ZONE & FRAMING RESPECT: Honor \`safe_zone\` and \`focal\` coordinates so titles/callouts sit in clean negative space away from faces/subjects. When placing portrait clips into a 16:9 canvas, pair two clips in \`fx.diagonalSplit\` / \`split_left\`+\`split_right\` / \`fx.photoStack\` rather than leaving awkward pillarboxes.
+  * MUSICAL RHYTHM SYNC: When \`audio_assets\` provides \`music_drops_sec\` or \`sample_beats\`, align major cuts, chapter cards, and split-screen reveals to musical drops and beats!
   * "title" (split-reveal hairline), "lower_third" (accent stripe + glass card), "callout" (glowing anchor dot + leader line + glass badge), "stat_counter" (animated number roll-up), "spotlight" (dimmed focus box), "subtitle" (centered creator pill)
   * animation: "slide_up" | "typewriter" | "pop" | "fade"; accent_color: hex string (e.g. "#6c8cff", "#f5b642", "#30d188", "#ff5c72")
 - Global Film & Audio Finishing:

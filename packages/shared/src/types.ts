@@ -137,6 +137,8 @@ export interface AssetSignals {
   focal_point?: FocalPoint | null;
   visual_caption?: string | null;
   tags: string[];
+  lighting?: "dark" | "balanced" | "bright" | null;
+  safe_zone?: "top" | "bottom" | "left" | "right" | "center" | "full" | null;
 }
 
 export interface VideoKeyframe {
