@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowUpCircle,
   Check,
@@ -123,30 +124,82 @@ function ModelCombobox({
 }: ModelComboboxProps) {
   const [open, setOpen] = useState(false);
   const [filterActive, setFilterActive] = useState(false);
+  const [menuPos, setMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+    up: boolean;
+  } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const computePos = useCallback(() => {
+    const el = rootRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 5;
+    const margin = 8;
+    const spaceBelow = Math.max(80, vh - rect.bottom - gap - margin);
+    const spaceAbove = Math.max(80, rect.top - gap - margin);
+    const up = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const width = Math.min(vw - margin * 2, Math.round(rect.width));
+    const left = Math.max(margin, Math.min(vw - width - margin, rect.left));
+    const maxHeight = Math.min(220, up ? spaceAbove : spaceBelow);
+    return up
+      ? { bottom: vh - rect.top + gap, left, width, maxHeight, up }
+      : { top: rect.bottom + gap, left, width, maxHeight, up };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    setMenuPos(computePos());
+  }, [open, computePos]);
 
   useEffect(() => {
     if (!open) return;
     const onDocDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setFilterActive(false);
+      const target = e.target as Node | null;
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
+      setFilterActive(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         setFilterActive(false);
       }
     };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      setOpen(false);
+      setFilterActive(false);
+    };
+    const onResize = () => setMenuPos(computePos());
+
     document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
     };
-  }, [open]);
+  }, [open, computePos]);
 
   const query = filterActive ? value.trim().toLowerCase() : "";
   const filteredModels = useMemo(() => {
@@ -222,8 +275,23 @@ function ModelCombobox({
         )}
       </div>
 
-      {open && hasDropdown && (
-        <div role="listbox" aria-label={ariaLabel} className="studio-select-menu settings-model-menu">
+      {open && hasDropdown && menuPos && (() => {
+        const listEl = (
+          <div
+            ref={menuRef}
+            role="listbox"
+            aria-label={ariaLabel}
+            data-studio-select-portal="true"
+            className={`studio-select-menu portal settings-model-menu ${menuPos.up ? "up" : ""}`}
+            style={{
+              top: menuPos.top,
+              bottom: menuPos.bottom,
+              left: menuPos.left,
+              width: menuPos.width,
+              maxHeight: menuPos.maxHeight,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
           {allowSameAsDirector && (
             <>
               <button
@@ -294,8 +362,10 @@ function ModelCombobox({
               </button>
             </>
           )}
-        </div>
-      )}
+          </div>
+        );
+        return typeof document !== "undefined" ? createPortal(listEl, document.body) : listEl;
+      })()}
     </div>
   );
 }
@@ -910,6 +980,7 @@ export function SettingsModal({
                             director: { ...d.director, defaultSkill: val as SkillId },
                           }))
                         }
+                        align="right"
                         minMenuWidth={210}
                       />
                     </div>
@@ -1013,9 +1084,9 @@ export function SettingsModal({
                   </div>
 
                   {draft.director.autoReview === "auto_fix" && (
-                    <div className="settings-row">
+                    <div className="settings-row ui-reveal-in">
                       <div className="settings-row-info">
-                        <div className="settings-row-label">
+                        <div className="settings-row-label" style={{ fontVariantNumeric: "tabular-nums" }}>
                           Auto-Refine Quality Threshold ({draft.director.autoReviewThreshold}/100)
                         </div>
                         <div className="settings-row-hint">
@@ -1137,6 +1208,7 @@ export function SettingsModal({
                         onChange={(val) =>
                           setDraft((d) => ({ ...d, audio: { ...d.audio, ttsVoice: val } }))
                         }
+                        align="right"
                         minMenuWidth={270}
                       />
                     </div>
@@ -1144,7 +1216,7 @@ export function SettingsModal({
 
                   <div className="settings-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-label">
+                      <div className="settings-row-label" style={{ fontVariantNumeric: "tabular-nums" }}>
                         Narration Speed ({draft.audio.ttsSpeed.toFixed(2)}×)
                       </div>
                       <div className="settings-row-hint">
@@ -1305,6 +1377,7 @@ export function SettingsModal({
                             studio: { ...d.studio, defaultCanvasPreset: val as CanvasPresetId },
                           }))
                         }
+                        align="right"
                         minMenuWidth={260}
                       />
                     </div>
@@ -1416,7 +1489,7 @@ export function SettingsModal({
 
                   <div className="settings-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-label">
+                      <div className="settings-row-label" style={{ fontVariantNumeric: "tabular-nums" }}>
                         Default Photo Clip Duration ({draft.studio.defaultPhotoDurationSec.toFixed(1)}s)
                       </div>
                       <div className="settings-row-hint">

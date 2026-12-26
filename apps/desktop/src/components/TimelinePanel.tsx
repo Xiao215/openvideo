@@ -389,23 +389,49 @@ export function TimelinePanel({
   useEffect(() => {
     if (!styleMenuOpen) return;
     const onDocDown = (e: MouseEvent) => {
-      if (styleRef.current && !styleRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-studio-select-portal]")) return;
+      if (styleRef.current && !styleRef.current.contains(target)) {
+        setStyleMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setStyleMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [styleMenuOpen]);
 
   useEffect(() => {
     if (!clipMoreOpen) return;
     const onDocDown = (e: MouseEvent) => {
-      if (clipMoreRef.current && !clipMoreRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-studio-select-portal]")) return;
+      if (clipMoreRef.current && !clipMoreRef.current.contains(target)) {
+        setClipMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setClipMoreOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [clipMoreOpen]);
 
   // Clicking or double-clicking a graphic on the video preview opens (and optionally focuses) its Graphic Inspector!
@@ -455,8 +481,19 @@ export function TimelinePanel({
         setToolsMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setToolsMenuOpen(false);
+      }
+    };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [toolsMenuOpen]);
 
   useEffect(() => {

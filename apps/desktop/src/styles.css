@@ -2518,6 +2518,14 @@ input[type="range"]::-webkit-slider-thumb:hover {
   bottom: calc(100% + 5px);
 }
 
+.studio-select-menu.portal {
+  position: fixed;
+  top: auto;
+  bottom: auto;
+  right: auto;
+  z-index: 300;
+}
+
 .studio-select-item {
   display: flex;
   align-items: center;
@@ -4279,6 +4287,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 18px 22px;
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-gutter: stable;
 }
 
@@ -4287,15 +4296,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .settings-tab-panel--down {
-  animation: settingsTabSlideDown 130ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  animation: settingsTabSlideDown 130ms cubic-bezier(0.2, 0.9, 0.25, 1);
 }
 
 .settings-tab-panel--up {
-  animation: settingsTabSlideUp 130ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  animation: settingsTabSlideUp 130ms cubic-bezier(0.2, 0.9, 0.25, 1);
 }
 
 .settings-tab-panel--fade {
-  animation: settingsTabFade 120ms ease-out both;
+  animation: settingsTabFade 120ms ease-out;
 }
 
 @keyframes settingsTabSlideDown {
@@ -4377,6 +4386,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
   font-size: 11.5px;
   color: var(--text-2);
   min-width: 0;
+  flex: 1;
+}
+
+.settings-model-status-text > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-status-dot {
@@ -4440,9 +4456,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .settings-model-menu {
-  left: 0;
-  right: 0;
-  min-width: 100%;
   max-height: 220px;
 }
 
