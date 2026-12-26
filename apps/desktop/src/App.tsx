@@ -210,15 +210,7 @@ export default function App() {
   const layoutMode: "wide" | "medium" | "compact" =
     viewportWidth >= 1160 ? "wide" : viewportWidth >= 760 ? "medium" : "compact";
 
-  const [messages, setMessages] = useState<AgentMessage[]>([
-    {
-      id: "welcome",
-      role: "assistant",
-      timestamp: Date.now(),
-      content:
-        "Welcome to OpenVideo. Drop footage, audio, or briefs anywhere, then tell me what you want to make. Type @ to reference clips, FX, or timestamps, or / for quick studio actions.",
-    },
-  ]);
+  const [messages, setMessages] = useState<AgentMessage[]>([]);
 
   projectRef.current = project;
   messagesRef.current = messages;
@@ -1433,15 +1425,7 @@ export default function App() {
   }, [displayTimeline, skill]);
 
   const handleClearChat = useCallback(() => {
-    setMessages([
-      {
-        id: "welcome",
-        role: "assistant",
-        content:
-          "Conversation cleared. Ask anything, type @ to reference clips/overlays/timestamps, or type / for quick studio actions.",
-        timestamp: Date.now(),
-      },
-    ]);
+    setMessages([]);
     setVlmCritique(null);
     window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat cleared" }));
   }, []);
