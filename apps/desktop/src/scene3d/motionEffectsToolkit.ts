@@ -974,42 +974,43 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       ctx.lineWidth = (card.highlight ? 1.8 : 1.1) * s;
       ctx.stroke();
 
-      const pad = 22 * s;
+      const pad = 28 * s;
       let cursorY = cy + pad;
+      const textMaxW = Math.max(80 * s, cellW - pad * 2);
 
       if (card.badge) {
-        ctx.font = `700 ${Math.round(12 * s)}px ${CJK_SANS}`;
-        const bw = ctx.measureText(card.badge).width + 18 * s;
-        drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 24 * s, 12 * s);
+        ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
+        const bw = Math.min(textMaxW, ctx.measureText(card.badge).width + 24 * s);
+        drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 32 * s, 14 * s);
         ctx.fillStyle = `${cardAccent}26`;
         ctx.fill();
         ctx.fillStyle = cardAccent;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(card.badge, cx + pad + 9 * s, cursorY + 12 * s);
-        cursorY += 36 * s;
+        ctx.fillText(card.badge, cx + pad + 12 * s, cursorY + 16 * s, bw - 20 * s);
+        cursorY += 50 * s;
       }
 
       if (card.metric) {
-        ctx.font = `800 ${Math.round(48 * s)}px ${CJK_SANS}`;
+        ctx.font = `800 ${Math.round(54 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = card.highlight ? cardAccent : isLight ? "#0f172a" : "#ffffff";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
-        ctx.fillText(card.metric, cx + pad, cursorY);
-        cursorY += 56 * s;
+        ctx.fillText(card.metric, cx + pad, cursorY, textMaxW);
+        cursorY += 74 * s;
       }
 
-      ctx.font = `700 ${Math.round(25 * s)}px ${CJK_SANS}`;
+      ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.fillText(card.title, cx + pad, cursorY);
-      cursorY += 34 * s;
+      ctx.fillText(card.title, cx + pad, cursorY, textMaxW);
+      cursorY += 46 * s;
 
       if (card.subtitle) {
-        ctx.font = `500 ${Math.round(16.5 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
-        ctx.fillText(card.subtitle, cx + pad, cursorY);
+        ctx.font = `500 ${Math.round(24 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isLight ? "#475569" : "#cbd5e1";
+        ctx.fillText(card.subtitle, cx + pad, cursorY, textMaxW);
       }
       ctx.restore();
     });

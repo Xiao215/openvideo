@@ -393,7 +393,7 @@ export async function inspectSourcedAssetQuality(
       type: "text",
       text: `You are a strict Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".
 Check EVERY frame carefully for disqualifying defects:
-1. "hasWatermark": true if ANY stock agency watermark/text overlay appears ANYWHERE (even faint center text like MotionPlaces, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Videezy, 123RF, Adobe Stock, Alamy, Envato, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, or channel logos).
+1. "hasWatermark": true if ANY stock agency watermark/logo/slate appears ANYWHERE (including CriticalPast, MotionPlaces, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Videezy, 123RF, Adobe Stock, Alamy, Envato, British Pathé, AP Archive, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, OR black production/B-roll slates with countdowns/timecodes/text like "Broll" or vintage newsreel title cards).
 2. "hasHeavyBars": true if thick black letterbox/pillarbox bars waste >20% of the frame.
 3. "qualityScore": 1-10 (10 = crisp cinema photography/footage matching the brief; <=5 = blurry, pixelated, irrelevant, or amateur).
 4. "matchesBrief": true if the visual genuinely fits "${expectedRole}".

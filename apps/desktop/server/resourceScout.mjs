@@ -7,11 +7,39 @@ const execFileAsync = promisify(execFile);
 const USER_AGENT =
   "OpenVideo/1.0 (https://github.com/Xiao215/openvideo; local desktop studio)";
 
+/**
+ * Removes unpaired UTF-16 surrogates (e.g. from JS .slice() splitting an emoji or Math Bold char)
+ * so Rust serde_json (`video-cli lint` / `render`) never crashes with "unexpected end of hex escape".
+ */
+function stripLoneSurrogates(str) {
+  return String(str ?? "").replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    ""
+  );
+}
+
+/**
+ * Codepoint-safe truncation so astral Unicode characters (emoji, Mathematical Bold titles) are never cut in half.
+ */
+function safeSlice(str, maxLen) {
+  return stripLoneSurrogates(Array.from(String(str ?? "")).slice(0, maxLen).join(""));
+}
+
+function safeJsonStringify(obj, space = 2) {
+  return JSON.stringify(
+    obj,
+    (_k, v) => (typeof v === "string" ? stripLoneSurrogates(v) : v),
+    space
+  );
+}
+
 function safeSlug(str, fallback = "media") {
-  const cleaned = String(str || "")
-    .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 48);
+  const cleaned = safeSlice(
+    String(str || "")
+      .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
+      .replace(/^_+|_+$/g, ""),
+    48
+  );
   return cleaned || fallback;
 }
 
@@ -599,7 +627,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const maxDur = kind === "audio_sfx" ? 90 : 1200;
     const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
     const watermarkedRe =
-      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|watermark\s*preview|preview\s*only|promo\s*video/i;
+      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|criticalpast|british\s*path[eé]|ap\s*archive|reuters\s*archive|periscopefilm|motionelements|footage\s*island|\bb[\s-]?roll\s*[-:]|watermark\s*preview|preview\s*only|promo\s*video/i;
 
     return entries
       .filter((e) => {
@@ -620,7 +648,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
           (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
           `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`;
         const isAudio = kind === "audio_bgm" || kind === "audio_sfx";
-        const clipStartSec = !isAudio && dur > 20 ? 2 : 0;
+        const clipStartSec = !isAudio && dur > 30 ? 4 : !isAudio && dur > 20 ? 2 : 0;
         const clipEndSec = isAudio
           ? dur > 90
             ? 60
@@ -631,10 +659,10 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
         return {
           id: `yt_${e.id}`,
           kind: isAudio ? "audio" : "video",
-          title: String(e.title || query).trim().slice(0, 96),
+          title: safeSlice(String(e.title || query).trim(), 90),
           source: "youtube",
           license: "YouTube (check creator terms)",
-          creator: String(e.uploader || e.channel || ""),
+          creator: safeSlice(String(e.uploader || e.channel || "").trim(), 60),
           durationSec: dur,
           downloadUrl: ytUrl,
           thumbnailUrl: thumb,
@@ -982,7 +1010,7 @@ export async function importOnlineResource({
           target.signals.tags = Array.from(
             new Set([...(target.signals.tags || []), "sourced", source, "audio"])
           );
-          fs.writeFileSync(pfile, JSON.stringify(refreshed, null, 2));
+          fs.writeFileSync(pfile, safeJsonStringify(refreshed, 2));
         }
         return { ok: true, asset: target || analyzed, project: refreshed };
       } catch {
@@ -1030,7 +1058,7 @@ export async function importOnlineResource({
       },
     };
     project.assets.push(asset);
-    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+    fs.writeFileSync(pfile, safeJsonStringify(project, 2));
     return { ok: true, asset, project };
   }
 
@@ -1117,7 +1145,7 @@ export async function importOnlineResource({
       },
     };
     project.assets.push(asset);
-    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+    fs.writeFileSync(pfile, safeJsonStringify(project, 2));
     return { ok: true, asset, project };
   }
 

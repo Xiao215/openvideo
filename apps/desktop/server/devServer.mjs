@@ -100,6 +100,17 @@ async function readJsonBody(req) {
   }
 }
 
+function safeJsonStringify(obj, space = 2) {
+  return JSON.stringify(
+    obj,
+    (_k, v) =>
+      typeof v === "string"
+        ? v.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+        : v,
+    space
+  );
+}
+
 function sendJson(res, status, data, req) {
   res.writeHead(status, {
     "Content-Type": "application/json",
@@ -303,7 +314,7 @@ const server = http.createServer(async (req, res) => {
         if (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60) {
           tl.fps = Math.round(reqFps);
         }
-        fs.writeFileSync(path.join(project.project_dir, "project.json"), JSON.stringify(project, null, 2));
+        fs.writeFileSync(path.join(project.project_dir, "project.json"), safeJsonStringify(project, 2));
       }
       return sendJson(res, 200, project);
     }
@@ -354,7 +365,7 @@ const server = http.createServer(async (req, res) => {
         duel_cards: [],
         lint_report: null,
       };
-      fs.writeFileSync(path.join(projectDir, "project.json"), JSON.stringify(project, null, 2));
+      fs.writeFileSync(path.join(projectDir, "project.json"), safeJsonStringify(project, 2));
       return sendJson(res, 200, project);
     }
 
@@ -367,7 +378,7 @@ const server = http.createServer(async (req, res) => {
       fs.mkdirSync(proj.project_dir, { recursive: true });
       fs.writeFileSync(
         path.join(proj.project_dir, "project.json"),
-        JSON.stringify(proj, null, 2)
+        safeJsonStringify(proj, 2)
       );
       return sendJson(res, 200, { ok: true });
     }
@@ -1032,7 +1043,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       project.assets.push(asset);
-      fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+      fs.writeFileSync(pfile, safeJsonStringify(project, 2));
       return sendJson(res, 200, { ok: true, asset, project, textExcerpt });
     }
 
@@ -1260,7 +1271,7 @@ const server = http.createServer(async (req, res) => {
           },
         };
         project.assets.push(asset);
-        fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+        fs.writeFileSync(pfile, safeJsonStringify(project, 2));
         return sendJson(res, 200, { ok: true, asset, project, content: imported.content });
       }
       return sendJson(res, 200, { ok: true, ...imported });
@@ -1341,7 +1352,7 @@ const server = http.createServer(async (req, res) => {
         },
       };
       proj.assets = [...(proj.assets || []), asset];
-      fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+      fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
       return sendJson(res, 200, {
         ok: true,
         asset,
@@ -1388,13 +1399,13 @@ const server = http.createServer(async (req, res) => {
           transcript: resT.text,
           transcript_words: resT.words,
         };
-        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
       } else if (resT.speechSegments?.length > 0) {
         asset.signals = {
           ...(asset.signals || {}),
           speech_segments: resT.speechSegments,
         };
-        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
       }
       return sendJson(res, 200, {
         ...resT,
@@ -1455,7 +1466,7 @@ const server = http.createServer(async (req, res) => {
         cleanFile(target.thumb_path);
         for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
         proj.assets = (proj.assets || []).filter((a) => a.id !== assetId);
-        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
       }
       return sendJson(res, 200, { ok: true, project: proj }, req);
     }

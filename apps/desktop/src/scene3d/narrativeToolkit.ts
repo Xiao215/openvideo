@@ -749,18 +749,19 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
+      const nodeMaxW = Math.max(80 * s, boxW - 28 * s);
       if (node.badge) {
-        ctx.font = `700 ${Math.round(13 * s)}px ${MONO_FONT}`;
+        ctx.font = `700 ${Math.round(18 * s)}px ${MONO_FONT}`;
         ctx.fillStyle = ac;
-        ctx.fillText(node.badge, bx + boxW / 2, by + ch * 0.25);
+        ctx.fillText(node.badge, bx + boxW / 2, by + ch * 0.24, nodeMaxW);
       }
-      ctx.font = `800 ${Math.round(24 * s)}px ${CJK_SANS}`;
+      ctx.font = `800 ${Math.round(32 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isDark ? "#ffffff" : "#1c1917";
-      ctx.fillText(node.title, bx + boxW / 2, by + ch * (node.subtitle ? 0.52 : 0.56));
+      ctx.fillText(node.title, bx + boxW / 2, by + ch * (node.subtitle ? 0.52 : 0.56), nodeMaxW);
       if (node.subtitle) {
-        ctx.font = `500 ${Math.round(15 * s)}px ${CJK_SANS}`;
+        ctx.font = `500 ${Math.round(20 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isDark ? "#94a3b8" : "#57534e";
-        ctx.fillText(node.subtitle, bx + boxW / 2, by + ch * 0.76);
+        ctx.fillText(node.subtitle, bx + boxW / 2, by + ch * 0.78, nodeMaxW);
       }
       ctx.restore();
 

@@ -1493,7 +1493,11 @@ export function syncTimelineAndSubtitlesToVoiceover(
   );
   if (validCues.length === 0) return tl;
 
-  const oldTimelineEnd = timelineDuration(tl);
+  // Compute pre-extension visual end strictly from V1 clips & non-subtitle overlays
+  // (ignoring audio_clips, which may already contain the longer synthesized A1 voiceover!).
+  const oldV1End = tl.video_clips
+    .filter((c) => c.track === 1)
+    .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 0);
   const existingSubs = tl.overlays.filter(isSubtitleLikeOverlay);
   const inlineSubHosts = tl.overlays.filter(hasInlineSubtitleBar);
   const nonSubOverlays = tl.overlays
@@ -1503,6 +1507,11 @@ export function syncTimelineAndSubtitlesToVoiceover(
         ? { ...ov, render_code: stripInlineSubtitleBarCalls(ov.render_code) }
         : ov
     );
+  const oldNonSubOverlayEnd = nonSubOverlays.reduce(
+    (m, ov) => Math.max(m, ov.timeline_start + ov.duration),
+    0
+  );
+  const oldVisualEnd = Math.max(oldV1End, oldNonSubOverlayEnd);
 
   // Detect preferred subtitle style from Director's standalone OR inline fx.subtitleBar calls
   let preferredStyle: "clean" | "capsule" | "bilingual" | "broadcast" = "clean";
@@ -1516,29 +1525,19 @@ export function syncTimelineAndSubtitlesToVoiceover(
   }
 
   // Ensure V1 clips, closing scene overlays & A2 BGM cover the full spoken voiceover!
-  const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, oldTimelineEnd));
+  const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, oldVisualEnd));
 
-  // If the voiceover extended the timeline past its planned end, also extend the final scene
-  // overlay (e.g. closing map/card) so the last ~1-2s never abruptly snaps back to raw V1 footage.
+  // If the voiceover extends past the planned visual end, extend ALL closing non-subtitle
+  // overlays (closing map/chart/diagram + full-timeline credits/scrim) so nothing snaps off early!
   let extendedNonSubOverlays = nonSubOverlays;
-  if (targetMinDur > oldTimelineEnd + 0.05 && nonSubOverlays.length > 0) {
-    let lastClosingIdx = -1;
-    let maxEnd = -1;
-    for (let i = 0; i < nonSubOverlays.length; i++) {
-      const ov = nonSubOverlays[i]!;
+  if (targetMinDur > oldVisualEnd + 0.05 && nonSubOverlays.length > 0) {
+    extendedNonSubOverlays = nonSubOverlays.map((ov) => {
       const ovEnd = ov.timeline_start + ov.duration;
-      if (ovEnd >= oldTimelineEnd - 1.5 && ovEnd > maxEnd) {
-        maxEnd = ovEnd;
-        lastClosingIdx = i;
+      if (ovEnd >= oldVisualEnd - 1.5) {
+        return { ...ov, duration: round2(Math.max(ov.duration, targetMinDur - ov.timeline_start)) };
       }
-    }
-    if (lastClosingIdx >= 0) {
-      extendedNonSubOverlays = nonSubOverlays.map((ov, i) =>
-        i === lastClosingIdx
-          ? { ...ov, duration: round2(Math.max(ov.duration, targetMinDur - ov.timeline_start)) }
-          : ov
-      );
-    }
+      return ov;
+    });
   }
 
   // Rebuild subtitle overlays locked 1-to-1 to exact measured TTS cues

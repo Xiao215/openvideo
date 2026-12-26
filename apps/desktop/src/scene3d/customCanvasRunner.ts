@@ -12,6 +12,8 @@ const CJK_SANS =
   '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
 const EDITORIAL_SERIF =
   '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
+const MONO_FONT =
+  '"SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace';
 
 export interface EditorialMotionToolkit
   extends MotionEffectsPrimitives,
@@ -143,7 +145,9 @@ export interface EditorialMotionToolkit
       title?: string;
       subtitle?: string;
       unit?: string;
+      kind?: "bar" | "line";
       items: Array<{ label: string; value: number; highlight?: boolean; note?: string }>;
+      series?: Array<{ name: string; color: string; values: number[] }>;
       progress: number;
       theme?: "dark" | "paper";
       barColor?: string;
@@ -863,13 +867,18 @@ function createToolkit(
       topOffset += 30 * s;
     }
 
-    const plotX = x + pad;
-    const plotY = y + topOffset + 12 * s;
-    const plotW = cw - pad * 2;
-    const plotH = Math.max(60 * s, ch - topOffset - pad - 48 * s);
-    const maxVal = Math.max(1, ...opts.items.map((it) => it.value));
+    const plotX = x + pad + (opts.kind === "line" ? 56 * s : 0);
+    const plotY = y + topOffset + 16 * s;
+    const plotW = cw - pad * 2 - (opts.kind === "line" ? 76 * s : 0);
+    const plotH = Math.max(60 * s, ch - topOffset - pad - 52 * s);
+    const allSeriesVals = Array.isArray(opts.series)
+      ? opts.series.flatMap((sr) => sr.values || [])
+      : [];
+    const maxVal = Math.max(1, ...opts.items.map((it) => it.value), ...allSeriesVals);
+    const fmtVal = (raw: number, ref: number) =>
+      Number.isInteger(ref) ? `${Math.round(raw)}` : raw.toFixed(1);
 
-    // Horizontal reference gridlines
+    // Horizontal reference gridlines + Y-axis labels for line mode
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1 * s;
     for (let g = 0; g <= 3; g++) {
@@ -878,39 +887,169 @@ function createToolkit(
       ctx.moveTo(plotX, gy);
       ctx.lineTo(plotX + plotW, gy);
       ctx.stroke();
+      if (opts.kind === "line") {
+        const tickVal = maxVal * (1 - g / 3);
+        ctx.font = `600 ${Math.round(15 * s)}px ${MONO_FONT}`;
+        ctx.fillStyle = sub;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`${tickVal.toFixed(maxVal <= 15 ? 1 : 0)}${opts.unit || ""}`, plotX - 10 * s, gy);
+      }
     }
 
     const n = Math.max(1, opts.items.length);
-    const slotW = plotW / n;
-    const barW = Math.min(slotW * 0.56, 78 * s);
 
-    opts.items.forEach((item, idx) => {
-      const bp = easeOut(clamp((prog * n - idx * 0.45) / 0.85));
-      const bh = Math.max(4 * s, (item.value / maxVal) * plotH * bp);
-      const bx = plotX + idx * slotW + (slotW - barW) / 2;
-      const by = plotY + plotH - bh;
+    if (opts.kind === "line" && n >= 2) {
+      const xAt = (idx: number) => plotX + (plotW * idx) / (n - 1);
+      const yAt = (val: number) => plotY + plotH - (clamp(val / maxVal, 0, 1.05)) * plotH;
+      const linesToDraw =
+        Array.isArray(opts.series) && opts.series.length > 0
+          ? opts.series.map((sr, i) => ({
+              name: sr.name,
+              color: sr.color || (i === 0 ? opts.highlightColor || "#f5b642" : "#6c8cff"),
+              values: sr.values,
+              primary: i === 0,
+            }))
+          : [
+              {
+                name: opts.title || "",
+                color: opts.highlightColor || opts.barColor || "#f5b642",
+                values: opts.items.map((it) => it.value),
+                primary: true,
+              },
+            ];
 
-      ctx.fillStyle = item.highlight
-        ? opts.highlightColor || "#dc2626"
-        : opts.barColor || (isPaper ? "#334155" : "#475569");
-      ctx.beginPath();
-      ctx.roundRect(bx, by, barW, bh, [5 * s, 5 * s, 0, 0]);
-      ctx.fill();
+      // Optional multi-series legend in top-right of card
+      if (Array.isArray(opts.series) && opts.series.length > 1) {
+        let lx = x + cw - pad;
+        ctx.textBaseline = "top";
+        ctx.textAlign = "right";
+        ctx.font = `700 ${Math.round(16 * s)}px ${CJK_SANS}`;
+        for (let si = linesToDraw.length - 1; si >= 0; si--) {
+          const sr = linesToDraw[si]!;
+          const tw = ctx.measureText(sr.name).width;
+          ctx.fillStyle = fg;
+          ctx.fillText(sr.name, lx, y + pad + 4 * s);
+          ctx.fillStyle = sr.color;
+          ctx.beginPath();
+          ctx.arc(lx - tw - 12 * s, y + pad + 12 * s, 5 * s, 0, Math.PI * 2);
+          ctx.fill();
+          lx -= tw + 34 * s;
+        }
+      }
 
-      // Live counting value above bar
-      const shownVal = Math.round(item.value * bp);
-      ctx.font = `800 ${Math.round(22 * s)}px ${CJK_SANS}`;
-      ctx.fillStyle = item.highlight ? opts.highlightColor || "#dc2626" : fg;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(`${shownVal}${opts.unit || ""}`, bx + barW / 2, by - 8 * s);
+      const totalSegs = n - 1;
+      const drawCursor = prog * totalSegs;
 
-      // X-axis year/category label
+      for (const ln of linesToDraw) {
+        const pts: Array<[number, number]> = [];
+        for (let i = 0; i < n; i++) {
+          const v = ln.values[i] ?? ln.values[ln.values.length - 1] ?? 0;
+          if (i <= Math.floor(drawCursor)) {
+            pts.push([xAt(i), yAt(v)]);
+          } else if (i === Math.floor(drawCursor) + 1 && drawCursor > i - 1) {
+            const frac = drawCursor - (i - 1);
+            const prevV = ln.values[i - 1] ?? v;
+            pts.push([lerp(xAt(i - 1), xAt(i), frac), lerp(yAt(prevV), yAt(v), frac)]);
+          }
+        }
+        if (pts.length < 2) continue;
+
+        // Soft translucent gradient fill under primary curve
+        if (ln.primary) {
+          ctx.save();
+          const ag = ctx.createLinearGradient(0, plotY, 0, plotY + plotH);
+          ag.addColorStop(0, `${ln.color}44`);
+          ag.addColorStop(1, `${ln.color}00`);
+          ctx.fillStyle = ag;
+          ctx.beginPath();
+          ctx.moveTo(pts[0]![0], plotY + plotH);
+          pts.forEach(([px, py]) => ctx.lineTo(px, py));
+          ctx.lineTo(pts[pts.length - 1]![0], plotY + plotH);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Glowing stroke
+        ctx.save();
+        ctx.strokeStyle = ln.color;
+        ctx.lineWidth = (ln.primary ? 4.2 : 2.6) * s;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.shadowColor = ln.color;
+        ctx.shadowBlur = (ln.primary ? 14 : 6) * s;
+        ctx.beginPath();
+        pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.stroke();
+        ctx.restore();
+
+        // Live head dot + end value callout
+        const [hx, hy] = pts[pts.length - 1]!;
+        ctx.save();
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = ln.color;
+        ctx.lineWidth = 3 * s;
+        ctx.beginPath();
+        ctx.arc(hx, hy, (ln.primary ? 6.5 : 4.5) * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (ln.primary && prog > 0.2) {
+          const curIdx = Math.min(n - 1, Math.floor(drawCursor));
+          const nxtIdx = Math.min(n - 1, curIdx + 1);
+          const frac = drawCursor - curIdx;
+          const v0 = ln.values[curIdx] ?? 0;
+          const v1 = ln.values[nxtIdx] ?? v0;
+          const liveV = lerp(v0, v1, clamp(frac));
+          ctx.font = `800 ${Math.round(22 * s)}px ${MONO_FONT}`;
+          ctx.fillStyle = ln.color;
+          ctx.textAlign = hx > plotX + plotW * 0.85 ? "right" : "center";
+          ctx.textBaseline = "bottom";
+          ctx.fillText(`${fmtVal(liveV, v1)}${opts.unit || ""}`, hx, hy - 12 * s);
+        }
+        ctx.restore();
+      }
+
+      // X-axis year/category labels
       ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = sub;
+      ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s);
-    });
+      opts.items.forEach((item, idx) => {
+        ctx.fillText(item.label, xAt(idx), plotY + plotH + 12 * s);
+      });
+    } else {
+      const slotW = plotW / n;
+      const barW = Math.min(slotW * 0.56, 78 * s);
+
+      opts.items.forEach((item, idx) => {
+        const bp = easeOut(clamp((prog * n - idx * 0.45) / 0.85));
+        const bh = Math.max(4 * s, (item.value / maxVal) * plotH * bp);
+        const bx = plotX + idx * slotW + (slotW - barW) / 2;
+        const by = plotY + plotH - bh;
+
+        ctx.fillStyle = item.highlight
+          ? opts.highlightColor || "#dc2626"
+          : opts.barColor || (isPaper ? "#334155" : "#475569");
+        ctx.beginPath();
+        ctx.roundRect(bx, by, barW, bh, [5 * s, 5 * s, 0, 0]);
+        ctx.fill();
+
+        // Live counting value above bar (preserving decimal precision!)
+        const shownVal = fmtVal(item.value * bp, item.value);
+        ctx.font = `800 ${Math.round(22 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = item.highlight ? opts.highlightColor || "#dc2626" : fg;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(`${shownVal}${opts.unit || ""}`, bx + barW / 2, by - 8 * s);
+
+        // X-axis year/category label
+        ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = sub;
+        ctx.textBaseline = "top";
+        ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s);
+      });
+    }
 
     ctx.restore();
   };

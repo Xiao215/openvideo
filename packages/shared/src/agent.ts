@@ -740,7 +740,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
     - Spring-Slammed Legal/Editorial Stamp: fx.stamp(text, x, y, progress, { color, bgColor, angleDeg, fontSize })
     - Staged Editorial Typography: fx.editorialText([{ text, delay, size, weight, color, serif, highlight }], x, y, t, { align, lineGap })
     - Word-Synced Animated Captions: fx.wordCaption([{ word, relStart, relEnd }], t, dur, { style: "clean" | "pop" | "cinema", yNorm }) — ALWAYS use this for word-level captions!
-    - Animated Documentary Data Chart: fx.dataChart(x, y, cw, ch, { title, subtitle, unit, items: [{ label, value, highlight }], progress, theme: "dark"|"paper", barColor, highlightColor })
+    - Animated Documentary Data Chart (bar OR glowing animated financial line/multi-line chart!): fx.dataChart(x, y, cw, ch, { title, subtitle, unit, kind: "line"|"bar", items: [{ label, value, highlight }], series?: [{ name, color, values }], progress, theme: "dark"|"paper", barColor, highlightColor }) — use kind: "line" (with optional multi-country series) for bond yields, stocks, or time-series trends!
     - Persistent Bottom Chapter Rail: fx.chapterRail(chaptersArray, activeIdx, overallProgress, { theme: "dark"|"paper", accentColor })
     - Crisp Geometric Editorial Emblems: fx.drawEmblem("globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", cx, cy, size, color)
     STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 broadcast motion-design polish, NEVER flat crude clip-art or broken shadows!):

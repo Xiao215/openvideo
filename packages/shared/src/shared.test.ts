@@ -1284,8 +1284,34 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
           alternatives: [],
         },
       ],
-      audio_clips: [],
+      audio_clips: [
+        {
+          id: "au_vo_1",
+          asset_id: "a_vo",
+          track: 1,
+          timeline_start: 0,
+          duration: 9.6,
+          source_in: 0,
+          volume: 1,
+          fade_in: 0.05,
+          fade_out: 0.15,
+          duck_under_speech: false,
+        },
+      ],
       overlays: [
+        {
+          id: "o_credit",
+          kind: "custom_canvas",
+          timeline_start: 0,
+          duration: 8.0,
+          text: "Credit",
+          x: 0.5,
+          y: 0.05,
+          font_size: 20,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.sourceCredit('Wikimedia');",
+        },
         {
           id: "o_map",
           kind: "custom_canvas",
@@ -1312,8 +1338,10 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
       9.6
     );
     const mapOv = synced.overlays.find((o) => o.id === "o_map")!;
+    const creditOv = synced.overlays.find((o) => o.id === "o_credit")!;
     expect(mapOv.render_code).not.toContain("fx.subtitleBar");
     expect(mapOv.duration).toBeGreaterThanOrEqual(9.9);
+    expect(creditOv.duration).toBeGreaterThanOrEqual(9.9);
     const subs = synced.overlays.filter((o) => o.render_code?.includes("fx.subtitleBar"));
     expect(subs.length).toBe(2);
     expect(subs[0]!.render_code).toContain("style:'capsule'");
