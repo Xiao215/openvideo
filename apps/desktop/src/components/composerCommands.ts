@@ -39,8 +39,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     command: "/see",
-    label: "See Media",
-    description: "Visually inspect & caption unanalyzed clips and photos",
+    label: "Analyze Media",
+    description: "Re-scan & visually caption unanalyzed clips and photos",
     category: "video",
     instant: true,
   },

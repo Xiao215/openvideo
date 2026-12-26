@@ -156,17 +156,21 @@ export async function generateStoryPlan(
   project: Project,
   userPrompt: string,
   skillId?: SkillId,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  styleRules?: string
 ): Promise<StoryPlan> {
-  const resolvedSkill = skillId ?? recommendSkill(project.assets);
+  const resolvedSkill = skillId ?? "custom";
   const skill = BUILTIN_SKILLS[resolvedSkill];
   const mediaSummary = summarizeMediaForPrompt(project.assets);
+  const rulesBlock = styleRules?.trim()
+    ? `\n\nUSER STYLE RULES (ALWAYS HONOR — overrides generic aesthetic defaults):\n${styleRules.trim()}`
+    : "";
 
   const messages: ChatMessage[] = [
     {
       role: "system",
       content: `You are OpenVideo, an award-winning Video Director Agent.
-${skill.systemDirectives}
+${skill.systemDirectives}${rulesBlock}
 
 Your task is Pass 1 (Story Plan): design a tight, emotionally resonant Beat Sheet BEFORE assembling the timeline so the human can review and steer it in 10 seconds.
 Rules:
@@ -252,17 +256,21 @@ export async function assembleTimelineFromPlan(
   project: Project,
   plan: StoryPlan,
   userPrompt: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  styleRules?: string
 ): Promise<{ proposed: Timeline; diff: TimelineDiff; duelCards: DuelCard[] }> {
-  const skill = BUILTIN_SKILLS[(plan.skill as SkillId) || "travel_montage"] ?? BUILTIN_SKILLS.travel_montage;
+  const skill = BUILTIN_SKILLS[(plan.skill as SkillId) || "custom"] ?? BUILTIN_SKILLS.custom;
   const mediaSummary = summarizeMediaForPrompt(project.assets);
   const base = project.branches[project.active_branch]!;
+  const rulesBlock = styleRules?.trim()
+    ? `\n\nUSER STYLE RULES (ALWAYS HONOR — overrides generic aesthetic defaults):\n${styleRules.trim()}`
+    : "";
 
   const messages: ChatMessage[] = [
     {
       role: "system",
       content: `You are OpenVideo, an expert Video Assembly Agent.
-${skill.systemDirectives}
+${skill.systemDirectives}${rulesBlock}
 
 Your task is Pass 2 (Timeline Assembly): convert the approved Story Plan into a frame-accurate, rhythmically compelling Timeline JSON PLUS 1-3 Close-Call Duel Cards for genuinely competitive alternate shots.
 
@@ -359,6 +367,7 @@ Return ONLY valid JSON (use compact motion preset strings "zoom_in" | "zoom_out"
 
 export interface InlineEditOptions {
   skillId?: SkillId;
+  styleRules?: string;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   signal?: AbortSignal;
   autonomy?: AutonomyMode;
@@ -402,8 +411,11 @@ export async function applyInlineRangeEdit(
     ? materializeDiff(committedBase, project.pending_diff, true)
     : committedBase;
   const mediaSummary = summarizeMediaForPrompt(project.assets);
-  const resolvedSkill = options?.skillId ?? recommendSkill(project.assets);
-  const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.travel_montage;
+  const resolvedSkill = options?.skillId ?? "custom";
+  const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.custom;
+  const styleRulesBlock = options?.styleRules?.trim()
+    ? `\n\nUSER STYLE RULES (ALWAYS HONOR — overrides generic aesthetic defaults):\n${options.styleRules.trim()}`
+    : "";
   const allowDialogue =
     options?.autonomy === "copilot" && !options?.forceExecute;
 
@@ -471,7 +483,7 @@ You can choose one of 3 response modes based on how clear the user's intended vi
     {
       role: "system",
       content: `You are OpenVideo, an award-winning Video Director & Motion Graphics Agent.
-${skill.systemDirectives}
+${skill.systemDirectives}${styleRulesBlock}
 
 STRICT LANGUAGE RULE: Match the EXACT language of the user's INSTRUCTION below — if INSTRUCTION is written in English, EVERY field (reply, clarify, proposal, execution_prompt) MUST be in English; if INSTRUCTION is written in Chinese, respond in natural Chinese.
 Target range: [${range.start.toFixed(2)}s .. ${range.end.toFixed(2)}s]${

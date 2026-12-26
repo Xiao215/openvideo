@@ -18,7 +18,6 @@ import {
   listOpenAiModels,
   materializeDiff,
   pickInspectionTimestamps,
-  recommendSkill,
   repackV1Timeline,
   resolveAllHunks,
   setHunkStatus,
@@ -104,6 +103,20 @@ export default function App() {
   redoStackRef.current = redoStack;
   const [autonomy, setAutonomy] = useState<AutonomyMode>("copilot");
   const [skill, setSkill] = useState<SkillId>("custom");
+  const [styleRules, setStyleRules] = useState<string>(() => {
+    try {
+      return localStorage.getItem("openvideo.styleRules") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("openvideo.styleRules", styleRules);
+    } catch {
+      // ignore storage errors
+    }
+  }, [styleRules]);
   const [aiConfig, setAiConfig] = useState<OpenAiConfig>(loadSavedAiConfig);
   const [aiConnected, setAiConnected] = useState(false);
 
@@ -257,7 +270,6 @@ export default function App() {
         if (h.defaultProjectDir) {
           const loaded = await loadProject(h.defaultProjectDir);
           setProject(loaded);
-          setSkill(recommendSkill(loaded.assets));
         }
       })
       .catch(() => {});
@@ -670,7 +682,6 @@ export default function App() {
     try {
       const proj = await indexFolder(params);
       setProject(proj);
-      setSkill(recommendSkill(proj.assets));
       setCurrentTime(0);
       const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
       const culled = proj.assets.filter((a) => a.kind !== "audio" && a.signals.culled).length;
@@ -979,21 +990,72 @@ export default function App() {
       abortRef.current = controller;
 
       try {
-        const hasVisualAssets = curProj.assets.some((a) => a.kind !== "audio" && !a.signals.culled);
+        // Transparently auto-index uncaptioned visual media before directing so users never have to click a manual "See" button!
+        let workingProjInit = curProj;
+        const uncaptioned = workingProjInit.assets.filter(
+          (a) =>
+            (a.kind === "photo" || a.kind === "video") &&
+            !a.signals.culled &&
+            !a.signals.visual_caption &&
+            Boolean(a.thumb_path)
+        );
+        if (aiConnected && uncaptioned.length > 0 && !controller.signal.aborted) {
+          try {
+            setBusyLabel(`Analyzing ${uncaptioned.length} shots visually...`);
+            const payloads = await Promise.all(
+              uncaptioned.slice(0, 24).map(async (asset) => ({
+                asset,
+                thumbBase64: await readThumbBase64(asset.thumb_path),
+              }))
+            );
+            const captions = await captionMediaBatch(aiConfig, payloads, 6);
+            if (captions.length > 0 && !controller.signal.aborted) {
+              const capMap = new Map(captions.map((c) => [c.id, c]));
+              workingProjInit = {
+                ...workingProjInit,
+                assets: workingProjInit.assets.map((a) => {
+                  const hit = capMap.get(a.id);
+                  return hit
+                    ? { ...a, signals: { ...a.signals, visual_caption: hit.caption, tags: hit.tags } }
+                    : a;
+                }),
+              };
+              await persistProject(workingProjInit, false);
+            }
+          } catch {
+            // Non-fatal: continue directing with existing signal metadata
+          }
+        }
+
+        const hasVisualAssets = workingProjInit.assets.some((a) => a.kind !== "audio" && !a.signals.culled);
         const hasTimelineContent =
           (curBaseTl?.video_clips.length ?? 0) > 0 || (curBaseTl?.overlays.length ?? 0) > 0;
         const isPureMotionRequest = !hasVisualAssets || skill === "editorial_explainer";
-        if (!isPureMotionRequest && (!hasTimelineContent || !curProj.story_plan)) {
+        if (!isPureMotionRequest && (!hasTimelineContent || !workingProjInit.story_plan)) {
           setBusyLabel("Pass 1: Drafting Story Plan...");
           const plan = aiConnected
-            ? await generateStoryPlan(aiConfig, curProj, prompt, skill, controller.signal)
-            : buildDeterministicStoryPlan(curProj, prompt, skill);
+            ? await generateStoryPlan(
+                aiConfig,
+                workingProjInit,
+                prompt,
+                skill,
+                controller.signal,
+                styleRules
+              )
+            : buildDeterministicStoryPlan(workingProjInit, prompt, skill);
 
-          let next: Project = { ...curProj, story_plan: plan };
+          let next: Project = { ...workingProjInit, story_plan: plan };
           if (effectiveAutonomy === "autopilot") {
             setBusyLabel("Pass 2 (Autopilot): Assembling & beat-snapping cut...");
             const res = aiConnected
-              ? await assembleTimelineFromPlan(aiConfig, next, plan, prompt, controller.signal)
+              ? await assembleTimelineFromPlan(
+                  aiConfig,
+                  next,
+                  plan,
+                  prompt,
+                  controller.signal,
+                  styleRules
+                )
               : buildDeterministicCut(next, plan);
             next = commitDiffToProject({
               ...next,
@@ -1089,12 +1151,13 @@ export default function App() {
           const res = aiConnected
             ? await applyInlineRangeEdit(
                 aiConfig,
-                curProj,
+                workingProjInit,
                 prompt,
                 { start: 0, end: total },
                 activePin,
                 {
                   skillId: skill,
+                  styleRules,
                   history: recentHistory,
                   signal: controller.signal,
                   autonomy: effectiveAutonomy,
@@ -1105,8 +1168,9 @@ export default function App() {
             : {
                 mode: "edit" as const,
                 ...buildDeterministicCut(
-                  curProj,
-                  curProj.story_plan ?? buildDeterministicStoryPlan(curProj, prompt, skill)
+                  workingProjInit,
+                  workingProjInit.story_plan ??
+                    buildDeterministicStoryPlan(workingProjInit, prompt, skill)
                 ),
                 reply: "Re-assembled timeline deterministically.",
               };
@@ -1367,7 +1431,7 @@ export default function App() {
         setBusyLabel("");
       }
     },
-    [aiConnected, aiConfig, skill, autonomy, activePin, autoReview, persistProject, pushMsg]
+    [aiConnected, aiConfig, skill, styleRules, autonomy, activePin, autoReview, persistProject, pushMsg]
   );
 
   // AGY-style queue runner: automatically runs the next queued follow-up on top of the latest state!
@@ -1518,7 +1582,9 @@ export default function App() {
             aiConfig,
             project,
             project.story_plan,
-            project.story_plan.logline
+            project.story_plan.logline,
+            undefined,
+            styleRules
           )
         : buildDeterministicCut(project, project.story_plan);
 
@@ -1563,7 +1629,7 @@ export default function App() {
         instruction,
         range,
         activePin,
-        { skillId: skill, history: recentHistory }
+        { skillId: skill, styleRules, history: recentHistory }
       );
       setDiffPreviewMode("after");
       setActivePin(null);
@@ -2048,6 +2114,8 @@ export default function App() {
       selectedClipId={selectedClipId}
       skill={skill}
       onSkillChange={setSkill}
+      styleRules={styleRules}
+      onStyleRulesChange={setStyleRules}
       storyPlan={project?.story_plan ?? null}
       onRemoveStoryBeat={(beatId) => {
         if (!project?.story_plan) return;
@@ -2555,7 +2623,6 @@ export default function App() {
           setVlmCritique(null);
           void loadProject(dir).then((loaded) => {
             setProject(loaded);
-            setSkill(recommendSkill(loaded.assets));
             setIsPlaying(false);
             setCurrentTime(0);
           });

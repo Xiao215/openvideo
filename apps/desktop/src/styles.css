@@ -2021,9 +2021,60 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .add-context-menu.director-style-menu {
-  width: 312px;
-  max-height: min(400px, 60vh);
+  width: 318px;
+  max-height: min(470px, 68vh);
   overflow-y: auto;
+}
+
+.style-rules-pip {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.style-rules-section {
+  padding: 5px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.style-rules-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.style-rules-clear {
+  font-size: 10px;
+  color: var(--text-3);
+  padding: 0 2px;
+}
+
+.style-rules-clear:hover {
+  color: var(--text-1);
+}
+
+.style-rules-input {
+  width: 100%;
+  resize: none;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(8, 9, 13, 0.85);
+  color: var(--text-1);
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 6px 7px;
+  font-family: inherit;
+}
+
+.style-rules-input:focus {
+  outline: none;
+  border-color: rgba(110, 168, 254, 0.55);
 }
 
 .director-style-item {

@@ -78,6 +78,8 @@ interface AgentPanelProps {
   selectedClipId: string | null;
   skill: SkillId;
   onSkillChange: (s: SkillId) => void;
+  styleRules: string;
+  onStyleRulesChange: (rules: string) => void;
   storyPlan: StoryPlan | null;
   onRemoveStoryBeat: (beatId: string) => void;
   onAssembleFromPlan: () => Promise<void>;
@@ -165,6 +167,8 @@ export function AgentPanel({
   selectedClipId,
   skill,
   onSkillChange,
+  styleRules,
+  onStyleRulesChange,
   storyPlan,
   onRemoveStoryBeat,
   onAssembleFromPlan,
@@ -336,9 +340,6 @@ export function AgentPanel({
   }, [messages.length, busy, pendingDiff?.id]);
 
   const keptCount = assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
-  const captionedCount = assets.filter(
-    (a) => a.kind !== "audio" && !a.signals.culled && Boolean(a.signals.visual_caption)
-  ).length;
   const openDuels = duelCards.filter((d) => !d.resolved);
   const pendingHunks = pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [];
 
@@ -620,23 +621,11 @@ export function AgentPanel({
               className="btn btn-ghost btn-sm"
               disabled={busy || !aiConnected}
               onClick={() => void onCritiqueCut()}
-              title="Render & inspect actual composited frames with the 5-axis Visual Critic"
+              title="Inspect rendered frames across composition, typography, graphics, color & pacing"
               data-testid="vlm-critique-btn"
             >
               <ScanEye size={12} />
-              Watch
-            </button>
-          )}
-          {keptCount > 0 && (
-            <button
-              className="btn btn-ghost btn-sm"
-              disabled={busy || !aiConnected}
-              onClick={() => void onVisualIndex()}
-              title="Let the multimodal VLM visually inspect and caption your kept shots"
-              data-testid="visual-index-btn"
-            >
-              <Eye size={12} />
-              See ({captionedCount}/{keptCount})
+              Review
             </button>
           )}
         </div>
@@ -1780,7 +1769,7 @@ export function AgentPanel({
                   setActiveTrigger(null);
                   setStyleMenuOpen((o) => !o);
                 }}
-                title="Choose an optional video editing style preset & toggle automatic visual self-review"
+                title="Choose an optional editing craft format, set personal Style Rules, or toggle Auto Visual Review"
                 data-testid="director-style-btn"
               >
                 <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
@@ -1790,13 +1779,16 @@ export function AgentPanel({
                     : skill === "editorial_explainer"
                     ? "Explainer"
                     : skill === "product_launch"
-                    ? "Launch"
+                    ? "Showcase"
                     : skill === "talking_head"
-                    ? "Talk"
+                    ? "Dialogue"
                     : skill === "screen_demo"
                     ? "Demo"
-                    : "Travel"}
+                    : "Montage"}
                 </span>
+                {styleRules.trim().length > 0 && (
+                  <span className="style-rules-pip" title="Custom Style Rules active" />
+                )}
                 <ChevronDown size={10} style={{ opacity: 0.65 }} />
               </button>
 
@@ -1805,7 +1797,7 @@ export function AgentPanel({
                   className="add-context-menu director-style-menu"
                   data-testid="director-style-menu"
                 >
-                  <div className="add-context-header">Video Style Preset</div>
+                  <div className="add-context-header">Craft Format (Optional)</div>
                   {(
                     [
                       "custom",
@@ -1825,7 +1817,6 @@ export function AgentPanel({
                         className={`director-style-item ${active ? "active" : ""}`}
                         onClick={() => {
                           onSkillChange(id);
-                          setStyleMenuOpen(false);
                         }}
                       >
                         <div className="director-style-row">
@@ -1836,6 +1827,29 @@ export function AgentPanel({
                       </button>
                     );
                   })}
+                  <div className="add-context-divider" />
+                  <div className="style-rules-section">
+                    <div className="style-rules-head">
+                      <span>Your Style Rules</span>
+                      {styleRules.trim() && (
+                        <button
+                          type="button"
+                          className="style-rules-clear"
+                          onClick={() => onStyleRulesChange("")}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      rows={2}
+                      className="style-rules-input"
+                      placeholder="e.g. Calm 4s cuts, minimal serif titles, no stingers…"
+                      value={styleRules}
+                      onChange={(e) => onStyleRulesChange(e.target.value)}
+                      data-testid="style-rules-input"
+                    />
+                  </div>
                   <div className="add-context-divider" />
                   <button
                     type="button"
@@ -1853,7 +1867,7 @@ export function AgentPanel({
                       </span>
                     </div>
                     <div className="director-style-desc">
-                      Automatically inspects rendered frames after edits and fixes visual defects
+                      Automatically inspects rendered frames after edits and fixes defects
                     </div>
                   </button>
                 </div>
