@@ -341,7 +341,7 @@ Return ONLY raw valid JSON (no markdown fences):
   if (contactSheetDataUrl) {
     parts.push({
       type: "image_url",
-      image_url: { url: contactSheetDataUrl, detail: "high" },
+      image_url: { url: contactSheetDataUrl, detail: cfg.visionDetail ?? "high" },
     });
   } else {
     for (const frame of frames) {
@@ -351,7 +351,7 @@ Return ONLY raw valid JSON (no markdown fences):
       });
       parts.push({
         type: "image_url",
-        image_url: { url: frame.data_url, detail: "high" },
+        image_url: { url: frame.data_url, detail: cfg.visionDetail ?? "high" },
       });
     }
   }

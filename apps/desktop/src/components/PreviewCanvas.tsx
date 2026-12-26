@@ -69,6 +69,7 @@ interface PreviewCanvasProps {
   onDropAssetOnStage?: (assetId: string) => void;
   onQuickOpenFolder?: () => void;
   onQuickPrompt?: (prompt: string) => void;
+  duckMultiplier?: number;
 }
 
 interface BakedCropBox {
@@ -153,6 +154,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onDropAssetOnStage,
     onQuickOpenFolder,
     onQuickPrompt,
+    duckMultiplier = 0.26,
   },
   ref
 ) {
@@ -438,7 +440,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       env *= Math.max(0, rem / primaryAudio.fade_out);
     }
     const speechActive = v1HasLiveSpeech || computeVoiceActive(t);
-    const duckFactor = speechActive && primaryAudio.duck_under_speech ? 0.25 : 1.0;
+    const duckFactor = speechActive && primaryAudio.duck_under_speech ? duckMultiplier : 1.0;
     return Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor * env));
   };
 
@@ -453,7 +455,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       vel.muted = muted;
       vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
     }
-  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, v1HasLiveSpeech, currentTime]);
+  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
 
   useEffect(() => {
     const syncTrackEl = (

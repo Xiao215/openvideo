@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenVideo Studio",
+  "productName": "OpenVideo",
   "version": "0.1.0",
   "identifier": "com.openvideo.studio",
   "build": {
@@ -24,10 +24,31 @@
         "enable": true,
         "scope": ["**"]
       },
-      "csp": "default-src 'self'; img-src 'self' data: blob: asset: http://asset.localhost http://127.0.0.1:*; media-src 'self' data: blob: asset: http://asset.localhost http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob: https: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*; media-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ipc: http://ipc.localhost https://ipc.localhost"
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": "all",
+    "publisher": "OpenVideo Contributors",
+    "category": "Video",
+    "license": "MIT",
+    "shortDescription": "Open-source, local-first, agent-native video editor.",
+    "longDescription": "Pair a real multi-track Rust + FFmpeg timeline with an AI Director that plans cuts, renders motion graphics, inspects its own frames, and exports crisp 1080p MP4 — without ever uploading your footage.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

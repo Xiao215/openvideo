@@ -22,10 +22,21 @@ import {
 } from "./googleOAuth.mjs";
 import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
-import { synthesizeVoiceoverTrack } from "./ttsSynth.mjs";
+import { synthesizeVoiceoverTrack, synthesizeVoicePreviewBase64 } from "./ttsSynth.mjs";
 import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
 import { getMapSnapshotPng } from "./mapSnapshot.mjs";
 import { importOnlineResource, searchOnlineResources } from "./resourceScout.mjs";
+import {
+  USER_SETTINGS_FILE,
+  clearRenderCache,
+  expandHomePath,
+  getRenderCacheStats,
+  loadProjectSettingsRaw,
+  loadUserSettingsRaw,
+  projectSettingsPath,
+  saveProjectSettingsRaw,
+  saveUserSettingsRaw,
+} from "./settingsStore.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -275,6 +286,24 @@ const server = http.createServer(async (req, res) => {
       if (body.maxFiles) args.push("--max-files", String(body.maxFiles));
       if (body.audioPath) args.push("--audio", body.audioPath);
       const project = await runCli(args);
+      const reqW = Number(body.width);
+      const reqH = Number(body.height);
+      const reqFps = Number(body.fps);
+      if (
+        project?.branches?.[project.active_branch] &&
+        ((Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) ||
+          (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60))
+      ) {
+        const tl = project.branches[project.active_branch];
+        if (Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) {
+          tl.width = Math.round(reqW);
+          tl.height = Math.round(reqH);
+        }
+        if (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60) {
+          tl.fps = Math.round(reqFps);
+        }
+        fs.writeFileSync(path.join(project.project_dir, "project.json"), JSON.stringify(project, null, 2));
+      }
       return sendJson(res, 200, project);
     }
 
@@ -311,7 +340,7 @@ const server = http.createServer(async (req, res) => {
             name: "main",
             width: Number(body.width) || 1920,
             height: Number(body.height) || 1080,
-            fps: 30,
+            fps: [24, 30, 60].includes(Number(body.fps)) ? Number(body.fps) : 30,
             video_clips: [],
             audio_clips: [],
             overlays: [],
@@ -379,8 +408,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/render") {
       const body = await readJsonBody(req);
+      const customExportDir = expandHomePath(body.exportDir);
+      const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
+      fs.mkdirSync(exportBaseDir, { recursive: true });
       const outPath =
-        body.outPath || path.join(body.projectDir, "exports", `cut_${Date.now()}.mp4`);
+        body.outPath || path.join(exportBaseDir, `cut_${Date.now()}.mp4`);
       const pfile = path.join(body.projectDir, "project.json");
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];
@@ -440,7 +472,9 @@ const server = http.createServer(async (req, res) => {
             const tlStartMs = Math.max(0, Math.round((Number(ac.timeline_start) || 0) * 1000));
             const aDur = Math.max(0.5, Number(ac.duration) || totalDur);
             const baseVol = Math.max(0, Math.min(2, Number(ac.volume ?? 0.85)));
-            const duckMul = hasVoiceover && ac.track !== 1 && ac.duck_under_speech !== false ? 0.26 : 1.0;
+            const reqDuck = Number(body.duckMultiplier);
+            const activeDuck = Number.isFinite(reqDuck) && reqDuck > 0.04 && reqDuck <= 1 ? reqDuck : 0.26;
+            const duckMul = hasVoiceover && ac.track !== 1 && ac.duck_under_speech !== false ? activeDuck : 1.0;
             const effVol = baseVol * duckMul;
             const fIn = Math.max(0, Number(ac.fade_in) || 0);
             const fOut = Math.max(0, Number(ac.fade_out) || 0);
@@ -654,8 +688,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/export-fcpxml") {
       const body = await readJsonBody(req);
+      const customExportDir = expandHomePath(body.exportDir);
+      const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
+      fs.mkdirSync(exportBaseDir, { recursive: true });
       const outPath =
-        body.outPath || path.join(body.projectDir, "exports", `cut_${Date.now()}.fcpxml`);
+        body.outPath || path.join(exportBaseDir, `cut_${Date.now()}.fcpxml`);
       const result = await runCli([
         "export-fcpxml",
         "--project",
@@ -1475,6 +1512,55 @@ const server = http.createServer(async (req, res) => {
           error: refErr instanceof Error ? refErr.message : String(refErr),
         });
       }
+    }
+
+    if (req.method === "GET" && pathname === "/api/settings") {
+      const projectDir = url.searchParams.get("projectDir") || "";
+      return sendJson(res, 200, {
+        user: loadUserSettingsRaw(),
+        project: projectDir ? loadProjectSettingsRaw(projectDir) : null,
+        settingsPath: USER_SETTINGS_FILE,
+        projectSettingsPath: projectDir ? projectSettingsPath(projectDir) : "",
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/settings") {
+      const body = await readJsonBody(req);
+      if (body.user !== undefined) {
+        saveUserSettingsRaw(body.user);
+      }
+      if (body.projectDir && body.project !== undefined) {
+        saveProjectSettingsRaw(String(body.projectDir), body.project);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        user: loadUserSettingsRaw(),
+        project: body.projectDir ? loadProjectSettingsRaw(String(body.projectDir)) : null,
+        settingsPath: USER_SETTINGS_FILE,
+        projectSettingsPath: body.projectDir ? projectSettingsPath(String(body.projectDir)) : "",
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/cache/stats") {
+      const projectDir = url.searchParams.get("projectDir") || "";
+      return sendJson(res, 200, getRenderCacheStats(REPO_ROOT, projectDir));
+    }
+
+    if (req.method === "POST" && pathname === "/api/cache/clear") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, clearRenderCache(REPO_ROOT, String(body.projectDir || "")));
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/tts-preview") {
+      const body = await readJsonBody(req);
+      const preview = await synthesizeVoicePreviewBase64({
+        text: body.text,
+        voice: body.voice || "auto",
+        speed: body.speed || 1.0,
+        openaiBaseUrl: body.openaiBaseUrl,
+        openaiApiKey: body.openaiApiKey,
+      });
+      return sendJson(res, 200, preview);
     }
 
     sendJson(res, 404, { error: `Unknown route ${pathname}` });

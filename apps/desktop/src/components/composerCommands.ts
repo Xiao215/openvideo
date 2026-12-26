@@ -131,6 +131,13 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     instant: true,
   },
   {
+    command: "/settings",
+    label: "Studio Settings",
+    description: "Open unified Studio Settings (⌘,)",
+    category: "studio",
+    instant: true,
+  },
+  {
     command: "/model",
     label: "AI Model",
     description: "Configure OpenAI-compatible provider & model",

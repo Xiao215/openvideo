@@ -1,5 +1,5 @@
 import { chatCompletionJson, type ChatContentPart, type ChatMessage } from "./openaiClient";
-import type { MediaAsset, OpenAiConfig, Project, ResourceCandidate } from "./types";
+import type { AutonomyMode, MediaAsset, OpenAiConfig, Project, ResourceCandidate } from "./types";
 
 export type ResourceScoutTaskKind =
   | "audio_bgm"
@@ -55,6 +55,18 @@ export function needsResourceScout(prompt: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Decide whether Resource Scout should pause with a visual Candidate Picker Card
+ * before downloading/editing (Plan/Co-Pilot mode OR user explicitly asks to browse options)
+ * vs. auto-importing #1 with visual instant-swap alternates (Turbo mode).
+ */
+export function wantsResourcePicker(prompt: string, autonomy: AutonomyMode): boolean {
+  if (autonomy === "copilot") return true;
+  return /\b(options|choices|candidates|let me pick|let me choose|browse|show me (?:a few|some))\b|备选|几个选择|几个选项|让我选|挑一下|选一下|看看有哪些|推荐几个|推荐几首|找几首|找几个|找几段/i.test(
+    prompt
+  );
 }
 
 /**
@@ -391,7 +403,7 @@ Return ONLY valid JSON:
   for (const b64 of framesBase64.slice(0, 2)) {
     parts.push({
       type: "image_url",
-      image_url: { url: `data:image/jpeg;base64,${b64}`, detail: "low" },
+      image_url: { url: `data:image/jpeg;base64,${b64}`, detail: cfg.visionDetail ?? "low" },
     });
   }
 

@@ -1,9 +1,11 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
+  AppSettings,
   ConnectorConfig,
   LintReport,
   MediaAsset,
   Project,
+  ProjectSettingsOverride,
   ResourceCandidate,
 } from "@video-editor/shared";
 
@@ -12,6 +14,27 @@ function isTauri(): boolean {
     typeof window !== "undefined" &&
     "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
   );
+}
+
+export function isDesktopApp(): boolean {
+  return isTauri();
+}
+
+export async function pickFolderDialog(title = "Select Media Folder"): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+const LOCAL_BRIDGE_ORIGIN = "http://127.0.0.1:4242";
+
+function apiUrl(path: string): string {
+  return isTauri() ? `${LOCAL_BRIDGE_ORIGIN}${path}` : path;
 }
 
 export function mediaUrl(filePath: string): string {
@@ -23,7 +46,7 @@ export function mediaUrl(filePath: string): string {
 }
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -45,8 +68,18 @@ export async function getHealth(): Promise<{
   ok: boolean;
   defaultProjectDir: string | null;
   projects?: ProjectSummary[];
+  ffmpegAvailable?: boolean;
+  ytDlpAvailable?: boolean;
 }> {
-  if (isTauri()) return { ok: true, defaultProjectDir: null, projects: [] };
+  if (isTauri()) {
+    return invoke<{
+      ok: boolean;
+      defaultProjectDir: string | null;
+      projects: ProjectSummary[];
+      ffmpegAvailable: boolean;
+      ytDlpAvailable: boolean;
+    }>("get_health");
+  }
   const res = await fetch("/api/health");
   return res.json();
 }
@@ -57,11 +90,14 @@ export async function indexFolder(params: {
   name?: string;
   minName?: string;
   maxFiles?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
 }): Promise<Project> {
   if (isTauri()) {
     return invoke<Project>("index_folder", {
       rootDir: params.rootDir,
-      projectDir: params.projectDir || `${params.rootDir}/.vproj`,
+      projectDir: params.projectDir ?? null,
       name: params.name ?? null,
       minName: params.minName ?? null,
       maxFiles: params.maxFiles ?? null,
@@ -74,7 +110,15 @@ export async function createBlankProject(params: {
   name?: string;
   width?: number;
   height?: number;
+  fps?: number;
 }): Promise<Project> {
+  if (isTauri()) {
+    return invoke<Project>("create_blank_project", {
+      name: params.name ?? null,
+      width: params.width ?? null,
+      height: params.height ?? null,
+    });
+  }
   return postJson<Project>("/api/project/create-blank", params);
 }
 
@@ -107,6 +151,9 @@ export async function addAudioFile(
   projectDir: string,
   filePath: string
 ): Promise<MediaAsset> {
+  if (isTauri()) {
+    return invoke<MediaAsset>("add_audio_file", { projectDir, filePath });
+  }
   return postJson<MediaAsset>("/api/audio/file", { projectDir, filePath });
 }
 
@@ -130,7 +177,9 @@ export async function lintAndFixProject(
 export async function renderMp4(params: {
   projectDir: string;
   outPath?: string;
+  exportDir?: string;
   crf?: number;
+  duckMultiplier?: number;
 }): Promise<{ ok: boolean; output: string; duration_sec?: number }> {
   if (isTauri()) {
     const output = await invoke<string>("render_mp4", {
@@ -146,6 +195,7 @@ export async function renderMp4(params: {
 export async function exportFcpxml(params: {
   projectDir: string;
   outPath?: string;
+  exportDir?: string;
 }): Promise<{ ok: boolean; output: string }> {
   if (isTauri()) {
     const output = await invoke<string>("export_xml", {
@@ -158,6 +208,9 @@ export async function exportFcpxml(params: {
 }
 
 export async function readThumbBase64(thumbPath: string): Promise<string> {
+  if (isTauri()) {
+    return invoke<string>("read_file_base64", { path: thumbPath });
+  }
   const res = await fetch(
     `/api/thumb-base64?path=${encodeURIComponent(thumbPath)}`
   );
@@ -174,6 +227,17 @@ export async function uploadProjectFile(params: {
   width?: number;
   height?: number;
 }): Promise<{ ok: boolean; asset: MediaAsset; project: Project; textExcerpt?: string }> {
+  if (isTauri()) {
+    return invoke<{ ok: boolean; asset: MediaAsset; project: Project; textExcerpt?: string }>(
+      "upload_project_file",
+      {
+        projectDir: params.projectDir,
+        filename: params.filename,
+        mimeType: params.mimeType,
+        base64Data: params.base64,
+      }
+    );
+  }
   return postJson("/api/project/upload", params);
 }
 
@@ -278,6 +342,9 @@ export interface ReferenceVideoAnalysis {
 }
 
 export async function analyzeReferenceVideo(url: string): Promise<ReferenceVideoAnalysis> {
+  if (isTauri()) {
+    return invoke<ReferenceVideoAnalysis>("analyze_reference_video", { url });
+  }
   return postJson("/api/reference/analyze", { url });
 }
 
@@ -329,11 +396,13 @@ export function mapSnapshotUrl(
   zoom = 11,
   style: "dark" | "voyager" | "light" | "terrain" = "voyager"
 ): string {
-  return `/api/map/snapshot?lat=${encodeURIComponent(
-    String(lat)
-  )}&lon=${encodeURIComponent(String(lon))}&zoom=${encodeURIComponent(
-    String(zoom)
-  )}&style=${encodeURIComponent(style)}`;
+  return apiUrl(
+    `/api/map/snapshot?lat=${encodeURIComponent(
+      String(lat)
+    )}&lon=${encodeURIComponent(String(lon))}&zoom=${encodeURIComponent(
+      String(zoom)
+    )}&style=${encodeURIComponent(style)}`
+  );
 }
 
 export async function searchOnlineResources(params: {
@@ -366,5 +435,71 @@ export async function removeProjectAsset(params: {
   projectDir: string;
   assetId: string;
 }): Promise<{ ok: boolean; project: Project }> {
+  if (isTauri()) {
+    return invoke<{ ok: boolean; project: Project }>("remove_project_asset", {
+      projectDir: params.projectDir,
+      assetId: params.assetId,
+    });
+  }
   return postJson("/api/project/remove-asset", params);
+}
+
+export interface StudioSettingsPayload {
+  user: AppSettings | null;
+  project: ProjectSettingsOverride | null;
+  settingsPath: string;
+  projectSettingsPath: string;
+}
+
+export async function getStudioSettings(projectDir?: string): Promise<StudioSettingsPayload> {
+  const qs = projectDir ? `?projectDir=${encodeURIComponent(projectDir)}` : "";
+  const res = await fetch(apiUrl(`/api/settings${qs}`));
+  if (!res.ok) throw new Error("Failed to load settings");
+  return res.json();
+}
+
+export async function saveStudioSettings(params: {
+  user?: AppSettings;
+  projectDir?: string;
+  project?: ProjectSettingsOverride;
+}): Promise<StudioSettingsPayload & { ok: boolean }> {
+  return postJson("/api/settings", params);
+}
+
+export interface RenderCacheStats {
+  totalBytes: number;
+  fileCount: number;
+  directories: number;
+}
+
+export async function getRenderCacheStats(projectDir?: string): Promise<RenderCacheStats> {
+  const qs = projectDir ? `?projectDir=${encodeURIComponent(projectDir)}` : "";
+  const res = await fetch(apiUrl(`/api/cache/stats${qs}`));
+  if (!res.ok) return { totalBytes: 0, fileCount: 0, directories: 0 };
+  return res.json();
+}
+
+export async function clearRenderCacheApi(projectDir?: string): Promise<{
+  ok: boolean;
+  freedBytes: number;
+  removedFiles: number;
+  stats: RenderCacheStats;
+}> {
+  return postJson("/api/cache/clear", { projectDir: projectDir ?? "" });
+}
+
+export async function previewVoiceoverTts(params: {
+  text?: string;
+  voice?: string;
+  speed?: number;
+  openaiBaseUrl?: string;
+  openaiApiKey?: string;
+}): Promise<{
+  ok: boolean;
+  mimeType: string;
+  base64: string;
+  durationSec: number;
+  engine: string;
+}> {
+  return postJson("/api/audio/tts-preview", params);
 }

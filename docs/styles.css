@@ -460,33 +460,136 @@ a {
 }
 
 /* Download & Install */
-.prereqs {
+.download-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 22px;
+}
+
+.download-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 22px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.download-card:hover {
+  border-color: var(--border-hi);
+}
+
+.download-card.recommended {
+  border-color: rgba(124, 156, 255, 0.45);
+  box-shadow: 0 18px 50px rgba(124, 156, 255, 0.12);
+  background: linear-gradient(180deg, rgba(124, 156, 255, 0.08), rgba(255, 255, 255, 0.02));
+}
+
+.download-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.download-os {
   display: flex;
   align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 24px;
+  gap: 12px;
 }
 
-.prereq-label {
+.download-os svg {
+  color: var(--text-1);
+  flex-shrink: 0;
+}
+
+.download-os h3 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.download-sub {
+  display: block;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--text-3);
-  margin-right: 4px;
 }
 
-.prereq-pill {
-  font-size: 12px;
-  color: var(--text-2);
-  background: var(--surface);
-  border: 1px solid var(--border);
+.os-badge {
+  display: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--mint);
+  background: rgba(94, 234, 212, 0.12);
+  border: 1px solid rgba(94, 234, 212, 0.28);
+  padding: 2px 8px;
   border-radius: 999px;
-  padding: 4px 11px;
+  white-space: nowrap;
 }
 
-.prereq-pill.optional {
+.download-card.recommended .os-badge {
+  display: inline-block;
+}
+
+.download-btn {
+  width: 100%;
+  padding: 10px 14px;
+  font-size: 13.5px;
+}
+
+.download-card:not(.recommended) .download-btn {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-1);
+  border-color: var(--border-hi);
+}
+
+.download-card:not(.recommended) .download-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.download-alts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
   color: var(--text-3);
-  border-style: dashed;
+}
+
+.download-alts a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.download-alts a:hover {
+  color: var(--text-1);
+}
+
+.release-footnote {
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-3);
+  margin: 0 auto 30px;
+  line-height: 1.7;
+}
+
+.release-footnote a {
+  color: var(--accent);
+}
+
+.release-footnote a:hover {
+  text-decoration: underline;
+}
+
+.release-footnote strong {
+  color: var(--text-2);
+  font-weight: 500;
 }
 
 .install-box {
@@ -496,6 +599,13 @@ a {
   border: 1px solid var(--border-hi);
   border-radius: 16px;
   padding: 18px;
+}
+
+.install-box-header {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  margin: 0 2px 12px;
 }
 
 .install-tabs {
@@ -730,6 +840,7 @@ kbd {
 /* Responsive */
 @media (max-width: 900px) {
   .bento-grid,
+  .download-grid,
   .steps-grid,
   .shortcuts-grid,
   .provider-grid,

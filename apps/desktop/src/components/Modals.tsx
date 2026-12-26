@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Download, FileCode2, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 import { listOpenAiModels, type OpenAiConfig } from "@video-editor/shared";
-import { mediaUrl } from "../api/studioApi";
+import { isDesktopApp, mediaUrl, pickFolderDialog } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
 export function OpenFolderModal({
@@ -59,12 +59,37 @@ export function OpenFolderModal({
 
         <div className="field-row">
           <label className="field-label">Media Folder Path (Videos, HEIC/JPG Photos, Audio)</label>
-          <input
-            style={{ width: "100%" }}
-            placeholder="/path/to/your/media-folder"
-            value={rootDir}
-            onChange={(e) => setRootDir(e.target.value)}
-          />
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              style={{ flex: 1 }}
+              placeholder="/path/to/your/media-folder"
+              value={rootDir}
+              onChange={(e) => setRootDir(e.target.value)}
+            />
+            {isDesktopApp() && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={async () => {
+                  try {
+                    const chosen = await pickFolderDialog("Choose Media Folder");
+                    if (chosen) {
+                      setRootDir(chosen);
+                      if (name === "Untitled Cut") {
+                        const base = chosen.split(/[\\/]/).filter(Boolean).pop();
+                        if (base) setName(base);
+                      }
+                    }
+                  } catch (e) {
+                    setErr(e instanceof Error ? e.message : String(e));
+                  }
+                }}
+              >
+                <FolderOpen size={13} /> Browse…
+              </button>
+            )}
+          </div>
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 90px", gap: 8 }}>
@@ -358,6 +383,8 @@ export function ExportModal({
   branchName,
   pendingDiffCount = 0,
   creditsText = "",
+  defaultCrf = 19,
+  defaultExportDir = "",
   onAcceptAllDiff,
   onRenderMp4,
   onExportXml,
@@ -366,12 +393,14 @@ export function ExportModal({
   branchName: string;
   pendingDiffCount?: number;
   creditsText?: string;
+  defaultCrf?: number;
+  defaultExportDir?: string;
   onAcceptAllDiff?: () => Promise<void>;
   onRenderMp4: (crf: number) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
 }) {
-  const [crf, setCrf] = useState(19);
+  const [crf, setCrf] = useState(defaultCrf);
   const [copiedCredits, setCopiedCredits] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -485,6 +514,11 @@ export function ExportModal({
             onChange={(val) => setCrf(Number(val))}
             minMenuWidth={360}
           />
+          {defaultExportDir && (
+            <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 5 }}>
+              Destination: <code>{defaultExportDir}</code>
+            </div>
+          )}
         </div>
 
         {busy && (
@@ -687,6 +721,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         ["⌘K", "Inline AI edit on selected clip or range"],
         ["⌘Z / ⌘⇧Z", "Undo / Redo timeline edits"],
         ["⌘S / ⌘E", "Save project / Export Video"],
+        ["⌘,  or  /settings", "Open Studio Settings (models, rules, audio, export)"],
         ["?  or  ⌘/", "Toggle this Keyboard Shortcuts sheet"],
         ["Esc", "Stop generation (in chat) / Close modal or popover"],
       ],

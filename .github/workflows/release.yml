@@ -1,0 +1,111 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin --bundles dmg"
+          - label: macOS Intel
+            platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin --bundles dmg"
+          - label: Windows x64
+            platform: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            args: "--bundles nsis,msi"
+          - label: Linux x64
+            platform: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            args: "--bundles appimage,deb"
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            build-essential \
+            curl \
+            wget \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and publish Tauri installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          releaseName: "OpenVideo ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          releaseBody: |
+            ## OpenVideo Desktop Installers
+
+            Download the installer for your platform from the **Assets** section below:
+
+            - **macOS (Apple Silicon — M1/M2/M3/M4):** `*_aarch64.dmg`
+            - **macOS (Intel):** `*_x64.dmg`
+            - **Windows (64-bit):** `*_x64-setup.exe` (recommended) or `*_x64_en-US.msi`
+            - **Linux (x86_64):** `*_amd64.AppImage` or `*_amd64.deb`
+
+            ### Requirements
+            OpenVideo uses local **FFmpeg** for media indexing and 1080p MP4 export:
+            - **macOS:** `brew install ffmpeg`
+            - **Windows:** `winget install Gyan.FFmpeg`
+            - **Ubuntu / Debian:** `sudo apt install ffmpeg`
+
+            > **Note (unsigned open-source build):** On macOS, if Gatekeeper warns that the app is from an unidentified developer, right-click **OpenVideo.app** → **Open** (or run `xattr -cr /Applications/OpenVideo.app`).
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

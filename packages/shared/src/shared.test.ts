@@ -43,6 +43,7 @@ import {
   swapClipAlternative,
   tightenSpeechTimeline,
   timelineDuration,
+  wantsResourcePicker,
   type MediaAsset,
   type Project,
   type Timeline,
@@ -966,6 +967,10 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(needsResourceScout("帮我换一首暗黑悬疑的纪录片背景音乐")).toBe(true);
     expect(needsResourceScout("Find Tokyo rainy night street B-roll footage")).toBe(true);
     expect(needsResourceScout("把 https://youtu.be/abc123 的 0:12-0:26 截进来当素材")).toBe(true);
+    expect(wantsResourcePicker("帮我找一首暗黑BGM", "copilot")).toBe(true);
+    expect(wantsResourcePicker("帮我找一首暗黑BGM", "autopilot")).toBe(false);
+    expect(wantsResourcePicker("帮我找几首暗黑BGM备选让我选", "autopilot")).toBe(true);
+    expect(wantsResourcePicker("Show me a few Tokyo B-roll options", "autopilot")).toBe(true);
     expect(parseTimeRangeHint("clip 0:12-0:26 from this video")).toEqual({
       startSec: 12,
       endSec: 26,

@@ -222,3 +222,83 @@ export async function synthesizeVoiceoverTrack({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
+
+/**
+ * Synthesize a short one-shot voice preview clip and return it as base64 MP3
+ * so the user can audition TTS voices & speeds directly inside Settings.
+ */
+export async function synthesizeVoicePreviewBase64({
+  text = "Welcome to OpenVideo. This is a preview of your default narration voice.",
+  voice = "auto",
+  speed = 1.0,
+  openaiBaseUrl,
+  openaiApiKey,
+}) {
+  const sampleText = String(text || "").trim() || "Welcome to OpenVideo. This is a voiceover preview.";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-tts-prev-"));
+  try {
+    const rawOut = path.join(tmpDir, "raw.aiff");
+    const cloudMp3 = path.join(tmpDir, "cloud.mp3");
+    const outMp3 = path.join(tmpDir, "preview.mp3");
+
+    const usedCloud = await tryOpenAiSpeech(sampleText, cloudMp3, {
+      openaiBaseUrl,
+      openaiApiKey,
+      voice,
+    });
+
+    let srcPath = cloudMp3;
+    if (!usedCloud) {
+      if (process.platform === "darwin") {
+        const macVoice = pickMacVoice(sampleText, voice);
+        const rateWpm = Math.round(
+          Math.max(120, Math.min(260, (hasCjk(sampleText) ? 195 : 180) * (Number(speed) || 1)))
+        );
+        await execFileAsync(
+          "say",
+          ["-v", macVoice, "-r", String(rateWpm), "-o", rawOut, "--", sampleText],
+          { timeout: 20000 }
+        );
+        srcPath = rawOut;
+      } else {
+        await execFileAsync("espeak-ng", ["-w", rawOut, sampleText], { timeout: 20000 });
+        srcPath = rawOut;
+      }
+    }
+
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        srcPath,
+        "-af",
+        "highpass=f=85,equalizer=f=210:t=q:w=1.2:g=2.2,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-18dB:ratio=2.8:attack=6:release=60,alimiter=limit=0.92",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "160k",
+        outMp3,
+      ],
+      { timeout: 20000 }
+    );
+
+    const dur = await probeDurationSec(outMp3);
+    const buf = fs.readFileSync(outMp3);
+    return {
+      ok: true,
+      mimeType: "audio/mpeg",
+      base64: buf.toString("base64"),
+      durationSec: Math.round(dur * 100) / 100,
+      engine: usedCloud ? "openai" : process.platform === "darwin" ? "macos-say" : "espeak",
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}

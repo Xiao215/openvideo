@@ -10,8 +10,11 @@ import {
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
   BUILTIN_SKILLS,
+  canvasDimensionsForPreset,
   captionMediaBatch,
   captionVideoKeyframes,
+  DEFAULT_APP_SETTINGS,
+  duckingMultiplierForStrength,
   shouldUseStoryPlanFlow,
   commitDiffToProject,
   computeTimelineDiff,
@@ -37,16 +40,22 @@ import {
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveAllHunks,
+  resolveEffectiveSettings,
+  sanitizeAppSettings,
+  sanitizeProjectSettingsOverride,
   selectBestResourceCandidate,
   setHunkStatus,
+  settingsToOpenAiConfig,
   smartAutoReframeTimeline,
   splitClipAtTime,
   swapClipAlternative,
   tightenSpeechTimeline,
   timelineDuration,
+  wantsResourcePicker,
   type AgentMessage,
   type AgentThinkingStep,
   type AgentThinkingTrace,
+  type AppSettings,
   type AudioClip,
   type AutonomyMode,
   type CaptionStyle,
@@ -60,7 +69,11 @@ import {
   type OpenAiConfig,
   type OverlayClip,
   type Project,
+  type ProjectSettingsOverride,
   type ResourceCandidate,
+  type ResourcePickerGroup,
+  type ResourcePickerPayload,
+  type SettingsTabId,
   type SkillId,
   type SourcedResourceSummary,
   type SpatialPin,
@@ -78,6 +91,7 @@ import {
   createBlankProject,
   exportFcpxml,
   getHealth,
+  getStudioSettings,
   importOnlineResource,
   indexFolder,
   lintAndFixProject,
@@ -87,6 +101,7 @@ import {
   removeProjectAsset,
   renderMp4,
   saveProject,
+  saveStudioSettings,
   searchOnlineResources,
   synthesizeVoiceover,
   transcribeAsset,
@@ -97,30 +112,76 @@ import { AgentPanel } from "./components/AgentPanel";
 import { ConnectorsModal } from "./components/ConnectorsModal";
 import { MediaBin } from "./components/MediaBin";
 import {
-  AiSettingsModal,
   ExportModal,
   OpenFolderModal,
   ShortcutsModal,
 } from "./components/Modals";
 import { PreviewCanvas, type PreviewCanvasHandle } from "./components/PreviewCanvas";
+import { SettingsModal } from "./components/SettingsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
 
-const DEFAULT_AI_CONFIG: OpenAiConfig = {
-  baseUrl: "http://127.0.0.1:8787/v1",
-  apiKey: "",
-  model: "sonnet",
-  visionModel: "haiku",
-};
-
-function loadSavedAiConfig(): OpenAiConfig {
+function loadInitialSettingsFromStorage(): AppSettings {
   try {
-    const raw = localStorage.getItem("cutgraph.aiConfig");
-    if (raw) return { ...DEFAULT_AI_CONFIG, ...JSON.parse(raw) };
+    const unifiedRaw = localStorage.getItem("openvideo.settings");
+    if (unifiedRaw) {
+      return sanitizeAppSettings(JSON.parse(unifiedRaw));
+    }
+    // One-time migration from legacy individual localStorage keys
+    const legacyAiRaw = localStorage.getItem("cutgraph.aiConfig");
+    const legacyAi = legacyAiRaw ? (JSON.parse(legacyAiRaw) as Partial<OpenAiConfig>) : {};
+    const legacyRules = localStorage.getItem("openvideo.styleRules") ?? "";
+    const legacyAutoReview = localStorage.getItem("cutgraph.autoReview");
+    const legacyPexels = localStorage.getItem("openvideo.pexelsKey") ?? "";
+    const legacyPixabay = localStorage.getItem("openvideo.pixabayKey") ?? "";
+    const legacySnap = localStorage.getItem("cutgraph.snapEnabled");
+    return sanitizeAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      ai: {
+        ...DEFAULT_APP_SETTINGS.ai,
+        ...(legacyAi.baseUrl ? { baseUrl: legacyAi.baseUrl } : {}),
+        ...(typeof legacyAi.apiKey === "string" ? { apiKey: legacyAi.apiKey } : {}),
+        ...(legacyAi.model ? { model: legacyAi.model } : {}),
+        ...(typeof legacyAi.visionModel === "string" ? { visionModel: legacyAi.visionModel } : {}),
+      },
+      director: {
+        ...DEFAULT_APP_SETTINGS.director,
+        autoReview: legacyAutoReview === "0" ? "off" : DEFAULT_APP_SETTINGS.director.autoReview,
+        globalStyleRules: legacyRules,
+      },
+      studio: {
+        ...DEFAULT_APP_SETTINGS.studio,
+        snapByDefault: legacySnap === "0" ? false : DEFAULT_APP_SETTINGS.studio.snapByDefault,
+      },
+      integrations: {
+        pexelsApiKey: legacyPexels,
+        pixabayApiKey: legacyPixabay,
+      },
+    });
   } catch {
-    // ignore
+    return DEFAULT_APP_SETTINGS;
   }
-  return DEFAULT_AI_CONFIG;
+}
+
+function syncSettingsToLocalStorage(next: AppSettings) {
+  try {
+    localStorage.setItem("openvideo.settings", JSON.stringify(next));
+    localStorage.setItem("cutgraph.aiConfig", JSON.stringify(settingsToOpenAiConfig(next)));
+    localStorage.setItem("openvideo.styleRules", next.director.globalStyleRules);
+    localStorage.setItem("cutgraph.autoReview", next.director.autoReview === "off" ? "0" : "1");
+    if (next.integrations.pexelsApiKey) {
+      localStorage.setItem("openvideo.pexelsKey", next.integrations.pexelsApiKey);
+    } else {
+      localStorage.removeItem("openvideo.pexelsKey");
+    }
+    if (next.integrations.pixabayApiKey) {
+      localStorage.setItem("openvideo.pixabayKey", next.integrations.pixabayApiKey);
+    } else {
+      localStorage.removeItem("openvideo.pixabayKey");
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 const EMPTY_ASSETS: MediaAsset[] = [];
@@ -141,23 +202,32 @@ export default function App() {
   const redoStackRef = useRef<Project[]>([]);
   undoStackRef.current = undoStack;
   redoStackRef.current = redoStack;
-  const [autonomy, setAutonomy] = useState<AutonomyMode>("copilot");
-  const [skill, setSkill] = useState<SkillId>("custom");
-  const [styleRules, setStyleRules] = useState<string>(() => {
-    try {
-      return localStorage.getItem("openvideo.styleRules") ?? "";
-    } catch {
-      return "";
-    }
-  });
-  useEffect(() => {
-    try {
-      localStorage.setItem("openvideo.styleRules", styleRules);
-    } catch {
-      // ignore storage errors
-    }
-  }, [styleRules]);
-  const [aiConfig, setAiConfig] = useState<OpenAiConfig>(loadSavedAiConfig);
+  const [appSettings, setAppSettings] = useState<AppSettings>(loadInitialSettingsFromStorage);
+  const [projectSettingsOverride, setProjectSettingsOverride] = useState<ProjectSettingsOverride>({});
+  const [settingsPath, setSettingsPath] = useState<string>("~/.cutgraph/settings.json");
+  const [projectSettingsPath, setProjectSettingsPath] = useState<string>("");
+  const effectiveSettings = useMemo(
+    () => resolveEffectiveSettings(appSettings, projectSettingsOverride),
+    [appSettings, projectSettingsOverride]
+  );
+  const effectiveSettingsRef = useRef(effectiveSettings);
+  effectiveSettingsRef.current = effectiveSettings;
+
+  const [autonomy, setAutonomy] = useState<AutonomyMode>(() => loadInitialSettingsFromStorage().director.defaultMode);
+  const [skill, setSkill] = useState<SkillId>(() => loadInitialSettingsFromStorage().director.defaultSkill);
+  const styleRules = appSettings.director.globalStyleRules;
+  const setStyleRules = useCallback((nextRules: string) => {
+    setAppSettings((prev) => {
+      const next: AppSettings = {
+        ...prev,
+        director: { ...prev.director, globalStyleRules: nextRules },
+      };
+      syncSettingsToLocalStorage(next);
+      void saveStudioSettings({ user: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+  const aiConfig = useMemo(() => settingsToOpenAiConfig(effectiveSettings), [effectiveSettings]);
   const [aiConnected, setAiConnected] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(0);
@@ -288,17 +358,23 @@ export default function App() {
   const projectRef = useRef<Project | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
   const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
-  const [autoReview, setAutoReview] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem("cutgraph.autoReview");
-      return saved === null ? true : saved === "1";
-    } catch {
-      return true;
-    }
-  });
+  const autoReview = effectiveSettings.director.autoReview !== "off";
+  const setAutoReview = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
+    setAppSettings((prev) => {
+      const curOn = prev.director.autoReview !== "off";
+      const nextOn = typeof updater === "function" ? updater(curOn) : updater;
+      const next: AppSettings = {
+        ...prev,
+        director: { ...prev.director, autoReview: nextOn ? "auto_fix" : "off" },
+      };
+      syncSettingsToLocalStorage(next);
+      void saveStudioSettings({ user: next }).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const [showOpenModal, setShowOpenModal] = useState(false);
-  const [showAiModal, setShowAiModal] = useState(false);
+  const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [shortcutToast, setShortcutToast] = useState<string | null>(null);
@@ -342,14 +418,6 @@ export default function App() {
       // ignore
     }
   }, [timelineHeight]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("cutgraph.autoReview", autoReview ? "1" : "0");
-    } catch {
-      // ignore
-    }
-  }, [autoReview]);
   const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
   const [compactTab, setCompactTab] = useState<"agent" | "media" | "timeline">("agent");
 
@@ -384,6 +452,7 @@ export default function App() {
         | "review_prompt"
         | "highlights"
         | "sourced_resources"
+        | "resource_picker"
       >
     ) => {
       setMessages((prev) => [
@@ -406,6 +475,42 @@ export default function App() {
     void listOpenAiModels(aiConfig).then((list) => setAiConnected(list.length > 0));
   }, [aiConfig]);
 
+  // Hydrate unified user settings (~/.cutgraph/settings.json) once on mount
+  useEffect(() => {
+    void getStudioSettings()
+      .then((res) => {
+        if (res.settingsPath) setSettingsPath(res.settingsPath);
+        if (res.user) {
+          const clean = sanitizeAppSettings(res.user);
+          setAppSettings(clean);
+          setAutonomy(clean.director.defaultMode);
+          setSkill(clean.director.defaultSkill);
+          syncSettingsToLocalStorage(clean);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Load per-project settings override (<project>.vproj/settings.json) whenever active project changes
+  useEffect(() => {
+    const pdir = project?.project_dir;
+    if (!pdir) {
+      setProjectSettingsOverride({});
+      setProjectSettingsPath("");
+      return;
+    }
+    void getStudioSettings(pdir)
+      .then((res) => {
+        setProjectSettingsPath(res.projectSettingsPath || `${pdir}/settings.json`);
+        setProjectSettingsOverride(
+          res.project ? sanitizeProjectSettingsOverride(res.project) : {}
+        );
+      })
+      .catch(() => {
+        setProjectSettingsOverride({});
+      });
+  }, [project?.project_dir]);
+
   useEffect(() => {
     void listConnectors().then(setConnectors).catch(() => {});
   }, []);
@@ -414,13 +519,19 @@ export default function App() {
     void getHealth()
       .then(async (h) => {
         if (h.projects) setAvailableProjects(h.projects);
+        if (h.ffmpegAvailable === false) {
+          pushMsg(
+            "assistant",
+            "**FFmpeg not detected on this machine.** Video indexing and MP4 export require FFmpeg & FFprobe.\n\n- **macOS:** `brew install ffmpeg`\n- **Windows:** `winget install Gyan.FFmpeg`\n- **Linux:** `sudo apt install ffmpeg`\n\nRestart OpenVideo after installing."
+          );
+        }
         if (h.defaultProjectDir) {
           const loaded = await loadProject(h.defaultProjectDir);
           setProject(loaded);
         }
       })
       .catch(() => {});
-  }, []);
+  }, [pushMsg]);
 
   const persistProject = useCallback(
     async (next: Project, recordUndo = true) => {
@@ -509,8 +620,8 @@ export default function App() {
           setShowExportModal(false);
           return;
         }
-        if (showAiModal) {
-          setShowAiModal(false);
+        if (settingsModalTab) {
+          setSettingsModalTab(null);
           return;
         }
         if (showOpenModal) {
@@ -556,6 +667,13 @@ export default function App() {
         ) {
           setShowExportModal(true);
         }
+        return;
+      }
+
+      // Cmd/Ctrl+,: Toggle unified Studio Settings
+      if (mod && e.key === ",") {
+        e.preventDefault();
+        setSettingsModalTab((prev) => (prev ? null : "ai"));
         return;
       }
 
@@ -776,7 +894,7 @@ export default function App() {
     persistProject,
     showShortcutsModal,
     showExportModal,
-    showAiModal,
+    settingsModalTab,
     showOpenModal,
     connectorsModalTab,
     cmdKOpen,
@@ -792,16 +910,52 @@ export default function App() {
     return materializeDiff(activeBaseTimeline, project.pending_diff, true);
   }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
 
-  const handleSaveAiConfig = (cfg: OpenAiConfig) => {
-    setAiConfig(cfg);
-    localStorage.setItem("cutgraph.aiConfig", JSON.stringify(cfg));
+  const handleSaveSettings = async (
+    nextUser: AppSettings,
+    nextProject?: ProjectSettingsOverride
+  ) => {
+    const cleanUser = sanitizeAppSettings(nextUser);
+    const prevMode = appSettings.director.defaultMode;
+    const prevSkill = appSettings.director.defaultSkill;
+    setAppSettings(cleanUser);
+    syncSettingsToLocalStorage(cleanUser);
+    if (cleanUser.director.defaultMode !== prevMode) {
+      setAutonomy(cleanUser.director.defaultMode);
+    }
+    if (cleanUser.director.defaultSkill !== prevSkill) {
+      setSkill(cleanUser.director.defaultSkill);
+    }
+    const pdir = projectRef.current?.project_dir;
+    const cleanProj =
+      nextProject !== undefined ? sanitizeProjectSettingsOverride(nextProject) : undefined;
+    if (cleanProj !== undefined) {
+      setProjectSettingsOverride(cleanProj);
+    }
+    try {
+      const saved = await saveStudioSettings({
+        user: cleanUser,
+        ...(pdir && cleanProj !== undefined ? { projectDir: pdir, project: cleanProj } : {}),
+      });
+      if (saved.settingsPath) setSettingsPath(saved.settingsPath);
+      if (saved.projectSettingsPath) setProjectSettingsPath(saved.projectSettingsPath);
+      flashToast("✓ Settings saved");
+    } catch {
+      flashToast("✓ Settings saved locally");
+    }
   };
 
   const handleCreateBlankProject = async (name: string) => {
     setBusy(true);
     setBusyLabel("Creating blank studio project...");
     try {
-      const proj = await createBlankProject({ name });
+      const eff = effectiveSettingsRef.current;
+      const dims = canvasDimensionsForPreset(eff.studio.defaultCanvasPreset);
+      const proj = await createBlankProject({
+        name,
+        width: dims.width,
+        height: dims.height,
+        fps: eff.studio.defaultFps,
+      });
       setProject(proj);
       setCurrentTime(0);
       setSelectedClipId(null);
@@ -828,7 +982,14 @@ export default function App() {
     setBusy(true);
     setBusyLabel("Indexing proxies, quality signals & scene clusters...");
     try {
-      const proj = await indexFolder(params);
+      const eff = effectiveSettingsRef.current;
+      const dims = canvasDimensionsForPreset(eff.studio.defaultCanvasPreset);
+      const proj = await indexFolder({
+        ...params,
+        width: dims.width,
+        height: dims.height,
+        fps: eff.studio.defaultFps,
+      });
       setProject(proj);
       setCurrentTime(0);
       const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
@@ -1332,7 +1493,7 @@ export default function App() {
                   plan,
                   prompt,
                   controller.signal,
-                  styleRules
+                  effectiveSettingsRef.current.effectiveStyleRules
                 )
               : buildDeterministicCut(next, plan);
             next = commitDiffToProject({
@@ -1362,7 +1523,13 @@ export default function App() {
           const scoutNotes: string[] = [];
           let analyzedRefUrlAlready = false;
 
-          if (aiConnected && needsResourceScout(prompt) && !controller.signal.aborted) {
+          const sourcingPolicy = effectiveSettingsRef.current.director.onlineSourcing;
+          if (
+            sourcingPolicy !== "local_only" &&
+            aiConnected &&
+            needsResourceScout(prompt) &&
+            !controller.signal.aborted
+          ) {
             try {
               stepThinking("Resource Scout: planning online media search...");
               const scoutPlan = await planResourceScoutTasks(
@@ -1373,6 +1540,84 @@ export default function App() {
               );
               if (scoutPlan.shouldScout && scoutPlan.tasks.length > 0 && !controller.signal.aborted) {
                 addThinkingReasoning(`Resource Scout: ${scoutPlan.rationale}`);
+                const searchTasks = scoutPlan.tasks.filter(
+                  (t) =>
+                    t.kind === "audio_bgm" ||
+                    t.kind === "audio_sfx" ||
+                    t.kind === "video" ||
+                    t.kind === "photo"
+                );
+                const shouldPauseForPicker =
+                  !forceExecute &&
+                  searchTasks.length > 0 &&
+                  (sourcingPolicy === "ask" || wantsResourcePicker(prompt, effectiveAutonomy));
+
+                if (shouldPauseForPicker) {
+                  const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
+                  const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
+                  const pickerGroups: ResourcePickerGroup[] = [];
+                  for (let ti = 0; ti < searchTasks.length; ti++) {
+                    const task = searchTasks[ti]!;
+                    if (controller.signal.aborted) break;
+                    stepThinking(`Resource Scout: finding candidates for ${task.role}...`);
+                    try {
+                      const searchRes = await searchOnlineResources({
+                        kind: task.kind as "audio_bgm" | "audio_sfx" | "video" | "photo",
+                        query: task.query,
+                        orientation: task.orientation,
+                        limit: 6,
+                        pexelsKey,
+                        pixabayKey,
+                      });
+                      if (searchRes.candidates.length === 0) continue;
+                      const picked = await selectBestResourceCandidate(
+                        aiConfig,
+                        task,
+                        searchRes.candidates,
+                        controller.signal
+                      );
+                      const ordered = picked
+                        ? [
+                            picked.best,
+                            ...searchRes.candidates.filter((c) => c.id !== picked.best.id),
+                          ].slice(0, 4)
+                        : searchRes.candidates.slice(0, 4);
+                      pickerGroups.push({
+                        id: `grp_${ti}_${Date.now().toString(36)}`,
+                        role: task.role,
+                        kind: task.kind as ResourcePickerGroup["kind"],
+                        targetSlot:
+                          task.targetSlot === "reference_only" ? "v1_broll" : task.targetSlot,
+                        query: task.query,
+                        recommendedId: ordered[0]!.id,
+                        recommendedReason: picked?.reason,
+                        candidates: ordered,
+                      });
+                    } catch {
+                      // skip failed search task
+                    }
+                  }
+
+                  if (pickerGroups.length > 0 && !controller.signal.aborted) {
+                    const isZh = /[\u4e00-\u9fff]/.test(prompt);
+                    pushMsg(
+                      "assistant",
+                      isZh
+                        ? "已为你搜寻到以下备选素材（默认选中推荐项，可先试听/预览，确认后自动导入并剪辑）："
+                        : "Found candidate media below (top pick pre-selected — preview or swap, then click Import Picked & Build Cut):",
+                      undefined,
+                      {
+                        thinking: finalizeThinking(`${pickerGroups.length} media group${pickerGroups.length === 1 ? "" : "s"}`),
+                        resource_picker: {
+                          prompt,
+                          groups: pickerGroups,
+                        },
+                      }
+                    );
+                    return;
+                  }
+                }
+
                 for (const task of scoutPlan.tasks) {
                   if (controller.signal.aborted) break;
                   if (task.kind === "url_reference" && task.url) {
@@ -1462,20 +1707,8 @@ export default function App() {
                   // Online multi-provider search (BGM, SFX, Stock B-Roll Video, Archival Photos)
                   stepThinking(`Resource Scout: searching ${task.role}...`);
                   try {
-                    const pexelsKey = (() => {
-                      try {
-                        return localStorage.getItem("openvideo.pexelsKey") || "";
-                      } catch {
-                        return "";
-                      }
-                    })();
-                    const pixabayKey = (() => {
-                      try {
-                        return localStorage.getItem("openvideo.pixabayKey") || "";
-                      } catch {
-                        return "";
-                      }
-                    })();
+                    const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
+                    const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
                     const searchRes = await searchOnlineResources({
                       kind:
                         task.kind === "audio_bgm" ||
@@ -1703,7 +1936,14 @@ export default function App() {
                 activePin,
                 {
                   skillId: skill,
-                  styleRules,
+                  styleRules: [
+                    effectiveSettingsRef.current.effectiveStyleRules,
+                    sourcingPolicy === "local_only"
+                      ? "MEDIA POLICY: Local media only — never expect or reference external stock downloads; work exclusively with existing project assets and programmatic graphics."
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
                   history: recentHistory,
                   signal: controller.signal,
                   autonomy: effectiveAutonomy,
@@ -1748,11 +1988,20 @@ export default function App() {
                 setBusyLabel(
                   `Synthesizing ${res.voiceover.segments.length}-cue broadcast voiceover...`
                 );
+                const audioCfg = effectiveSettingsRef.current.audio;
+                const resolvedVoice =
+                  res.voiceover.voice && res.voiceover.voice !== "auto"
+                    ? res.voiceover.voice
+                    : audioCfg.ttsVoice || "auto";
+                const resolvedSpeed =
+                  typeof res.voiceover.speed === "number" && res.voiceover.speed !== 1.0
+                    ? res.voiceover.speed
+                    : audioCfg.ttsSpeed || 1.0;
                 const ttsOut = await synthesizeVoiceover({
                   projectDir: workingProj.project_dir,
                   segments: res.voiceover.segments,
-                  voice: res.voiceover.voice,
-                  speed: res.voiceover.speed,
+                  voice: resolvedVoice,
+                  speed: resolvedSpeed,
                   openaiBaseUrl: aiConfig.baseUrl,
                   openaiApiKey: aiConfig.apiKey,
                 });
@@ -1806,9 +2055,11 @@ export default function App() {
             const passHistory: VisualReviewPassSummary[] = [];
 
             // CLOSED-LOOP VISUAL SELF-CRITIQUE & AUTO-REFINEMENT (Render -> Watch -> Score -> Refine)
+            const reviewMode = effectiveSettingsRef.current.director.autoReview;
+            const reviewThreshold = effectiveSettingsRef.current.director.autoReviewThreshold;
             if (
               aiConnected &&
-              autoReview &&
+              reviewMode !== "off" &&
               finalRes.diff.hunks.length > 0 &&
               previewCanvasRef.current &&
               !controller.signal.aborted
@@ -1848,7 +2099,9 @@ export default function App() {
 
                   for (let refPass = 2; refPass <= 3; refPass++) {
                     if (
-                      latestRev.verdict !== "refine" ||
+                      reviewMode !== "auto_fix" ||
+                      bestScore >= reviewThreshold ||
+                      (latestRev.verdict !== "refine" && bestScore >= reviewThreshold) ||
                       latestRev.issues.length === 0 ||
                       controller.signal.aborted
                     ) {
@@ -1938,7 +2191,7 @@ export default function App() {
                     latestRev = revNext;
                     latestSheet = capNext.contactSheetDataUrl;
 
-                    if (bestScore >= 88) break;
+                    if (bestScore >= Math.max(88, reviewThreshold)) break;
                   }
                 }
               } catch (reviewErr) {
@@ -1946,8 +2199,23 @@ export default function App() {
               }
             }
 
+            const approvalPolicy = effectiveSettingsRef.current.director.editApproval;
+            let autoAppliedEdits = false;
+            if (approvalPolicy === "auto_apply" && finalRes.diff.hunks.length > 0) {
+              const acceptedDiff = resolveAllHunks(finalRes.diff, "accepted");
+              const committed = commitDiffToProject({
+                ...finalProj,
+                pending_diff: acceptedDiff,
+              });
+              finalProj = committed;
+              await persistProject(committed, true);
+              autoAppliedEdits = true;
+            }
+
             const steps = [
-              `${finalRes.diff.hunks.length} proposed ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
+              autoAppliedEdits
+                ? `Auto-applied ${finalRes.diff.hunks.length} ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} to timeline (⌘Z to undo).`
+                : `${finalRes.diff.hunks.length} proposed ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
             ];
             if (passHistory.length >= 2) {
               const revertedPass = passHistory.find((p) => p.reverted);
@@ -2276,6 +2544,9 @@ export default function App() {
       const end = tl.video_clips
         .filter((c) => c.track === 1)
         .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 0);
+      const studioCfg = effectiveSettingsRef.current.studio;
+      const defaultTrans = studioCfg.defaultTransition;
+      const defaultTransSec = defaultTrans === "cut" ? 0 : 0.45;
       tl.video_clips = [
         ...tl.video_clips,
         {
@@ -2283,7 +2554,10 @@ export default function App() {
           asset_id: asset.id,
           track: 1,
           timeline_start: Math.round(end * 100) / 100,
-          duration: asset.kind === "photo" ? 2.8 : Math.min(4, Math.max(1.2, asset.duration_sec)),
+          duration:
+            asset.kind === "photo"
+              ? studioCfg.defaultPhotoDurationSec
+              : Math.min(4, Math.max(1.2, asset.duration_sec)),
           source_in: 0,
           motion: {
             start_scale: 1.0,
@@ -2294,8 +2568,8 @@ export default function App() {
             end_y: 0.5,
             easing: "ease_in_out",
           },
-          transition_in: "cut",
-          transition_sec: 0,
+          transition_in: defaultTrans,
+          transition_sec: defaultTransSec,
           color: { brightness: 0, contrast: 1, saturation: 1 },
           speed: 1,
           volume: asset.kind === "video" ? 0.8 : 0,
@@ -2351,7 +2625,10 @@ export default function App() {
             asset_id: asset.id,
             track: 2,
             timeline_start: targetTime,
-            duration: asset.kind === "photo" ? 3.0 : Math.min(4.0, asset.duration_sec),
+            duration:
+              asset.kind === "photo"
+                ? effectiveSettingsRef.current.studio.defaultPhotoDurationSec
+                : Math.min(4.0, asset.duration_sec),
             source_in: 0,
             motion: {
               start_scale: 0.34,
@@ -2550,7 +2827,8 @@ export default function App() {
 
   // Stable callbacks so memoized TopBar, MediaBin & AgentPanel skip 60fps playback re-renders
   const stableOpenFolder = useCallback(() => setShowOpenModal(true), []);
-  const stableOpenAiSettings = useCallback(() => setShowAiModal(true), []);
+  const stableOpenAiSettings = useCallback(() => setSettingsModalTab("ai"), []);
+  const stableOpenStudioSettings = useCallback(() => setSettingsModalTab("director"), []);
   const stableOpenExport = useCallback(() => setShowExportModal(true), []);
   const stableOpenShortcuts = useCallback(() => setShowShortcutsModal(true), []);
   const stableToggleAutoReview = useCallback(() => setAutoReview((v) => !v), []);
@@ -2745,11 +3023,12 @@ export default function App() {
     flashToast(`Cut ${res.removedCount} filler words (−${res.removedSec.toFixed(1)}s)`);
   });
 
-  const stableGenerateCaptions = useStableCallback((style: CaptionStyle = "clean") => {
+  const stableGenerateCaptions = useStableCallback((style?: CaptionStyle) => {
+    const resolvedStyle = style ?? effectiveSettingsRef.current.audio.defaultCaptionStyle;
     const cur = projectRef.current;
     const tl = cur ? cur.branches[cur.active_branch] : null;
     if (!cur || !tl) return;
-    const res = generateWordCaptions(tl, cur.assets, style);
+    const res = generateWordCaptions(tl, cur.assets, resolvedStyle);
     if (res.count === 0) {
       window.dispatchEvent(new CustomEvent("cutgraph:open-transcript-script"));
       flashToast("Add narration or sync a script below to generate captions");
@@ -2759,7 +3038,7 @@ export default function App() {
       ...cur,
       branches: { ...cur.branches, [cur.active_branch]: res.timeline },
     });
-    flashToast(`Updated ${res.count} word captions (${style})`);
+    flashToast(`Updated ${res.count} word captions (${resolvedStyle})`);
   });
 
   const stableAutoMatchBRoll = useStableCallback(() => {
@@ -2837,7 +3116,29 @@ export default function App() {
         openaiApiKey: aiConfig.apiKey,
       });
       if (out.project) {
-        setProject(out.project);
+        let nextProj = out.project;
+        if (
+          effectiveSettingsRef.current.audio.autoRemoveFillers &&
+          !out.needsScript &&
+          out.words.some((w) => w.filler)
+        ) {
+          const nextTl = nextProj.branches[nextProj.active_branch];
+          if (nextTl) {
+            const cleaned = removeFillerWordsFromTimeline(nextTl, nextProj.assets);
+            if (cleaned.removedCount > 0) {
+              nextProj = {
+                ...nextProj,
+                branches: { ...nextProj.branches, [nextProj.active_branch]: cleaned.timeline },
+              };
+              await persistProject(nextProj);
+              flashToast(
+                `Synced ${out.words.length} words & auto-cut ${cleaned.removedCount} filler words`
+              );
+              return;
+            }
+          }
+        }
+        setProject(nextProj);
       }
       if (out.needsScript) {
         flashToast("Audio speech detected — click Sync Script to align words or add an OpenAI key for Whisper");
@@ -2857,11 +3158,12 @@ export default function App() {
       .split(/(?<=[.!?。！？])\s+|\n+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const audioCfg = effectiveSettingsRef.current.audio;
     const ttsOut = await synthesizeVoiceover({
       projectDir: cur.project_dir,
       segments: sentences.map((text, idx) => ({ text, start_sec: idx === 0 ? 0.2 : 0 })),
-      voice: "auto",
-      speed: 1.0,
+      voice: audioCfg.ttsVoice || "auto",
+      speed: audioCfg.ttsSpeed || 1.0,
       openaiBaseUrl: aiConfig.baseUrl,
       openaiApiKey: aiConfig.apiKey,
     });
@@ -2973,6 +3275,199 @@ export default function App() {
         flashToast(err instanceof Error ? err.message : "Swap failed");
       } finally {
         setBusyAudio(false);
+      }
+    }
+  );
+
+  const stableDismissResourcePicker = useStableCallback((messageId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, resource_picker: undefined } : m))
+    );
+  });
+
+  const stableConfirmResourcePicker = useStableCallback(
+    async (
+      messageId: string,
+      picker: ResourcePickerPayload,
+      selections: Record<string, ResourceCandidate | null>
+    ) => {
+      const curProj = projectRef.current;
+      if (!curProj || busyRef.current) return;
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, resource_picker: undefined } : m))
+      );
+
+      busyRef.current = true;
+      setBusy(true);
+      startThinking("Importing your picked media...");
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        let workingProjInit = curProj;
+        const sourcedResources: SourcedResourceSummary[] = [];
+        const scoutNotes: string[] = [];
+        const isZh = /[\u4e00-\u9fff]/.test(picker.prompt);
+
+        for (const grp of picker.groups) {
+          if (controller.signal.aborted) break;
+          const chosen = selections[grp.id];
+          if (!chosen) continue;
+          const fallbacks = grp.candidates.filter((c) => c.id !== chosen.id).slice(0, 1);
+          const tryOrder = [chosen, ...fallbacks];
+          let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
+          let finalCand = chosen;
+          let qcReason = grp.recommendedReason || "User-selected pick";
+
+          for (let ci = 0; ci < tryOrder.length; ci++) {
+            const cand = tryOrder[ci]!;
+            if (controller.signal.aborted) break;
+            stepThinking(`Downloading "${cand.title.slice(0, 30)}"...`);
+            try {
+              const attempt = await importOnlineResource({
+                projectDir: workingProjInit.project_dir,
+                url: cand.downloadUrl,
+                kind: cand.kind,
+                title: cand.title,
+                source: cand.source,
+                creator: cand.creator,
+                license: cand.license,
+                pageUrl: cand.pageUrl,
+                startSec: cand.clipStartSec,
+                endSec: cand.clipEndSec,
+              });
+
+              if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
+                stepThinking(`Checking "${cand.title.slice(0, 26)}" for watermarks...`);
+                const framePaths =
+                  attempt.asset.kind === "video" && (attempt.asset.keyframes?.length ?? 0) > 0
+                    ? [
+                        attempt.asset.keyframes![0]!.thumb_path,
+                        attempt.asset.keyframes![
+                          Math.min(2, attempt.asset.keyframes!.length - 1)
+                        ]!.thumb_path,
+                      ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
+                    : attempt.asset.thumb_path
+                    ? [attempt.asset.thumb_path]
+                    : [];
+                const b64Frames = (
+                  await Promise.all(
+                    framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
+                  )
+                ).filter(Boolean);
+                const qc = await inspectSourcedAssetQuality(
+                  aiConfig,
+                  attempt.asset,
+                  b64Frames,
+                  grp.role,
+                  controller.signal
+                );
+                if (!qc.passed && qc.hasWatermark && ci < tryOrder.length - 1) {
+                  addThinkingReasoning(
+                    `Detected watermark on "${cand.title}" (${qc.reason}) — switching to clean alternate.`
+                  );
+                  try {
+                    const cleaned = await removeProjectAsset({
+                      projectDir: workingProjInit.project_dir,
+                      assetId: attempt.asset.id,
+                    });
+                    workingProjInit = cleaned.project;
+                  } catch {
+                    // ignore
+                  }
+                  continue;
+                }
+                qcReason = `QC ${qc.qualityScore}/10 · ${qc.reason}`;
+              }
+
+              importedResult = attempt;
+              finalCand = cand;
+              break;
+            } catch {
+              // try fallback
+            }
+          }
+
+          if (importedResult?.asset) {
+            workingProjInit = importedResult.project;
+            await persistProject(workingProjInit, false);
+            const creditText = formatAssetAttribution(
+              importedResult.asset,
+              isZh ? "zh" : "en"
+            );
+            sourcedResources.push({
+              assetId: importedResult.asset.id,
+              kind: finalCand.kind,
+              role: grp.role,
+              title: finalCand.title,
+              source: finalCand.source,
+              license: finalCand.license,
+              reason: qcReason,
+              thumbnailUrl: finalCand.thumbnailUrl,
+              durationSec: importedResult.asset.duration_sec,
+              alternates: grp.candidates.filter((c) => c.id !== finalCand.id).slice(0, 3),
+            });
+            scoutNotes.push(
+              `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
+            );
+          }
+        }
+
+        if (controller.signal.aborted) return;
+
+        stepThinking("Directing timeline with your picked media...");
+        const baseTl = workingProjInit.branches[workingProjInit.active_branch]!;
+        const workingTl = workingProjInit.pending_diff
+          ? materializeDiff(baseTl, workingProjInit.pending_diff, true)
+          : baseTl;
+        const total = Math.max(timelineDuration(workingTl), 20);
+        const directorPrompt =
+          scoutNotes.length > 0
+            ? `${picker.prompt}\n\n[USER-SELECTED MEDIA IMPORTED — USE THESE EXACT ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
+            : picker.prompt;
+
+        const res = await applyInlineRangeEdit(
+          aiConfig,
+          workingProjInit,
+          directorPrompt,
+          { start: 0, end: total },
+          activePin,
+          {
+            skillId: skill,
+            styleRules,
+            signal: controller.signal,
+            autonomy: "autopilot",
+            forceExecute: true,
+            onReasoning: addThinkingReasoning,
+          }
+        );
+
+        const finalProj: Project = { ...workingProjInit, pending_diff: res.diff };
+        setDiffPreviewMode("after");
+        await persistProject(finalProj);
+        pushMsg(
+          "assistant",
+          res.reply,
+          [
+            `${res.diff.hunks.length} proposed ${res.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
+          ],
+          {
+            thinking: finalizeThinking(`${res.diff.hunks.length} edits`),
+            sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
+          }
+        );
+      } catch (err) {
+        pushMsg(
+          "assistant",
+          `Resource import error: ${err instanceof Error ? err.message : String(err)}`
+        );
+      } finally {
+        abortRef.current = null;
+        busyRef.current = false;
+        thinkingRef.current = null;
+        setLiveThinking(null);
+        setBusy(false);
+        setBusyLabel("");
       }
     }
   );
@@ -3101,6 +3596,7 @@ export default function App() {
       }}
       onQuickOpenFolder={() => setShowOpenModal(true)}
       onQuickPrompt={(p) => handleSendPrompt(p)}
+      duckMultiplier={duckingMultiplierForStrength(effectiveSettings.audio.duckingStrength)}
     />
   );
 
@@ -3130,6 +3626,8 @@ export default function App() {
       onOpenFolder={stableOpenFolder}
       onOpenExport={stableOpenExport}
       onOpenAiSettings={stableOpenAiSettings}
+      onOpenSettings={stableOpenStudioSettings}
+      defaultCaptionStyle={effectiveSettings.audio.defaultCaptionStyle}
       onUndo={handleUndo}
       canUndo={undoStack.length > 0}
       onCreateBranch={stableCreateBranch}
@@ -3140,6 +3638,8 @@ export default function App() {
       onColorMatchClips={stableColorMatchClips}
       onForkHighlight={stableForkHighlight}
       onSwapSourcedResource={stableSwapSourcedResource}
+      onConfirmResourcePicker={stableConfirmResourcePicker}
+      onDismissResourcePicker={stableDismissResourcePicker}
       onCompactChat={stableCompactChat}
       onClearChat={stableClearChat}
       connectors={connectors}
@@ -3617,6 +4117,8 @@ export default function App() {
         void handleDropAssetOnTrack(assetId, track, atTime)
       }
       onDropOsFilesOnTrack={handleDropOsFilesOnTrack}
+      defaultSnapEnabled={effectiveSettings.studio.snapByDefault}
+      defaultCaptionStyle={effectiveSettings.audio.defaultCaptionStyle}
     />
   );
 
@@ -3638,6 +4140,7 @@ export default function App() {
         onSwitchBranch={stableSwitchBranch}
         onCreateVerticalBranch={stableCreateVerticalBranch}
         onOpenAiSettings={stableOpenAiSettings}
+        onOpenSettings={stableOpenStudioSettings}
         onOpenExport={stableOpenExport}
         aiConnected={aiConnected}
         aiModel={aiConfig.model}
@@ -3723,11 +4226,19 @@ export default function App() {
         />
       )}
 
-      {showAiModal && (
-        <AiSettingsModal
-          config={aiConfig}
-          onSave={handleSaveAiConfig}
-          onClose={() => setShowAiModal(false)}
+      {settingsModalTab && (
+        <SettingsModal
+          settings={appSettings}
+          projectOverride={projectSettingsOverride}
+          projectName={project?.name}
+          projectDir={project?.project_dir}
+          settingsPath={settingsPath}
+          projectSettingsPath={projectSettingsPath}
+          connectors={connectors}
+          initialTab={settingsModalTab}
+          onSave={handleSaveSettings}
+          onOpenConnectors={stableOpenConnectors}
+          onClose={() => setSettingsModalTab(null)}
         />
       )}
 
@@ -3756,17 +4267,29 @@ export default function App() {
           creditsText={
             displayTimeline ? buildCreditsTextBlock(displayTimeline, project.assets) : ""
           }
+          defaultCrf={effectiveSettings.studio.defaultExportCrf}
+          defaultExportDir={effectiveSettings.studio.defaultExportDir}
           onAcceptAllDiff={handleAcceptAllDiff}
           onRenderMp4={async (crf) => {
             const latest = projectRef.current ?? project;
             await saveProject(latest);
-            const res = await renderMp4({ projectDir: latest.project_dir, crf });
+            const eff = effectiveSettingsRef.current;
+            const res = await renderMp4({
+              projectDir: latest.project_dir,
+              crf,
+              exportDir: eff.studio.defaultExportDir || undefined,
+              duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
+            });
             return res.output;
           }}
           onExportXml={async () => {
             const latest = projectRef.current ?? project;
             await saveProject(latest);
-            const res = await exportFcpxml({ projectDir: latest.project_dir });
+            const eff = effectiveSettingsRef.current;
+            const res = await exportFcpxml({
+              projectDir: latest.project_dir,
+              exportDir: eff.studio.defaultExportDir || undefined,
+            });
             return res.output;
           }}
           onClose={() => setShowExportModal(false)}

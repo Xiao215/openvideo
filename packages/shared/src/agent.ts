@@ -79,7 +79,7 @@ Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["...
         type: "image_url",
         image_url: {
           url: `data:image/jpeg;base64,${item.thumbBase64}`,
-          detail: "low",
+          detail: cfg.visionDetail ?? "low",
         },
       });
     }
@@ -160,7 +160,7 @@ Return ONLY valid JSON: {"frames": [{"time": 1.2, "caption": "..."}]}`,
       parts.push({ type: "text", text: `Frame @ ${fr.time.toFixed(1)}s:` });
       parts.push({
         type: "image_url",
-        image_url: { url: `data:image/jpeg;base64,${fr.thumbBase64}`, detail: "low" },
+        image_url: { url: `data:image/jpeg;base64,${fr.thumbBase64}`, detail: cfg.visionDetail ?? "low" },
       });
     }
     try {
@@ -1483,7 +1483,7 @@ Return ONLY valid JSON:
     });
     parts.push({
       type: "image_url",
-      image_url: { url: f.dataUrl, detail: "low" },
+      image_url: { url: f.dataUrl, detail: cfg.visionDetail ?? "low" },
     });
   }
 

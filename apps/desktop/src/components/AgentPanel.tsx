@@ -35,6 +35,7 @@ import {
   RotateCcw,
   ScanEye,
   Scissors,
+  Settings,
   Sparkles,
   Square,
   Trash2,
@@ -57,6 +58,7 @@ import {
   type HighlightCandidate,
   type MediaAsset,
   type ResourceCandidate,
+  type ResourcePickerPayload,
   type SkillId,
   type StoryPlan,
   type Timeline,
@@ -111,6 +113,8 @@ interface AgentPanelProps {
   onOpenFolder: () => void;
   onOpenExport: () => void;
   onOpenAiSettings: () => void;
+  onOpenSettings?: () => void;
+  defaultCaptionStyle?: CaptionStyle;
   onUndo: () => void;
   canUndo: boolean;
   onCreateBranch: (name?: string) => void;
@@ -121,6 +125,12 @@ interface AgentPanelProps {
   onColorMatchClips?: () => void;
   onForkHighlight?: (cand: HighlightCandidate) => void;
   onSwapSourcedResource?: (oldAssetId: string, candidate: ResourceCandidate) => Promise<void>;
+  onConfirmResourcePicker?: (
+    messageId: string,
+    picker: ResourcePickerPayload,
+    selections: Record<string, ResourceCandidate | null>
+  ) => Promise<void>;
+  onDismissResourcePicker?: (messageId: string) => void;
   onCompactChat: () => void;
   onClearChat: () => void;
   connectors: ConnectorConfig[];
@@ -243,6 +253,8 @@ function slashIcon(command: string) {
       return <Download size={13} />;
     case "/undo":
       return <RotateCcw size={13} />;
+    case "/settings":
+      return <Settings size={13} />;
     case "/model":
       return <Cpu size={13} />;
     case "/compact":
@@ -279,6 +291,8 @@ export const AgentPanel = memo(function AgentPanel({
   onOpenFolder,
   onOpenExport,
   onOpenAiSettings,
+  onOpenSettings,
+  defaultCaptionStyle = "clean",
   onUndo,
   canUndo,
   onCreateBranch,
@@ -289,6 +303,8 @@ export const AgentPanel = memo(function AgentPanel({
   onColorMatchClips,
   onForkHighlight,
   onSwapSourcedResource,
+  onConfirmResourcePicker,
+  onDismissResourcePicker,
   onCompactChat,
   onClearChat,
   connectors,
@@ -324,7 +340,37 @@ export const AgentPanel = memo(function AgentPanel({
   const [planOpen, setPlanOpen] = useState(!hasClips);
   const [duelsOpen, setDuelsOpen] = useState(!hasClips);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const [pickerSelections, setPickerSelections] = useState<Record<string, Record<string, string>>>({});
+  const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const stopPreviewAudio = () => {
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.pause();
+      audioPreviewRef.current.currentTime = 0;
+      audioPreviewRef.current = null;
+    }
+    setPlayingAudioId(null);
+  };
+
+  const togglePreviewAudio = (id: string, previewUrl?: string) => {
+    if (!previewUrl) return;
+    if (playingAudioId === id) {
+      stopPreviewAudio();
+      return;
+    }
+    stopPreviewAudio();
+    const audio = new Audio(previewUrl);
+    audio.volume = 0.72;
+    audio.onended = () => setPlayingAudioId(null);
+    audio.onerror = () => setPlayingAudioId(null);
+    audioPreviewRef.current = audio;
+    setPlayingAudioId(id);
+    void audio.play().catch(() => setPlayingAudioId(null));
+  };
+
+  useEffect(() => () => stopPreviewAudio(), []);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextWrapRef = useRef<HTMLDivElement | null>(null);
@@ -515,6 +561,10 @@ export const AgentPanel = memo(function AgentPanel({
       case "/export":
         onOpenExport();
         return true;
+      case "/settings":
+        if (onOpenSettings) onOpenSettings();
+        else onOpenAiSettings();
+        return true;
       case "/model":
         onOpenAiSettings();
         return true;
@@ -531,7 +581,9 @@ export const AgentPanel = memo(function AgentPanel({
       case "/captions": {
         const s = args.trim().toLowerCase();
         const style: CaptionStyle =
-          s === "pop" || s === "cinema" || s === "bilingual" ? s : "clean";
+          s === "pop" || s === "cinema" || s === "bilingual" || s === "clean"
+            ? s
+            : defaultCaptionStyle;
         onGenerateCaptions?.(style);
         return true;
       }
@@ -1354,30 +1406,364 @@ export const AgentPanel = memo(function AgentPanel({
                         {sr.durationSec ? <span>· {sr.durationSec.toFixed(1)}s</span> : null}
                       </div>
                       {sr.alternates && sr.alternates.length > 0 && onSwapSourcedResource && (
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 1 }}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
                           {sr.alternates.slice(0, 2).map((alt) => (
-                            <button
+                            <div
                               key={alt.id}
-                              type="button"
-                              className="btn btn-sm"
                               style={{
-                                fontSize: 10,
-                                padding: "2px 6px",
-                                maxWidth: "100%",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                padding: "3px 5px",
+                                borderRadius: 6,
+                                background: "rgba(255,255,255,0.03)",
+                                border: "1px solid var(--border)",
                               }}
-                              onClick={() => void onSwapSourcedResource(sr.assetId, alt)}
-                              title={`Swap ${sr.assetId} with "${alt.title}" (${alt.source})`}
+                              data-testid={`scout-alt-${alt.id}`}
                             >
-                              Swap: {alt.title.slice(0, 22)}
-                            </button>
+                              {alt.kind === "audio" && alt.previewUrl ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{
+                                    width: 24,
+                                    height: 24,
+                                    padding: 0,
+                                    justifyContent: "center",
+                                    flexShrink: 0,
+                                    color:
+                                      playingAudioId === alt.id ? "var(--green)" : "var(--text-2)",
+                                    borderColor:
+                                      playingAudioId === alt.id ? "var(--green)" : "var(--border)",
+                                  }}
+                                  onClick={() => togglePreviewAudio(alt.id, alt.previewUrl)}
+                                  title={playingAudioId === alt.id ? "Stop preview" : "Preview audio"}
+                                  data-testid={`scout-alt-play-${alt.id}`}
+                                >
+                                  {playingAudioId === alt.id ? (
+                                    <Square size={9} fill="currentColor" />
+                                  ) : (
+                                    <Play size={10} fill="currentColor" />
+                                  )}
+                                </button>
+                              ) : alt.thumbnailUrl ? (
+                                <img
+                                  src={alt.thumbnailUrl}
+                                  alt={alt.title}
+                                  style={{
+                                    width: 40,
+                                    height: 24,
+                                    objectFit: "cover",
+                                    borderRadius: 4,
+                                    flexShrink: 0,
+                                    background: "var(--bg-1)",
+                                  }}
+                                />
+                              ) : null}
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: "var(--text-2)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={alt.title}
+                                >
+                                  {alt.title}
+                                </div>
+                                <div style={{ fontSize: 9.5, color: "var(--text-3)" }}>
+                                  {alt.source}
+                                  {alt.durationSec ? ` · ${Math.round(alt.durationSec)}s` : ""}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ fontSize: 10, padding: "2px 7px", flexShrink: 0 }}
+                                onClick={() => {
+                                  stopPreviewAudio();
+                                  void onSwapSourcedResource(sr.assetId, alt);
+                                }}
+                                title={`Swap ${sr.assetId} with "${alt.title}"`}
+                              >
+                                Swap
+                              </button>
+                            </div>
                           ))}
                         </div>
                       )}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Interactive Resource Candidate Picker (Plan mode or explicit browse requests) */}
+              {m.resource_picker && m.resource_picker.groups.length > 0 && onConfirmResourcePicker && (
+                <div
+                  data-testid="resource-picker-card"
+                  style={{
+                    marginTop: 8,
+                    border: "1px solid var(--border)",
+                    background: "rgba(255,255,255,0.025)",
+                    borderRadius: 10,
+                    padding: "9px 10px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  {m.resource_picker.groups.map((grp) => {
+                    const selectedId =
+                      pickerSelections[m.id]?.[grp.id] ?? grp.recommendedId;
+                    return (
+                      <div key={grp.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                          }}
+                        >
+                          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)" }}>
+                            {grp.role}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{
+                              fontSize: 10,
+                              padding: "1px 6px",
+                              color: selectedId === "__skip__" ? "var(--amber)" : "var(--text-3)",
+                            }}
+                            onClick={() =>
+                              setPickerSelections((prev) => ({
+                                ...prev,
+                                [m.id]: {
+                                  ...(prev[m.id] || {}),
+                                  [grp.id]:
+                                    selectedId === "__skip__" ? grp.recommendedId : "__skip__",
+                                },
+                              }))
+                            }
+                          >
+                            {selectedId === "__skip__" ? "Skipped (Undo)" : "Skip"}
+                          </button>
+                        </div>
+
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "1fr 1fr",
+                            gap: 6,
+                          }}
+                        >
+                          {grp.candidates.slice(0, 4).map((cand) => {
+                            const isSelected = selectedId === cand.id;
+                            const isRec = cand.id === grp.recommendedId;
+                            return (
+                              <div
+                                key={cand.id}
+                                role="button"
+                                tabIndex={0}
+                                data-testid={`picker-cand-${cand.id}`}
+                                onClick={() =>
+                                  setPickerSelections((prev) => ({
+                                    ...prev,
+                                    [m.id]: { ...(prev[m.id] || {}), [grp.id]: cand.id },
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    setPickerSelections((prev) => ({
+                                      ...prev,
+                                      [m.id]: { ...(prev[m.id] || {}), [grp.id]: cand.id },
+                                    }));
+                                  }
+                                }}
+                                style={{
+                                  cursor: "pointer",
+                                  borderRadius: 7,
+                                  padding: 6,
+                                  border: isSelected
+                                    ? "1px solid var(--accent)"
+                                    : "1px solid var(--border)",
+                                  background: isSelected
+                                    ? "rgba(108, 140, 255, 0.12)"
+                                    : "rgba(255,255,255,0.02)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 5,
+                                  minWidth: 0,
+                                }}
+                              >
+                                {cand.kind === "audio" ? (
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                    {cand.previewUrl ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        style={{
+                                          width: 24,
+                                          height: 24,
+                                          padding: 0,
+                                          justifyContent: "center",
+                                          flexShrink: 0,
+                                          color:
+                                            playingAudioId === cand.id
+                                              ? "var(--green)"
+                                              : "var(--text-1)",
+                                          borderColor:
+                                            playingAudioId === cand.id
+                                              ? "var(--green)"
+                                              : "var(--border)",
+                                        }}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          togglePreviewAudio(cand.id, cand.previewUrl);
+                                        }}
+                                        title={
+                                          playingAudioId === cand.id
+                                            ? "Stop preview"
+                                            : "Preview audio"
+                                        }
+                                        data-testid={`picker-play-${cand.id}`}
+                                      >
+                                        {playingAudioId === cand.id ? (
+                                          <Square size={9} fill="currentColor" />
+                                        ) : (
+                                          <Play size={10} fill="currentColor" />
+                                        )}
+                                      </button>
+                                    ) : (
+                                      <Music size={13} color="var(--green)" />
+                                    )}
+                                    <span
+                                      style={{
+                                        fontSize: 10.5,
+                                        fontWeight: 600,
+                                        color: "var(--text-1)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={cand.title}
+                                    >
+                                      {cand.title}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <>
+                                    {cand.thumbnailUrl && (
+                                      <img
+                                        src={cand.thumbnailUrl}
+                                        alt={cand.title}
+                                        style={{
+                                          width: "100%",
+                                          height: 56,
+                                          objectFit: "cover",
+                                          borderRadius: 5,
+                                          background: "var(--bg-1)",
+                                        }}
+                                      />
+                                    )}
+                                    <div
+                                      style={{
+                                        fontSize: 10.5,
+                                        fontWeight: 600,
+                                        color: "var(--text-1)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={cand.title}
+                                    >
+                                      {cand.title}
+                                    </div>
+                                  </>
+                                )}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 4,
+                                    fontSize: 9.5,
+                                    color: "var(--text-3)",
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {cand.source}
+                                    {cand.durationSec ? ` · ${Math.round(cand.durationSec)}s` : ""}
+                                  </span>
+                                  {isRec && (
+                                    <span
+                                      style={{
+                                        fontSize: 9,
+                                        fontWeight: 600,
+                                        color: "var(--green)",
+                                        background: "rgba(48, 209, 136, 0.12)",
+                                        padding: "1px 4px",
+                                        borderRadius: 4,
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      Recommended
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 2 }}>
+                    {onDismissResourcePicker && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => {
+                          stopPreviewAudio();
+                          onDismissResourcePicker(m.id);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={busy}
+                      data-testid="resource-picker-confirm"
+                      onClick={() => {
+                        stopPreviewAudio();
+                        const chosen: Record<string, ResourceCandidate | null> = {};
+                        for (const grp of m.resource_picker!.groups) {
+                          const sid = pickerSelections[m.id]?.[grp.id] ?? grp.recommendedId;
+                          chosen[grp.id] =
+                            sid === "__skip__"
+                              ? null
+                              : grp.candidates.find((c) => c.id === sid) ?? grp.candidates[0] ?? null;
+                        }
+                        void onConfirmResourcePicker(m.id, m.resource_picker!, chosen);
+                      }}
+                    >
+                      <Check size={11} /> Import Picked &amp; Build Cut
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2161,6 +2547,27 @@ export const AgentPanel = memo(function AgentPanel({
                       Automatically inspects rendered frames after edits and fixes defects
                     </div>
                   </button>
+                  {onOpenSettings && (
+                    <>
+                      <div className="add-context-divider" />
+                      <button
+                        type="button"
+                        className="director-style-item"
+                        onClick={() => {
+                          setStyleMenuOpen(false);
+                          onOpenSettings();
+                        }}
+                      >
+                        <div className="director-style-row">
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Settings size={11} />
+                            <span className="director-style-name">All Studio Settings…</span>
+                          </span>
+                          <span className="add-context-meta">⌘,</span>
+                        </div>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
 

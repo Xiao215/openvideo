@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://xiao215.github.io/openvideo/">Website</a> ·
-  <a href="#quick-start">Quick Start</a> ·
+  <a href="#download--install">Download</a> ·
   <a href="#key-features">Features</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="./CONTRIBUTING.md">Contributing</a>
@@ -77,7 +77,23 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Download & Install
+
+### Option 1: One-Click Desktop Installers (Recommended)
+
+Download the prebuilt **OpenVideo** installer for your OS from [**GitHub Releases**](https://github.com/Xiao215/openvideo/releases/latest) (built automatically via GitHub Actions):
+
+| Platform | Installer | FFmpeg Setup |
+|---|---|---|
+| **macOS (Apple Silicon / Intel)** | `OpenVideo_*_aarch64.dmg` / `*_x64.dmg` | `brew install ffmpeg` |
+| **Windows (64-bit)** | `OpenVideo_*_x64-setup.exe` or `.msi` | `winget install Gyan.FFmpeg` |
+| **Linux (x86_64)** | `OpenVideo_*_amd64.AppImage` or `.deb` | `sudo apt install ffmpeg` |
+
+> **macOS first launch:** Unsigned community builds show a Gatekeeper warning on first open. Right-click **OpenVideo.app** → **Open** once (or run `xattr -cr /Applications/OpenVideo.app`).
+
+---
+
+## Build from Source (Developers)
 
 ### Prerequisites
 - **Node.js** `>= 20` and **pnpm** `>= 9` (`corepack enable`)
@@ -94,11 +110,14 @@ pnpm install
 pnpm build:cli
 ```
 
-### 2. Launch OpenVideo
+### 2. Launch or Package OpenVideo
 
 ```bash
-# Native Tauri Desktop App
+# Native Tauri Desktop App (dev mode)
 pnpm desktop:dev
+
+# Build a standalone installer (.dmg / .exe / .AppImage)
+pnpm desktop:build
 
 # Or Local Web Studio (http://localhost:1425)
 pnpm dev
@@ -107,7 +126,16 @@ pnpm dev
 pnpm site
 ```
 
-### 3. Connect Your AI Model
+### 3. Cutting a GitHub Release
+
+Push a version tag to automatically build and publish macOS, Windows, and Linux installers via [`.github/workflows/release.yml`](./.github/workflows/release.yml):
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+### 4. Connect Your AI Model
 Click the model pill in the top-right bar to configure any OpenAI-compatible provider:
 - **Ollama (local & free):** `http://127.0.0.1:11434/v1`
 - **OpenAI:** `https://api.openai.com/v1`

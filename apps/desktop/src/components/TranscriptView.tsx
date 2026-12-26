@@ -25,6 +25,7 @@ interface TranscriptViewProps {
   onAutoMatchBRoll: () => void;
   onTranscribeSpeech: (scriptText?: string) => Promise<void>;
   onSynthesizeScript?: (scriptText: string) => Promise<void>;
+  defaultCaptionStyle?: CaptionStyle;
   busy?: boolean;
 }
 
@@ -46,9 +47,13 @@ export const TranscriptView = memo(function TranscriptView({
   onAutoMatchBRoll,
   onTranscribeSpeech,
   onSynthesizeScript,
+  defaultCaptionStyle = "clean",
   busy = false,
 }: TranscriptViewProps) {
-  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("clean");
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>(defaultCaptionStyle);
+  useEffect(() => {
+    setCaptionStyle(defaultCaptionStyle);
+  }, [defaultCaptionStyle]);
   const hasExistingCaptions = useMemo(
     () =>
       Boolean(

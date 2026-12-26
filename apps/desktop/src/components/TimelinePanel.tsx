@@ -146,6 +146,8 @@ interface TimelinePanelProps {
     track: "v1" | "v2" | "a2",
     atTime: number
   ) => Promise<void>;
+  defaultSnapEnabled?: boolean;
+  defaultCaptionStyle?: CaptionStyle;
 }
 
 export function TimelinePanel({
@@ -210,6 +212,8 @@ export function TimelinePanel({
   onResizeHeight,
   onDropAssetOnTrack,
   onDropOsFilesOnTrack,
+  defaultSnapEnabled = true,
+  defaultCaptionStyle = "clean",
 }: TimelinePanelProps) {
   const [viewMode, setViewMode] = useState<"tracks" | "beats" | "transcript">("tracks");
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
@@ -251,11 +255,19 @@ export function TimelinePanel({
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("cutgraph.snapEnabled") !== "0";
+      const saved = localStorage.getItem("cutgraph.snapEnabled");
+      return saved === null ? defaultSnapEnabled : saved !== "0";
     } catch {
-      return true;
+      return defaultSnapEnabled;
     }
   });
+  const prevDefaultSnapRef = useRef(defaultSnapEnabled);
+  useEffect(() => {
+    if (prevDefaultSnapRef.current !== defaultSnapEnabled) {
+      prevDefaultSnapRef.current = defaultSnapEnabled;
+      setSnapEnabled(defaultSnapEnabled);
+    }
+  }, [defaultSnapEnabled]);
   useEffect(() => {
     try {
       localStorage.setItem("cutgraph.snapEnabled", snapEnabled ? "1" : "0");
@@ -2143,6 +2155,7 @@ export function TimelinePanel({
               await onTranscribeSpeech?.(scriptText);
             }}
             onSynthesizeScript={onSynthesizeScript}
+            defaultCaptionStyle={defaultCaptionStyle}
             busy={busyAgent}
           />
         ) : (

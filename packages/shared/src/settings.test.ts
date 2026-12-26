@@ -1,0 +1,138 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_APP_SETTINGS,
+  canvasDimensionsForPreset,
+  duckingMultiplierForStrength,
+  resolveEffectiveSettings,
+  sanitizeAppSettings,
+  sanitizeProjectSettingsOverride,
+  settingsToOpenAiConfig,
+} from "./settings";
+
+describe("AppSettings schema & helpers", () => {
+  it("sanitizes partial/malformed settings safely with clamping & defaults", () => {
+    const clean = sanitizeAppSettings({
+      ai: { baseUrl: "  https://api.example.com/v1 ", visionDetail: "high" },
+      director: {
+        defaultMode: "autopilot",
+        editApproval: "auto_apply",
+        onlineSourcing: "local_only",
+        autoReview: "report_only",
+        autoReviewThreshold: 999,
+        globalStyleRules: "Calm documentary pacing",
+      },
+      audio: {
+        ttsVoice: "nova",
+        ttsSpeed: 0.2,
+        defaultCaptionStyle: "pop",
+        autoRemoveFillers: true,
+        duckingStrength: "broadcast",
+      },
+      studio: {
+        defaultCanvasPreset: "9:16_1080p",
+        defaultFps: 60,
+        defaultExportCrf: 17,
+        defaultExportDir: " ~/Movies/OpenVideo ",
+        snapByDefault: false,
+        defaultPhotoDurationSec: 42,
+        defaultTransition: "crossfade",
+      },
+      integrations: {
+        pexelsApiKey: " px_123 ",
+      },
+    });
+
+    expect(clean.ai.baseUrl).toBe("https://api.example.com/v1");
+    expect(clean.ai.visionDetail).toBe("high");
+    expect(clean.ai.model).toBe(DEFAULT_APP_SETTINGS.ai.model);
+    expect(clean.director.defaultMode).toBe("autopilot");
+    expect(clean.director.editApproval).toBe("auto_apply");
+    expect(clean.director.onlineSourcing).toBe("local_only");
+    expect(clean.director.autoReview).toBe("report_only");
+    expect(clean.director.autoReviewThreshold).toBe(95);
+    expect(clean.audio.ttsSpeed).toBe(0.75);
+    expect(clean.audio.defaultCaptionStyle).toBe("pop");
+    expect(clean.audio.autoRemoveFillers).toBe(true);
+    expect(clean.studio.defaultCanvasPreset).toBe("9:16_1080p");
+    expect(clean.studio.defaultFps).toBe(60);
+    expect(clean.studio.defaultExportCrf).toBe(17);
+    expect(clean.studio.defaultExportDir).toBe("~/Movies/OpenVideo");
+    expect(clean.studio.snapByDefault).toBe(false);
+    expect(clean.studio.defaultPhotoDurationSec).toBe(10);
+    expect(clean.studio.defaultTransition).toBe("crossfade");
+    expect(clean.integrations.pexelsApiKey).toBe("px_123");
+  });
+
+  it("falls back to defaults on invalid enum values", () => {
+    const clean = sanitizeAppSettings({
+      director: {
+        defaultMode: "bogus",
+        editApproval: "bogus",
+        onlineSourcing: "bogus",
+      },
+      studio: {
+        defaultFps: 144,
+        defaultExportCrf: 5,
+      },
+    });
+    expect(clean.director.defaultMode).toBe(DEFAULT_APP_SETTINGS.director.defaultMode);
+    expect(clean.director.editApproval).toBe(DEFAULT_APP_SETTINGS.director.editApproval);
+    expect(clean.director.onlineSourcing).toBe(DEFAULT_APP_SETTINGS.director.onlineSourcing);
+    expect(clean.studio.defaultFps).toBe(30);
+    expect(clean.studio.defaultExportCrf).toBe(19);
+  });
+
+  it("merges user settings and project overrides cleanly, combining style rules", () => {
+    const user = sanitizeAppSettings({
+      director: {
+        globalStyleRules: "Minimal serif titles",
+        onlineSourcing: "auto",
+      },
+      audio: {
+        ttsVoice: "nova",
+      },
+    });
+    const proj = sanitizeProjectSettingsOverride({
+      projectStyleRules: "Brand accent #22c55e",
+      director: { onlineSourcing: "local_only" },
+      audio: { ttsVoice: "Tingting" },
+    });
+
+    const eff = resolveEffectiveSettings(user, proj);
+    expect(eff.director.onlineSourcing).toBe("local_only");
+    expect(eff.audio.ttsVoice).toBe("Tingting");
+    expect(eff.effectiveStyleRules).toContain("GLOBAL STUDIO RULES:\nMinimal serif titles");
+    expect(eff.effectiveStyleRules).toContain("PROJECT-SPECIFIC RULES:\nBrand accent #22c55e");
+  });
+
+  it("maps settings to OpenAiConfig, ducking multipliers, and canvas dimensions", () => {
+    const user = sanitizeAppSettings({
+      ai: {
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-test",
+        model: "gpt-4o",
+        visionModel: "gpt-4o-mini",
+        visionDetail: "high",
+      },
+    });
+    expect(settingsToOpenAiConfig(user)).toEqual({
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o",
+      visionModel: "gpt-4o-mini",
+      visionDetail: "high",
+    });
+
+    expect(duckingMultiplierForStrength("subtle")).toBeGreaterThan(
+      duckingMultiplierForStrength("balanced")
+    );
+    expect(duckingMultiplierForStrength("balanced")).toBeGreaterThan(
+      duckingMultiplierForStrength("broadcast")
+    );
+
+    expect(canvasDimensionsForPreset("16:9_1080p")).toEqual({ width: 1920, height: 1080 });
+    expect(canvasDimensionsForPreset("9:16_1080p")).toEqual({ width: 1080, height: 1920 });
+    expect(canvasDimensionsForPreset("16:9_4k")).toEqual({ width: 3840, height: 2160 });
+    expect(canvasDimensionsForPreset("1:1_1080p")).toEqual({ width: 1080, height: 1080 });
+  });
+});

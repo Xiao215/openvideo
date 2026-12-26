@@ -378,6 +378,7 @@ export interface OpenAiConfig {
   apiKey: string;
   model: string;
   visionModel?: string;
+  visionDetail?: "low" | "high";
   timeoutMs?: number;
 }
 
@@ -518,6 +519,22 @@ export interface SourcedResourceSummary {
   alternates?: ResourceCandidate[];
 }
 
+export interface ResourcePickerGroup {
+  id: string;
+  role: string;
+  kind: "audio_bgm" | "audio_sfx" | "video" | "photo";
+  targetSlot: "soundtrack" | "sfx" | "v1_broll" | "v2_cutaway" | "photo_insert";
+  query: string;
+  recommendedId: string;
+  recommendedReason?: string;
+  candidates: ResourceCandidate[];
+}
+
+export interface ResourcePickerPayload {
+  prompt: string;
+  groups: ResourcePickerGroup[];
+}
+
 export interface AgentMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -533,4 +550,5 @@ export interface AgentMessage {
   review_prompt?: string;
   highlights?: HighlightCandidate[];
   sourced_resources?: SourcedResourceSummary[];
+  resource_picker?: ResourcePickerPayload;
 }

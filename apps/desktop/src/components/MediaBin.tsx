@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Database,
   Download,
@@ -8,9 +8,11 @@ import {
   Link2,
   Loader2,
   Music,
+  Play,
   Plus,
   Search,
   Sparkles,
+  Square,
   Upload,
 } from "lucide-react";
 import {
@@ -63,8 +65,37 @@ export const MediaBin = memo(function MediaBin({
   const [onlineError, setOnlineError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [osDragActive, setOsDragActive] = useState(false);
+  const [playingPreviewId, setPlayingPreviewId] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const binDragDepthRef = useRef(0);
+
+  const stopAudioPreview = () => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current = null;
+    }
+    setPlayingPreviewId(null);
+  };
+
+  const toggleAudioPreview = (cand: ResourceCandidate) => {
+    if (!cand.previewUrl) return;
+    if (playingPreviewId === cand.id) {
+      stopAudioPreview();
+      return;
+    }
+    stopAudioPreview();
+    const audio = new Audio(cand.previewUrl);
+    audio.volume = 0.7;
+    audio.onended = () => setPlayingPreviewId(null);
+    audio.onerror = () => setPlayingPreviewId(null);
+    previewAudioRef.current = audio;
+    setPlayingPreviewId(cand.id);
+    void audio.play().catch(() => setPlayingPreviewId(null));
+  };
+
+  useEffect(() => () => stopAudioPreview(), []);
 
   const isOsFileDrag = (e: React.DragEvent) => {
     const types = Array.from(e.dataTransfer.types || []);
@@ -177,6 +208,7 @@ export const MediaBin = memo(function MediaBin({
 
   const handleImportCandidate = async (cand: ResourceCandidate) => {
     if (!onImportOnlineResource) return;
+    stopAudioPreview();
     setImportingId(cand.id);
     setOnlineError(null);
     try {
@@ -484,7 +516,36 @@ export const MediaBin = memo(function MediaBin({
                     }}
                   >
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      {cand.thumbnailUrl ? (
+                      {cand.kind === "audio" && cand.previewUrl ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{
+                            width: 34,
+                            height: 32,
+                            padding: 0,
+                            justifyContent: "center",
+                            flexShrink: 0,
+                            borderColor:
+                              playingPreviewId === cand.id
+                                ? "var(--green)"
+                                : "var(--border)",
+                            color:
+                              playingPreviewId === cand.id
+                                ? "var(--green)"
+                                : "var(--text-2)",
+                          }}
+                          onClick={() => toggleAudioPreview(cand)}
+                          title={playingPreviewId === cand.id ? "Stop preview" : "Preview audio"}
+                          data-testid={`online-preview-${cand.id}`}
+                        >
+                          {playingPreviewId === cand.id ? (
+                            <Square size={11} fill="currentColor" />
+                          ) : (
+                            <Play size={12} fill="currentColor" />
+                          )}
+                        </button>
+                      ) : cand.thumbnailUrl ? (
                         <img
                           src={cand.thumbnailUrl}
                           alt={cand.title}

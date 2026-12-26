@@ -1,4 +1,5 @@
 export * from "./types";
+export * from "./settings";
 export * from "./openaiClient";
 export * from "./skills";
 export * from "./diffUtils";

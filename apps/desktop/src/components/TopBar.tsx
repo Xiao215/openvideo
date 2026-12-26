@@ -5,6 +5,7 @@ import {
   HelpCircle,
   Plus,
   Redo2,
+  Settings,
   Undo2,
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
@@ -21,6 +22,7 @@ interface TopBarProps {
   onSwitchBranch: (name: string) => void;
   onCreateVerticalBranch: () => void;
   onOpenAiSettings: () => void;
+  onOpenSettings?: () => void;
   onOpenExport: () => void;
   aiConnected: boolean;
   aiModel: string;
@@ -40,6 +42,7 @@ export const TopBar = memo(function TopBar({
   onSwitchBranch,
   onCreateVerticalBranch,
   onOpenAiSettings,
+  onOpenSettings,
   onOpenExport,
   aiConnected,
   aiModel,
@@ -140,6 +143,18 @@ export const TopBar = memo(function TopBar({
         >
           <HelpCircle size={13} color="var(--text-2)" />
         </button>
+
+        {onOpenSettings && (
+          <button
+            className="btn btn-sm"
+            onClick={onOpenSettings}
+            title="Studio Settings (⌘,)"
+            aria-label="Studio Settings"
+            data-testid="studio-settings-btn"
+          >
+            <Settings size={13} color="var(--text-2)" />
+          </button>
+        )}
 
         <button
           className="btn btn-sm topbar-ai-btn"
