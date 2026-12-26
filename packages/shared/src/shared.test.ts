@@ -6,6 +6,7 @@ import {
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
+  buildSceneCaptionAlignmentSummary,
   syncTimelineAndSubtitlesToVoiceover,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
@@ -1442,5 +1443,25 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
 
     // Static sync audit finds 0 mid-sentence jumps on the synced timeline!
     expect(auditCustomCanvasCode(synced)).toEqual([]);
+
+    // Alignment map pairs every hero scene with its exact overlapping captions!
+    const mapStr = buildSceneCaptionAlignmentSummary(synced);
+    expect(mapStr).toContain('Scene o2 "Debt/GDP Bars"');
+    expect(mapStr).toContain("US 124%, France 112%, UK 101%");
+    expect(mapStr).not.toContain("TIMELINE TAIL DRIFT");
+
+    // Unsynced timeline (scenes ending at 32s while spoken captions run to 44.5s) MUST trigger critical drift audit!
+    const unsynced: Timeline = {
+      ...tl,
+      overlays: [
+        ...tl.overlays.filter((o) => !o.id.startsWith("s")),
+        ...measuredCues.map((c, idx) =>
+          mkOv(`sub_${idx}`, c.text, c.start_sec, c.end_sec - c.start_sec, `fx.subtitleBar(${JSON.stringify(c.text)}, null, { style: "clean" });`)
+        ),
+      ],
+    };
+    const driftIssues = auditCustomCanvasCode(unsynced);
+    expect(driftIssues.some((iss) => iss.severity === "critical" && /drift|ahead of voiceover/i.test(iss.observation))).toBe(true);
+    expect(buildSceneCaptionAlignmentSummary(unsynced)).toContain("TIMELINE TAIL DRIFT");
   });
 });

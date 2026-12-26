@@ -1,6 +1,8 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import {
   Crosshair,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   SkipBack,
@@ -171,6 +173,31 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const globeLoadingRef = useRef(false);
   const globeConfigSigRef = useRef<string>("");
   const [pinMode, setPinMode] = useState(false);
+  const [fullPage, setFullPage] = useState(false);
+  const fullPageScrubRef = useRef(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.isContentEditable);
+      if (e.key === "Escape" && fullPage) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFullPage(false);
+        return;
+      }
+      if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setFullPage((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [fullPage]);
   const [imgLoadTick, setImgLoadTick] = useState(0);
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
@@ -2133,7 +2160,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   };
 
   return (
-    <section className="canvas-zone" aria-label="Live Video Preview">
+    <section
+      className={`canvas-zone${fullPage ? " full-page-preview" : ""}`}
+      aria-label="Live Video Preview"
+      data-fullpage={fullPage ? "true" : "false"}
+    >
       {primaryAudioAsset && (
         <audio
           ref={audioRef}
@@ -2214,7 +2245,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           style={{
             aspectRatio: isVertical ? "9 / 16" : "16 / 9",
             height: isVertical ? "100%" : undefined,
-            width: isVertical ? undefined : "min(100%, 820px)",
+            width: isVertical
+              ? undefined
+              : fullPage
+              ? "min(100%, calc((100vh - 132px) * 16 / 9))"
+              : "min(100%, 820px)",
+            maxHeight: fullPage ? "calc(100vh - 132px)" : undefined,
             cursor: pinMode
               ? "crosshair"
               : draggingOverlayId || draggingPipId
@@ -2361,6 +2397,37 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           )}
         </div>
       </div>
+
+      {fullPage && totalDur > 0 && (
+        <div
+          className="fullpage-scrub-wrap"
+          data-testid="fullpage-scrub-bar"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            fullPageScrubRef.current = true;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const rect = e.currentTarget.getBoundingClientRect();
+            const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            onTimeChange(Math.round(frac * totalDur * 100) / 100);
+          }}
+          onPointerMove={(e) => {
+            if (!fullPageScrubRef.current) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            onTimeChange(Math.round(frac * totalDur * 100) / 100);
+          }}
+          onPointerUp={() => {
+            fullPageScrubRef.current = false;
+          }}
+        >
+          <div className="fullpage-scrub-track">
+            <div
+              className="fullpage-scrub-fill"
+              style={{ width: `${Math.min(100, Math.max(0, (currentTime / totalDur) * 100))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       <div className={`transport-bar ${hasPendingDiff ? "has-diff" : ""}`}>
         <div className="transport-left">
@@ -2523,8 +2590,20 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               );
             })()}
           </div>
-          <div className="timecode">
-            {formatTc(currentTime)} / {formatTc(totalDur)}
+          <div className="transport-time-group">
+            <div className="timecode">
+              {formatTc(currentTime)} / {formatTc(totalDur)}
+            </div>
+            <button
+              type="button"
+              className={`transport-icon-btn preview-fullscreen-btn ${fullPage ? "active" : ""}`}
+              onClick={() => setFullPage((v) => !v)}
+              title={fullPage ? "Exit full-page preview (Esc / F)" : "Full-page video preview (F)"}
+              aria-label={fullPage ? "Exit full-page preview" : "Full-page video preview"}
+              data-testid="preview-fullscreen-btn"
+            >
+              {fullPage ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </button>
           </div>
         </div>
       </div>

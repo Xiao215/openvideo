@@ -1,19 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart2,
-  Captions,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
-  Command,
   Copy,
-  Crop,
   FileText,
-  Film,
   FlipHorizontal,
   Layers,
-  LayoutGrid,
   Magnet,
   MapPin,
   Mic,
@@ -177,7 +171,6 @@ export function TimelinePanel({
   onDeleteAudio,
   onDeleteClip,
   onSplitAtPlayhead,
-  onMoveClip,
   onAddGraphic,
   onRecordVoiceover,
   onDuplicateOverlay,
@@ -192,9 +185,6 @@ export function TimelinePanel({
   onToggleVoiceEnhance,
   onTightenSpeech,
   onColorMatchClips,
-  onAddSourceCredits,
-  onSmartReframe,
-  onFindHighlights,
   onDeleteTranscriptRange,
   onRemoveFillers,
   onGenerateCaptions,
@@ -205,9 +195,6 @@ export function TimelinePanel({
   onAcceptAllDiff,
   onRejectAllDiff,
   onAutoFixLint,
-  cmdKOpen,
-  onToggleCmdK,
-  onSubmitInlineEdit,
   busyAgent,
   onResizeHeight,
   onDropAssetOnTrack,
@@ -215,11 +202,11 @@ export function TimelinePanel({
   defaultSnapEnabled = true,
   defaultCaptionStyle = "clean",
 }: TimelinePanelProps) {
-  const [viewMode, setViewMode] = useState<"tracks" | "beats" | "transcript">("tracks");
+  const [viewMode, setViewMode] = useState<"tracks" | "transcript">("tracks");
   const [viewAnim, setViewAnim] = useState<"none" | "lift">("none");
-  const viewModeRef = useRef<"tracks" | "beats" | "transcript">("tracks");
+  const viewModeRef = useRef<"tracks" | "transcript">("tracks");
   viewModeRef.current = viewMode;
-  const switchViewMode = useCallback((next: "tracks" | "beats" | "transcript") => {
+  const switchViewMode = useCallback((next: "tracks" | "transcript") => {
     if (viewModeRef.current === next) return;
     setViewAnim("lift");
     setViewMode(next);
@@ -239,7 +226,6 @@ export function TimelinePanel({
       // ignore storage errors
     }
   }, [pxPerSec]);
-  const [inlinePrompt, setInlinePrompt] = useState("");
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [audioSelected, setAudioSelected] = useState(false);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
@@ -250,8 +236,6 @@ export function TimelinePanel({
   const [draggingOsFiles, setDraggingOsFiles] = useState(false);
   const timelineOsDragDepthRef = useRef(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
-  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
-  const toolsRef = useRef<HTMLDivElement | null>(null);
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
@@ -475,28 +459,6 @@ export function TimelinePanel({
   }, [onSelectClip, switchViewMode]);
 
   useEffect(() => {
-    if (!toolsMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) {
-        setToolsMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setToolsMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [toolsMenuOpen]);
-
-  useEffect(() => {
     const onBinDrag = (e: Event) => {
       const detail = (e as CustomEvent<{ kind?: string } | null>).detail;
       setDraggingBinKind(detail?.kind ?? null);
@@ -603,7 +565,6 @@ export function TimelinePanel({
         setSelectedOverlayId(null);
         setAudioSelected(false);
         setStyleMenuOpen(false);
-        setToolsMenuOpen(false);
         setClipMoreOpen(false);
         setCtxMenu(null);
         return;
@@ -668,7 +629,7 @@ export function TimelinePanel({
   useEffect(() => {
     const onSetTimelineView = (e: Event) => {
       const next = (e as CustomEvent<string>).detail;
-      if (next === "tracks" || next === "beats" || next === "transcript") {
+      if (next === "tracks" || next === "transcript") {
         switchViewMode(next);
       }
     };
@@ -732,16 +693,6 @@ export function TimelinePanel({
     () => (timeline?.overlays ?? []).find((o) => o.id === selectedOverlayId) ?? null,
     [timeline, selectedOverlayId]
   );
-
-  const activeRange: TimeRange = selectedClip
-    ? {
-        start: selectedClip.timeline_start,
-        end: selectedClip.timeline_start + selectedClip.duration,
-      }
-    : {
-        start: Math.max(0, currentTime - 3),
-        end: Math.min(totalDur, currentTime + 5),
-      };
 
   const pendingHunks = useMemo(
     () => pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [],
@@ -1014,13 +965,6 @@ export function TimelinePanel({
     return `${String(m).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
   };
 
-  const handleCmdKSubmit = async () => {
-    if (!inlinePrompt.trim()) return;
-    await onSubmitInlineEdit(inlinePrompt.trim(), activeRange);
-    setInlinePrompt("");
-    onToggleCmdK(false);
-  };
-
   const activeStyleCount =
     (timeline?.color_look && timeline.color_look !== "natural" ? 1 : 0) +
     (timeline?.letterbox ? 1 : 0) +
@@ -1077,55 +1021,17 @@ export function TimelinePanel({
           }}
         />
       )}
-      {cmdKOpen && (
-        <div className="inline-cmdk" data-testid="inline-cmdk-bar">
-          <Command size={14} color="var(--accent)" />
-          <span style={{ fontSize: 11, color: "var(--text-2)", whiteSpace: "nowrap" }}>
-            {activeRange.start.toFixed(1)}s–{activeRange.end.toFixed(1)}s
-          </span>
-          <input
-            autoFocus
-            type="text"
-            placeholder="Inline edit (e.g. 'make faster, add typewriter title, switch to Noir B&W')..."
-            value={inlinePrompt}
-            onChange={(e) => setInlinePrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCmdKSubmit();
-              if (e.key === "Escape") onToggleCmdK(false);
-            }}
-            style={{ flex: 1 }}
-            disabled={busyAgent}
-          />
-          <button
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleCmdKSubmit()}
-            disabled={busyAgent || !inlinePrompt.trim()}
-          >
-            {busyAgent ? "Editing..." : "Propose Diff"}
-          </button>
-          <button className="btn btn-sm" onClick={() => onToggleCmdK(false)}>
-            <X size={12} />
-          </button>
-        </div>
-      )}
-
-      {/* Clean, Uncluttered Timeline Toolbar (5 core controls!) */}
+      {/* Clean, Uncluttered Timeline Toolbar */}
       <div className="timeline-toolbar">
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <div className="pill-group">
             <button
               className={`pill-btn ${viewMode === "tracks" ? "active" : ""}`}
               onClick={() => switchViewMode("tracks")}
+              data-testid="timeline-tab-tracks"
             >
               <SlidersHorizontal size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
               Tracks
-            </button>
-            <button
-              className={`pill-btn ${viewMode === "beats" ? "active" : ""}`}
-              onClick={() => switchViewMode("beats")}
-            >
-              <LayoutGrid size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
-              Cards
             </button>
             <button
               className={`pill-btn ${viewMode === "transcript" ? "active" : ""}`}
@@ -1136,16 +1042,6 @@ export function TimelinePanel({
               Transcript
             </button>
           </div>
-
-          <button
-            className="btn btn-sm"
-            onClick={() => onToggleCmdK(!cmdKOpen)}
-            disabled={!timeline}
-            data-testid="cmdk-btn"
-          >
-            <Command size={12} />
-            Edit (⌘K)
-          </button>
 
           <button
             className="btn btn-sm"
@@ -1263,131 +1159,12 @@ export function TimelinePanel({
 
           {timeline && (v1.length > 0 || (timeline.overlays?.length ?? 0) > 0) && (
             <>
-              {/* Discoverable 1-Click AI Tools Menu (zero clutter, zero hidden slash commands) */}
-              <div ref={toolsRef} style={{ position: "relative" }}>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${toolsMenuOpen ? "toolbar-btn-active" : ""}`}
-                  onClick={() => {
-                    setToolsMenuOpen((v) => !v);
-                    setStyleMenuOpen(false);
-                  }}
-                  title="One-click AI editing tools"
-                  data-testid="ai-tools-popover-btn"
-                >
-                  <Sparkles size={12} color="var(--accent)" />
-                  AI Tools
-                </button>
-                {toolsMenuOpen && (
-                  <div className="tools-popover" data-testid="ai-tools-popover">
-                    {onGenerateCaptions && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onGenerateCaptions("clean");
-                        }}
-                      >
-                        <Captions size={14} color="var(--accent)" />
-                        <div>
-                          <div className="tools-menu-title">Auto-Captions</div>
-                          <div className="tools-menu-sub">Word-synced animated subtitles</div>
-                        </div>
-                      </button>
-                    )}
-                    {onFindHighlights && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onFindHighlights();
-                        }}
-                      >
-                        <Scissors size={14} color="var(--amber)" />
-                        <div>
-                          <div className="tools-menu-title">Find Highlights</div>
-                          <div className="tools-menu-sub">Extract best short-form clips</div>
-                        </div>
-                      </button>
-                    )}
-                    {onAutoMatchBRoll && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onAutoMatchBRoll();
-                        }}
-                      >
-                        <Film size={14} color="var(--green)" />
-                        <div>
-                          <div className="tools-menu-title">Match B-Roll</div>
-                          <div className="tools-menu-sub">Auto-layer V2 visual cutaways</div>
-                        </div>
-                      </button>
-                    )}
-                    {onSmartReframe && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onSmartReframe();
-                        }}
-                      >
-                        <Crop size={14} color="var(--accent)" />
-                        <div>
-                          <div className="tools-menu-title">Auto-Reframe 9:16</div>
-                          <div className="tools-menu-sub">Subject-centered vertical short</div>
-                        </div>
-                      </button>
-                    )}
-                    {onColorMatchClips && v1.length >= 2 && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onColorMatchClips();
-                        }}
-                      >
-                        <Palette size={14} color="var(--text-2)" />
-                        <div>
-                          <div className="tools-menu-title">Color Match Clips</div>
-                          <div className="tools-menu-sub">Balance brightness &amp; color</div>
-                        </div>
-                      </button>
-                    )}
-                    {onAddSourceCredits && assets.some((a) => Boolean(a.attribution)) && (
-                      <button
-                        type="button"
-                        className="tools-menu-item"
-                        onClick={() => {
-                          setToolsMenuOpen(false);
-                          onAddSourceCredits();
-                        }}
-                        data-testid="ai-tools-source-credits"
-                      >
-                        <Type size={14} color="var(--accent)" />
-                        <div>
-                          <div className="tools-menu-title">Add Source Credits</div>
-                          <div className="tools-menu-sub">Corner citations for online media</div>
-                        </div>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {/* Single Clean Style Popover replacing 5 cluttered finishing buttons */}
               <div ref={styleRef} style={{ position: "relative" }}>
                 <button
                   className={`btn btn-sm ${styleMenuOpen ? "toolbar-btn-active" : ""}`}
                   onClick={() => {
                     setStyleMenuOpen((v) => !v);
-                    setToolsMenuOpen(false);
                   }}
                   data-testid="style-popover-btn"
                 >
@@ -2178,79 +1955,7 @@ export function TimelinePanel({
           }
         }}
       >
-        {viewMode === "beats" ? (
-          <div
-            key="beats"
-            className={`beats-strip${viewAnim === "lift" ? " ui-tab-panel ui-tab-panel--lift" : ""}`}
-          >
-            {v1.map((clip, i) => {
-              const asset = assetById(assets, clip.asset_id);
-              return (
-                <div
-                  key={clip.id}
-                  className={`beat-card ${selectedClipId === clip.id ? "selected" : ""}`}
-                  onClick={() => {
-                    setSelectedOverlayId(null);
-                    onSelectClip(clip.id);
-                    onSeek(clip.timeline_start + 0.05);
-                  }}
-                >
-                  <div className="media-thumb-wrap">
-                    {asset?.thumb_path && (
-                      <img src={mediaUrl(asset.thumb_path)} alt={clip.label} />
-                    )}
-                    <span className="media-badge">
-                      #{i + 1} · {clip.duration.toFixed(1)}s
-                    </span>
-                  </div>
-                  <div style={{ padding: 7 }}>
-                    <div className="media-title">{clip.label || clip.asset_id}</div>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        marginTop: 6,
-                        gap: 4,
-                      }}
-                    >
-                      <button
-                        className="btn btn-sm"
-                        disabled={i === 0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onMoveClip(clip.id, -1);
-                        }}
-                      >
-                        <ChevronLeft size={11} />
-                      </button>
-                      {clip.alternatives.length > 0 && (
-                        <button
-                          className="btn btn-sm"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSwapAlt(clip.id);
-                          }}
-                        >
-                          <RefreshCw size={11} /> Alt
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-sm"
-                        disabled={i === v1.length - 1}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onMoveClip(clip.id, 1);
-                        }}
-                      >
-                        <ChevronRight size={11} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : viewMode === "transcript" ? (
+        {viewMode === "transcript" ? (
           <div
             key="transcript"
             className={`timeline-view-pane${viewAnim === "lift" ? " ui-tab-panel ui-tab-panel--lift" : ""}`}
@@ -3863,12 +3568,16 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
-                  onToggleCmdK(true);
+                  window.dispatchEvent(
+                    new CustomEvent("openvideo:focus-composer", {
+                      detail: { mention: `@${ctxMenu.clip.id}` },
+                    })
+                  );
                   setCtxMenu(null);
                 }}
               >
-                <Command size={12} />
-                <span>Inline AI Edit</span>
+                <Sparkles size={12} />
+                <span>Edit in Video Agent</span>
                 <kbd>⌘K</kbd>
               </button>
               <div className="add-context-divider" />
@@ -3906,12 +3615,16 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
-                  onToggleCmdK(true);
+                  window.dispatchEvent(
+                    new CustomEvent("openvideo:focus-composer", {
+                      detail: { mention: `@${ctxMenu.ov.id}` },
+                    })
+                  );
                   setCtxMenu(null);
                 }}
               >
-                <Command size={12} />
-                <span>Edit Graphic with AI</span>
+                <Sparkles size={12} />
+                <span>Edit Graphic in Agent</span>
                 <kbd>⌘K</kbd>
               </button>
               <div className="add-context-divider" />

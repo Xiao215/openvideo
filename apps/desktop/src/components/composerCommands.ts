@@ -88,6 +88,13 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     instant: true,
   },
   {
+    command: "/credits",
+    label: "Add Source Credits",
+    description: "Add clean corner citations for online footage & music",
+    category: "video",
+    instant: true,
+  },
+  {
     command: "/stinger",
     label: "Transition Stingers",
     description: "Add motion stinger bridges & Sound FX between acts",
@@ -129,6 +136,14 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     description: "Revert the last timeline change",
     category: "studio",
     instant: true,
+  },
+  {
+    command: "/memory",
+    label: "Project Memory",
+    description: "View or save persistent creative rules in OPENVIDEO.md",
+    category: "studio",
+    instant: true,
+    argHint: "[note]",
   },
   {
     command: "/settings",

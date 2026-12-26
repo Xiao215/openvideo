@@ -453,6 +453,85 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (req.method === "GET" && pathname === "/api/project/state") {
+      const projectDir = String(url.searchParams.get("projectDir") || "").trim();
+      if (!projectDir) {
+        return sendJson(res, 400, { error: "Missing projectDir" });
+      }
+      const chatPath = path.join(projectDir, "chat_history.json");
+      const memoryPath = path.join(projectDir, "OPENVIDEO.md");
+      let messages = [];
+      let memory = "";
+      try {
+        if (fs.existsSync(chatPath)) {
+          const parsed = JSON.parse(fs.readFileSync(chatPath, "utf8"));
+          if (Array.isArray(parsed)) messages = parsed;
+        }
+      } catch {
+        messages = [];
+      }
+      try {
+        if (fs.existsSync(memoryPath)) {
+          memory = fs.readFileSync(memoryPath, "utf8");
+        }
+      } catch {
+        memory = "";
+      }
+      return sendJson(res, 200, { messages, memory, memoryPath, chatPath });
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/state") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "").trim();
+      if (!projectDir) {
+        return sendJson(res, 400, { error: "Missing projectDir" });
+      }
+      fs.mkdirSync(projectDir, { recursive: true });
+      const chatPath = path.join(projectDir, "chat_history.json");
+      const memoryPath = path.join(projectDir, "OPENVIDEO.md");
+      if (Array.isArray(body.messages)) {
+        const sanitized = body.messages.slice(-100).map((m) => {
+          if (!m || typeof m !== "object") return m;
+          const copy = { ...m };
+          if (Array.isArray(copy.attachments)) {
+            copy.attachments = copy.attachments.map((att) =>
+              att && typeof att === "object" && typeof att.dataUrl === "string" && att.dataUrl.length > 2048
+                ? { ...att, dataUrl: undefined }
+                : att
+            );
+          }
+          if (copy.visual_review && typeof copy.visual_review === "object") {
+            copy.visual_review = {
+              ...copy.visual_review,
+              sampled_frames: Array.isArray(copy.visual_review.sampled_frames)
+                ? copy.visual_review.sampled_frames.map((f) => ({
+                    ...f,
+                    data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
+                  }))
+                : [],
+            };
+          }
+          if (Array.isArray(copy.review_history)) {
+            copy.review_history = copy.review_history.map((rep) => ({
+              ...rep,
+              sampled_frames: Array.isArray(rep?.sampled_frames)
+                ? rep.sampled_frames.map((f) => ({
+                    ...f,
+                    data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
+                  }))
+                : [],
+            }));
+          }
+          return copy;
+        });
+        fs.writeFileSync(chatPath, safeJsonStringify(sanitized, 2));
+      }
+      if (typeof body.memory === "string") {
+        fs.writeFileSync(memoryPath, body.memory, "utf8");
+      }
+      return sendJson(res, 200, { ok: true, memoryPath, chatPath });
+    }
+
     if (req.method === "POST" && pathname === "/api/audio/url") {
       const body = await readJsonBody(req);
       const added = await runCli([

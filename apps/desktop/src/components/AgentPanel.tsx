@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
+  BookOpen,
   Captions,
   Check,
   CheckCircle2,
@@ -123,6 +124,11 @@ interface AgentPanelProps {
   onAutoMatchBRoll?: () => void;
   onFindHighlights?: () => void;
   onColorMatchClips?: () => void;
+  onAddSourceCredits?: () => void;
+  projectMemory?: string;
+  projectMemoryPath?: string;
+  onUpdateProjectMemory?: (next: string) => void;
+  onAppendProjectMemory?: (note: string) => void;
   onForkHighlight?: (cand: HighlightCandidate) => void;
   onSwapSourcedResource?: (oldAssetId: string, candidate: ResourceCandidate) => Promise<void>;
   onConfirmResourcePicker?: (
@@ -243,6 +249,10 @@ function slashIcon(command: string) {
       return <Scissors size={13} />;
     case "/colormatch":
       return <Palette size={13} />;
+    case "/credits":
+      return <Type size={13} />;
+    case "/memory":
+      return <BookOpen size={13} />;
     case "/stinger":
       return <Wand2 size={13} />;
     case "/map":
@@ -303,6 +313,11 @@ export const AgentPanel = memo(function AgentPanel({
   onAutoMatchBRoll,
   onFindHighlights,
   onColorMatchClips,
+  onAddSourceCredits,
+  projectMemory = "",
+  projectMemoryPath = "",
+  onUpdateProjectMemory,
+  onAppendProjectMemory,
   onForkHighlight,
   onSwapSourcedResource,
   onConfirmResourcePicker,
@@ -337,6 +352,8 @@ export const AgentPanel = memo(function AgentPanel({
   const [dragKind, setDragKind] = useState<"files" | "asset" | null>(null);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryDraft, setMemoryDraft] = useState(projectMemory);
   const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(null);
   const [popoverIdx, setPopoverIdx] = useState(0);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -436,6 +453,31 @@ export const AgentPanel = memo(function AgentPanel({
     ta.style.height = "auto";
     ta.style.height = `${Math.min(132, Math.max(34, ta.scrollHeight))}px`;
   }, [prompt]);
+
+  useEffect(() => {
+    setMemoryDraft(projectMemory);
+  }, [projectMemory]);
+
+  useEffect(() => {
+    const onFocusComposer = (e: Event) => {
+      const detail = (e as CustomEvent<{ mention?: string } | null>).detail;
+      const mention = detail?.mention?.trim();
+      if (mention) {
+        setPrompt((prev) => {
+          const sep = prev && !prev.endsWith(" ") ? " " : "";
+          return `${prev}${sep}${mention} `;
+        });
+      }
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      });
+    };
+    window.addEventListener("openvideo:focus-composer", onFocusComposer);
+    return () => window.removeEventListener("openvideo:focus-composer", onFocusComposer);
+  }, []);
 
   useEffect(() => {
     if (!contextMenuOpen && !styleMenuOpen) return;
@@ -603,6 +645,21 @@ export const AgentPanel = memo(function AgentPanel({
       case "/colormatch":
         onColorMatchClips?.();
         return true;
+      case "/credits":
+        onAddSourceCredits?.();
+        return true;
+      case "/memory": {
+        const note = args.trim();
+        if (note && onAppendProjectMemory) {
+          onAppendProjectMemory(note);
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", { detail: "Saved to Project Memory (OPENVIDEO.md)" })
+          );
+        } else {
+          setMemoryOpen((v) => !v);
+        }
+        return true;
+      }
       case "/compact":
         onCompactChat();
         return true;
@@ -636,7 +693,7 @@ export const AgentPanel = memo(function AgentPanel({
       runSlashCommand(item.command, "", curAtts);
       return;
     }
-    if (item.command === "/branch" || item.command === "/captions") {
+    if (item.command === "/branch" || item.command === "/captions" || item.command === "/memory") {
       setPrompt("");
       runSlashCommand(item.command, "", []);
       return;
@@ -812,6 +869,35 @@ export const AgentPanel = memo(function AgentPanel({
           </span>
         </button>
         <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+          {onUpdateProjectMemory && (
+            <button
+              type="button"
+              className={`btn btn-ghost btn-sm ${memoryOpen ? "active" : ""}`}
+              onClick={() => setMemoryOpen((v) => !v)}
+              title={
+                projectMemoryPath
+                  ? `Project Memory (${projectMemoryPath}) — persistent creative rules & decisions`
+                  : "Project Memory (OPENVIDEO.md) — persistent creative rules & decisions"
+              }
+              data-testid="project-memory-btn"
+              style={{ position: "relative" }}
+            >
+              <BookOpen size={12} />
+              Memory
+              {projectMemory.trim().length > 0 && (
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: "50%",
+                    background: "var(--accent)",
+                    display: "inline-block",
+                    marginLeft: 2,
+                  }}
+                />
+              )}
+            </button>
+          )}
           {hasClips && (
             <button
               className="btn btn-ghost btn-sm"
@@ -828,6 +914,88 @@ export const AgentPanel = memo(function AgentPanel({
       </div>
 
       <div className="panel-scroll">
+        {/* Per-Project Agentic Memory Drawer (OPENVIDEO.md) */}
+        {memoryOpen && onUpdateProjectMemory && (
+          <div className="artifact-card project-memory-card" data-testid="project-memory-drawer">
+            <div className="artifact-title" style={{ marginBottom: 6 }}>
+              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <BookOpen size={13} color="var(--accent)" />
+                Project Memory
+                <span style={{ fontSize: 10, color: "var(--text-3)", fontWeight: 500 }}>
+                  OPENVIDEO.md
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setMemoryOpen(false)}
+                title="Close Memory drawer"
+              >
+                <X size={12} />
+              </button>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-2)", marginBottom: 6, lineHeight: 1.4 }}>
+              Persistent creative rules, style preferences, and editorial decisions automatically
+              injected into every Director & Reviewer turn for this project.
+            </div>
+            <textarea
+              className="project-memory-textarea"
+              rows={6}
+              value={memoryDraft}
+              onChange={(e) => setMemoryDraft(e.target.value)}
+              placeholder={`# Project Memory\n- Tone & pacing: crisp documentary\n- Typography: clean sans-serif, high contrast\n- Narration & captions: keep scenes locked to sentence boundaries`}
+              data-testid="project-memory-textarea"
+            />
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                marginTop: 6,
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 10,
+                  color: "var(--text-3)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={projectMemoryPath || "OPENVIDEO.md"}
+              >
+                Tip: use <code>/memory &lt;rule&gt;</code> in chat
+              </span>
+              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => {
+                    setMemoryDraft(projectMemory);
+                    setMemoryOpen(false);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={() => {
+                    onUpdateProjectMemory(memoryDraft);
+                    setMemoryOpen(false);
+                    window.dispatchEvent(
+                      new CustomEvent("cutgraph:toast", { detail: "Saved OPENVIDEO.md memory" })
+                    );
+                  }}
+                  data-testid="project-memory-save-btn"
+                >
+                  <Check size={11} /> Save
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {/* VLM Visual Critique Card */}
         {critique && (
           <div className="artifact-card" data-testid="vlm-critique-card">

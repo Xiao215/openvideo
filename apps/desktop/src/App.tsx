@@ -108,10 +108,12 @@ import {
   lintAndFixProject,
   listConnectors,
   loadProject,
+  loadProjectWorkspaceState,
   readThumbBase64,
   removeProjectAsset,
   renderMp4,
   saveProject,
+  saveProjectWorkspaceState,
   saveStudioSettings,
   searchOnlineResources,
   synthesizeVoiceover,
@@ -556,6 +558,26 @@ export default function App() {
       // ignore
     }
   }, [timelineHeight]);
+
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("openvideo.rightPanelWidth"));
+      if (Number.isFinite(saved) && saved >= 280 && saved <= 720) return saved;
+      return 356;
+    } catch {
+      return 356;
+    }
+  });
+  const rightResizeDragXRef = useRef<number | null>(null);
+  const [resizingRightPanel, setResizingRightPanel] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("openvideo.rightPanelWidth", String(rightPanelWidth));
+    } catch {
+      // ignore
+    }
+  }, [rightPanelWidth]);
   const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
   const [mediumTabDir, setMediumTabDir] = useState<"none" | "left" | "right">("none");
   const mediumRightTabRef = useRef<"agent" | "media">("agent");
@@ -590,6 +612,11 @@ export default function App() {
     viewportWidth >= 1160 ? "wide" : viewportWidth >= 760 ? "medium" : "compact";
 
   const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [projectMemory, setProjectMemory] = useState<string>("");
+  const [projectMemoryPath, setProjectMemoryPath] = useState<string>("");
+  const projectMemoryRef = useRef<string>("");
+  projectMemoryRef.current = projectMemory;
+  const chatHydratedDirRef = useRef<string>("");
 
   projectRef.current = project;
   messagesRef.current = messages;
@@ -690,6 +717,66 @@ export default function App() {
         setProjectSettingsOverride({});
       });
   }, [project?.project_dir]);
+
+  // Load per-project persistent chat history (chat_history.json) & agentic memory (OPENVIDEO.md)
+  useEffect(() => {
+    const pdir = project?.project_dir;
+    chatHydratedDirRef.current = "";
+    if (!pdir) {
+      setMessages([]);
+      setProjectMemory("");
+      setProjectMemoryPath("");
+      return;
+    }
+    let cancelled = false;
+    setMessages([]);
+    setProjectMemory("");
+    setProjectMemoryPath(`${pdir.replace(/\/+$/, "")}/OPENVIDEO.md`);
+    void loadProjectWorkspaceState(pdir).then((state) => {
+      if (cancelled) return;
+      setMessages(state.messages);
+      setProjectMemory(state.memory);
+      setProjectMemoryPath(state.memoryPath);
+      chatHydratedDirRef.current = pdir;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [project?.project_dir]);
+
+  // Auto-persist chat history for the active project whenever messages change
+  useEffect(() => {
+    const pdir = project?.project_dir;
+    if (!pdir || chatHydratedDirRef.current !== pdir) return;
+    const timer = window.setTimeout(() => {
+      if (chatHydratedDirRef.current === pdir) {
+        void saveProjectWorkspaceState(pdir, { messages });
+      }
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [messages, project?.project_dir]);
+
+  const handleUpdateProjectMemory = useCallback((nextMemory: string) => {
+    const trimmed = nextMemory.slice(0, 6000);
+    setProjectMemory(trimmed);
+    projectMemoryRef.current = trimmed;
+    const pdir = projectRef.current?.project_dir;
+    if (pdir) {
+      void saveProjectWorkspaceState(pdir, { memory: trimmed });
+    }
+  }, []);
+
+  const handleAppendProjectMemory = useCallback((note: string) => {
+    const clean = note.trim().replace(/\s+/g, " ");
+    if (!clean) return;
+    const cur = projectMemoryRef.current.trim();
+    const bullet = `- ${clean}`;
+    if (cur.toLowerCase().includes(clean.toLowerCase())) return;
+    const next = cur
+      ? `${cur}\n${bullet}`
+      : `# Project Memory (${projectRef.current?.name || "OpenVideo"})\n\n## Creative Direction & Rules\n${bullet}`;
+    handleUpdateProjectMemory(next.slice(-5500));
+  }, [handleUpdateProjectMemory]);
 
   useEffect(() => {
     void listConnectors().then(setConnectors).catch(() => {});
@@ -882,10 +969,10 @@ export default function App() {
         return;
       }
 
-      // Cmd/Ctrl+1/2/3: Switch Timeline Views (Tracks / Cards / Transcript)
-      if (mod && (e.key === "1" || e.key === "2" || e.key === "3")) {
+      // Cmd/Ctrl+1/2: Switch Timeline Views (Tracks / Transcript)
+      if (mod && (e.key === "1" || e.key === "2")) {
         e.preventDefault();
-        const mode = e.key === "1" ? "tracks" : e.key === "2" ? "beats" : "transcript";
+        const mode = e.key === "1" ? "tracks" : "transcript";
         if (layoutMode === "compact") selectCompactTab("timeline");
         requestAnimationFrame(() => {
           window.dispatchEvent(new CustomEvent("cutgraph:set-timeline-view", { detail: mode }));
@@ -912,10 +999,14 @@ export default function App() {
         return;
       }
 
-      // Cmd/Ctrl+K: Inline AI range edit
+      // Cmd/Ctrl+K: Focus the Video Agent chat composer
       if (mod && key === "k") {
         e.preventDefault();
-        setCmdKOpen((v) => !v);
+        if (layoutMode === "medium") selectMediumRightTab("agent");
+        else if (layoutMode === "compact") selectCompactTab("agent");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("openvideo:focus-composer"));
+        });
         return;
       }
 
@@ -1310,7 +1401,8 @@ export default function App() {
           lastUserMsg,
           1,
           undefined,
-          captured.contactSheetDataUrl
+          captured.contactSheetDataUrl,
+          projectMemoryRef.current
         );
         if (report.issues.length > 0) {
           addThinkingReasoning(
@@ -2178,6 +2270,9 @@ export default function App() {
                   skillId: skill,
                   styleRules: [
                     effectiveSettingsRef.current.effectiveStyleRules,
+                    projectMemoryRef.current.trim()
+                      ? `PROJECT MEMORY (OPENVIDEO.md — persistent rules & decisions for this project):\n${projectMemoryRef.current.trim()}`
+                      : "",
                     sourcingPolicy === "local_only"
                       ? "MEDIA POLICY: Local media only — never expect or reference external stock downloads; work exclusively with existing project assets and programmatic graphics."
                       : "",
@@ -2335,7 +2430,8 @@ export default function App() {
                     prompt,
                     1,
                     controller.signal,
-                    cap1.contactSheetDataUrl
+                    cap1.contactSheetDataUrl,
+                    projectMemoryRef.current
                   );
                   finalReview = rev1;
                   passHistory.push({
@@ -2386,6 +2482,14 @@ export default function App() {
                         activePin,
                         {
                           skillId: skill,
+                          styleRules: [
+                            effectiveSettingsRef.current.effectiveStyleRules,
+                            projectMemoryRef.current.trim()
+                              ? `PROJECT MEMORY (OPENVIDEO.md — persistent rules & decisions for this project):\n${projectMemoryRef.current.trim()}`
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join("\n\n"),
                           history: recentHistory,
                           signal: controller.signal,
                           autonomy,
@@ -2438,7 +2542,8 @@ export default function App() {
                         prompt,
                         refPass,
                         controller.signal,
-                        capNext.contactSheetDataUrl
+                        capNext.contactSheetDataUrl,
+                        projectMemoryRef.current
                       );
                       const regressed = revNext.overall_score < bestScore;
                       passHistory.push({
@@ -2498,6 +2603,25 @@ export default function App() {
               finalProj = committed;
               await persistProject(committed, true);
               autoAppliedEdits = true;
+            }
+
+            // Auto-maintain per-project Agentic Memory (OPENVIDEO.md)
+            if (finalRes.diff.hunks.length > 0 && prompt.trim().length > 0) {
+              const tlAfter = finalProj.branches[finalProj.active_branch];
+              const cleanBrief = prompt.trim().replace(/\s+/g, " ").slice(0, 180);
+              if (!projectMemoryRef.current.trim()) {
+                const dims = tlAfter ? `${tlAfter.width}×${tlAfter.height} @ ${tlAfter.fps}fps` : "1920×1080";
+                const look = tlAfter?.color_look && tlAfter.color_look !== "natural" ? ` · look: ${tlAfter.color_look}` : "";
+                handleUpdateProjectMemory(
+                  `# Project Memory (${finalProj.name})\n\n## Creative Brief\n- Format: ${dims}${look}\n- Core direction: ${cleanBrief}\n\n## Project Rules & Decisions\n`
+                );
+              } else if (
+                /\b(always|never|prefer|remember|keep all|don't use|do not use)\b|以后|始终|不要再|记住|统一/i.test(
+                  prompt
+                )
+              ) {
+                handleAppendProjectMemory(`User preference: ${cleanBrief}`);
+              }
             }
 
             const steps = [
@@ -2630,6 +2754,10 @@ export default function App() {
   const handleClearChat = useCallback(() => {
     setMessages([]);
     setVlmCritique(null);
+    const pdir = projectRef.current?.project_dir;
+    if (pdir) {
+      void saveProjectWorkspaceState(pdir, { messages: [] });
+    }
     window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat cleared" }));
   }, []);
 
@@ -4102,6 +4230,11 @@ export default function App() {
       onAutoMatchBRoll={stableAutoMatchBRoll}
       onFindHighlights={stableFindHighlights}
       onColorMatchClips={stableColorMatchClips}
+      onAddSourceCredits={stableAddSourceCredits}
+      projectMemory={projectMemory}
+      projectMemoryPath={projectMemoryPath}
+      onUpdateProjectMemory={handleUpdateProjectMemory}
+      onAppendProjectMemory={handleAppendProjectMemory}
       onForkHighlight={stableForkHighlight}
       onSwapSourcedResource={stableSwapSourcedResource}
       onConfirmResourcePicker={stableConfirmResourcePicker}
@@ -4733,7 +4866,11 @@ export default function App() {
         }
         break;
       case "menu.inline_edit":
-        setCmdKOpen((v) => !v);
+        if (layoutMode === "medium") selectMediumRightTab("agent");
+        else if (layoutMode === "compact") selectCompactTab("agent");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("openvideo:focus-composer"));
+        });
         break;
       case "menu.split_clip": {
         const didSplit = handleSplitAtPlayhead();
@@ -4776,12 +4913,7 @@ export default function App() {
       case "menu.view_tracks":
       case "menu.view_cards":
       case "menu.view_transcript": {
-        const mode =
-          id === "menu.view_tracks"
-            ? "tracks"
-            : id === "menu.view_cards"
-            ? "beats"
-            : "transcript";
+        const mode = id === "menu.view_transcript" ? "transcript" : "tracks";
         if (layoutMode === "compact") selectCompactTab("timeline");
         requestAnimationFrame(() => {
           window.dispatchEvent(new CustomEvent("cutgraph:set-timeline-view", { detail: mode }));
@@ -4899,8 +5031,43 @@ export default function App() {
         </>
       ) : layoutMode === "medium" ? (
         <>
-          <main className="studio-main layout-medium">
+          <main
+            className="studio-main layout-medium"
+            style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+          >
             {previewEl}
+            <div
+              className={`right-panel-resizer${resizingRightPanel ? " active" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Video Agent panel"
+              title="Drag left or right to resize chat panel (double-click to reset)"
+              data-testid="right-panel-resizer"
+              onDoubleClick={() => setRightPanelWidth(356)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                rightResizeDragXRef.current = e.clientX;
+                setResizingRightPanel(true);
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (rightResizeDragXRef.current === null) return;
+                const dx = rightResizeDragXRef.current - e.clientX;
+                rightResizeDragXRef.current = e.clientX;
+                if (dx !== 0) {
+                  const maxW = Math.min(720, Math.max(360, Math.floor(window.innerWidth * 0.56)));
+                  setRightPanelWidth((w) => Math.max(280, Math.min(maxW, w + dx)));
+                }
+              }}
+              onPointerUp={() => {
+                rightResizeDragXRef.current = null;
+                setResizingRightPanel(false);
+              }}
+              onPointerCancel={() => {
+                rightResizeDragXRef.current = null;
+                setResizingRightPanel(false);
+              }}
+            />
             <div className="medium-right-drawer">
               <div className="compact-tabs" style={{ borderTop: "none" }}>
                 <button
@@ -4930,9 +5097,44 @@ export default function App() {
         </>
       ) : (
         <>
-          <main className="studio-main">
+          <main
+            className="studio-main"
+            style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+          >
             {mediaBinEl}
             {previewEl}
+            <div
+              className={`right-panel-resizer${resizingRightPanel ? " active" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Video Agent panel"
+              title="Drag left or right to resize chat panel (double-click to reset)"
+              data-testid="right-panel-resizer"
+              onDoubleClick={() => setRightPanelWidth(356)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                rightResizeDragXRef.current = e.clientX;
+                setResizingRightPanel(true);
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (rightResizeDragXRef.current === null) return;
+                const dx = rightResizeDragXRef.current - e.clientX;
+                rightResizeDragXRef.current = e.clientX;
+                if (dx !== 0) {
+                  const maxW = Math.min(720, Math.max(360, Math.floor(window.innerWidth * 0.56)));
+                  setRightPanelWidth((w) => Math.max(280, Math.min(maxW, w + dx)));
+                }
+              }}
+              onPointerUp={() => {
+                rightResizeDragXRef.current = null;
+                setResizingRightPanel(false);
+              }}
+              onPointerCancel={() => {
+                rightResizeDragXRef.current = null;
+                setResizingRightPanel(false);
+              }}
+            />
             {agentEl}
           </main>
           {timelineEl}

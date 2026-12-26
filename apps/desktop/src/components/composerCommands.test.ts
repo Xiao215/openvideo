@@ -63,6 +63,10 @@ describe("composerCommands", () => {
     expect(vo[0]?.command).toBe("/voiceover");
     const set = filterSlashCommands("set");
     expect(set[0]?.command).toBe("/settings");
+    const cred = filterSlashCommands("cred");
+    expect(cred[0]?.command).toBe("/credits");
+    const mem = filterSlashCommands("mem");
+    expect(mem[0]?.command).toBe("/memory");
 
     expect(expandPromptSlashCommand("/voiceover", "calm bilingual narrator")).toContain(
       "calm bilingual narrator"

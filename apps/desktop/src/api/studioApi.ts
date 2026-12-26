@@ -1,5 +1,6 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
+  AgentMessage,
   AppSettings,
   ConnectorConfig,
   LintReport,
@@ -537,6 +538,102 @@ export async function saveStudioSettings(params: {
   project?: ProjectSettingsOverride;
 }): Promise<StudioSettingsPayload & { ok: boolean }> {
   return postJson("/api/settings", params);
+}
+
+export interface ProjectWorkspaceState {
+  messages: AgentMessage[];
+  memory: string;
+  memoryPath: string;
+}
+
+export function sanitizeMessagesForStorage(messages: AgentMessage[]): AgentMessage[] {
+  return messages.slice(-100).map((m) => ({
+    ...m,
+    attachments: m.attachments?.map((att) =>
+      att.dataUrl && att.dataUrl.length > 2048 ? { ...att, dataUrl: undefined } : att
+    ),
+    visual_review: m.visual_review
+      ? {
+          ...m.visual_review,
+          sampled_frames: (m.visual_review.sampled_frames ?? []).map((f) => ({
+            ...f,
+            data_url: f.data_url && f.data_url.length > 2048 ? "" : f.data_url,
+          })),
+        }
+      : undefined,
+  }));
+}
+
+function projectStorageKey(prefix: string, projectDir: string): string {
+  return `openvideo.${prefix}.${projectDir}`;
+}
+
+export async function loadProjectWorkspaceState(
+  projectDir: string
+): Promise<ProjectWorkspaceState> {
+  const fallbackMemoryPath = `${projectDir.replace(/\/+$/, "")}/OPENVIDEO.md`;
+  let localMessages: AgentMessage[] = [];
+  let localMemory = "";
+  try {
+    const rawChat = localStorage.getItem(projectStorageKey("chat", projectDir));
+    if (rawChat) {
+      const parsed = JSON.parse(rawChat);
+      if (Array.isArray(parsed)) localMessages = parsed as AgentMessage[];
+    }
+    localMemory = localStorage.getItem(projectStorageKey("memory", projectDir)) || "";
+  } catch {
+    // ignore storage read errors
+  }
+
+  try {
+    const res = await fetch(
+      apiUrl(`/api/project/state?projectDir=${encodeURIComponent(projectDir)}`)
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Partial<ProjectWorkspaceState>;
+      const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
+      const serverMem = typeof data.memory === "string" ? data.memory : "";
+      return {
+        messages: serverMsgs.length > 0 ? serverMsgs : localMessages,
+        memory: serverMem || localMemory,
+        memoryPath: data.memoryPath || fallbackMemoryPath,
+      };
+    }
+  } catch {
+    // offline / fallback to localStorage
+  }
+  return {
+    messages: localMessages,
+    memory: localMemory,
+    memoryPath: fallbackMemoryPath,
+  };
+}
+
+export async function saveProjectWorkspaceState(
+  projectDir: string,
+  patch: { messages?: AgentMessage[]; memory?: string }
+): Promise<void> {
+  const sanitized = patch.messages ? sanitizeMessagesForStorage(patch.messages) : undefined;
+  try {
+    if (sanitized !== undefined) {
+      localStorage.setItem(projectStorageKey("chat", projectDir), JSON.stringify(sanitized));
+    }
+    if (patch.memory !== undefined) {
+      localStorage.setItem(projectStorageKey("memory", projectDir), patch.memory);
+    }
+  } catch {
+    // ignore localStorage quota errors
+  }
+
+  try {
+    await postJson("/api/project/state", {
+      projectDir,
+      ...(sanitized !== undefined ? { messages: sanitized } : {}),
+      ...(patch.memory !== undefined ? { memory: patch.memory } : {}),
+    });
+  } catch {
+    // localStorage copy still preserved
+  }
 }
 
 export interface RenderCacheStats {

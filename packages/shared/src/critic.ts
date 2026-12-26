@@ -182,6 +182,94 @@ function clampScore(v: unknown, fallback = 75): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
+export function isSubtitleOverlay(o: Timeline["overlays"][number]): boolean {
+  return (
+    o.kind === "subtitle" ||
+    (o.kind === "custom_canvas" &&
+      /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
+      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+        o.render_code ?? ""
+      ))
+  );
+}
+
+export function isHeroSceneOverlay(o: Timeline["overlays"][number]): boolean {
+  if (o.kind !== "custom_canvas") return false;
+  if (o.duration < 2.0) return false;
+  if (isSubtitleOverlay(o)) return false;
+  const code = o.render_code ?? "";
+  if (
+    /fx\.sourceCredit\s*\(/.test(code) &&
+    !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+      code
+    )
+  ) {
+    return false;
+  }
+  if (/^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`)) {
+    return false;
+  }
+  if (/fx\.stinger\s*\(/.test(code) || /burn|stinger|wipe|flash/i.test(o.text ?? "")) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Deterministic timeline table pairing every hero graphic scene `[start..end]` with
+ * every overlapping spoken subtitle cue so the Reviewer can immediately spot semantic
+ * page-vs-narration mismatches across the entire video (not just 4 sampled frames).
+ */
+export function buildSceneCaptionAlignmentSummary(timeline: Timeline): string {
+  const subs = timeline.overlays
+    .filter(isSubtitleOverlay)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const scenes = timeline.overlays
+    .filter(isHeroSceneOverlay)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+
+  if (subs.length === 0 || scenes.length === 0) return "";
+
+  const lines: string[] = [];
+  for (const sc of scenes) {
+    const scStart = sc.timeline_start;
+    const scEnd = sc.timeline_start + sc.duration;
+    const overlapping = subs.filter((sub) => {
+      const subStart = sub.timeline_start;
+      const subEnd = sub.timeline_start + sub.duration;
+      const overlap = Math.min(scEnd, subEnd) - Math.max(scStart, subStart);
+      return overlap >= 0.35;
+    });
+    const label = (sc.text || sc.id).replace(/\s+/g, " ").slice(0, 42);
+    lines.push(`- Scene ${sc.id} "${label}" [${scStart.toFixed(1)}s..${scEnd.toFixed(1)}s]:`);
+    if (overlapping.length === 0) {
+      lines.push(`    (no spoken caption active during this scene)`);
+    } else {
+      for (const sub of overlapping) {
+        const subStart = sub.timeline_start;
+        const subEnd = sub.timeline_start + sub.duration;
+        const splitFlag =
+          subStart < scStart - 0.8 || subEnd > scEnd + 0.8 ? " [BOUNDARY SPLIT]" : "";
+        lines.push(
+          `    · [${subStart.toFixed(1)}s..${subEnd.toFixed(1)}s] "${(sub.text || "").replace(/\s+/g, " ").slice(0, 64)}"${splitFlag}`
+        );
+      }
+    }
+  }
+
+  const maxSceneEnd = Math.max(...scenes.map((s) => s.timeline_start + s.duration));
+  const maxSubEnd = Math.max(...subs.map((s) => s.timeline_start + s.duration));
+  if (maxSubEnd - maxSceneEnd > 2.2) {
+    lines.push(
+      `! TIMELINE TAIL DRIFT: Last hero scene ends at ${maxSceneEnd.toFixed(1)}s while spoken captions continue until ${maxSubEnd.toFixed(1)}s (${(maxSubEnd - maxSceneEnd).toFixed(1)}s uncovered tail — likely unwarped scene durations vs real TTS duration!).`
+    );
+  }
+
+  return lines.join("\n");
+}
+
 /**
  * Deterministic Static Canvas2D Defect Linter for AI-authored `custom_canvas` overlays.
  * Catches real rendering bugs that low-res thumbnails miss (e.g., leaked ctx.shadowOffsetY +
@@ -267,26 +355,13 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
     }
   }
 
-  // 6. Scene-vs-Caption Boundary Sync Check: flag graphic scene switches that jump mid-sentence!
-  const subOverlays = timeline.overlays.filter(
-    (o) =>
-      o.kind === "subtitle" ||
-      (o.kind === "custom_canvas" &&
-        /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-        !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|bentoGrid|flowDiagram)\s*\(/.test(
-          o.render_code ?? ""
-        ))
-  );
+  // 6. Scene-vs-Caption Boundary & Tail Sync Check: flag graphic scene switches that jump mid-sentence
+  // OR end far earlier than the real voiceover/subtitle track (classic sign of unwarped planned timing!).
+  const subOverlays = timeline.overlays.filter(isSubtitleOverlay);
   if (subOverlays.length >= 2) {
-    const sceneCards = timeline.overlays.filter(
-      (o) =>
-        o.kind === "custom_canvas" &&
-        o.duration >= 2.5 &&
-        o.timeline_start >= 1.5 &&
-        !/fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-        !/fx\.sourceCredit\s*\(/.test(o.render_code ?? "")
-    );
+    const sceneCards = timeline.overlays.filter(isHeroSceneOverlay);
     for (const sc of sceneCards) {
+      if (sc.timeline_start < 1.5) continue;
       const splitSub = subOverlays.find(
         (sub) =>
           sc.timeline_start > sub.timeline_start + 0.8 &&
@@ -299,6 +374,20 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
           axis: "motion_flow",
           observation: `Scene "${sc.text || sc.id}" jumps on screen at ${sc.timeline_start.toFixed(1)}s right in the middle of spoken caption "${splitSub.text.slice(0, 26)}" (${splitSub.timeline_start.toFixed(1)}s..${(splitSub.timeline_start + splitSub.duration).toFixed(1)}s).`,
           fix_directive: `Align "${sc.id}" timeline_start (and previous scene end) to a clean sentence boundary (${(splitSub.timeline_start + splitSub.duration).toFixed(1)}s or ${splitSub.timeline_start.toFixed(1)}s) so graphics stay synced with narration.`,
+        });
+      }
+    }
+
+    if (sceneCards.length >= 2) {
+      const maxSceneEnd = Math.max(...sceneCards.map((s) => s.timeline_start + s.duration));
+      const maxSubEnd = Math.max(...subOverlays.map((s) => s.timeline_start + s.duration));
+      if (maxSubEnd - maxSceneEnd > 2.5) {
+        issues.push({
+          severity: "critical",
+          timestamp_sec: Math.round(maxSceneEnd * 100) / 100,
+          axis: "prompt_fidelity",
+          observation: `Graphic scenes end at ${maxSceneEnd.toFixed(1)}s while spoken captions run until ${maxSubEnd.toFixed(1)}s (${(maxSubEnd - maxSceneEnd).toFixed(1)}s drift — scenes jump ahead of voiceover!).`,
+          fix_directive: `Re-map every hero graphic overlay's timeline_start and duration to match its corresponding spoken subtitle cue range across 0.0s..${maxSubEnd.toFixed(1)}s without moving locked subtitles.`,
         });
       }
     }
@@ -320,7 +409,8 @@ export async function critiqueRenderedFrames(
   userIntent?: string,
   pass = 1,
   signal?: AbortSignal,
-  contactSheetDataUrl?: string
+  contactSheetDataUrl?: string,
+  projectMemory?: string
 ): Promise<VisualReviewReport> {
   if (frames.length === 0) {
     return {
@@ -381,6 +471,15 @@ export async function critiqueRenderedFrames(
           .join("\n")}\n`
       : "";
 
+  const alignmentSummary = buildSceneCaptionAlignmentSummary(timeline);
+  const alignmentBlock = alignmentSummary
+    ? `\nSCENE ↔ CAPTION ALIGNMENT MAP (CHECK EVERY SCENE TITLE/TOPIC AGAINST ITS SPOKEN CAPTIONS!):\n${alignmentSummary}\n`
+    : "";
+
+  const memoryBlock = projectMemory?.trim()
+    ? `\nPROJECT MEMORY (PERSISTENT CREATIVE RULES FOR THIS PROJECT):\n${projectMemory.trim().slice(0, 1200)}\n`
+    : "";
+
   const parts: ChatContentPart[] = [
     {
       type: "text",
@@ -390,7 +489,7 @@ Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
 PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
-ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${staticAlertBlock}
+ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${alignmentBlock}${memoryBlock}${staticAlertBlock}
 
 NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, or layout adjustments — never suggest generating new AI artwork or stock photos.
 
@@ -501,12 +600,22 @@ Return ONLY raw valid JSON (no markdown fences):
       fix_directive: String(i.fix_directive || "Improve visual clarity and polish.").trim(),
     }));
 
-  // Merge deterministic static Canvas2D code-audit issues first so VLM can never overlook shadow leaks or state bugs!
+  // Merge deterministic static Canvas2D code-audit issues first so VLM can never overlook shadow leaks, state bugs, or scene/caption desync!
   const issues: VisualCritiqueIssue[] = [...staticIssues, ...vlmIssues].slice(0, 5);
   const hasCriticalStatic = staticIssues.some((s) => s.severity === "critical");
   if (hasCriticalStatic) {
-    subscores.typography = Math.min(subscores.typography, 52);
-    subscores.graphics_craft = Math.min(subscores.graphics_craft, 58);
+    const hasTypoStatic = staticIssues.some((s) => s.severity === "critical" && s.axis === "typography");
+    const hasSyncStatic = staticIssues.some(
+      (s) => s.severity === "critical" && (s.axis === "prompt_fidelity" || s.axis === "motion_flow")
+    );
+    if (hasTypoStatic) {
+      subscores.typography = Math.min(subscores.typography, 52);
+      subscores.graphics_craft = Math.min(subscores.graphics_craft, 58);
+    }
+    if (hasSyncStatic) {
+      subscores.prompt_fidelity = Math.min(subscores.prompt_fidelity, 54);
+      subscores.motion_flow = Math.min(subscores.motion_flow, 54);
+    }
   }
   const adjustedOverall = hasCriticalStatic ? Math.min(overall_score, 62) : overall_score;
 
@@ -561,6 +670,8 @@ ORIGINAL USER REQUEST: ${originalInstruction}
 I rendered your Pass ${report.pass} cut and inspected the actual output pixels (attached below). Fix EVERY issue listed below while keeping unchanged clip IDs stable:
 ${issueLines || "- Elevate visual craft, contrast, depth, shading, and animation fluidity to broadcast quality."}
 ${keepLines}
+
+TIMING & SYNC LOCK: Voiceover audio and synced subtitle timestamps are LOCKED — NEVER shift subtitle cues or shorten total video duration below the final spoken caption. When fixing any graphic/caption mismatch, update each hero graphic overlay's timeline_start and duration so it starts and ends cleanly on its matching spoken subtitle boundaries.
 
 If this edit uses "custom_canvas" overlays, PREFER OpenVideo's built-in state-isolated fx.* helpers (fx.chapterCard, fx.diagonalSplit, fx.comparisonBars, fx.processFlow, fx.mapRoute, fx.stinger, fx.vfx, fx.photoStack, fx.browserWindow, fx.terminalCard, fx.bentoGrid, fx.kineticTitle, fx.wordCaption, fx.wordPop, fx.dataChart) instead of hand-rolling raw ctx.shadowOffsetY/ctx.arc boilerplate! When real footage exists on V1, keep B-roll alive underneath infographics via backdropDim instead of opaque fx.paperBg/fx.auroraBg. If writing any custom ctx shadows, ALWAYS wrap them in ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & icons stay razor-sharp with ZERO ghosted double-rendering, aiming for 90+/100 on Pass ${
     report.pass + 1
