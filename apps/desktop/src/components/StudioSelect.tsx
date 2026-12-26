@@ -7,13 +7,20 @@ export interface StudioOption {
   meta?: string;
 }
 
+export interface StudioFooterAction {
+  label: string;
+  onClick: () => void;
+  testId?: string;
+}
+
 interface StudioSelectProps {
   value: string;
   options: StudioOption[];
   onChange: (value: string) => void;
   ariaLabel: string;
   prefix?: string;
-  footerAction?: { label: string; onClick: () => void };
+  footerAction?: StudioFooterAction;
+  footerActions?: StudioFooterAction[];
   align?: "left" | "right";
   direction?: "down" | "up";
   minMenuWidth?: number;
@@ -26,6 +33,7 @@ export function StudioSelect({
   ariaLabel,
   prefix,
   footerAction,
+  footerActions,
   align = "left",
   direction = "down",
   minMenuWidth = 176,
@@ -52,6 +60,7 @@ export function StudioSelect({
   }, [open]);
 
   const active = options.find((o) => o.value === value) ?? options[0];
+  const resolvedFooterActions = footerActions ?? (footerAction ? [footerAction] : []);
 
   return (
     <div ref={rootRef} className="studio-select">
@@ -110,19 +119,23 @@ export function StudioSelect({
               </button>
             );
           })}
-          {footerAction && (
+          {resolvedFooterActions.length > 0 && (
             <>
               <div className="studio-select-divider" />
-              <button
-                type="button"
-                className="studio-select-item footer"
-                onClick={() => {
-                  setOpen(false);
-                  footerAction.onClick();
-                }}
-              >
-                {footerAction.label}
-              </button>
+              {resolvedFooterActions.map((act) => (
+                <button
+                  key={act.label}
+                  type="button"
+                  className="studio-select-item footer"
+                  data-testid={act.testId}
+                  onClick={() => {
+                    setOpen(false);
+                    act.onClick();
+                  }}
+                >
+                  {act.label}
+                </button>
+              ))}
             </>
           )}
         </div>

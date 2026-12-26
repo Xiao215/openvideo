@@ -199,6 +199,52 @@ async function searchWikimediaImages(query, limit = 6) {
   }
 }
 
+async function searchNasaImages(query, limit = 5) {
+  try {
+    const u = `https://images-api.nasa.gov/search?q=${encodeURIComponent(query)}&media_type=image&page_size=${Math.min(12, limit * 2)}`;
+    const data = await fetchJsonWithTimeout(u, {}, 7500);
+    const items = data?.collection?.items || [];
+    const out = [];
+    for (const item of items) {
+      if (out.length >= limit) break;
+      const meta = item?.data?.[0];
+      const thumb = (item?.links || []).find((l) => l.rel === "preview")?.href || "";
+      if (!meta || !thumb) continue;
+      // NASA preview JPEGs can be small; upgrade ~thumb.jpg -> ~medium.jpg or ~orig.jpg when available via href
+      let bestUrl = thumb;
+      if (item.href) {
+        try {
+          const assetList = await fetchJsonWithTimeout(item.href, {}, 4000);
+          const list = Array.isArray(assetList) ? assetList : [];
+          bestUrl =
+            list.find((u2) => typeof u2 === "string" && /~medium\.jpe?g$|~large\.jpe?g$/i.test(u2)) ||
+            list.find((u2) => typeof u2 === "string" && /~orig\.jpe?g$|~orig\.png$/i.test(u2)) ||
+            thumb;
+        } catch {
+          bestUrl = thumb;
+        }
+      }
+      out.push({
+        id: `nasa_i_${safeSlug(meta.nasa_id, String(out.length))}`,
+        kind: "photo",
+        title: String(meta.title || query).trim().slice(0, 90),
+        source: "nasa",
+        license: "Public Domain (NASA)",
+        creator: String(meta.center || "NASA"),
+        width: 1600,
+        height: 1000,
+        downloadUrl: bestUrl,
+        thumbnailUrl: thumb,
+        pageUrl: `https://images.nasa.gov/details/${encodeURIComponent(meta.nasa_id || "")}`,
+        tags: Array.isArray(meta.keywords) ? meta.keywords.slice(0, 5).map(String) : ["nasa", "space"],
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 async function searchNasaVideos(query, limit = 4) {
   try {
     const u = `https://images-api.nasa.gov/search?q=${encodeURIComponent(query)}&media_type=video&page_size=${limit}`;
@@ -378,7 +424,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const maxDur = kind === "audio_sfx" ? 90 : 1200;
     const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
     const watermarkedRe =
-      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|watermark\s*preview|preview\s*only/i;
+      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|watermark\s*preview|preview\s*only|promo\s*video/i;
 
     return entries
       .filter((e) => {
@@ -441,6 +487,11 @@ export async function searchOnlineResources({
   if (!q) return { query: "", kind, candidates: [] };
   const cap = Math.max(2, Math.min(12, Number(limit) || 6));
 
+  const wantsSpace =
+    /space|earth|planet|nasa|rocket|orbit|galaxy|cosmos|satellite|moon|mars|jupiter|ganymede|mercury|saturn|europa|io|callisto|crater|nebula|solar\s*system|astronomy|hubble|james\s*webb|galileo|juno|太空|宇宙|地球|火箭|星球|木卫|木星|水星|撞击坑|星云|太阳系/i.test(
+      q
+    );
+
   let batches = [];
   if (kind === "audio_bgm" || kind === "audio") {
     batches = await Promise.all([
@@ -454,21 +505,19 @@ export async function searchOnlineResources({
     ]);
   } else if (kind === "photo") {
     batches = await Promise.all([
+      wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
+      searchWikimediaImages(q, Math.ceil(cap * 0.6)),
       searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
       searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
       searchOpenverseImages(q, orientation, Math.ceil(cap * 0.6)),
-      searchWikimediaImages(q, Math.ceil(cap * 0.6)),
     ]);
   } else {
     // video B-roll
-    const wantsSpace = /space|earth|planet|nasa|rocket|orbit|galaxy|cosmos|satellite|moon|mars|太空|宇宙|地球|火箭|星球/i.test(
-      q
-    );
     batches = await Promise.all([
+      wantsSpace ? searchNasaVideos(q, 4) : Promise.resolve([]),
       searchPexels(q, "video", orientation, pexelsKey, Math.ceil(cap * 0.5)),
       searchPixabay(q, "video", pixabayKey, Math.ceil(cap * 0.5)),
       searchYouTubeWithYtDlp(q, "video", cap),
-      wantsSpace ? searchNasaVideos(q, 3) : Promise.resolve([]),
     ]);
   }
 
@@ -660,21 +709,8 @@ export async function importOnlineResource({
       if (hasRange) {
         args.push("--download-sections", `*${formatSectionTime(clipStart)}-${formatSectionTime(clipEnd)}`);
       } else {
-        // Probe duration first so 3-hour compilations never hang download; cap smoothly to 90s!
-        try {
-          const { stdout: infoRaw } = await execFileAsync(
-            "yt-dlp",
-            ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", cleanUrl],
-            { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
-          );
-          const info = JSON.parse(infoRaw);
-          if (!finalTitle && info.title) finalTitle = String(info.title);
-          if (Number(info.duration) > 360) {
-            args.push("--download-sections", "*0:00-1:30");
-          }
-        } catch {
-          // proceed normally
-        }
+        // Cap anonymous YouTube audio downloads at 75s directly (skipping slow extra --dump-json roundtrip)
+        args.push("--download-sections", "*0:00-1:15");
       }
       args.push(cleanUrl);
       try {

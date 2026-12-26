@@ -5,7 +5,6 @@ import {
   FolderOpen,
   HelpCircle,
   Loader2,
-  Plus,
   Redo2,
   RotateCw,
   Settings,
@@ -91,10 +90,17 @@ export const TopBar = memo(function TopBar({
               meta: `${p.assetCount}`,
             }))}
             onChange={onSwitchProject}
-            footerAction={{
-              label: "+ Open Local Folder...",
-              onClick: onOpenFolder,
-            }}
+            footerActions={[
+              {
+                label: "+ New Project",
+                onClick: onCreateBlankProject,
+                testId: "topbar-new-project-btn",
+              },
+              {
+                label: "+ Open Local Folder...",
+                onClick: onOpenFolder,
+              },
+            ]}
             minMenuWidth={220}
           />
         ) : (
@@ -103,17 +109,6 @@ export const TopBar = memo(function TopBar({
             {project ? project.name : "Open Media Folder"}
           </button>
         )}
-
-        <button
-          className="btn btn-sm"
-          style={{ padding: "4px 7px" }}
-          onClick={onCreateBlankProject}
-          title="Start a new blank cut immediately"
-          aria-label="New Blank Project"
-          data-testid="topbar-new-project-btn"
-        >
-          <Plus size={13} />
-        </button>
 
         {project && (
           <StudioSelect

@@ -1158,9 +1158,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     // Z-order: full-frame custom_canvas scenes (0) -> transparent graphics/VFX (1) -> transition stingers (2)
     if (!captureMode && !v2Clip) pipHitRef.current = null;
     const overlayZRank = (ov: { kind: string; render_code?: string | null }) => {
-      if (ov.kind === "stinger_wipe") return 2;
+      if (ov.kind === "stinger_wipe") return 4;
+      if (ov.kind === "subtitle") return 3;
+      if (ov.kind === "viewfinder") return 2;
       if (ov.kind === "custom_canvas" && typeof ov.render_code === "string") {
-        if (/fx\.stinger\s*\(/.test(ov.render_code)) return 2;
+        if (/fx\.stinger\s*\(/.test(ov.render_code)) return 4;
+        if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(ov.render_code)) return 3;
+        if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(ov.render_code)) return 2;
         if (/fx\.(paperBg|auroraBg)\s*\(/.test(ov.render_code)) return 0;
       }
       return 1;

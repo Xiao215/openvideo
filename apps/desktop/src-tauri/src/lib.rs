@@ -7,7 +7,9 @@ use std::process::Command;
 #[cfg(desktop)]
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(desktop)]
 use tauri_plugin_updater::UpdaterExt;
 use video_core::linter::{auto_fix_timeline, lint_timeline};
@@ -42,6 +44,14 @@ struct UploadFileResponse {
     asset: MediaAsset,
     project: Project,
     text_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPathsResponse {
+    ok: bool,
+    assets: Vec<MediaAsset>,
+    project: Project,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -491,6 +501,174 @@ fn upload_project_file(
     })
 }
 
+fn classify_file_ext(ext: &str) -> Option<MediaKind> {
+    match ext {
+        "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "mts" | "m2ts" => Some(MediaKind::Video),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "heif" | "bmp" | "tif" | "tiff" => {
+            Some(MediaKind::Photo)
+        }
+        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aiff" | "aif" => {
+            Some(MediaKind::Audio)
+        }
+        "csv" | "tsv" | "txt" | "md" | "json" | "srt" | "vtt" | "pdf" => Some(MediaKind::Data),
+        _ => None,
+    }
+}
+
+fn import_project_paths_blocking(
+    project_dir: String,
+    paths: Vec<String>,
+) -> Result<ImportPathsResponse, String> {
+    let pdir = PathBuf::from(&project_dir);
+    let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    let upload_dir = pdir.join("uploads");
+    fs::create_dir_all(&upload_dir).map_err(|e| e.to_string())?;
+
+    // Expand dropped files & top-level directory contents (skipping macOS hidden/junk files)
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    for raw in paths {
+        let p = PathBuf::from(raw.trim());
+        if !p.exists() {
+            continue;
+        }
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(&p) {
+                let mut children: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|cp| cp.is_file())
+                    .collect();
+                children.sort();
+                candidate_files.extend(children);
+            }
+        } else if p.is_file() {
+            candidate_files.push(p);
+        }
+    }
+
+    let mut media_batch: Vec<(PathBuf, MediaKind, String)> = Vec::new();
+    let mut added_assets: Vec<MediaAsset> = Vec::new();
+    let base_ts = now_millis();
+
+    for (idx, src) in candidate_files.into_iter().enumerate() {
+        let raw_name = match src.file_name().and_then(|s| s.to_str()) {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => continue,
+        };
+        if raw_name.starts_with('.') {
+            continue;
+        }
+        let ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let Some(kind) = classify_file_ext(&ext) else {
+            continue;
+        };
+
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest = upload_dir.join(format!("{}_{}_{safe_name}", base_ts, idx));
+        fs::copy(&src, &dest)
+            .map_err(|e| format!("Failed to copy {} into project: {e}", raw_name))?;
+
+        match kind {
+            MediaKind::Video | MediaKind::Photo | MediaKind::Audio => {
+                media_batch.push((dest, kind, raw_name));
+            }
+            MediaKind::Data | MediaKind::Scene3d => {
+                let bytes = fs::read(&dest).unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes);
+                let excerpt: String = text.chars().take(4000).collect();
+                let id = next_unique_asset_id(&proj.assets, "d");
+                let asset = MediaAsset {
+                    id,
+                    path: dest.to_string_lossy().to_string(),
+                    filename: raw_name,
+                    kind: MediaKind::Data,
+                    width: 0,
+                    height: 0,
+                    duration_sec: 0.0,
+                    fps: 30.0,
+                    has_audio: false,
+                    proxy_path: dest.to_string_lossy().to_string(),
+                    thumb_path: String::new(),
+                    keyframes: Vec::new(),
+                    captured_at: None,
+                    data_preview: Some(excerpt),
+                    scene_config: None,
+                    attribution: None,
+                    signals: AssetSignals::default(),
+                };
+                proj.assets.push(asset.clone());
+                added_assets.push(asset);
+            }
+        }
+    }
+
+    if !media_batch.is_empty() {
+        let prep_input: Vec<(PathBuf, MediaKind)> = media_batch
+            .iter()
+            .map(|(p, k, _)| (p.clone(), *k))
+            .collect();
+        let mut prepared = prepare_assets(&prep_input, &pdir).map_err(|e| e.to_string())?;
+        for (i, asset) in prepared.iter_mut().enumerate() {
+            let prefix = match asset.kind {
+                MediaKind::Video => "v",
+                MediaKind::Photo => "p",
+                MediaKind::Audio => "a",
+                _ => "d",
+            };
+            asset.id = next_unique_asset_id(&proj.assets, prefix);
+            if let Some((_, _, orig_name)) = media_batch.get(i) {
+                asset.filename = orig_name.clone();
+            }
+            proj.assets.push(asset.clone());
+        }
+        // Run signal analysis on the newly added batch and sync back into proj.assets
+        analyze_all_signals(&mut prepared).map_err(|e| e.to_string())?;
+        for analyzed in prepared {
+            if let Some(slot) = proj.assets.iter_mut().find(|a| a.id == analyzed.id) {
+                *slot = analyzed.clone();
+            }
+            added_assets.push(analyzed);
+        }
+    }
+
+    if added_assets.is_empty() {
+        return Err(
+            "No supported media files found (supports MP4, MOV, WebM, PNG, JPG, WebP, HEIC, MP3, WAV, CSV, SRT)"
+                .to_string(),
+        );
+    }
+
+    save_project(&proj).map_err(|e| e.to_string())?;
+    Ok(ImportPathsResponse {
+        ok: true,
+        assets: added_assets,
+        project: proj,
+    })
+}
+
+#[tauri::command]
+async fn import_project_paths(
+    project_dir: String,
+    paths: Vec<String>,
+) -> Result<ImportPathsResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || import_project_paths_blocking(project_dir, paths))
+        .await
+        .map_err(|e| format!("Import task failed: {e}"))?
+}
+
 #[tauri::command]
 fn remove_project_asset(
     project_dir: String,
@@ -886,6 +1064,388 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[cfg(desktop)]
+fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let check_updates = MenuItem::with_id(
+        app,
+        "menu.check_updates",
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
+    let settings = MenuItem::with_id(
+        app,
+        "menu.settings",
+        "Settings…",
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
+    let connectors = MenuItem::with_id(
+        app,
+        "menu.connectors",
+        "Connectors & MCP…",
+        true,
+        None::<&str>,
+    )?;
+
+    // File menu (iMovie + modern studio pattern)
+    let new_project = MenuItem::with_id(
+        app,
+        "menu.new_project",
+        "New Project",
+        true,
+        Some("CmdOrCtrl+N"),
+    )?;
+    let open_folder = MenuItem::with_id(
+        app,
+        "menu.open_folder",
+        "Open Media Folder…",
+        true,
+        Some("CmdOrCtrl+O"),
+    )?;
+    let import_media = MenuItem::with_id(
+        app,
+        "menu.import_media",
+        "Import Media…",
+        true,
+        Some("CmdOrCtrl+I"),
+    )?;
+    let import_web = MenuItem::with_id(
+        app,
+        "menu.import_web",
+        "Import from Web…",
+        true,
+        Some("CmdOrCtrl+Shift+I"),
+    )?;
+    let save_project = MenuItem::with_id(
+        app,
+        "menu.save_project",
+        "Save Project",
+        true,
+        Some("CmdOrCtrl+S"),
+    )?;
+    let export_video = MenuItem::with_id(
+        app,
+        "menu.export_video",
+        "Export Video…",
+        true,
+        Some("CmdOrCtrl+E"),
+    )?;
+
+    #[cfg(target_os = "macos")]
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_project,
+            &open_folder,
+            &PredefinedMenuItem::separator(app)?,
+            &import_media,
+            &import_web,
+            &PredefinedMenuItem::separator(app)?,
+            &save_project,
+            &PredefinedMenuItem::separator(app)?,
+            &export_video,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    #[cfg(not(target_os = "macos"))]
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_project,
+            &open_folder,
+            &PredefinedMenuItem::separator(app)?,
+            &import_media,
+            &import_web,
+            &PredefinedMenuItem::separator(app)?,
+            &save_project,
+            &export_video,
+            &PredefinedMenuItem::separator(app)?,
+            &settings,
+            &connectors,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    // Edit menu (preserves native text editing shortcuts + timeline undo/redo & inline AI)
+    let undo_timeline = MenuItem::with_id(
+        app,
+        "menu.undo_timeline",
+        "Undo Timeline Edit",
+        true,
+        Some("Alt+CmdOrCtrl+Z"),
+    )?;
+    let redo_timeline = MenuItem::with_id(
+        app,
+        "menu.redo_timeline",
+        "Redo Timeline Edit",
+        true,
+        Some("Shift+Alt+CmdOrCtrl+Z"),
+    )?;
+    let inline_edit = MenuItem::with_id(
+        app,
+        "menu.inline_edit",
+        "Inline AI Edit…",
+        true,
+        Some("CmdOrCtrl+K"),
+    )?;
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &undo_timeline,
+            &redo_timeline,
+            &PredefinedMenuItem::separator(app)?,
+            &inline_edit,
+        ],
+    )?;
+
+    // Modify menu (iMovie-inspired clip & AI timeline tools)
+    let split_clip = MenuItem::with_id(
+        app,
+        "menu.split_clip",
+        "Split Clip at Playhead",
+        true,
+        Some("CmdOrCtrl+B"),
+    )?;
+    let duplicate_clip = MenuItem::with_id(
+        app,
+        "menu.duplicate_clip",
+        "Duplicate Selected Clip",
+        true,
+        Some("CmdOrCtrl+D"),
+    )?;
+    let add_graphic = MenuItem::with_id(
+        app,
+        "menu.add_graphic",
+        "Add Text / Graphic",
+        true,
+        Some("CmdOrCtrl+Shift+T"),
+    )?;
+    let reframe_vertical = MenuItem::with_id(
+        app,
+        "menu.reframe_vertical",
+        "Auto-Reframe 9:16 Vertical",
+        true,
+        None::<&str>,
+    )?;
+    let auto_polish = MenuItem::with_id(
+        app,
+        "menu.auto_polish",
+        "Auto-Polish Timeline",
+        true,
+        None::<&str>,
+    )?;
+    let color_match = MenuItem::with_id(
+        app,
+        "menu.color_match",
+        "Color Match Clips",
+        true,
+        None::<&str>,
+    )?;
+    let auto_captions = MenuItem::with_id(
+        app,
+        "menu.auto_captions",
+        "Generate Auto-Captions",
+        true,
+        None::<&str>,
+    )?;
+    let modify_menu = Submenu::with_items(
+        app,
+        "Modify",
+        true,
+        &[
+            &split_clip,
+            &duplicate_clip,
+            &add_graphic,
+            &PredefinedMenuItem::separator(app)?,
+            &reframe_vertical,
+            &auto_polish,
+            &color_match,
+            &auto_captions,
+        ],
+    )?;
+
+    // View menu (Timeline view modes, zoom, snapping & fullscreen)
+    let view_tracks = MenuItem::with_id(
+        app,
+        "menu.view_tracks",
+        "Tracks View",
+        true,
+        Some("CmdOrCtrl+1"),
+    )?;
+    let view_cards = MenuItem::with_id(
+        app,
+        "menu.view_cards",
+        "Cards View",
+        true,
+        Some("CmdOrCtrl+2"),
+    )?;
+    let view_transcript = MenuItem::with_id(
+        app,
+        "menu.view_transcript",
+        "Transcript View",
+        true,
+        Some("CmdOrCtrl+3"),
+    )?;
+    let zoom_in = MenuItem::with_id(app, "menu.zoom_in", "Zoom Timeline In", true, None::<&str>)?;
+    let zoom_out =
+        MenuItem::with_id(app, "menu.zoom_out", "Zoom Timeline Out", true, None::<&str>)?;
+    let zoom_fit = MenuItem::with_id(app, "menu.zoom_fit", "Zoom to Fit", true, None::<&str>)?;
+    let toggle_snap = MenuItem::with_id(
+        app,
+        "menu.toggle_snap",
+        "Toggle Magnetic Snap",
+        true,
+        None::<&str>,
+    )?;
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &view_tracks,
+            &view_cards,
+            &view_transcript,
+            &PredefinedMenuItem::separator(app)?,
+            &zoom_in,
+            &zoom_out,
+            &zoom_fit,
+            &PredefinedMenuItem::separator(app)?,
+            &toggle_snap,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    // Window menu
+    let window_menu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    // Help menu
+    let shortcuts = MenuItem::with_id(
+        app,
+        "menu.shortcuts",
+        "Keyboard Shortcuts",
+        true,
+        Some("CmdOrCtrl+/"),
+    )?;
+    let release_notes = MenuItem::with_id(
+        app,
+        "menu.release_notes",
+        "Release Notes & Updates",
+        true,
+        None::<&str>,
+    )?;
+
+    #[cfg(target_os = "macos")]
+    let help_menu = Submenu::with_items(
+        app,
+        "Help",
+        true,
+        &[
+            &shortcuts,
+            &PredefinedMenuItem::separator(app)?,
+            &release_notes,
+        ],
+    )?;
+
+    #[cfg(not(target_os = "macos"))]
+    let help_menu = Submenu::with_items(
+        app,
+        "Help",
+        true,
+        &[
+            &shortcuts,
+            &PredefinedMenuItem::separator(app)?,
+            &check_updates,
+            &release_notes,
+        ],
+    )?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let about_meta = AboutMetadata {
+            name: Some("OpenVideo".to_string()),
+            version: Some(app.package_info().version.to_string()),
+            comments: Some("Local-first, agent-native video studio.".to_string()),
+            ..Default::default()
+        };
+        let app_menu = Submenu::with_items(
+            app,
+            "OpenVideo",
+            true,
+            &[
+                &PredefinedMenuItem::about(app, Some("About OpenVideo"), Some(about_meta))?,
+                &check_updates,
+                &PredefinedMenuItem::separator(app)?,
+                &settings,
+                &connectors,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::services(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, None)?,
+                &PredefinedMenuItem::hide_others(app, None)?,
+                &PredefinedMenuItem::show_all(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::quit(app, None)?,
+            ],
+        )?;
+        Menu::with_items(
+            app,
+            &[
+                &app_menu,
+                &file_menu,
+                &edit_menu,
+                &modify_menu,
+                &view_menu,
+                &window_menu,
+                &help_menu,
+            ],
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Menu::with_items(
+            app,
+            &[
+                &file_menu,
+                &edit_menu,
+                &modify_menu,
+                &view_menu,
+                &window_menu,
+                &help_menu,
+            ],
+        )
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     ensure_tool_path();
@@ -906,6 +1466,13 @@ pub fn run() {
         builder
             .manage(StagedUpdateState::default())
             .plugin(updater_builder.build())
+            .menu(build_app_menu)
+            .on_menu_event(|app, event| {
+                let id = event.id().as_ref();
+                if id.starts_with("menu.") {
+                    let _ = app.emit("openvideo://menu-action", id);
+                }
+            })
     };
 
     builder
@@ -919,6 +1486,7 @@ pub fn run() {
             add_audio_url,
             add_audio_file,
             upload_project_file,
+            import_project_paths,
             remove_project_asset,
             analyze_reference_video,
             lint_and_fix,

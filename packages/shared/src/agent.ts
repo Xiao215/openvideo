@@ -549,6 +549,7 @@ export interface InlineEditOptions {
   signal?: AbortSignal;
   autonomy?: AutonomyMode;
   forceExecute?: boolean;
+  fullTimeline?: boolean;
   attachments?: ChatAttachment[];
   onReasoning?: (reasoning: string) => void;
 }
@@ -667,7 +668,11 @@ ${skill.systemDirectives}${styleRulesBlock}
 ${NON_GENERATIVE_CORE_RULE}
 
 STRICT LANGUAGE RULE: Match the EXACT language of the user's INSTRUCTION below — if INSTRUCTION is written in English, EVERY field (reply, clarify, proposal, execution_prompt) MUST be in English; if INSTRUCTION is written in Chinese, respond in natural Chinese.
-Target range: [${range.start.toFixed(2)}s .. ${range.end.toFixed(2)}s]${
+${
+  options?.fullTimeline || (range.start === 0 && range.end <= 0)
+    ? `Scope: FULL TIMELINE (NO hardcoded 20s limit — honor the user's requested duration, e.g. 25-45s, and distribute clips, overlays, voiceover cues, and subtitles evenly across the ENTIRE duration with zero dead silent tails!).`
+    : `Target range: [${range.start.toFixed(2)}s .. ${range.end.toFixed(2)}s]`
+}${
         pin ? ` (spatial pin at normalized x=${pin.x.toFixed(2)}, y=${pin.y.toFixed(2)}, t=${pin.time.toFixed(2)}s)` : ""
       }.
 
@@ -722,7 +727,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
       * fx.flowDiagram([{ title, subtitle, badge, accent }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
       * fx.chapterPanel(chapterNum, title, bodyLines, progress, { quote, speaker, theme: "paper"|"dark", assetId })
       * fx.scaleCompare([{ label, value, unit, color, highlight }], x, y, cw, ch, progress, { title, theme: "dark"|"paper" })
-      * fx.subtitleBar(primaryText, optionalSecondaryLine, { style: "capsule"|"bilingual"|"broadcast" })
+      * fx.subtitleBar(primaryText, optionalSecondaryLine, { style: "clean"|"capsule"|"bilingual"|"broadcast" }) — use "clean" for sleek unboxed cinema/documentary/vlog subtitles with soft shadow (NEVER box or red-bar unless broadcast news style is requested); subtitles are automatically composited ABOVE graphic backdrops!
       * fx.badgePop(title, subtitle, cx, cy, progress, { kind: "medallion"|"stamp", color, dimBackdrop })
     - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", emblemColor })
     - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
@@ -759,7 +764,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * sound_fx: boolean (procedural DSP transition whooshes, title sub-bass hits, callout/stinger pops!)
   * voice_enhance: boolean (studio vocal EQ & compression!)
   * audio_clips: control soundtrack volume (0..1.5), fade_in (0..8s, set 0 for instant drop!), fade_out (0..8s), source_in (offset into song in seconds), timeline_start, duck_under_speech (true/false), or return audio_clips: [] to remove background music completely!
-  * voiceover (BUILT-IN SPOKEN NARRATION / TTS!): When the user asks for voiceover, narration, 配音, or 旁白, include optional "voiceover": {"voice": "auto"|"narrator", "segments": [{"start_sec": 0.2, "text": "Concise narration line matching scene 1"}, {"start_sec": 5.2, "text": "Narration line matching scene 2"}]} in your "mode": "edit" JSON! OpenVideo automatically synthesizes broadcast-EQ narration onto track A1, auto-ducks music on A2, and syncs cleanly with your scenes!
+  * voiceover (BUILT-IN SPOKEN NARRATION / TTS!): When the user asks for voiceover, narration, 配音, or 旁白, include optional "voiceover": {"voice": "auto"|"narrator", "segments": [{"start_sec": 0.2, "text": "Concise narration line matching scene 1"}, {"start_sec": 5.2, "text": "Narration line matching scene 2"}]} in your "mode": "edit" JSON! OpenVideo automatically synthesizes broadcast-EQ narration onto track A1, auto-ducks music on A2, and syncs cleanly with your scenes! Space segment start_sec values across the FULL video duration (including the final act) so narration never ends 10 seconds early.
 
 RULES FOR "mode": "edit":
 - Keep clip IDs stable for unchanged clips so the Timeline Diff highlights ONLY what changed!
@@ -810,7 +815,7 @@ RULES FOR "mode": "edit":
     audio_clips?: Partial<AudioClip>[];
     voiceover?: VoiceoverRequest;
   }>(cfg, messages, {
-    maxTokens: 12000,
+    maxTokens: 16000,
     signal: options?.signal,
     onReasoning: (r) => {
       capturedProviderReasoning = r;
@@ -1328,7 +1333,7 @@ function sanitizeProposedTimeline(
               timeline_start: ovStart,
               duration: Math.max(
                 resolvedKind === "custom_canvas" || resolvedKind === "stinger_wipe" ? 0.4 : 0.8,
-                Math.min(resolvedKind === "custom_canvas" ? 30 : 8, Number.isFinite(rawOvDur) && rawOvDur > 0 ? rawOvDur : 3.0)
+                Math.min(resolvedKind === "custom_canvas" ? 120 : 8, Number.isFinite(rawOvDur) && rawOvDur > 0 ? rawOvDur : 3.0)
               ),
               text: typeof o.text === "string" ? o.text.trim().slice(0, 80) : "",
               subtext: o.subtext ? String(o.subtext).slice(0, 80) : null,

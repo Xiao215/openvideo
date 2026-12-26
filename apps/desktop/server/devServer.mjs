@@ -20,7 +20,7 @@ import {
   renderOAuthCallbackHtml,
   saveGoogleOAuthApp,
 } from "./googleOAuth.mjs";
-import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
+import { renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 import { synthesizeVoiceoverTrack, synthesizeVoicePreviewBase64 } from "./ttsSynth.mjs";
 import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
@@ -420,7 +420,9 @@ const server = http.createServer(async (req, res) => {
       const v1Clips = (activeTl?.video_clips ?? []).filter((c) => c && c.track === 1);
       const customOverlayZRank = (o) => {
         const code = typeof o?.render_code === "string" ? o.render_code : "";
-        if (/fx\.stinger\s*\(/.test(code)) return 2;
+        if (/fx\.stinger\s*\(/.test(code)) return 4;
+        if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(code)) return 3;
+        if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(code)) return 2;
         if (/fx\.(paperBg|auroraBg)\s*\(/.test(code)) return 0;
         return 1;
       };
@@ -597,27 +599,26 @@ const server = http.createServer(async (req, res) => {
               assetUrls[key] = `http://127.0.0.1:${PORT}/api/map/snapshot?lat=${lat}&lon=${lon}&zoom=${z}&style=${st}`;
             }
           }
-          const movs = [];
-          for (let i = 0; i < customOverlays.length; i++) {
-            const ov = customOverlays[i];
-            const movPath = path.join(tmpDir, `custom_${i}.mov`);
-            await renderCustomCanvasOverlayMov({
-              overlay: ov,
-              outMov: movPath,
-              width: w,
-              height: h,
-              fps,
-              assetUrls,
-            });
-            movs.push({ ov, movPath });
-          }
+          const movs = await renderCustomCanvasBatchMovs({
+            overlays: customOverlays,
+            tmpDir,
+            width: w,
+            height: h,
+            fps,
+            assetUrls,
+            concurrency: 4,
+          });
           const ffArgs = ["-y", "-loglevel", "error", "-i", baseOut];
           const filters = [];
           let curV = "[0:v]";
-          movs.forEach(({ ov, movPath }, idx) => {
+          movs.forEach(({ ov, movPath, isStaticPng }, idx) => {
             const st = Math.max(0, Number(ov.timeline_start) || 0);
             const en = st + Math.max(0.35, Number(ov.duration) || 3);
-            ffArgs.push("-itsoffset", st.toFixed(3), "-i", movPath);
+            if (isStaticPng) {
+              ffArgs.push("-i", movPath);
+            } else {
+              ffArgs.push("-itsoffset", st.toFixed(3), "-i", movPath);
+            }
             const inIdx = idx + 1;
             const outV = idx + 1 === movs.length ? "[vout]" : `[cv${idx}]`;
             filters.push(

@@ -141,7 +141,7 @@ RULES:
      * "audio_sfx": sound effects / ambience (e.g. "rain on window ambience", "mechanical keyboard typing", "newsroom teletype")
      * "video": real B-roll video footage / 空镜 (e.g. "tokyo night street rain neon", "stock market trading floor", "aerial snow mountain drone")
      * "photo": archival/editorial/landmark photo (e.g. "New York Stock Exchange Wall Street", "Tokyo Shibuya crossing night")
-   - Emit at most 3 focused tasks so sourcing stays fast (<15s total).
+   - Emit up to 5 focused tasks covering EACH distinct subject/media need mentioned by the user (e.g., 1 BGM + up to 4 distinct visual subjects such as separate photos/videos for two compared subjects or specific archival shots). Avoid duplicating the same subject.
 4. Return ONLY valid JSON:
 {
   "shouldScout": true,
@@ -209,7 +209,7 @@ EXISTING MEDIA BIN: ${existingSummary || "(empty)"}${
 
     const tasks: ResourceScoutTask[] = raw.tasks
       .filter((t) => t && validKinds.has(t.kind as ResourceScoutTaskKind))
-      .slice(0, 3)
+      .slice(0, 5)
       .map((t) => {
         const kind = t.kind as ResourceScoutTaskKind;
         const rawUrl =
@@ -320,9 +320,9 @@ export async function selectBestResourceCandidate(
           role: "system",
           content: `You are OpenVideo's Resource Scout Ranker. Pick the SINGLE best candidate index for the editing role.
 Prefer:
-- Exact subject & mood match to the role/query
-- Royalty-free / CC / Wikimedia / Pexels / Pixabay / NASA when quality matches
-- Landscape resolution for 16:9 (or portrait for 9:16), clean duration (avoid 1-hour mixes or unrelated clickbait)
+- Exact subject & mood match to the role/query (e.g., for astronomy/documentary, prefer real NASA/ESA/Wikimedia photography or footage over generic CGI "Free Stock Videos" / sunrise backgrounds)
+- Royalty-free / CC / Wikimedia / NASA / Pexels / Pixabay over YouTube re-uploads when quality matches
+- Landscape resolution for 16:9 (or portrait for 9:16), clean duration (avoid 1-hour mixes, promo videos, or unrelated clickbait)
 Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
         },
         {

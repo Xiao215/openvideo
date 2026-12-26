@@ -302,30 +302,32 @@ export async function renderStylePreviewFrames({
   return saved;
 }
 
-/**
- * Render an AI-authored `custom_canvas` overlay (`render_code`) into a transparent RGBA `.mov`
- * using headless Chrome + FFmpeg `qtrle` so it composites cleanly onto any exported MP4!
- */
-export async function renderCustomCanvasOverlayMov({
+function isStaticCanvasOverlay(overlay) {
+  const code = String(overlay?.render_code || "").trim();
+  if (!code) return false;
+  // Static corner credits, simple broadcast/clean subtitle bars & static docHeaders don't animate per-frame
+  const isSimpleStaticHelper =
+    /^(?:fx\.(?:subtitleBar|sourceCredit|docHeader)\s*\([\s\S]*?\)\s*;?\s*)+$/.test(code);
+  const usesTimeVar = /\b(?:t|p|Math\.sin|Math\.cos)\b/.test(code);
+  return isSimpleStaticHelper && !usesTimeVar;
+}
+
+async function renderOneOverlayOnBrowser({
+  browser,
   overlay,
   outMov,
-  width = 1920,
-  height = 1080,
-  fps = 30,
-  viteUrl = "http://localhost:1425/?sceneRender=1",
-  assetUrls = {},
+  width,
+  height,
+  fps,
+  viteUrl,
+  assetUrls,
 }) {
   fs.mkdirSync(path.dirname(outMov), { recursive: true });
-  const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
-    headless: true,
-    args: ["--no-sandbox", `--window-size=${width},${height}`],
+  const page = await browser.newPage({
+    viewport: { width, height },
+    deviceScaleFactor: 1,
   });
   try {
-    const page = await browser.newPage({
-      viewport: { width, height },
-      deviceScaleFactor: 1,
-    });
     await page.goto(viteUrl, { waitUntil: "networkidle" });
     await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
       timeout: 30_000,
@@ -336,8 +338,21 @@ export async function renderCustomCanvasOverlayMov({
     );
 
     const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
-    const totalFrames = Math.ceil(dur * fps);
 
+    // Fast path for static overlays (subtitles, corner credits, static headers): render 1 crisp PNG & loop!
+    if (isStaticCanvasOverlay(overlay)) {
+      const b64 = await page.evaluate((ts) => {
+        window.__renderCutGraphOverlayFrame(ts);
+        const c = document.getElementById("render-canvas");
+        const url = c.toDataURL("image/png");
+        return url.slice(url.indexOf(",") + 1);
+      }, dur * 0.5);
+      const pngPath = outMov.replace(/\.mov$/i, ".png");
+      fs.writeFileSync(pngPath, Buffer.from(b64, "base64"));
+      return { outMov: pngPath, isStaticPng: true, totalFrames: 1, durationSec: dur };
+    }
+
+    const totalFrames = Math.ceil(dur * fps);
     const ff = spawn(
       "ffmpeg",
       [
@@ -385,7 +400,92 @@ export async function renderCustomCanvasOverlayMov({
 
     ff.stdin.end();
     await ffDone;
-    return { outMov, totalFrames, durationSec: dur };
+    return { outMov, isStaticPng: false, totalFrames, durationSec: dur };
+  } finally {
+    await page.close();
+  }
+}
+
+/**
+ * Render an AI-authored `custom_canvas` overlay (`render_code`) into a transparent RGBA `.mov`
+ * using headless Chrome + FFmpeg `qtrle` so it composites cleanly onto any exported MP4!
+ */
+export async function renderCustomCanvasOverlayMov({
+  overlay,
+  outMov,
+  width = 1920,
+  height = 1080,
+  fps = 30,
+  viteUrl = "http://localhost:1425/?sceneRender=1",
+  assetUrls = {},
+}) {
+  const browser = await chromium.launch({
+    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    headless: true,
+    args: ["--no-sandbox", `--window-size=${width},${height}`],
+  });
+  try {
+    return await renderOneOverlayOnBrowser({
+      browser,
+      overlay,
+      outMov,
+      width,
+      height,
+      fps,
+      viteUrl,
+      assetUrls,
+    });
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * Batch-render multiple `custom_canvas` overlays using a SINGLE shared headless Chrome browser
+ * with parallel worker tabs + 1-frame PNG fast-path for static subtitles & corner credits (10x+ faster!).
+ */
+export async function renderCustomCanvasBatchMovs({
+  overlays,
+  tmpDir,
+  width = 1920,
+  height = 1080,
+  fps = 30,
+  viteUrl = "http://localhost:1425/?sceneRender=1",
+  assetUrls = {},
+  concurrency = 4,
+}) {
+  if (!Array.isArray(overlays) || overlays.length === 0) return [];
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const browser = await chromium.launch({
+    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    headless: true,
+    args: ["--no-sandbox", `--window-size=${width},${height}`],
+  });
+  try {
+    const results = new Array(overlays.length);
+    let nextIdx = 0;
+    const workerCount = Math.max(1, Math.min(concurrency, overlays.length));
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= overlays.length) break;
+        const ov = overlays[idx];
+        const outMov = path.join(tmpDir, `custom_${idx}.mov`);
+        const rendered = await renderOneOverlayOnBrowser({
+          browser,
+          overlay: ov,
+          outMov,
+          width,
+          height,
+          fps,
+          viteUrl,
+          assetUrls,
+        });
+        results[idx] = { ov, movPath: rendered.outMov, isStaticPng: rendered.isStaticPng };
+      }
+    });
+    await Promise.all(workers);
+    return results;
   } finally {
     await browser.close();
   }

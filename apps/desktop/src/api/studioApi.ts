@@ -242,6 +242,22 @@ export async function uploadProjectFile(params: {
   return postJson("/api/project/upload", params);
 }
 
+export async function importProjectFilePaths(params: {
+  projectDir: string;
+  paths: string[];
+}): Promise<{ ok: boolean; assets: MediaAsset[]; project: Project }> {
+  if (isTauri()) {
+    return invoke<{ ok: boolean; assets: MediaAsset[]; project: Project }>(
+      "import_project_paths",
+      {
+        projectDir: params.projectDir,
+        paths: params.paths,
+      }
+    );
+  }
+  throw new Error("Native path import is only available in the desktop app");
+}
+
 export interface GoogleOAuthStatus {
   configured: boolean;
   clientIdPreview: string;

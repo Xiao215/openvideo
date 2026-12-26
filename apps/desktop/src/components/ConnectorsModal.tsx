@@ -78,6 +78,7 @@ export function ConnectorsModal({
   const [selectedId, setSelectedId] = useState<string>(
     connectors.find((c) => c.kind === initialTab)?.id ?? connectors[0]?.id ?? "gdrive"
   );
+  const [panelDir, setPanelDir] = useState<"none" | "up" | "down">("none");
   const [showOAuthSetup, setShowOAuthSetup] = useState(false);
   const [clientIdInput, setClientIdInput] = useState("");
   const [clientSecretInput, setClientSecretInput] = useState("");
@@ -346,6 +347,11 @@ export function ConnectorsModal({
                   key={c.id}
                   type="button"
                   onClick={() => {
+                    if (c.id !== active?.id) {
+                      const prevIdx = items.findIndex((x) => x.id === active?.id);
+                      const nextIdx = items.findIndex((x) => x.id === c.id);
+                      setPanelDir(nextIdx > prevIdx ? "down" : "up");
+                    }
                     setSelectedId(c.id);
                     setShowAdvancedMcp(c.kind === "mcp");
                     setStatusMsg(null);
@@ -361,6 +367,7 @@ export function ConnectorsModal({
                     background: isSel ? "rgba(255, 255, 255, 0.08)" : "var(--bg-2)",
                     border: `1px solid ${isSel ? "rgba(255, 255, 255, 0.24)" : "var(--border)"}`,
                     color: "var(--text-1)",
+                    transition: "background 110ms ease, border-color 110ms ease, color 110ms ease",
                   }}
                 >
                   <Icon
@@ -413,7 +420,11 @@ export function ConnectorsModal({
 
           {/* Right Panel */}
           {active && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+            <div
+              key={active.id}
+              className={panelDir !== "none" ? `ui-tab-panel ui-tab-panel--${panelDir}` : undefined}
+              style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}
+            >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 14, fontWeight: 700 }}>{active.name}</div>

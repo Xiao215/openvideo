@@ -33,7 +33,6 @@ import {
   TTS_VOICE_OPTIONS,
   filterChatModels,
   listOpenAiModels,
-  normalizeBaseUrl,
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
   settingsToOpenAiConfig,
@@ -101,55 +100,6 @@ const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Cpu }> = [
   { id: "audio", label: "Voice & Captions", icon: Mic },
   { id: "studio", label: "Timeline & Export", icon: SlidersHorizontal },
   { id: "integrations", label: "Integrations & App", icon: Plug },
-];
-
-interface ProviderQuickFill {
-  id: string;
-  label: string;
-  baseUrl: string;
-  isLocal?: boolean;
-  defaultModel?: string;
-  defaultVisionModel?: string;
-}
-
-const PROVIDER_QUICK_FILLS: ProviderQuickFill[] = [
-  {
-    id: "openai",
-    label: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-4o",
-    defaultVisionModel: "",
-  },
-  {
-    id: "openrouter",
-    label: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    defaultModel: "",
-    defaultVisionModel: "",
-  },
-  {
-    id: "gemini",
-    label: "Gemini",
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    defaultModel: "",
-    defaultVisionModel: "",
-  },
-  {
-    id: "ollama",
-    label: "Ollama",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    isLocal: true,
-    defaultModel: "",
-    defaultVisionModel: "",
-  },
-  {
-    id: "local_bridge",
-    label: "Local (:8787)",
-    baseUrl: "http://127.0.0.1:8787/v1",
-    isLocal: true,
-    defaultModel: "sonnet",
-    defaultVisionModel: "haiku",
-  },
 ];
 
 interface ModelComboboxProps {
@@ -376,6 +326,7 @@ export function SettingsModal({
     sanitizeProjectSettingsOverride(projectOverride)
   );
   const [jsonMode, setJsonMode] = useState(false);
+  const [hasToggledJson, setHasToggledJson] = useState(false);
   const [jsonScope, setJsonScope] = useState<"user" | "project">("user");
   const [jsonText, setJsonText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
@@ -386,7 +337,6 @@ export function SettingsModal({
   const [aiStatus, setAiStatus] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const fetchAbortRef = useRef<AbortController | null>(null);
-  const autoPickModelRef = useRef(false);
   const hasAutoFetchedOnceRef = useRef(false);
 
   // Voice preview state
@@ -471,8 +421,10 @@ export function SettingsModal({
     if (jsonMode) {
       const res = applyJsonDraftToState();
       if (!res.ok) return;
+      setHasToggledJson(true);
       setJsonMode(false);
     } else {
+      setHasToggledJson(true);
       openJsonMode("user");
     }
   };
@@ -517,15 +469,15 @@ export function SettingsModal({
             ? `Connected · ${filtered.length} chat models (${rawList.length} total)`
             : `Connected · ${filtered.length} ${filtered.length === 1 ? "model" : "models"} available`
         );
-        const shouldAutoPick = Boolean(opts?.autoPickIfMissing || autoPickModelRef.current);
-        autoPickModelRef.current = false;
         setDraft((d) => {
           const curr = d.ai.model.trim();
           const nextModel =
-            !curr || (shouldAutoPick && !filtered.includes(curr)) ? filtered[0]! : d.ai.model;
+            !curr || (opts?.autoPickIfMissing && !filtered.includes(curr))
+              ? filtered[0]!
+              : d.ai.model;
           const currVision = d.ai.visionModel.trim();
           const nextVision =
-            shouldAutoPick && currVision && !filtered.includes(currVision)
+            opts?.autoPickIfMissing && currVision && !filtered.includes(currVision)
               ? ""
               : d.ai.visionModel;
           if (nextModel === d.ai.model && nextVision === d.ai.visionModel) return d;
@@ -566,21 +518,6 @@ export function SettingsModal({
 
   const handleFetchModels = async () => {
     await runModelDiscovery(draft.ai.baseUrl, draft.ai.apiKey);
-  };
-
-  const handleQuickFillProvider = (preset: ProviderQuickFill) => {
-    autoPickModelRef.current = true;
-    setModels([]);
-    setDraft((d) => ({
-      ...d,
-      ai: {
-        ...d.ai,
-        baseUrl: preset.baseUrl,
-        apiKey: preset.isLocal ? "" : d.ai.apiKey,
-        model: preset.defaultModel ?? "",
-        visionModel: preset.defaultVisionModel ?? "",
-      },
-    }));
   };
 
   const handlePreviewVoice = async () => {
@@ -744,7 +681,10 @@ export function SettingsModal({
             {jsonErr && <div className="settings-error-banner">JSON Error: {jsonErr}</div>}
           </div>
         ) : (
-          <div className="settings-modal-body">
+          <div
+            key="ui-mode"
+            className={`settings-modal-body${hasToggledJson ? " settings-tab-panel settings-tab-panel--fade" : ""}`}
+          >
             {/* Left Tabs */}
             <nav className="settings-sidebar" aria-label="Settings sections">
               {TABS.map((t) => {
@@ -789,23 +729,6 @@ export function SettingsModal({
                         setDraft((d) => ({ ...d, ai: { ...d.ai, baseUrl: e.target.value } }))
                       }
                     />
-                    <div className="settings-quickfill-row">
-                      <span className="settings-quickfill-label">Quick fill:</span>
-                      {PROVIDER_QUICK_FILLS.map((preset) => {
-                        const isActive =
-                          normalizeBaseUrl(draft.ai.baseUrl) === normalizeBaseUrl(preset.baseUrl);
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            className={`settings-quickfill-chip ${isActive ? "active" : ""}`}
-                            onClick={() => handleQuickFillProvider(preset)}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                    </div>
                   </div>
 
                   <div className="field-row">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart2,
   Captions,
@@ -216,6 +216,14 @@ export function TimelinePanel({
   defaultCaptionStyle = "clean",
 }: TimelinePanelProps) {
   const [viewMode, setViewMode] = useState<"tracks" | "beats" | "transcript">("tracks");
+  const [viewAnim, setViewAnim] = useState<"none" | "lift">("none");
+  const viewModeRef = useRef<"tracks" | "beats" | "transcript">("tracks");
+  viewModeRef.current = viewMode;
+  const switchViewMode = useCallback((next: "tracks" | "beats" | "transcript") => {
+    if (viewModeRef.current === next) return;
+    setViewAnim("lift");
+    setViewMode(next);
+  }, []);
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("cutgraph.pxPerSec"));
@@ -428,7 +436,7 @@ export function TimelinePanel({
       }
     };
     const onOpenTranscriptScript = () => {
-      setViewMode("transcript");
+      switchViewMode("transcript");
     };
     window.addEventListener("cutgraph:select-overlay", onSelectOv);
     window.addEventListener("cutgraph:edit-overlay", onEditOv);
@@ -438,7 +446,7 @@ export function TimelinePanel({
       window.removeEventListener("cutgraph:edit-overlay", onEditOv);
       window.removeEventListener("cutgraph:open-transcript-script", onOpenTranscriptScript);
     };
-  }, [onSelectClip]);
+  }, [onSelectClip, switchViewMode]);
 
   useEffect(() => {
     if (!toolsMenuOpen) return;
@@ -619,6 +627,44 @@ export function TimelinePanel({
     () => (timeline ? timelineDuration(timeline) : 0),
     [timeline]
   );
+
+  useEffect(() => {
+    const onSetTimelineView = (e: Event) => {
+      const next = (e as CustomEvent<string>).detail;
+      if (next === "tracks" || next === "beats" || next === "transcript") {
+        switchViewMode(next);
+      }
+    };
+    const onTimelineZoom = (e: Event) => {
+      const detail = (e as CustomEvent<{ delta?: number; fit?: boolean }>).detail;
+      if (!detail) return;
+      if (detail.fit) {
+        const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
+        setPxPerSec(Math.max(16, Math.min(72, Math.round(viewportLaneWidth / dur))));
+      } else if (typeof detail.delta === "number") {
+        setPxPerSec((z) => Math.max(16, Math.min(80, z + detail.delta!)));
+      }
+    };
+    const onToggleSnap = () => {
+      setSnapEnabled((prev) => {
+        const next = !prev;
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", {
+            detail: next ? "Magnetic Snap ON" : "Magnetic Snap OFF",
+          })
+        );
+        return next;
+      });
+    };
+    window.addEventListener("cutgraph:set-timeline-view", onSetTimelineView);
+    window.addEventListener("cutgraph:timeline-zoom", onTimelineZoom);
+    window.addEventListener("cutgraph:toggle-snap", onToggleSnap);
+    return () => {
+      window.removeEventListener("cutgraph:set-timeline-view", onSetTimelineView);
+      window.removeEventListener("cutgraph:timeline-zoom", onTimelineZoom);
+      window.removeEventListener("cutgraph:toggle-snap", onToggleSnap);
+    };
+  }, [switchViewMode, contentDur, viewportLaneWidth]);
   const laneWidth = Math.max(
     viewportLaneWidth,
     contentDur > 0 ? Math.ceil(contentDur * pxPerSec) + 120 : viewportLaneWidth
@@ -1032,21 +1078,21 @@ export function TimelinePanel({
           <div className="pill-group">
             <button
               className={`pill-btn ${viewMode === "tracks" ? "active" : ""}`}
-              onClick={() => setViewMode("tracks")}
+              onClick={() => switchViewMode("tracks")}
             >
               <SlidersHorizontal size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
               Tracks
             </button>
             <button
               className={`pill-btn ${viewMode === "beats" ? "active" : ""}`}
-              onClick={() => setViewMode("beats")}
+              onClick={() => switchViewMode("beats")}
             >
               <LayoutGrid size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
               Cards
             </button>
             <button
               className={`pill-btn ${viewMode === "transcript" ? "active" : ""}`}
-              onClick={() => setViewMode("transcript")}
+              onClick={() => switchViewMode("transcript")}
               data-testid="timeline-tab-transcript"
             >
               <FileText size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
@@ -2096,7 +2142,10 @@ export function TimelinePanel({
         }}
       >
         {viewMode === "beats" ? (
-          <div className="beats-strip">
+          <div
+            key="beats"
+            className={`beats-strip${viewAnim === "lift" ? " ui-tab-panel ui-tab-panel--lift" : ""}`}
+          >
             {v1.map((clip, i) => {
               const asset = assetById(assets, clip.asset_id);
               return (
@@ -2165,24 +2214,31 @@ export function TimelinePanel({
             })}
           </div>
         ) : viewMode === "transcript" ? (
-          <TranscriptView
-            timeline={timeline}
-            assets={assets}
-            currentTime={currentTime}
-            onSeek={onSeek}
-            onDeleteRange={(s, e) => onDeleteTranscriptRange?.(s, e)}
-            onRemoveFillers={() => onRemoveFillers?.()}
-            onGenerateCaptions={(style) => onGenerateCaptions?.(style)}
-            onAutoMatchBRoll={() => onAutoMatchBRoll?.()}
-            onTranscribeSpeech={async (scriptText) => {
-              await onTranscribeSpeech?.(scriptText);
-            }}
-            onSynthesizeScript={onSynthesizeScript}
-            defaultCaptionStyle={defaultCaptionStyle}
-            busy={busyAgent}
-          />
+          <div
+            key="transcript"
+            className={`timeline-view-pane${viewAnim === "lift" ? " ui-tab-panel ui-tab-panel--lift" : ""}`}
+          >
+            <TranscriptView
+              timeline={timeline}
+              assets={assets}
+              currentTime={currentTime}
+              onSeek={onSeek}
+              onDeleteRange={(s, e) => onDeleteTranscriptRange?.(s, e)}
+              onRemoveFillers={() => onRemoveFillers?.()}
+              onGenerateCaptions={(style) => onGenerateCaptions?.(style)}
+              onAutoMatchBRoll={() => onAutoMatchBRoll?.()}
+              onTranscribeSpeech={async (scriptText) => {
+                await onTranscribeSpeech?.(scriptText);
+              }}
+              onSynthesizeScript={onSynthesizeScript}
+              defaultCaptionStyle={defaultCaptionStyle}
+              busy={busyAgent}
+            />
+          </div>
         ) : (
           <div
+            key="tracks"
+            className={viewAnim === "lift" ? "ui-tab-panel ui-tab-panel--lift" : undefined}
             style={{ minWidth: "100%", width: laneWidth + 72, position: "relative" }}
             onPointerMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();

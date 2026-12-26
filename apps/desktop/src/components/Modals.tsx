@@ -721,6 +721,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         ["⌘K", "Inline AI edit on selected clip or range"],
         ["⌘Z / ⌘⇧Z", "Undo / Redo timeline edits"],
         ["⌘S / ⌘E", "Save project / Export Video"],
+        ["⌘I / ⇧⌘I", "Import Media / Import from Web"],
+        ["⌘1 / ⌘2 / ⌘3", "Switch Tracks / Cards / Transcript view"],
         ["⌘,  or  /settings", "Open Studio Settings (models, rules, audio, export)"],
         ["?  or  ⌘/", "Toggle this Keyboard Shortcuts sheet"],
         ["Esc", "Stop generation (in chat) / Close modal or popover"],

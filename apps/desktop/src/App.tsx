@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { Upload } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyInlineRangeEdit,
   applySpatialPinZoom,
@@ -98,7 +101,9 @@ import {
   getHealth,
   getStudioSettings,
   importOnlineResource,
+  importProjectFilePaths,
   indexFolder,
+  isDesktopApp,
   lintAndFixProject,
   listConnectors,
   loadProject,
@@ -403,6 +408,14 @@ export default function App() {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [shortcutToast, setShortcutToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [nativeDragOver, setNativeDragOver] = useState<{
+    zone: "stage" | "mediabin" | "timeline" | "agent";
+    count: number;
+  } | null>(null);
+  const nativeDragCountRef = useRef(0);
+  const handleNativeDropRef = useRef<
+    (paths: string[], zone: "stage" | "mediabin" | "timeline" | "agent") => Promise<void>
+  >(async () => {});
 
   const updaterRef = useRef<AppUpdaterController | null>(null);
   if (!updaterRef.current) {
@@ -543,7 +556,28 @@ export default function App() {
     }
   }, [timelineHeight]);
   const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
+  const [mediumTabDir, setMediumTabDir] = useState<"none" | "left" | "right">("none");
+  const mediumRightTabRef = useRef<"agent" | "media">("agent");
+  mediumRightTabRef.current = mediumRightTab;
   const [compactTab, setCompactTab] = useState<"agent" | "media" | "timeline">("agent");
+  const [compactTabDir, setCompactTabDir] = useState<"none" | "left" | "right">("none");
+  const compactTabRef = useRef<"agent" | "media" | "timeline">("agent");
+  compactTabRef.current = compactTab;
+
+  const selectMediumRightTab = useCallback((next: "agent" | "media") => {
+    const prev = mediumRightTabRef.current;
+    if (prev === next) return;
+    setMediumTabDir(next === "media" ? "right" : "left");
+    setMediumRightTab(next);
+  }, []);
+
+  const selectCompactTab = useCallback((next: "agent" | "media" | "timeline") => {
+    const order = { agent: 0, media: 1, timeline: 2 } as const;
+    const prev = compactTabRef.current;
+    if (prev === next) return;
+    setCompactTabDir(order[next] > order[prev] ? "right" : "left");
+    setCompactTab(next);
+  }, []);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -844,6 +878,17 @@ export default function App() {
       if (mod && e.key === "/") {
         e.preventDefault();
         setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      // Cmd/Ctrl+1/2/3: Switch Timeline Views (Tracks / Cards / Transcript)
+      if (mod && (e.key === "1" || e.key === "2" || e.key === "3")) {
+        e.preventDefault();
+        const mode = e.key === "1" ? "tracks" : e.key === "2" ? "beats" : "transcript";
+        if (layoutMode === "compact") selectCompactTab("timeline");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("cutgraph:set-timeline-view", { detail: mode }));
+        });
         return;
       }
 
@@ -1434,9 +1479,32 @@ export default function App() {
     }
   };
 
+  const ensureProjectReady = useCallback(async (): Promise<Project | null> => {
+    if (projectRef.current) return projectRef.current;
+    try {
+      const eff = effectiveSettingsRef.current;
+      const preset = CANVAS_PRESETS[eff.studio.defaultCanvasPreset];
+      const blank = await createBlankProject({
+        name: "Untitled Cut",
+        width: preset.width,
+        height: preset.height,
+        fps: eff.studio.defaultFps,
+      });
+      projectRef.current = blank;
+      setProject(blank);
+      setAvailableProjects((prev) => [
+        { name: blank.name, projectDir: blank.project_dir, assetCount: 0 },
+        ...prev.filter((p) => p.projectDir !== blank.project_dir),
+      ]);
+      return blank;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const handleAttachFiles = useCallback(
     async (files: File[]): Promise<ChatAttachment[]> => {
-      const curProj = projectRef.current;
+      const curProj = await ensureProjectReady();
       const results: ChatAttachment[] = [];
 
       const readAsDataUrl = (file: File) =>
@@ -2084,10 +2152,7 @@ export default function App() {
           const workingTl = workingProjInit.pending_diff
             ? materializeDiff(workingBaseTl, workingProjInit.pending_diff, true)
             : workingBaseTl;
-          const total = Math.max(
-            timelineDuration(workingTl),
-            20
-          );
+          const total = timelineDuration(workingTl);
           const recentHistory = messagesRef.current
             .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
             .slice(-6)
@@ -2121,6 +2186,7 @@ export default function App() {
                   signal: controller.signal,
                   autonomy: effectiveAutonomy,
                   forceExecute: forceExecute || effectiveAutonomy === "autopilot",
+                  fullTimeline: true,
                   attachments: effectiveAttachments,
                   onReasoning: addThinkingReasoning,
                 }
@@ -2294,77 +2360,87 @@ export default function App() {
                         dataUrl: latestSheet,
                       },
                     ];
-                    const refined = await applyInlineRangeEdit(
-                      aiConfig,
-                      bestProj,
-                      refinePrompt,
-                      { start: 0, end: total },
-                      activePin,
-                      {
-                        skillId: skill,
-                        history: recentHistory,
-                        signal: controller.signal,
-                        autonomy,
-                        forceExecute: true,
-                        attachments: frameAtts,
+                    try {
+                      const refined = await applyInlineRangeEdit(
+                        aiConfig,
+                        bestProj,
+                        refinePrompt,
+                        { start: 0, end: total },
+                        activePin,
+                        {
+                          skillId: skill,
+                          history: recentHistory,
+                          signal: controller.signal,
+                          autonomy,
+                          forceExecute: true,
+                          fullTimeline: true,
+                          attachments: frameAtts,
+                        }
+                      );
+                      if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
+                      const candidateProj: Project = { ...workingProj, pending_diff: refined.diff };
+                      await persistProject(candidateProj, false);
+
+                      setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
+                      const afterTlNext = materializeDiff(curBaseTl!, refined.diff, true);
+                      const momentsNext = pickInspectionTimestamps(
+                        afterTlNext,
+                        candidateProj,
+                        refined.diff
+                      );
+                      const capNext = await previewCanvasRef.current.captureCompositedStrip(
+                        afterTlNext,
+                        momentsNext
+                      );
+                      if (capNext.frames.length === 0 || controller.signal.aborted) break;
+                      const revNext = await critiqueRenderedFrames(
+                        aiConfig,
+                        candidateProj,
+                        afterTlNext,
+                        capNext.frames,
+                        prompt,
+                        refPass,
+                        controller.signal,
+                        capNext.contactSheetDataUrl
+                      );
+                      const regressed = revNext.overall_score < bestScore;
+                      passHistory.push({
+                        pass: refPass,
+                        overall_score: revNext.overall_score,
+                        verdict: revNext.verdict,
+                        top_fix: revNext.issues[0]?.observation,
+                        reverted: regressed,
+                      });
+
+                      if (regressed) {
+                        // Automatic Reviewer Rollback: revert to the higher-scoring cut!
+                        finalRes = bestRes;
+                        finalProj = bestProj;
+                        finalReview = bestReview;
+                        await persistProject(bestProj, false);
+                        break;
                       }
-                    );
-                    if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
-                    const candidateProj: Project = { ...workingProj, pending_diff: refined.diff };
-                    await persistProject(candidateProj, false);
 
-                    setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
-                    const afterTlNext = materializeDiff(curBaseTl!, refined.diff, true);
-                    const momentsNext = pickInspectionTimestamps(
-                      afterTlNext,
-                      candidateProj,
-                      refined.diff
-                    );
-                    const capNext = await previewCanvasRef.current.captureCompositedStrip(
-                      afterTlNext,
-                      momentsNext
-                    );
-                    if (capNext.frames.length === 0 || controller.signal.aborted) break;
-                    const revNext = await critiqueRenderedFrames(
-                      aiConfig,
-                      candidateProj,
-                      afterTlNext,
-                      capNext.frames,
-                      prompt,
-                      refPass,
-                      controller.signal,
-                      capNext.contactSheetDataUrl
-                    );
-                    const regressed = revNext.overall_score < bestScore;
-                    passHistory.push({
-                      pass: refPass,
-                      overall_score: revNext.overall_score,
-                      verdict: revNext.verdict,
-                      top_fix: revNext.issues[0]?.observation,
-                      reverted: regressed,
-                    });
+                      // Promote improved candidate as new best cut
+                      bestRes = refined;
+                      bestProj = candidateProj;
+                      bestReview = revNext;
+                      bestScore = revNext.overall_score;
+                      finalRes = bestRes;
+                      finalProj = bestProj;
+                      finalReview = bestReview;
+                      latestRev = revNext;
+                      latestSheet = capNext.contactSheetDataUrl;
 
-                    if (regressed) {
-                      // Automatic Reviewer Rollback: revert to the higher-scoring cut!
+                      if (bestScore >= Math.max(88, reviewThreshold)) break;
+                    } catch (passErr) {
+                      console.warn(`[Visual Self-Review] Pass ${refPass} skipped (keeping best ${bestScore}/100):`, passErr);
                       finalRes = bestRes;
                       finalProj = bestProj;
                       finalReview = bestReview;
                       await persistProject(bestProj, false);
                       break;
                     }
-
-                    // Promote improved candidate as new best cut
-                    bestRes = refined;
-                    bestProj = candidateProj;
-                    bestReview = revNext;
-                    bestScore = revNext.overall_score;
-                    finalRes = bestRes;
-                    finalProj = bestProj;
-                    finalReview = bestReview;
-                    latestRev = revNext;
-                    latestSheet = capNext.contactSheetDataUrl;
-
-                    if (bestScore >= Math.max(88, reviewThreshold)) break;
                   }
                 }
               } catch (reviewErr) {
@@ -2923,6 +2999,161 @@ export default function App() {
       cursorTime += 2.8;
     }
   };
+
+  handleNativeDropRef.current = async (paths, zone) => {
+    if (!paths.length) return;
+    flashToast(`Importing ${paths.length} ${paths.length === 1 ? "file" : "files"}...`);
+    try {
+      const curProj = await ensureProjectReady();
+      if (!curProj?.project_dir) {
+        flashToast("Could not create project for dropped files");
+        return;
+      }
+      const res = await importProjectFilePaths({
+        projectDir: curProj.project_dir,
+        paths,
+      });
+      if (res.project) {
+        projectRef.current = res.project;
+        setProject(res.project);
+        setAvailableProjects((prev) =>
+          prev.map((p) =>
+            p.projectDir === res.project.project_dir
+              ? { ...p, assetCount: res.project.assets.length }
+              : p
+          )
+        );
+      }
+
+      const importedAssets = res.assets ?? [];
+      if (zone === "stage" || zone === "timeline") {
+        let placedCount = 0;
+        for (const asset of importedAssets) {
+          if (asset.kind !== "data") {
+            await handleAddAssetToTimeline(asset);
+            placedCount += 1;
+          }
+        }
+        flashToast(
+          placedCount > 0
+            ? `Added ${placedCount} ${placedCount === 1 ? "file" : "files"} to timeline`
+            : `Imported ${importedAssets.length} ${importedAssets.length === 1 ? "file" : "files"}`
+        );
+      } else {
+        flashToast(
+          `Imported ${importedAssets.length} ${importedAssets.length === 1 ? "file" : "files"} to Media Bin`
+        );
+      }
+    } catch (err) {
+      flashToast(err instanceof Error ? err.message : "Failed to import dropped files");
+    }
+  };
+
+  // Tauri v2 native OS drag-and-drop (handles Finder/Explorer drags with zero base64 overhead)
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+
+    const detectZone = (pos?: {
+      x: number;
+      y: number;
+    }): "stage" | "mediabin" | "timeline" | "agent" => {
+      if (!pos) return "stage";
+      const dpr = window.devicePixelRatio || 1;
+      const cssX = pos.x / dpr;
+      const cssY = pos.y / dpr;
+      const el = document.elementFromPoint(cssX, cssY);
+      if (el?.closest('[aria-label="Media Bin"]')) return "mediabin";
+      if (el?.closest('.timeline-panel, [aria-label="Timeline"]')) return "timeline";
+      if (el?.closest(".agent-panel")) return "agent";
+      return "stage";
+    };
+
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (!alive) return;
+        const payload = event.payload;
+        if (payload.type === "enter") {
+          nativeDragCountRef.current = payload.paths.length;
+          setNativeDragOver({
+            zone: detectZone(payload.position),
+            count: payload.paths.length,
+          });
+        } else if (payload.type === "over") {
+          const zone = detectZone(payload.position);
+          setNativeDragOver((prev) =>
+            prev && prev.zone === zone
+              ? prev
+              : { zone, count: nativeDragCountRef.current || 1 }
+          );
+        } else if (payload.type === "leave") {
+          nativeDragCountRef.current = 0;
+          setNativeDragOver(null);
+        } else if (payload.type === "drop") {
+          const zone = detectZone(payload.position);
+          nativeDragCountRef.current = 0;
+          setNativeDragOver(null);
+          if (payload.paths.length > 0) {
+            void handleNativeDropRef.current(payload.paths, zone);
+          }
+        }
+      })
+      .then((fn) => {
+        if (!alive) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      alive = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Browser dev-mode safeguard: prevent dropping OS files outside inner dropzones from navigating away
+  useEffect(() => {
+    if (isDesktopApp()) return;
+    const onWinDragOver = (e: DragEvent) => {
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (types.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    const onWinDrop = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (!types.includes("Files")) return;
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length === 0) return;
+      void (async () => {
+        const added = await handleAttachFiles(files);
+        let placed = 0;
+        for (const att of added) {
+          if (!att.assetId) continue;
+          const a = projectRef.current?.assets.find((x) => x.id === att.assetId);
+          if (a && a.kind !== "data") {
+            await handleAddAssetToTimeline(a);
+            placed += 1;
+          }
+        }
+        if (added.length > 0) {
+          flashToast(
+            placed > 0
+              ? `Added ${placed} ${placed === 1 ? "file" : "files"} to timeline`
+              : `Imported ${added.map((a) => a.name).join(", ")}`
+          );
+        }
+      })();
+    };
+    window.addEventListener("dragover", onWinDragOver);
+    window.addEventListener("drop", onWinDrop);
+    return () => {
+      window.removeEventListener("dragover", onWinDragOver);
+      window.removeEventListener("drop", onWinDrop);
+    };
+  }, [handleAttachFiles, flashToast]);
 
   const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
     if (!project || !activeBaseTimeline) return;
@@ -4320,6 +4551,248 @@ export default function App() {
     />
   );
 
+  const handleAddGraphicAt = useCallback(
+    (atTime: number) => {
+      const newId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const tStart = Math.round(atTime * 10) / 10;
+      void updateActiveTimeline((tl) => ({
+        ...tl,
+        overlays: [
+          ...tl.overlays,
+          {
+            id: newId,
+            kind: "title",
+            animation: "slide_up",
+            timeline_start: tStart,
+            duration: 3.0,
+            text: "Your Title",
+            subtext: "",
+            x: 0.5,
+            y: 0.5,
+            font_size: 52,
+            color: "#FFFFFF",
+            bg_color: "rgba(10,12,18,0.65)",
+            accent_color: "#6c8cff",
+          },
+        ],
+      }));
+      // Nudge playhead +0.45s past entrance fade so the new title is immediately visible on canvas!
+      handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
+      window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
+    },
+    [updateActiveTimeline, handleUserSeek]
+  );
+
+  const handleAutoPolishTimeline = useCallback(() => {
+    const curProj = projectRef.current;
+    if (!curProj) return;
+    void lintAndFixProject(curProj.project_dir, true).then(({ project: p, report }) => {
+      const tl = p.branches[p.active_branch];
+      if (tl) {
+        const paced = polishPacingWithDropsAndJLCuts(tl, p.assets);
+        const nextProj: Project = {
+          ...p,
+          branches: { ...p.branches, [p.active_branch]: paced.timeline },
+        };
+        void persistProject(nextProj, true);
+        const extras: string[] = [];
+        if (paced.dropsAligned > 0) extras.push(`${paced.dropsAligned} drop-synced`);
+        if (paced.jCutsApplied > 0) extras.push(`${paced.jCutsApplied} J-cuts`);
+        flashToast(
+          `Auto-Polish: ${report.score}/100${extras.length ? ` · ${extras.join(", ")}` : ""} (⌘Z to undo)`
+        );
+      } else {
+        void persistProject(p, true);
+        flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
+      }
+    });
+  }, [persistProject, flashToast]);
+
+  const handleNativeMenuActionRef = useRef<(id: string) => void>(() => {});
+  handleNativeMenuActionRef.current = (id: string) => {
+    const curProj = projectRef.current;
+    const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    switch (id) {
+      case "menu.check_updates":
+        void (async () => {
+          const controller = updaterRef.current;
+          if (!controller) return;
+          const targetChannel = effectiveSettingsRef.current.updates.channel;
+          const res = await controller.checkForUpdates({
+            channel: targetChannel,
+            silent: false,
+            autoDownload: effectiveSettingsRef.current.updates.autoDownload,
+          });
+          if (res.phase === "up_to_date") {
+            flashToast(
+              `✓ OpenVideo v${res.currentVersion} is up to date (${targetChannel === "beta" ? "Beta" : "Stable"})`
+            );
+          } else if (res.update) {
+            setShowUpdateModal(true);
+          } else if (res.error) {
+            flashToast(`Update check failed: ${res.error}`);
+          }
+        })();
+        break;
+      case "menu.settings":
+        setSettingsModalTab((prev) => (prev ? null : "ai"));
+        break;
+      case "menu.connectors":
+        setConnectorsModalTab("gdrive");
+        break;
+      case "menu.new_project":
+        stableCreateBlankProject();
+        break;
+      case "menu.open_folder":
+        setShowOpenModal(true);
+        break;
+      case "menu.import_media":
+        if (layoutMode === "medium") selectMediumRightTab("media");
+        else if (layoutMode === "compact") selectCompactTab("media");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("cutgraph:import-media"));
+        });
+        break;
+      case "menu.import_web":
+        if (layoutMode === "medium") selectMediumRightTab("media");
+        else if (layoutMode === "compact") selectCompactTab("media");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("cutgraph:open-web-import"));
+        });
+        break;
+      case "menu.save_project":
+        if (curProj) {
+          void saveProject(curProj);
+          flashToast("✓ Project saved (⌘S)");
+        }
+        break;
+      case "menu.export_video":
+        if (
+          curProj &&
+          curTl &&
+          (curTl.video_clips.length > 0 || curTl.overlays.length > 0)
+        ) {
+          setShowExportModal(true);
+        } else {
+          flashToast("Add clips or graphics to the timeline before exporting");
+        }
+        break;
+      case "menu.undo_timeline":
+        if (undoStackRef.current.length > 0) {
+          handleUndo();
+          flashToast("↩ Undid edit");
+        } else {
+          flashToast("Nothing to undo");
+        }
+        break;
+      case "menu.redo_timeline":
+        if (redoStackRef.current.length > 0) {
+          handleRedo();
+          flashToast("↪ Redid edit");
+        } else {
+          flashToast("Nothing to redo");
+        }
+        break;
+      case "menu.inline_edit":
+        setCmdKOpen((v) => !v);
+        break;
+      case "menu.split_clip": {
+        const didSplit = handleSplitAtPlayhead();
+        flashToast(
+          didSplit
+            ? `✂ Split clip at ${currentTimeRef.current.toFixed(1)}s`
+            : "Move playhead inside a clip to split"
+        );
+        break;
+      }
+      case "menu.duplicate_clip":
+        if (selectedClipId && curProj && curTl) {
+          const duped = duplicateClipInTimeline(curTl, selectedClipId);
+          void persistProject({
+            ...curProj,
+            branches: { ...curProj.branches, [curProj.active_branch]: duped },
+          });
+          flashToast("Duplicated clip (⌘D)");
+        } else {
+          flashToast("Select a clip on the timeline to duplicate");
+        }
+        break;
+      case "menu.add_graphic":
+        if (curTl) {
+          handleAddGraphicAt(currentTimeRef.current);
+        }
+        break;
+      case "menu.reframe_vertical":
+        if (curTl) stableCreateVerticalBranch();
+        break;
+      case "menu.auto_polish":
+        handleAutoPolishTimeline();
+        break;
+      case "menu.color_match":
+        if (curTl) stableColorMatchClips();
+        break;
+      case "menu.auto_captions":
+        if (curTl) stableGenerateCaptions(effectiveSettingsRef.current.audio.defaultCaptionStyle);
+        break;
+      case "menu.view_tracks":
+      case "menu.view_cards":
+      case "menu.view_transcript": {
+        const mode =
+          id === "menu.view_tracks"
+            ? "tracks"
+            : id === "menu.view_cards"
+            ? "beats"
+            : "transcript";
+        if (layoutMode === "compact") selectCompactTab("timeline");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("cutgraph:set-timeline-view", { detail: mode }));
+        });
+        break;
+      }
+      case "menu.zoom_in":
+        window.dispatchEvent(new CustomEvent("cutgraph:timeline-zoom", { detail: { delta: 8 } }));
+        break;
+      case "menu.zoom_out":
+        window.dispatchEvent(new CustomEvent("cutgraph:timeline-zoom", { detail: { delta: -8 } }));
+        break;
+      case "menu.zoom_fit":
+        window.dispatchEvent(new CustomEvent("cutgraph:timeline-zoom", { detail: { fit: true } }));
+        break;
+      case "menu.toggle_snap":
+        window.dispatchEvent(new CustomEvent("cutgraph:toggle-snap"));
+        break;
+      case "menu.shortcuts":
+        setShowShortcutsModal((v) => !v);
+        break;
+      case "menu.release_notes":
+        void handleOpenReleasePage();
+        break;
+    }
+  };
+
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<string>("openvideo://menu-action", (event) => {
+      if (typeof event.payload === "string") {
+        handleNativeMenuActionRef.current(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   return (
     <div
       className={`studio-shell layout-${layoutMode}`}
@@ -4362,7 +4835,7 @@ export default function App() {
                 aria-selected={compactTab === t}
                 className={`pill-btn ${compactTab === t ? "active" : ""}`}
                 style={{ flex: 1, textAlign: "center" }}
-                onClick={() => setCompactTab(t)}
+                onClick={() => selectCompactTab(t)}
               >
                 {t === "agent"
                   ? "Video Agent"
@@ -4373,11 +4846,16 @@ export default function App() {
             ))}
           </div>
           <div className="compact-drawer">
-            {compactTab === "agent"
-              ? agentEl
-              : compactTab === "media"
-              ? mediaBinEl
-              : timelineEl}
+            <div
+              key={compactTab}
+              className={`drawer-tab-pane${compactTabDir !== "none" ? ` ui-tab-panel ui-tab-panel--${compactTabDir}` : ""}`}
+            >
+              {compactTab === "agent"
+                ? agentEl
+                : compactTab === "media"
+                ? mediaBinEl
+                : timelineEl}
+            </div>
           </div>
         </>
       ) : layoutMode === "medium" ? (
@@ -4389,19 +4867,24 @@ export default function App() {
                 <button
                   className={`pill-btn ${mediumRightTab === "agent" ? "active" : ""}`}
                   style={{ flex: 1 }}
-                  onClick={() => setMediumRightTab("agent")}
+                  onClick={() => selectMediumRightTab("agent")}
                 >
                   Video Agent
                 </button>
                 <button
                   className={`pill-btn ${mediumRightTab === "media" ? "active" : ""}`}
                   style={{ flex: 1 }}
-                  onClick={() => setMediumRightTab("media")}
+                  onClick={() => selectMediumRightTab("media")}
                 >
                   Media ({project?.assets.length ?? 0})
                 </button>
               </div>
-              {mediumRightTab === "agent" ? agentEl : mediaBinEl}
+              <div
+                key={mediumRightTab}
+                className={`drawer-tab-pane${mediumTabDir !== "none" ? ` ui-tab-panel ui-tab-panel--${mediumTabDir}` : ""}`}
+              >
+                {mediumRightTab === "agent" ? agentEl : mediaBinEl}
+              </div>
             </div>
           </main>
           {timelineEl}
@@ -4511,6 +4994,23 @@ export default function App() {
           }}
           onClose={() => setShowExportModal(false)}
         />
+      )}
+      {nativeDragOver && (
+        <div className="native-drop-overlay" aria-live="polite" data-testid="native-drop-overlay">
+          <div className="native-drop-card">
+            <Upload size={22} color="var(--accent)" />
+            <div className="native-drop-title">
+              {nativeDragOver.zone === "mediabin"
+                ? `Drop ${nativeDragOver.count || ""} ${nativeDragOver.count === 1 ? "file" : "files"} into Media Bin`
+                : nativeDragOver.zone === "agent"
+                ? `Drop ${nativeDragOver.count || ""} ${nativeDragOver.count === 1 ? "file" : "files"} to import`
+                : `Drop ${nativeDragOver.count || ""} ${nativeDragOver.count === 1 ? "file" : "files"} to add to timeline`}
+            </div>
+            <div className="native-drop-hint">
+              MP4, MOV, WebM, PNG, JPG, WebP, HEIC, MP3, WAV, or folders
+            </div>
+          </div>
+        </div>
       )}
       {shortcutToast && (
         <div className="shortcut-toast" role="status" data-testid="shortcut-toast">

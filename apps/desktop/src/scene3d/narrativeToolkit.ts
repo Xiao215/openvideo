@@ -98,7 +98,7 @@ export interface NarrativePrimitives {
   subtitleBar: (
     primary: string,
     secondary?: string,
-    opts?: { style?: "capsule" | "bilingual" | "broadcast"; accentColor?: string; yRatio?: number }
+    opts?: { style?: "clean" | "capsule" | "bilingual" | "broadcast"; accentColor?: string; yRatio?: number }
   ) => void;
   badgePop: (
     title: string,
@@ -999,11 +999,27 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
   const subtitleBar: NarrativePrimitives["subtitleBar"] = (primary, secondary, opts = {}) => {
     if (!primary.trim()) return;
-    const style = opts.style || (secondary ? "bilingual" : "capsule");
+    const style = opts.style || (secondary ? "bilingual" : "clean");
     const cy = h * (opts.yRatio ?? 0.91);
 
     ctx.save();
-    if (style === "capsule") {
+    if (style === "clean") {
+      // Unboxed editorial / documentary cinema subtitle with soft feathered shadow (zero box, zero cartoon outline)
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
+      ctx.shadowBlur = 14 * s;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 2 * s;
+      if (secondary) {
+        ctx.font = `500 ${Math.round(21 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
+        ctx.fillText(secondary, w / 2, cy - 26 * s, w * 0.86);
+      }
+      ctx.font = `600 ${Math.round(34 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(primary, w / 2, secondary ? cy + 10 * s : cy, w * 0.88);
+    } else if (style === "capsule") {
       ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
       const tw = ctx.measureText(primary).width + 44 * s;
       const th = 50 * s;

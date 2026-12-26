@@ -1160,14 +1160,20 @@ function createToolkit(
     const numMatch = value.match(/^([^0-9.-]*)(-?[0-9][0-9,]*(?:\.[0-9]+)?)(.*)$/);
     let shown = value;
     if (numMatch) {
-      const prefix = numMatch[1] || "";
-      const rawNum = Number((numMatch[2] || "0").replace(/,/g, ""));
-      const suffix = numMatch[3] || "";
-      const hasDec = (numMatch[2] || "").includes(".");
-      const cur = rawNum * prog;
-      shown = `${prefix}${
-        hasDec ? cur.toFixed(1) : Math.round(cur).toLocaleString("en-US")
-      }${suffix}`;
+      if (prog >= 0.99) {
+        shown = value;
+      } else {
+        const prefix = numMatch[1] || "";
+        const rawNumStr = numMatch[2] || "0";
+        const rawNum = Number(rawNumStr.replace(/,/g, ""));
+        const suffix = numMatch[3] || "";
+        const decIdx = rawNumStr.indexOf(".");
+        const decPlaces = decIdx >= 0 ? rawNumStr.length - decIdx - 1 : 0;
+        const cur = rawNum * prog;
+        shown = `${prefix}${
+          decPlaces > 0 ? cur.toFixed(decPlaces) : Math.round(cur).toLocaleString("en-US")
+        }${suffix}`;
+      }
     }
 
     ctx.save();

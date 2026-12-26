@@ -64,11 +64,19 @@ export const MediaBin = memo(function MediaBin({
 }: MediaBinProps) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<"video" | "audio">("video");
+  const [tabDir, setTabDir] = useState<"none" | "left" | "right">("none");
   const [showCulled, setShowCulled] = useState(false);
 
   // Unified "+ Add" popover & inline "Import from Web" drawer
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [webImportOpen, setWebImportOpen] = useState(false);
+  const [webViewDir, setWebViewDir] = useState<"none" | "left" | "right">("none");
+
+  const selectTab = (next: "video" | "audio") => {
+    if (next === tab) return;
+    setTabDir(next === "audio" ? "right" : "left");
+    setTab(next);
+  };
   const [webKind, setWebKind] = useState<"video" | "photo" | "audio_bgm" | "audio_sfx">("video");
   const [webQuery, setWebQuery] = useState("");
   const [urlMode, setUrlMode] = useState<"video" | "audio">("audio");
@@ -115,6 +123,28 @@ export const MediaBin = memo(function MediaBin({
   };
 
   useEffect(() => () => stopAudioPreview(), []);
+
+  useEffect(() => {
+    const onImportMedia = () => {
+      setAddMenuOpen(false);
+      if (onUploadFiles) {
+        uploadInputRef.current?.click();
+      }
+    };
+    const onOpenWebImport = () => {
+      setAddMenuOpen(false);
+      setWebError(null);
+      setWebViewDir("right");
+      setWebImportOpen(true);
+      setTimeout(() => webInputRef.current?.focus(), 20);
+    };
+    window.addEventListener("cutgraph:import-media", onImportMedia);
+    window.addEventListener("cutgraph:open-web-import", onOpenWebImport);
+    return () => {
+      window.removeEventListener("cutgraph:import-media", onImportMedia);
+      window.removeEventListener("cutgraph:open-web-import", onOpenWebImport);
+    };
+  }, [onUploadFiles]);
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -195,12 +225,14 @@ export const MediaBin = memo(function MediaBin({
     setWebError(null);
     setWebKind(tab === "audio" ? "audio_bgm" : "video");
     setUrlMode(tab === "audio" ? "audio" : "video");
+    setWebViewDir("right");
     setWebImportOpen(true);
     setTimeout(() => webInputRef.current?.focus(), 20);
   };
 
   const closeWebImport = () => {
     stopAudioPreview();
+    setWebViewDir("left");
     setWebImportOpen(false);
     setWebError(null);
   };
@@ -214,7 +246,9 @@ export const MediaBin = memo(function MediaBin({
       if (!onImportOnlineResource) {
         await onAddAudioUrl(q);
         setWebQuery("");
+        setWebViewDir("left");
         setWebImportOpen(false);
+        setTabDir("none");
         setTab("audio");
         return;
       }
@@ -231,7 +265,9 @@ export const MediaBin = memo(function MediaBin({
         if (added) {
           setWebQuery("");
           setUrlRange("");
+          setWebViewDir("left");
           setWebImportOpen(false);
+          setTabDir("none");
           setTab(added.kind === "audio" ? "audio" : "video");
         }
       } catch (err) {
@@ -560,7 +596,10 @@ export const MediaBin = memo(function MediaBin({
       </div>
 
       {webImportOpen ? (
-        <>
+        <div
+          key="web-import"
+          className={`mediabin-view-pane${webViewDir !== "none" ? ` ui-tab-panel ui-tab-panel--${webViewDir}` : ""}`}
+        >
           <div className="mediabin-subbar">
             <button
               type="button"
@@ -790,16 +829,19 @@ export const MediaBin = memo(function MediaBin({
               )}
             </div>
           </div>
-        </>
+        </div>
       ) : (
-        <>
+        <div
+          key="library"
+          className={`mediabin-view-pane${webViewDir !== "none" ? ` ui-tab-panel ui-tab-panel--${webViewDir}` : ""}`}
+        >
           <div className="mediabin-controls">
             <div className="pill-group" style={{ width: "100%" }}>
               <button
                 type="button"
                 className={`pill-btn ${tab === "video" ? "active" : ""}`}
                 style={{ flex: 1, fontSize: 11, padding: "4px 4px", whiteSpace: "nowrap" }}
-                onClick={() => setTab("video")}
+                onClick={() => selectTab("video")}
                 data-testid="mediabin-video-tab"
               >
                 Video{counts.visual > 0 ? ` ${counts.visual}` : ""}
@@ -808,7 +850,7 @@ export const MediaBin = memo(function MediaBin({
                 type="button"
                 className={`pill-btn ${tab === "audio" ? "active" : ""}`}
                 style={{ flex: 1, fontSize: 11, padding: "4px 4px", whiteSpace: "nowrap" }}
-                onClick={() => setTab("audio")}
+                onClick={() => selectTab("audio")}
                 data-testid="mediabin-audio-tab"
               >
                 Audio{counts.audio > 0 ? ` ${counts.audio}` : ""}
@@ -840,6 +882,10 @@ export const MediaBin = memo(function MediaBin({
           </div>
 
           <div className="panel-scroll">
+            <div
+              key={tab}
+              className={tabDir !== "none" ? `ui-tab-panel ui-tab-panel--${tabDir}` : undefined}
+            >
             {tab === "audio" ? (
               filteredAudio.length === 0 ? (
                 <div className="empty-state" style={{ padding: "24px 14px" }}>
@@ -1015,7 +1061,7 @@ export const MediaBin = memo(function MediaBin({
                       {showCulled ? "Hide culled" : `Show ${counts.culled} culled`}
                     </button>
                     {showCulled && filteredCulled.length > 0 && (
-                      <div className="media-grid">
+                      <div className="media-grid ui-reveal-in">
                         {filteredCulled.map(renderMediaCard)}
                       </div>
                     )}
@@ -1023,8 +1069,9 @@ export const MediaBin = memo(function MediaBin({
                 )}
               </div>
             )}
+            </div>
           </div>
-        </>
+        </div>
       )}
     </aside>
   );

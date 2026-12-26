@@ -44,7 +44,13 @@ pub fn render_timeline_to_mp4(
     let h = timeline.height.max(320);
     let fps = timeline.fps.clamp(24, 60);
 
-    // Stage 1: Render each V1 segment in parallel with deterministic content-hash caching
+    // Stage 1: Render each V1 segment in parallel with deterministic content-hash caching.
+    // When transitions are present, add an exact `extra_tail` handle equal to the next clip's
+    // xfade overlap so every cut lands on its exact `timeline_start` with 0.00s overlay/audio drift!
+    let has_v1_transitions = v1
+        .iter()
+        .skip(1)
+        .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
     let seg_paths: Vec<Result<PathBuf>> = v1
         .par_iter()
         .enumerate()
@@ -52,13 +58,18 @@ pub fn render_timeline_to_mp4(
             let asset = asset_map
                 .get(clip.asset_id.as_str())
                 .ok_or_else(|| anyhow!("Missing asset '{}'", clip.asset_id))?;
-            let sig = segment_cache_key(clip, asset, w, h, fps);
+            let extra_tail = if has_v1_transitions && idx + 1 < v1.len() {
+                transition_overlap_sec(v1[idx + 1])
+            } else {
+                0.0
+            };
+            let sig = segment_cache_key(clip, asset, w, h, fps, extra_tail);
             let seg_path = opts.work_dir.join(format!("seg_{idx:03}_{sig:016x}.mp4"));
             let cached = fs::metadata(&seg_path)
                 .map(|m| m.len() > 2048)
                 .unwrap_or(false);
             if !cached {
-                render_single_segment(clip, asset, w, h, fps, &seg_path)?;
+                render_single_segment(clip, asset, w, h, fps, extra_tail, &seg_path)?;
             }
             Ok(seg_path)
         })
@@ -135,7 +146,7 @@ pub fn render_timeline_to_mp4(
                 }
             };
             let v2_path = opts.work_dir.join(format!("v2_{idx:02}_{}.mp4", clip.id));
-            if render_single_segment(clip, asset, cw, ch, fps, &v2_path).is_ok() {
+            if render_single_segment(clip, asset, cw, ch, fps, 0.0, &v2_path).is_ok() {
                 v2_rendered.push((v2_path, *clip));
             }
         }
@@ -452,9 +463,10 @@ fn render_single_segment(
     w: u32,
     h: u32,
     fps: u32,
+    extra_tail: f64,
     out_path: &Path,
 ) -> Result<()> {
-    let dur = clip.duration.max(0.4);
+    let dur = clip.duration.max(0.4) + extra_tail.max(0.0);
     let frames = ((dur * fps as f64).round() as u32).max(1);
     let src = match asset.kind {
         // Always render final MP4 video segments from the full-resolution original source (not the 720p scrub proxy!)
@@ -635,7 +647,11 @@ fn render_single_segment(
                     "scale='trunc(iw*{z_expr}/2)*2:trunc(ih*{z_expr}/2)*2':eval=frame,crop={w}:{h}:'(iw-{w})*{fx_expr}':'(ih-{h})*{fy_expr}'"
                 ));
             }
-            chain_parts.push(format!("fps={fps}{eq},format=yuv420p"));
+            // Pad tail with cloned last frame so clips near source EOF never come up short and desync overlays/audio
+            let pad_sec = (dur + 0.5).min(12.0);
+            chain_parts.push(format!(
+                "tpad=stop_mode=clone:stop_duration={pad_sec:.2},trim=0:{dur:.3},setpts=PTS-STARTPTS,fps={fps}{eq},format=yuv420p"
+            ));
             let vf = chain_parts.join(",");
             cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
                 .arg(src)
@@ -713,13 +729,21 @@ fn detect_baked_pillarbox(thumb_path: &str) -> Option<(f64, f64)> {
     None
 }
 
-fn segment_cache_key(clip: &VideoClip, asset: &MediaAsset, w: u32, h: u32, fps: u32) -> u64 {
+fn segment_cache_key(
+    clip: &VideoClip,
+    asset: &MediaAsset,
+    w: u32,
+    h: u32,
+    fps: u32,
+    extra_tail: f64,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     asset.proxy_path.hash(&mut hasher);
     asset.path.hash(&mut hasher);
     w.hash(&mut hasher);
     h.hash(&mut hasher);
     fps.hash(&mut hasher);
+    extra_tail.to_bits().hash(&mut hasher);
     if let Ok(serialized) = serde_json::to_string(clip) {
         serialized.hash(&mut hasher);
     }
@@ -742,19 +766,9 @@ pub fn compute_stitched_duration(clips: &[&VideoClip]) -> f64 {
     if clips.is_empty() {
         return 0.0;
     }
-    let has_transitions = clips
-        .iter()
-        .skip(1)
-        .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
-    if !has_transitions {
-        return clips.iter().map(|c| c.duration.max(0.4)).sum();
-    }
-    let mut running = clips[0].duration.max(0.4);
-    for clip in clips.iter().skip(1) {
-        let trans_d = transition_overlap_sec(clip);
-        running = (running - trans_d).max(0.0) + clip.duration.max(0.4);
-    }
-    running
+    // Every transition overlap is compensated by an equal tail handle on the preceding segment,
+    // so stitched V1 duration preserves the exact timeline duration with 0.00s audio/overlay drift.
+    clips.iter().map(|c| c.duration.max(0.4)).sum()
 }
 
 fn transition_overlap_sec(clip: &VideoClip) -> f64 {
@@ -1112,12 +1126,12 @@ mod tests {
     }
 
     #[test]
-    fn stitched_duration_accounts_for_xfade_overlaps() {
+    fn stitched_duration_preserves_exact_timeline_sync_across_xfades() {
         let c1 = mk_clip("c1", 3.0, TransitionKind::Cut, 0.0);
         let c2 = mk_clip("c2", 3.0, TransitionKind::Crossfade, 0.5);
         let c3 = mk_clip("c3", 3.0, TransitionKind::Cut, 0.0);
         let dur = compute_stitched_duration(&[&c1, &c2, &c3]);
-        assert!((dur - 8.46).abs() < 0.05);
+        assert!((dur - 9.0).abs() < 0.01);
     }
 
     #[test]
