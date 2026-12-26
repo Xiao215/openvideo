@@ -48,7 +48,7 @@ export const TranscriptView = memo(function TranscriptView({
   onSynthesizeScript,
   busy = false,
 }: TranscriptViewProps) {
-  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("pop");
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("clean");
   const [selectedStart, setSelectedStart] = useState<number | null>(null);
   const [selectedEnd, setSelectedEnd] = useState<number | null>(null);
   const [scriptOpen, setScriptOpen] = useState(false);
@@ -143,7 +143,7 @@ export const TranscriptView = memo(function TranscriptView({
           {segments.length > 0 && (
             <>
               <div className="pill-group" title="Caption animation style">
-                {(["pop", "clean", "cinema"] as const).map((s) => (
+                {(["clean", "pop", "cinema"] as const).map((s) => (
                   <button
                     key={s}
                     type="button"

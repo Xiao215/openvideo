@@ -445,38 +445,36 @@ function buildWordCaptionCanvasCode(
   isVertical: boolean
 ): string {
   const wordsJson = JSON.stringify(phraseWords);
-  const yNorm = isVertical ? 0.74 : 0.85;
-  const fontScale = isVertical ? 0.056 : 0.044;
+  const yNorm = isVertical ? 0.76 : 0.87;
+  const fontScale = isVertical ? 0.048 : 0.036;
 
   return `
 const words = ${wordsJson};
 const styleMode = ${JSON.stringify(style)};
-const fadeIn = Math.min(1, t / 0.14);
-const fadeOut = Math.min(1, Math.max(0, (dur - t) / 0.14));
+const fadeIn = Math.min(1, t / 0.16);
+const fadeOut = Math.min(1, Math.max(0, (dur - t) / 0.16));
 const alpha = Math.min(fadeIn, fadeOut);
 if (alpha <= 0.01) return;
 
 ctx.save();
 ctx.globalAlpha = alpha;
 const basePx = Math.round(Math.min(w, h) * ${fontScale});
-const weight = styleMode === "pop" ? 800 : styleMode === "cinema" ? 600 : 700;
-const fontFace = styleMode === "cinema"
-  ? weight + " " + basePx + "px 'SF Pro Display', 'Inter', system-ui, sans-serif"
-  : weight + " " + basePx + "px 'SF Pro Rounded', 'Inter', system-ui, sans-serif";
+const weight = styleMode === "pop" ? 700 : styleMode === "cinema" ? 500 : 600;
+const fontFace = weight + " " + basePx + "px -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'PingFang SC', sans-serif";
 ctx.font = fontFace;
 ctx.textBaseline = "middle";
 
-const spaceW = ctx.measureText(" ").width * 1.45;
+const spaceW = Math.round(basePx * 0.34);
 const measured = words.map((item) => ({
   ...item,
   width: ctx.measureText(item.word).width,
 }));
 const totalW = measured.reduce((s, item) => s + item.width, 0) + Math.max(0, measured.length - 1) * spaceW;
 const centerY = h * ${yNorm};
-const slideY = (1 - Math.min(1, t / 0.18)) * 10;
-const y = centerY + slideY;
+const easeIn = 1 - Math.pow(1 - Math.min(1, t / 0.2), 3);
+const y = centerY + (1 - easeIn) * 8;
 
-// Pick exactly one active word so adjacent highlight pills never overlap
+// Select exactly one active word for clean, jitter-free word-by-word emphasis
 let activeIdx = measured.findIndex((item) => t >= item.relStart && t < item.relEnd);
 if (activeIdx < 0) {
   for (let i = measured.length - 1; i >= 0; i--) {
@@ -487,26 +485,29 @@ if (activeIdx < 0) {
   }
 }
 
-// Backdrop pill / cinema bar
-const padX = Math.round(basePx * 0.6);
-const padY = Math.round(basePx * 0.36);
-const boxW = Math.min(w * 0.9, totalW + padX * 2);
-const boxH = basePx + padY * 2;
-const boxX = (w - boxW) * 0.5;
-const boxY = y - boxH * 0.5;
+if (styleMode === "clean" || styleMode === "bilingual") {
+  // Editorial frosted dark capsule (Apple TV+ / modern YouTube aesthetic)
+  const padX = Math.round(basePx * 0.65);
+  const padY = Math.round(basePx * 0.36);
+  const boxW = Math.min(w * 0.88, totalW + padX * 2);
+  const boxH = basePx + padY * 2;
+  const boxX = (w - boxW) * 0.5;
+  const boxY = y - boxH * 0.5;
 
-if (styleMode === "cinema") {
-  ctx.fillStyle = "rgba(8, 10, 14, 0.78)";
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+  ctx.shadowBlur = 22;
+  ctx.shadowOffsetY = 6;
+  ctx.fillStyle = "rgba(10, 12, 16, 0.68)";
   ctx.beginPath();
-  ctx.roundRect(boxX, boxY, boxW, boxH, 8);
+  ctx.roundRect(boxX, boxY, boxW, boxH, Math.round(boxH * 0.28));
   ctx.fill();
-} else if (styleMode === "clean" || styleMode === "bilingual") {
-  ctx.fillStyle = "rgba(10, 12, 18, 0.72)";
+  ctx.restore();
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(boxX, boxY, boxW, boxH, 14);
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-  ctx.lineWidth = 1.5;
+  ctx.roundRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1, Math.round(boxH * 0.28));
   ctx.stroke();
 }
 
@@ -517,43 +518,53 @@ for (let i = 0; i < measured.length; i++) {
   const isPast = activeIdx >= 0 && i < activeIdx;
   const wordCenterX = curX + item.width * 0.5;
 
-  if (isActive && styleMode === "pop") {
-    const prog = Math.min(1, Math.max(0, (t - item.relStart) / 0.12));
-    const scale = 1 + 0.1 * Math.sin(prog * Math.PI * 0.5);
-    ctx.save();
+  ctx.save();
+  if (styleMode === "pop") {
+    // Sleek kinetic color-shift + gentle 1.07x pop (zero chunky box, soft cinema drop shadow)
+    const prog = isActive ? Math.min(1, Math.max(0, (t - item.relStart) / 0.12)) : 0;
+    const scale = isActive ? 1 + 0.07 * Math.sin(prog * Math.PI * 0.5) : 1;
     ctx.translate(wordCenterX, y);
     ctx.scale(scale, scale);
-    ctx.fillStyle = "#f5b642";
-    ctx.beginPath();
-    ctx.roundRect(-item.width * 0.5 - 8, -basePx * 0.6, item.width + 16, basePx * 1.2, 9);
-    ctx.fill();
-    ctx.fillStyle = "#0a0c10";
     ctx.textAlign = "center";
-    ctx.fillText(item.word, 0, 1);
-    ctx.restore();
-  } else {
-    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = isActive
+      ? "#fde047"
+      : isPast
+      ? "#ffffff"
+      : "rgba(255, 255, 255, 0.72)";
+    ctx.fillText(item.word, 0, 0);
+  } else if (styleMode === "cinema") {
+    // Pure film subtitle: crisp optical white with soft dark feathering, no boxes
     ctx.textAlign = "left";
-    if (styleMode === "pop") {
-      ctx.lineWidth = Math.max(4, Math.round(basePx * 0.14));
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
-      ctx.lineJoin = "round";
-      ctx.strokeText(item.word, curX, y);
-      ctx.fillStyle = isPast ? "#ffffff" : "rgba(255, 255, 255, 0.92)";
-      ctx.fillText(item.word, curX, y);
-    } else if (isActive) {
-      ctx.fillStyle = styleMode === "cinema" ? "#f5b642" : "#6c8cff";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 2;
+    ctx.fillStyle = isActive
+      ? "#ffffff"
+      : isPast
+      ? "rgba(255, 255, 255, 0.9)"
+      : "rgba(255, 255, 255, 0.62)";
+    ctx.fillText(item.word, curX, y);
+  } else {
+    // Clean Editorial: active word gets pure white + subtle glowing accent underline
+    ctx.textAlign = "left";
+    ctx.fillStyle = isActive
+      ? "#ffffff"
+      : isPast
+      ? "rgba(255, 255, 255, 0.92)"
+      : "rgba(255, 255, 255, 0.5)";
+    ctx.fillText(item.word, curX, y);
+    if (isActive) {
+      const barY = y + basePx * 0.56;
+      ctx.fillStyle = "rgba(108, 140, 255, 0.92)";
       ctx.beginPath();
-      ctx.roundRect(curX - 6, y - basePx * 0.58, item.width + 12, basePx * 1.16, 7);
+      ctx.roundRect(curX, barY, item.width, Math.max(2, Math.round(basePx * 0.065)), 2);
       ctx.fill();
-      ctx.fillStyle = styleMode === "cinema" ? "#0b0d12" : "#ffffff";
-      ctx.fillText(item.word, curX, y);
-    } else {
-      ctx.fillStyle = isPast ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.74)";
-      ctx.fillText(item.word, curX, y);
     }
-    ctx.restore();
   }
+  ctx.restore();
   curX += item.width + spaceW;
 }
 ctx.restore();
@@ -567,7 +578,7 @@ ctx.restore();
 export function generateWordCaptions(
   tl: Timeline,
   assets: MediaAsset[],
-  style: CaptionStyle = "pop"
+  style: CaptionStyle = "clean"
 ): { timeline: Timeline; count: number } {
   const segments = buildTimelineTranscript(tl, assets);
   const allWords = segments.flatMap((s) => s.words).sort((a, b) => a.timeline_start - b.timeline_start);

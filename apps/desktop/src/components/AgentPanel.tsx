@@ -458,7 +458,7 @@ export const AgentPanel = memo(function AgentPanel({
       case "/captions": {
         const s = args.trim().toLowerCase();
         const style: CaptionStyle =
-          s === "clean" || s === "cinema" || s === "bilingual" ? s : "pop";
+          s === "pop" || s === "cinema" || s === "bilingual" ? s : "clean";
         onGenerateCaptions?.(style);
         return true;
       }
