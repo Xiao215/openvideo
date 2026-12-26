@@ -3550,8 +3550,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .graphic-swatch-dot {
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
+  min-width: 13px;
+  min-height: 13px;
+  padding: 0;
+  margin: 0;
+  aspect-ratio: 1 / 1;
+  flex-shrink: 0;
+  display: inline-block;
   border-radius: 50%;
   border: 1.5px solid rgba(0, 0, 0, 0.5);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
