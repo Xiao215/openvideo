@@ -4611,3 +4611,77 @@ input[type="range"]::-webkit-slider-thumb:hover {
     grid-template-columns: 1fr;
   }
 }
+
+/* Snappy Dropdown & Popover Micro-Animations */
+@keyframes dropdownPopDown {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dropdownPopUp {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.studio-select-menu,
+.mediabin-add-menu,
+.clip-context-menu {
+  transform-origin: top center;
+  animation: dropdownPopDown 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
+}
+
+.mediabin-add-menu {
+  transform-origin: top right;
+}
+
+.clip-context-menu {
+  transform-origin: top left;
+}
+
+.studio-select-menu.up,
+.add-context-menu,
+.composer-popover,
+.style-popover,
+.clip-more-popover,
+.tools-popover {
+  transform-origin: bottom center;
+  animation: dropdownPopUp 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
+}
+
+.add-context-menu {
+  transform-origin: bottom left;
+}
+
+.style-popover,
+.clip-more-popover,
+.tools-popover {
+  transform-origin: bottom right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-select-menu,
+  .studio-select-menu.up,
+  .mediabin-add-menu,
+  .clip-context-menu,
+  .add-context-menu,
+  .composer-popover,
+  .style-popover,
+  .clip-more-popover,
+  .tools-popover {
+    animation: none;
+  }
+}
