@@ -46,6 +46,8 @@ import {
   assetById,
   BUILTIN_SKILLS,
   type AgentMessage,
+  type AgentThinkingStep,
+  type AgentThinkingTrace,
   type AutonomyMode,
   type CaptionStyle,
   type ChatAttachment,
@@ -135,7 +137,73 @@ interface AgentPanelProps {
   hasClips: boolean;
   busy: boolean;
   busyLabel: string;
+  liveThinking?: {
+    startedAt: number;
+    steps: AgentThinkingStep[];
+    reasoning: string;
+  } | null;
   aiConnected: boolean;
+}
+
+function fmtThoughtDur(ms: number): string {
+  const sec = Math.max(0.1, ms / 1000);
+  if (sec < 1) return "<1s";
+  return `${Math.round(sec)}s`;
+}
+
+function ThinkingDisclosure({ trace }: { trace: AgentThinkingTrace }) {
+  const [open, setOpen] = useState(false);
+  const stepCount = trace.steps.length;
+  return (
+    <div className={`thinking-disclosure ${open ? "open" : ""}`} data-testid="thinking-disclosure">
+      <button
+        type="button"
+        className="thinking-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <span className="thinking-toggle-left">
+          <Sparkles size={11} />
+          <span>
+            Thought for {fmtThoughtDur(trace.durationMs)}
+            {stepCount > 1 ? ` · ${stepCount} steps` : ""}
+          </span>
+        </span>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </button>
+      {open && (
+        <div className="thinking-body">
+          {trace.steps.length > 0 && (
+            <div className="thinking-steps-list">
+              {trace.steps.map((s, idx) => (
+                <div key={idx} className="thinking-step-row">
+                  <span className={`thinking-step-icon ${s.status}`}>
+                    {s.status === "done" ? (
+                      <Check size={10} />
+                    ) : s.status === "error" ? (
+                      <X size={10} />
+                    ) : (
+                      <Loader2 size={10} className="spin-live" />
+                    )}
+                  </span>
+                  <span className="thinking-step-label">{s.label}</span>
+                  {s.detail && <span className="thinking-step-detail">{s.detail}</span>}
+                  {typeof s.durationMs === "number" && (
+                    <span className="thinking-step-dur">
+                      {(s.durationMs / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {trace.reasoning && (
+            <div className="thinking-reasoning">{trace.reasoning}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function slashIcon(command: string) {
@@ -236,6 +304,7 @@ export const AgentPanel = memo(function AgentPanel({
   hasClips,
   busy,
   busyLabel,
+  liveThinking,
   aiConnected,
 }: AgentPanelProps) {
   const [prompt, setPrompt] = useState("");
@@ -917,6 +986,9 @@ export const AgentPanel = memo(function AgentPanel({
                   <span>OpenVideo Director</span>
                 </div>
               )}
+              {m.role === "assistant" && m.thinking && (
+                <ThinkingDisclosure trace={m.thinking} />
+              )}
               {m.attachments && m.attachments.length > 0 && (
                 <div className="chat-msg-attachments">
                   {m.attachments.map((att) => (
@@ -1254,40 +1326,57 @@ export const AgentPanel = memo(function AgentPanel({
 
         {busy && (
           <div
-            className="chat-msg assistant thinking-card"
-            style={{
-              color: "var(--accent)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            }}
+            className="chat-msg assistant thinking-card live-thinking-card"
             data-testid="agent-thinking-row"
           >
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 7,
-                minWidth: 0,
-              }}
-            >
-              <Loader2 size={14} className="spin-live" />
-              <span className="thinking-label">
-                {busyLabel || "Video Agent thinking..."}
+            <div className="live-thinking-head">
+              <span className="live-thinking-title">
+                <Loader2 size={13} className="spin-live" />
+                <span className="thinking-label">
+                  {busyLabel || "Thinking..."}
+                </span>
+                <span className="live-thinking-sec">{elapsedSec}s</span>
               </span>
-              <span style={{ color: "var(--text-3)", fontSize: 11, flexShrink: 0 }}>
-                ({elapsedSec}s)
-              </span>
-            </span>
-            <button
-              className="btn btn-red btn-sm"
-              onClick={onCancelCurrent}
-              title="Stop current generation"
-              data-testid="agent-stop-btn"
-            >
-              <Square size={10} fill="currentColor" /> Stop
-            </button>
+              <button
+                className="btn btn-red btn-sm"
+                onClick={onCancelCurrent}
+                title="Stop current generation"
+                data-testid="agent-stop-btn"
+              >
+                <Square size={9} fill="currentColor" /> Stop
+              </button>
+            </div>
+            {liveThinking && (liveThinking.steps.length > 0 || liveThinking.reasoning) && (
+              <div className="thinking-body live">
+                {liveThinking.steps.length > 0 && (
+                  <div className="thinking-steps-list">
+                    {liveThinking.steps.map((s, idx) => (
+                      <div key={idx} className="thinking-step-row">
+                        <span className={`thinking-step-icon ${s.status}`}>
+                          {s.status === "done" ? (
+                            <Check size={10} />
+                          ) : s.status === "error" ? (
+                            <X size={10} />
+                          ) : (
+                            <Loader2 size={10} className="spin-live" />
+                          )}
+                        </span>
+                        <span className="thinking-step-label">{s.label}</span>
+                        {s.detail && <span className="thinking-step-detail">{s.detail}</span>}
+                        {typeof s.durationMs === "number" && (
+                          <span className="thinking-step-dur">
+                            {(s.durationMs / 1000).toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {liveThinking.reasoning && (
+                  <div className="thinking-reasoning">{liveThinking.reasoning}</div>
+                )}
+              </div>
+            )}
           </div>
         )}
         <div ref={chatEndRef} />

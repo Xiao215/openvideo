@@ -69,10 +69,37 @@ export function pickInspectionTimestamps(
     }
     prioritized.sort((a, b) => a.ov.timeline_start - b.ov.timeline_start);
 
-    return prioritized.map(({ ov, frac }, idx) => ({
-      timeSec: clampT(ov.timeline_start + ov.duration * frac),
-      label: ov.text?.trim() ? `Scene ${idx + 1}: ${ov.text.trim().slice(0, 22)}` : `Scene ${idx + 1}`,
-    }));
+    // Deduplicate overlapping overlay midpoints so all 4 review panels inspect genuinely distinct moments!
+    const deduped: InspectionMoment[] = [];
+    for (const { ov, frac } of prioritized) {
+      const t = clampT(ov.timeline_start + ov.duration * frac);
+      if (deduped.some((m) => Math.abs(m.timeSec - t) < 0.9)) continue;
+      deduped.push({
+        timeSec: t,
+        label: ov.text?.trim()
+          ? `Scene ${deduped.length + 1}: ${ov.text.trim().slice(0, 22)}`
+          : `Scene ${deduped.length + 1}`,
+      });
+      if (deduped.length >= 4) break;
+    }
+
+    // Backfill any remaining slots (up to 4) with well-spaced moments across the full timeline
+    if (deduped.length < 4 && total >= 3) {
+      const fallbacks: Array<[number, string]> = [
+        [clampT(Math.min(1.2, total * 0.08)), "Opening Hook"],
+        [clampT(total * 0.36), "Early Beat"],
+        [clampT(total * 0.66), "Mid Peak"],
+        [clampT(total * 0.9), "Closing Beat"],
+      ];
+      for (const [ft, flabel] of fallbacks) {
+        if (deduped.length >= 4) break;
+        if (deduped.some((m) => Math.abs(m.timeSec - ft) < 0.9)) continue;
+        deduped.push({ timeSec: ft, label: flabel });
+      }
+      deduped.sort((a, b) => a.timeSec - b.timeSec);
+    }
+
+    return deduped;
   }
 
   const focusOverlay =

@@ -462,12 +462,26 @@ export interface VisualReviewPassSummary {
   reverted?: boolean;
 }
 
+export interface AgentThinkingStep {
+  label: string;
+  status: "running" | "done" | "error";
+  durationMs?: number;
+  detail?: string;
+}
+
+export interface AgentThinkingTrace {
+  durationMs: number;
+  steps: AgentThinkingStep[];
+  reasoning?: string;
+}
+
 export interface AgentMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   timestamp: number;
   steps?: string[];
+  thinking?: AgentThinkingTrace;
   clarify?: ClarifyQuestion[];
   proposal?: DirectionProposal;
   attachments?: ChatAttachment[];

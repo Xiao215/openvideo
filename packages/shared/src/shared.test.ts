@@ -31,6 +31,7 @@ import {
   smartAutoReframeTimeline,
   snapTimelineToBeats,
   splitClipAtTime,
+  stripThinkTags,
   swapClipAlternative,
   tightenSpeechTimeline,
   timelineDuration,
@@ -798,5 +799,22 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     const aestheticIssues = auditCustomCanvasCode(uglyTl);
     expect(aestheticIssues.some((i) => i.observation.includes("strokeText"))).toBe(true);
     expect(aestheticIssues.some((i) => i.observation.includes("fx.wordCaption"))).toBe(true);
+
+    // 7. Reasoning tag extraction & duplicate Visual Review timestamp deduplication
+    const stripped = stripThinkTags("<think>Pick sunset hook first.</think>\n{\"mode\":\"edit\"}");
+    expect(stripped.reasoning).toContain("Pick sunset hook first.");
+    expect(stripped.clean).toBe("{\"mode\":\"edit\"}");
+
+    const overlapTl = {
+      ...tl,
+      overlays: [
+        { id: "ov1", kind: "custom_canvas" as const, timeline_start: 8, duration: 2.8, text: "Map Route", x: 0.5, y: 0.5, font_size: 40, color: "#fff", bg_color: "transparent", render_code: "fx.mapRoute({});" },
+        { id: "ov2", kind: "custom_canvas" as const, timeline_start: 8, duration: 2.8, text: "Lower Scrim", x: 0.5, y: 0.5, font_size: 40, color: "#fff", bg_color: "transparent", render_code: "fx.editorialText([],0,0,t);" },
+      ],
+    };
+    const distinctMoments = pickInspectionTimestamps(overlapTl, proj);
+    for (let i = 1; i < distinctMoments.length; i++) {
+      expect(Math.abs(distinctMoments[i]!.timeSec - distinctMoments[i - 1]!.timeSec)).toBeGreaterThanOrEqual(0.89);
+    }
   });
 });

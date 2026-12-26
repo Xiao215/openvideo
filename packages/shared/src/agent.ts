@@ -373,6 +373,7 @@ export interface InlineEditOptions {
   autonomy?: AutonomyMode;
   forceExecute?: boolean;
   attachments?: ChatAttachment[];
+  onReasoning?: (reasoning: string) => void;
 }
 
 export interface VoiceoverRequest {
@@ -386,6 +387,7 @@ export interface AgentTurnResult {
   proposed: Timeline;
   diff: TimelineDiff;
   reply: string;
+  thought?: string;
   clarify?: ClarifyQuestion[];
   proposal?: DirectionProposal;
   voiceover?: VoiceoverRequest;
@@ -577,6 +579,7 @@ RULES FOR "mode": "edit":
 - Return ONLY compact valid JSON (no markdown commentary):
 {
   "mode": "edit",
+  "thought": "Brief 1-2 sentence director rationale (why these cuts, pacing, or graphics serve the prompt)",
   "reply": "1-sentence summary in user's language",
   "aspect_ratio": "16:9",
   "color_look": "natural",
@@ -598,8 +601,10 @@ RULES FOR "mode": "edit":
     },
   ];
 
+  let capturedProviderReasoning = "";
   const raw = await chatCompletionJson<{
     mode?: string;
+    thought?: string;
     reply?: string;
     clarify?: ClarifyQuestion[];
     proposal?: DirectionProposal;
@@ -615,7 +620,21 @@ RULES FOR "mode": "edit":
     overlays?: Partial<OverlayClip>[];
     audio_clips?: Partial<AudioClip>[];
     voiceover?: VoiceoverRequest;
-  }>(cfg, messages, { maxTokens: 12000, signal: options?.signal });
+  }>(cfg, messages, {
+    maxTokens: 12000,
+    signal: options?.signal,
+    onReasoning: (r) => {
+      capturedProviderReasoning = r;
+      options?.onReasoning?.(r);
+    },
+  });
+  const combinedThought = [capturedProviderReasoning, typeof raw.thought === "string" ? raw.thought.trim() : ""]
+    .filter(Boolean)
+    .join("\n\n")
+    .trim();
+  if (combinedThought && combinedThought !== capturedProviderReasoning) {
+    options?.onReasoning?.(combinedThought);
+  }
 
   // Handle Collaborative "clarify" mode (ask user concise questions with clickable options)
   if (
@@ -663,6 +682,7 @@ RULES FOR "mode": "edit":
         proposed: workingBase,
         diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
         reply: raw.reply || "Before I build this, quick confirmation on the direction:",
+        thought: combinedThought || undefined,
         clarify: cleanClarify,
       };
     }
@@ -676,6 +696,7 @@ RULES FOR "mode": "edit":
       proposed: workingBase,
       diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
       reply: raw.reply || "Here is the visual & animation plan — approve to build the Timeline Diff:",
+      thought: combinedThought || undefined,
       proposal: {
         title: String(p.title),
         style_summary: String(p.style_summary || ""),
@@ -706,7 +727,8 @@ RULES FOR "mode": "edit":
     mode: "edit",
     proposed,
     diff,
-    reply: raw.reply || `Prepared ${diff.hunks.length} timeline diff hunks for your review.`,
+    reply: raw.reply || `Prepared ${diff.hunks.length} timeline changes for your review.`,
+    thought: combinedThought || undefined,
     voiceover:
       cleanVoSegments.length > 0
         ? {

@@ -31,6 +31,7 @@ import {
   runCustomCanvasOverlay,
 } from "../scene3d/customCanvasRunner";
 import { getCachedWaveform } from "../utils/audioWaveformCache";
+import { OpenVideoLogo } from "./OpenVideoLogo";
 
 export interface CapturedStripResult {
   frames: RenderedFrameSample[];
@@ -2296,7 +2297,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             >
               <div className="stage-empty-card">
                 <div className="stage-empty-icon">
-                  <Sparkles size={18} color="var(--accent)" />
+                  <OpenVideoLogo size={26} />
                 </div>
                 <div className="stage-empty-title">New Studio Cut</div>
                 <div className="stage-empty-sub">

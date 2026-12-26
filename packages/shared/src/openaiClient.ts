@@ -86,10 +86,27 @@ export async function listOpenAiModels(cfg: OpenAiConfig): Promise<string[]> {
   }
 }
 
+export function stripThinkTags(text: string): { clean: string; reasoning: string } {
+  const parts: string[] = [];
+  const clean = text
+    .replace(/<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/gi, (_, inner: string) => {
+      const t = String(inner || "").trim();
+      if (t) parts.push(t);
+      return "";
+    })
+    .trim();
+  return { clean, reasoning: parts.join("\n\n") };
+}
+
 export async function chatCompletionText(
   cfg: OpenAiConfig,
   messages: ChatMessage[],
-  opts?: { modelOverride?: string; maxTokens?: number; signal?: AbortSignal }
+  opts?: {
+    modelOverride?: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+    onReasoning?: (reasoning: string) => void;
+  }
 ): Promise<string> {
   if (!cfg.baseUrl.trim()) {
     throw new Error("OpenAI-compatible API Base URL is not configured.");
@@ -143,13 +160,26 @@ export async function chatCompletionText(
     }
 
     const body = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string | null } }>;
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+        };
+      }>;
     };
-    const content = body.choices?.[0]?.message?.content;
-    if (!content) {
+    const msg = body.choices?.[0]?.message;
+    const rawContent = msg?.content;
+    if (!rawContent) {
       throw new Error("Model returned an empty response.");
     }
-    return content;
+    const { clean, reasoning: tagReasoning } = stripThinkTags(rawContent);
+    const providerReasoning = (msg?.reasoning_content || msg?.reasoning || "").trim();
+    const combinedReasoning = [providerReasoning, tagReasoning].filter(Boolean).join("\n\n").trim();
+    if (combinedReasoning) {
+      opts?.onReasoning?.(combinedReasoning);
+    }
+    return clean || rawContent;
   } finally {
     clearTimeout(timer);
     opts?.signal?.removeEventListener("abort", onExternalAbort);
@@ -159,7 +189,12 @@ export async function chatCompletionText(
 export async function chatCompletionJson<T>(
   cfg: OpenAiConfig,
   messages: ChatMessage[],
-  opts?: { modelOverride?: string; maxTokens?: number; signal?: AbortSignal }
+  opts?: {
+    modelOverride?: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+    onReasoning?: (reasoning: string) => void;
+  }
 ): Promise<T> {
   const text = await chatCompletionText(cfg, messages, opts);
   const slice = extractFirstJsonObject(text);

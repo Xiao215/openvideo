@@ -36,6 +36,8 @@ import {
   tightenSpeechTimeline,
   timelineDuration,
   type AgentMessage,
+  type AgentThinkingStep,
+  type AgentThinkingTrace,
   type AudioClip,
   type AutonomyMode,
   type CaptionStyle,
@@ -163,6 +165,102 @@ export default function App() {
 
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("");
+  const [liveThinking, setLiveThinking] = useState<{
+    startedAt: number;
+    steps: AgentThinkingStep[];
+    reasoning: string;
+  } | null>(null);
+  const thinkingRef = useRef<{
+    startedAt: number;
+    stepStartedAt: number;
+    steps: AgentThinkingStep[];
+    reasoning: string;
+  } | null>(null);
+
+  const startThinking = useCallback((initialLabel: string) => {
+    const now = Date.now();
+    const next = {
+      startedAt: now,
+      stepStartedAt: now,
+      steps: [{ label: initialLabel, status: "running" as const }],
+      reasoning: "",
+    };
+    thinkingRef.current = next;
+    setBusyLabel(initialLabel);
+    setLiveThinking({ startedAt: now, steps: next.steps, reasoning: "" });
+  }, []);
+
+  const stepThinking = useCallback((nextLabel: string, prevDetail?: string) => {
+    const now = Date.now();
+    const cur = thinkingRef.current;
+    if (!cur) {
+      startThinking(nextLabel);
+      return;
+    }
+    const doneSteps = cur.steps.map((s, idx) =>
+      idx === cur.steps.length - 1 && s.status === "running"
+        ? {
+            ...s,
+            status: "done" as const,
+            durationMs: Math.max(50, now - cur.stepStartedAt),
+            ...(prevDetail ? { detail: prevDetail } : {}),
+          }
+        : s
+    );
+    const updated = {
+      ...cur,
+      stepStartedAt: now,
+      steps: [...doneSteps, { label: nextLabel, status: "running" as const }],
+    };
+    thinkingRef.current = updated;
+    setBusyLabel(nextLabel);
+    setLiveThinking({
+      startedAt: updated.startedAt,
+      steps: updated.steps,
+      reasoning: updated.reasoning,
+    });
+  }, [startThinking]);
+
+  const addThinkingReasoning = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const cur = thinkingRef.current;
+    if (!cur) return;
+    const nextReasoning = cur.reasoning
+      ? cur.reasoning.includes(trimmed)
+        ? cur.reasoning
+        : `${cur.reasoning}\n\n${trimmed}`
+      : trimmed;
+    cur.reasoning = nextReasoning;
+    setLiveThinking({
+      startedAt: cur.startedAt,
+      steps: cur.steps,
+      reasoning: nextReasoning,
+    });
+  }, []);
+
+  const finalizeThinking = useCallback((finalDetail?: string): AgentThinkingTrace | undefined => {
+    const cur = thinkingRef.current;
+    thinkingRef.current = null;
+    setLiveThinking(null);
+    if (!cur) return undefined;
+    const now = Date.now();
+    const steps: AgentThinkingStep[] = cur.steps.map((s, idx) =>
+      idx === cur.steps.length - 1 && s.status === "running"
+        ? {
+            ...s,
+            status: "done" as const,
+            durationMs: Math.max(50, now - cur.stepStartedAt),
+            ...(finalDetail ? { detail: finalDetail } : {}),
+          }
+        : s
+    );
+    return {
+      durationMs: Math.max(100, now - cur.startedAt),
+      steps,
+      reasoning: cur.reasoning || undefined,
+    };
+  }, []);
   const [busyAudio, setBusyAudio] = useState(false);
   const [queuedPrompts, setQueuedPrompts] = useState<
     Array<{ id: string; text: string; attachments?: ChatAttachment[] }>
@@ -263,6 +361,7 @@ export default function App() {
       steps?: string[],
       extra?: Pick<
         AgentMessage,
+        | "thinking"
         | "clarify"
         | "proposal"
         | "attachments"
@@ -796,7 +895,7 @@ export default function App() {
     if (displayTimeline.video_clips.length === 0 && displayTimeline.overlays.length === 0) return;
 
     setBusy(true);
-    setBusyLabel("Rendering composited frames for Visual Critic...");
+    startThinking("Capturing 4 composited preview frames...");
     try {
       const lastUserMsg = [...messagesRef.current]
         .reverse()
@@ -807,7 +906,7 @@ export default function App() {
         : null;
 
       if (captured && captured.frames.length > 0) {
-        setBusyLabel("Reviewing rendered frames...");
+        stepThinking("Inspecting frames across 5 craft dimensions...", `${captured.frames.length} frames`);
         const report = await critiqueRenderedFrames(
           aiConfig,
           project,
@@ -818,7 +917,17 @@ export default function App() {
           undefined,
           captured.contactSheetDataUrl
         );
+        if (report.issues.length > 0) {
+          addThinkingReasoning(
+            report.issues
+              .slice(0, 3)
+              .map((iss) => `[${iss.axis} @ ${iss.timestamp_sec.toFixed(1)}s] ${iss.observation}`)
+              .join("\n")
+          );
+        }
+        const trace = finalizeThinking(`${report.overall_score}/100`);
         pushMsg("assistant", report.summary, undefined, {
+          thinking: trace,
           visual_review: report,
           review_history: [
             {
@@ -864,6 +973,8 @@ export default function App() {
         `Critique error: ${e instanceof Error ? e.message : String(e)}`
       );
     } finally {
+      thinkingRef.current = null;
+      setLiveThinking(null);
       setBusy(false);
       setBusyLabel("");
     }
@@ -1020,6 +1131,7 @@ export default function App() {
       );
       busyRef.current = true;
       setBusy(true);
+      startThinking("Reading timeline & creative brief...");
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -1035,7 +1147,7 @@ export default function App() {
         );
         if (aiConnected && uncaptioned.length > 0 && !controller.signal.aborted) {
           try {
-            setBusyLabel(`Analyzing ${uncaptioned.length} shots visually...`);
+            stepThinking(`Scanning ${uncaptioned.length} unindexed shots visually...`);
             const payloads = await Promise.all(
               uncaptioned.slice(0, 24).map(async (asset) => ({
                 asset,
@@ -1158,7 +1270,7 @@ export default function App() {
             }
           }
 
-          setBusyLabel(
+          stepThinking(
             forceExecute
               ? "Building approved cut..."
               : "Directing & planning your edit..."
@@ -1197,6 +1309,7 @@ export default function App() {
                   autonomy: effectiveAutonomy,
                   forceExecute: forceExecute || effectiveAutonomy === "autopilot",
                   attachments: effectiveAttachments,
+                  onReasoning: addThinkingReasoning,
                 }
               )
             : {
@@ -1207,12 +1320,21 @@ export default function App() {
                     buildDeterministicStoryPlan(workingProjInit, prompt, skill)
                 ),
                 reply: "Re-assembled timeline.",
+                thought: undefined as string | undefined,
               };
 
+          if (res.thought) addThinkingReasoning(res.thought);
+
           if (res.mode === "clarify" && res.clarify) {
-            pushMsg("assistant", res.reply, undefined, { clarify: res.clarify });
+            pushMsg("assistant", res.reply, undefined, {
+              thinking: finalizeThinking("confirming direction"),
+              clarify: res.clarify,
+            });
           } else if (res.mode === "propose" && res.proposal) {
-            pushMsg("assistant", res.reply, undefined, { proposal: res.proposal });
+            pushMsg("assistant", res.reply, undefined, {
+              thinking: finalizeThinking("plan ready"),
+              proposal: res.proposal,
+            });
           } else {
             let finalRes = res;
             let workingProj: Project = curProj;
@@ -1292,12 +1414,12 @@ export default function App() {
               !controller.signal.aborted
             ) {
               try {
-                setBusyLabel("Pass 1 Review: Watching rendered output frames...");
+                stepThinking("Rendering & reviewing preview frames...", `${finalRes.diff.hunks.length} edits`);
                 const afterTl1 = materializeDiff(curBaseTl!, finalRes.diff, true);
                 const moments1 = pickInspectionTimestamps(afterTl1, finalProj, finalRes.diff);
                 const cap1 = await previewCanvasRef.current.captureCompositedStrip(afterTl1, moments1);
                 if (cap1.frames.length > 0 && !controller.signal.aborted) {
-                  setBusyLabel("Visual Critic scoring graphics craft, framing & motion...");
+                  stepThinking("Visual Critic scoring framing, typography & craft...");
                   const rev1 = await critiqueRenderedFrames(
                     aiConfig,
                     finalProj,
@@ -1443,6 +1565,9 @@ export default function App() {
               );
             }
             pushMsg("assistant", finalRes.reply, steps, {
+              thinking: finalizeThinking(
+                finalReview ? `${finalReview.overall_score}/100` : `${finalRes.diff.hunks.length} edits`
+              ),
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
               review_prompt: prompt,
@@ -1461,6 +1586,8 @@ export default function App() {
       } finally {
         abortRef.current = null;
         busyRef.current = false;
+        thinkingRef.current = null;
+        setLiveThinking(null);
         setBusy(false);
         setBusyLabel("");
       }
@@ -2531,6 +2658,7 @@ export default function App() {
       }
       busy={busy}
       busyLabel={busyLabel}
+      liveThinking={liveThinking}
       aiConnected={aiConnected}
     />
   );

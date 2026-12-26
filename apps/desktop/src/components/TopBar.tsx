@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
 import type { ProjectSummary } from "../api/studioApi";
+import { OpenVideoLogo } from "./OpenVideoLogo";
 import { StudioSelect } from "./StudioSelect";
 
 interface TopBarProps {
@@ -56,18 +57,7 @@ export const TopBar = memo(function TopBar({
       <div className="topbar-left">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-              <rect
-                x="1.5"
-                y="2.5"
-                width="13"
-                height="11"
-                rx="2.6"
-                stroke="currentColor"
-                strokeWidth="1.35"
-              />
-              <path d="M6.6 5.6L10.8 8L6.6 10.4V5.6Z" fill="currentColor" />
-            </svg>
+            <OpenVideoLogo size={19} />
           </span>
           <span>OpenVideo</span>
         </div>
