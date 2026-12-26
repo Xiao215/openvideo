@@ -109,6 +109,12 @@ export default function App() {
 
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isScrubbingTimeline, setIsScrubbingTimeline] = useState(false);
+  const [seekSeq, setSeekSeq] = useState(0);
+  const handleUserSeek = useCallback((t: number) => {
+    setCurrentTime(t);
+    setSeekSeq((n) => n + 1);
+  }, []);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [diffPreviewMode, setDiffPreviewMode] = useState<"after" | "split" | "before">("after");
   const [activePin, setActivePin] = useState<SpatialPin | null>(null);
@@ -1968,6 +1974,8 @@ export default function App() {
       assets={project?.assets ?? []}
       currentTime={currentTime}
       isPlaying={isPlaying}
+      isScrubbing={isScrubbingTimeline}
+      seekSeq={seekSeq}
       onTimeChange={setCurrentTime}
       onTogglePlay={() => setIsPlaying((p) => !p)}
       hasPendingDiff={Boolean(project?.pending_diff)}
@@ -2122,7 +2130,8 @@ export default function App() {
       currentTime={currentTime}
       selectedClipId={selectedClipId}
       onSelectClip={setSelectedClipId}
-      onSeek={setCurrentTime}
+      onSeek={handleUserSeek}
+      onScrubbingChange={setIsScrubbingTimeline}
       onSwapAlt={(clipId) =>
         void updateActiveTimeline((tl) => swapClipAlternative(tl, clipId))
       }

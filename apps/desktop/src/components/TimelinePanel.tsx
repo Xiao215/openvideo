@@ -83,6 +83,7 @@ interface TimelinePanelProps {
   selectedClipId: string | null;
   onSelectClip: (id: string | null) => void;
   onSeek: (t: number) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
   onSwapAlt: (clipId: string) => void;
   onAdjustClipDuration: (clipId: string, delta: number) => void;
   onTrimClipStart?: (clipId: string, deltaStartSec: number) => void;
@@ -140,6 +141,7 @@ export function TimelinePanel({
   selectedClipId,
   onSelectClip,
   onSeek,
+  onScrubbingChange,
   onSwapAlt,
   onAdjustClipDuration,
   onTrimClipStart,
@@ -212,6 +214,12 @@ export function TimelinePanel({
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  useEffect(() => {
+    onScrubbingChange?.(isScrubbing);
+  }, [isScrubbing, onScrubbingChange]);
+  useEffect(() => {
+    return () => onScrubbingChange?.(false);
+  }, [onScrubbingChange]);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => {
     try {
@@ -3382,10 +3390,14 @@ export function TimelinePanel({
                   const container = e.currentTarget.parentElement?.parentElement;
                   if (!container) return;
                   const rect = container.getBoundingClientRect();
-                  const x = Math.max(0, e.clientX - rect.left - 66);
+                  const x = Math.max(0, e.clientX - rect.left - 72);
                   onSeek(Math.min(totalDur, x / pxPerSec));
                 }}
                 onPointerUp={() => {
+                  scrubbingRef.current = false;
+                  setIsScrubbing(false);
+                }}
+                onPointerCancel={() => {
                   scrubbingRef.current = false;
                   setIsScrubbing(false);
                 }}

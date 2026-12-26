@@ -51,6 +51,8 @@ interface PreviewCanvasProps {
   assets: MediaAsset[];
   currentTime: number;
   isPlaying: boolean;
+  isScrubbing?: boolean;
+  seekSeq?: number;
   onTimeChange: (t: number) => void;
   onTogglePlay: () => void;
   hasPendingDiff: boolean;
@@ -133,6 +135,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     assets,
     currentTime,
     isPlaying,
+    isScrubbing = false,
+    seekSeq = 0,
     onTimeChange,
     onTogglePlay,
     hasPendingDiff,
@@ -171,6 +175,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
   mutedRef.current = muted;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const isScrubbingRef = useRef(isScrubbing);
+  isScrubbingRef.current = isScrubbing;
+  const seekSeqRef = useRef(seekSeq);
+  seekSeqRef.current = seekSeq;
+  const lastHandledSeekSeqRef = useRef(seekSeq);
+  const lastTickTimeRef = useRef(currentTime);
   const [masterVol, setMasterVol] = useState(0.85);
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
   const [liveOverlayPos, setLiveOverlayPos] = useState<{ id: string; x: number; y: number } | null>(null);
@@ -328,22 +340,45 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
   }, [timeline, assets]);
 
-  // Playback loop (60fps requestAnimationFrame)
+  // Playback loop (60fps requestAnimationFrame) — pauses clock while scrubbing & honors every explicit seek!
   useEffect(() => {
     if (!isPlaying || !timeline || totalDur <= 0.1) return;
     let raf = 0;
     let last = performance.now();
-    let localTime = currentTime >= totalDur - 0.08 ? 0 : currentTime;
+    let localTime = currentTimeRef.current >= totalDur - 0.08 ? 0 : currentTimeRef.current;
+    lastTickTimeRef.current = localTime;
+    lastHandledSeekSeqRef.current = seekSeqRef.current;
 
     const tick = (now: number) => {
-      const dt = (now - last) / 1000;
+      const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
       last = now;
+
+      // While the user is actively dragging/scrubbing the timeline, yield 100% control to their pointer!
+      if (isScrubbingRef.current) {
+        localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
+        lastTickTimeRef.current = localTime;
+        lastHandledSeekSeqRef.current = seekSeqRef.current;
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+
+      // If user clicked the ruler/clip or jumped cuts while playing, immediately re-anchor to their seek!
+      if (
+        seekSeqRef.current !== lastHandledSeekSeqRef.current ||
+        Math.abs(currentTimeRef.current - lastTickTimeRef.current) > 0.001
+      ) {
+        localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
+        lastHandledSeekSeqRef.current = seekSeqRef.current;
+      }
+
       localTime += dt;
       if (localTime >= totalDur) {
+        lastTickTimeRef.current = 0;
         onTimeChange(0);
         onTogglePlay();
         return;
       }
+      lastTickTimeRef.current = localTime;
       onTimeChange(localTime);
       raf = requestAnimationFrame(tick);
     };
@@ -428,8 +463,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const relTime = currentTime - clip.timeline_start;
       const inWindow = relTime >= 0 && relTime <= clip.duration;
       const targetT = Math.max(0, relTime + clip.source_in);
-      if (isPlaying && inWindow) {
-        if (Math.abs(el.currentTime - targetT) > 0.45) {
+      if (isPlaying && !isScrubbing && inWindow) {
+        if (Math.abs(el.currentTime - targetT) > 0.25) {
           try {
             el.currentTime = targetT;
           } catch {
@@ -462,7 +497,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         vid.muted = true;
       }
     }
-  }, [isPlaying, currentTime, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, activeClipAsset]);
+  }, [isPlaying, isScrubbing, currentTime, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, activeClipAsset]);
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
