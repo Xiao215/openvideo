@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
@@ -74,7 +74,7 @@ import {
 interface AgentPanelProps {
   assets: MediaAsset[];
   timeline: Timeline | null;
-  currentTime: number;
+  getCurrentTime: () => number;
   selectedClipId: string | null;
   skill: SkillId;
   onSkillChange: (s: SkillId) => void;
@@ -160,10 +160,10 @@ function slashIcon(command: string) {
   }
 }
 
-export function AgentPanel({
+export const AgentPanel = memo(function AgentPanel({
   assets,
   timeline,
-  currentTime,
+  getCurrentTime,
   selectedClipId,
   skill,
   onSkillChange,
@@ -239,8 +239,11 @@ export function AgentPanel({
   );
 
   const allMentionItems = useMemo(
-    () => buildMentionItems(assets, timeline, currentTime, selectedClipId),
-    [assets, timeline, currentTime, selectedClipId]
+    () =>
+      activeTrigger?.kind === "mention"
+        ? buildMentionItems(assets, timeline, getCurrentTime(), selectedClipId)
+        : [],
+    [activeTrigger?.kind, assets, timeline, getCurrentTime, selectedClipId]
   );
 
   const filteredSlash = useMemo(
@@ -638,7 +641,7 @@ export function AgentPanel({
             <div className="artifact-title">
               <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
                 <ScanEye size={13} color="var(--green)" />
-                VLM Cut Review
+                Visual Review
               </span>
               <span
                 style={{
@@ -771,7 +774,7 @@ export function AgentPanel({
                   data-testid="assemble-cut-btn"
                 >
                   <Wand2 size={13} />
-                  {busy ? busyLabel : "Proceed · Assemble Cut (Diff)"}
+                  {busy ? busyLabel : "Assemble Cut"}
                 </button>
               </>
             )}
@@ -789,9 +792,9 @@ export function AgentPanel({
             >
               <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
                 {duelsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                Close-Call Duels ({openDuels.length})
+                Alternate Takes ({openDuels.length})
               </span>
-              <span style={{ fontSize: 11, color: "var(--amber)" }}>Your Taste</span>
+              <span style={{ fontSize: 11, color: "var(--amber)" }}>Pick</span>
             </button>
             {duelsOpen &&
               openDuels.map((d) => {
@@ -852,7 +855,7 @@ export function AgentPanel({
               marginBottom: 8,
             }}
           >
-            <CheckCircle2 size={13} /> All {duelCards.length} Close-Call Duels resolved.
+            <CheckCircle2 size={13} /> All {duelCards.length} alternate takes chosen.
           </div>
         )}
 
@@ -1003,7 +1006,7 @@ export function AgentPanel({
                   )}
                   {m.proposal.approved ? (
                     <div className="proposal-approved">
-                      <CheckCircle2 size={13} /> Approved & building Timeline Diff
+                      <CheckCircle2 size={13} /> Approved & building cut
                     </div>
                   ) : (
                     <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
@@ -1211,8 +1214,7 @@ export function AgentPanel({
           <div className="artifact-title">
             <span style={{ display: "flex", alignItems: "center", gap: 5, color: "var(--green)" }}>
               <GitCompare size={13} />
-              Proposed Diff ({pendingHunks.length}{" "}
-              {pendingHunks.length === 1 ? "change" : "changes"})
+              Proposed Changes ({pendingHunks.length})
             </span>
           </div>
           <div
@@ -1290,7 +1292,7 @@ export function AgentPanel({
               style={{ flex: 1, justifyContent: "center" }}
               onClick={onAcceptAllDiff}
             >
-              <Check size={12} /> Accept All & Beat-Snap
+              <Check size={12} /> Apply All
             </button>
             <button className="btn btn-red btn-sm" onClick={onRejectAllDiff}>
               Discard
@@ -1743,8 +1745,8 @@ export function AgentPanel({
                 }
                 title={
                   autonomy === "autopilot"
-                    ? "Turbo mode: skips clarifying questions & builds immediately (⇧Tab to switch to Plan)"
-                    : "Plan mode: asks visual clarifying questions & proposes Timeline Diffs (⇧Tab to switch to Turbo)"
+                    ? "Turbo mode: skips questions & edits immediately (⇧Tab for Plan)"
+                    : "Plan mode: confirms direction & previews edits before applying (⇧Tab for Turbo)"
                 }
                 data-testid="composer-mode-toggle"
               >
@@ -1912,4 +1914,4 @@ export function AgentPanel({
       </div>
     </aside>
   );
-}
+});

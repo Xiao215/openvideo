@@ -50,7 +50,7 @@ export function OpenFolderModal({
       <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="artifact-title" style={{ fontSize: 15, marginBottom: 14 }}>
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <FolderOpen size={16} color="var(--accent)" /> Index Local Media Folder
+            <FolderOpen size={16} color="var(--accent)" /> Open Media Folder
           </span>
           <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close modal">
             <X size={15} />
@@ -128,7 +128,7 @@ export function OpenFolderModal({
               Cancel
             </button>
             <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>
-              {busy ? "Indexing Proxies & Signals..." : "Index Folder"}
+              {busy ? "Importing media..." : "Open Folder"}
             </button>
           </div>
         </div>
@@ -166,7 +166,7 @@ export function AiSettingsModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="artifact-title" style={{ fontSize: 15, marginBottom: 12 }}>
-          <span>OpenAI-Compatible AI Provider</span>
+          <span>AI Provider</span>
           <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close modal">
             <X size={15} />
           </button>
@@ -255,7 +255,7 @@ export function AiSettingsModal({
           </div>
 
           <div className="field-row">
-            <label className="field-label">Vision Model (for See Media)</label>
+            <label className="field-label">Vision Model</label>
             <input
               style={{ width: "100%" }}
               placeholder="Same as Director (or e.g. haiku)"
@@ -334,10 +334,10 @@ export function ExportModal({
 
   const renderStage =
     elapsedSec < 2.5
-      ? "Preparing timeline & encoding V1 segments…"
+      ? "Preparing timeline & video clips…"
       : elapsedSec < 7
-      ? "Compositing transitions, FX overlays & audio mix…"
-      : "Encoding H.264 MP4 & optimizing faststart container…";
+      ? "Compositing transitions, FX & audio mix…"
+      : "Finalizing MP4 video…";
   const renderPct = Math.min(94, Math.round(12 + (1 - Math.exp(-elapsedSec / 8)) * 82));
 
   const handleRender = async (acceptPendingFirst = false) => {
@@ -397,7 +397,7 @@ export function ExportModal({
             data-testid="export-pending-diff-warning"
           >
             <span>
-              {pendingDiffCount} uncommitted AI edit{pendingDiffCount === 1 ? "" : "s"} in preview won&apos;t be included unless accepted first.
+              {pendingDiffCount} pending AI edit{pendingDiffCount === 1 ? "" : "s"} won&apos;t be included unless applied first.
             </span>
             {onAcceptAllDiff && (
               <button
@@ -407,7 +407,7 @@ export function ExportModal({
                 onClick={() => void handleRender(true)}
                 style={{ flexShrink: 0, color: "#fef3c7", borderColor: "rgba(251, 191, 36, 0.45)" }}
               >
-                Accept &amp; Render
+                Apply &amp; Render
               </button>
             )}
           </div>
@@ -419,9 +419,9 @@ export function ExportModal({
             ariaLabel="MP4 Quality Preset"
             value={String(crf)}
             options={[
-              { value: "17", label: "Master Quality (CRF 17)", meta: "Largest" },
-              { value: "19", label: "Balanced Social / YouTube (CRF 19)", meta: "Recommended" },
-              { value: "23", label: "Fast & Compact Share (CRF 23)", meta: "Smallest" },
+              { value: "17", label: "Master Quality", meta: "Largest" },
+              { value: "19", label: "Balanced · YouTube / Social", meta: "Recommended" },
+              { value: "23", label: "Fast & Compact", meta: "Smallest" },
             ]}
             onChange={(val) => setCrf(Number(val))}
             minMenuWidth={360}
@@ -498,7 +498,7 @@ export function ExportModal({
             }}
           >
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={xmlPath}>
-              ✓ Exported FCPXML: {xmlPath.split("/").pop()}
+              ✓ Exported XML: {xmlPath.split("/").pop()}
             </span>
             <a
               href={`${mediaUrl(xmlPath)}&download=1`}
@@ -512,8 +512,13 @@ export function ExportModal({
         )}
 
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-          <button className="btn" disabled={busy} onClick={() => void handleXml()}>
-            <FileCode2 size={13} /> Export FCPXML
+          <button
+            className="btn"
+            disabled={busy}
+            onClick={() => void handleXml()}
+            title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
+          >
+            <FileCode2 size={13} /> Export XML
           </button>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn" onClick={onClose}>
@@ -571,7 +576,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         ["↑ / ↓  in Chat", "Recall previous sent prompts"],
         ["⌘K", "Inline AI edit on selected clip or range"],
         ["⌘Z / ⌘⇧Z", "Undo / Redo timeline edits"],
-        ["⌘S / ⌘E", "Save project / Open Export MP4 & FCPXML modal"],
+        ["⌘S / ⌘E", "Save project / Export Video"],
         ["?  or  ⌘/", "Toggle this Keyboard Shortcuts sheet"],
         ["Esc", "Stop generation (in chat) / Close modal or popover"],
       ],
@@ -589,7 +594,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         data-testid="shortcuts-modal"
       >
         <div className="artifact-title" style={{ fontSize: 15, marginBottom: 12 }}>
-          <span>Keyboard Shortcuts & NLE Controls</span>
+          <span>Keyboard Shortcuts</span>
           <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close shortcuts">
             <X size={15} />
           </button>

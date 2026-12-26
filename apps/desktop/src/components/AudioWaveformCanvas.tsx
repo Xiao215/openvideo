@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   getCachedWaveform,
   loadAudioWaveform,
@@ -29,7 +29,7 @@ interface AudioWaveformCanvasProps {
  * - iMovie-style peak level coloring (emerald -> warm amber -> coral red on clipping peaks)
  * - Live dynamic volume baseline + fade-in / fade-out envelope ramps + aligned beat grid
  */
-export function AudioWaveformCanvas({
+export const AudioWaveformCanvas = memo(function AudioWaveformCanvas({
   audioUrl,
   widthPx,
   heightPx,
@@ -307,4 +307,4 @@ export function AudioWaveformCanvas({
       data-decoded={waveform ? "1" : "0"}
     />
   );
-}
+});

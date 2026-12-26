@@ -75,7 +75,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     command: "/branch",
     label: "New Branch",
-    description: "Fork a non-destructive timeline branch (e.g. vertical)",
+    description: "Fork a new timeline version (e.g. vertical 9:16)",
     category: "studio",
     instant: true,
     argHint: "[name]",
@@ -83,7 +83,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     command: "/export",
     label: "Export Video",
-    description: "Open the 1080p MP4 / FCPXML export dialog",
+    description: "Open the MP4 / XML export dialog",
     category: "studio",
     instant: true,
   },

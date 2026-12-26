@@ -224,7 +224,7 @@ export function ConnectorsModal({
       id,
       name: "Custom MCP Server",
       kind: "mcp",
-      description: "Connect any Streamable HTTP / JSON-RPC MCP server for large docs or custom tools.",
+      description: "Connect an external tool or document server.",
       enabled: true,
       mcpUrl: "http://127.0.0.1:8080/mcp",
       authToken: "",
@@ -520,7 +520,7 @@ export function ConnectorsModal({
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <ShieldCheck size={12} color="var(--green)" />
-                          Read-only OAuth 2.0 + PKCE · tokens stay local
+                          Private read-only access · stays local
                         </span>
                         <button
                           type="button"
@@ -548,9 +548,8 @@ export function ConnectorsModal({
                       data-testid="google-oauth-setup-box"
                     >
                       <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                        Because OpenVideo runs locally on your machine, add a free Google Cloud
-                        OAuth Client ID once (or upload Google’s{" "}
-                        <code>credentials.json</code>) with this Authorized Redirect URI:
+                        Add your Google Cloud OAuth Client ID once (or upload{" "}
+                        <code>credentials.json</code>) using this redirect URI:
                       </div>
                       <div style={{ display: "flex", gap: 6, alignItems: "center", minWidth: 0 }}>
                         <code

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart2,
   Check,
@@ -243,7 +243,7 @@ export function TimelinePanel({
     | null
   >(null);
   const [draggingBinKind, setDraggingBinKind] = useState<string | null>(null);
-  const [fxCollapsed, setFxCollapsed] = useState(false);
+  const [fxCollapsed, setFxCollapsed] = useState(true);
   const [hoveredFx, setHoveredFx] = useState<{
     ov: OverlayClip;
     x: number;
@@ -542,20 +542,35 @@ export function TimelinePanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [timeline, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
 
-  const totalDur = timeline ? Math.max(timelineDuration(timeline), 12) : 12;
+  const totalDur = useMemo(
+    () => (timeline ? Math.max(timelineDuration(timeline), 12) : 12),
+    [timeline]
+  );
   const laneWidth = Math.max(760, Math.ceil(totalDur * pxPerSec) + 80);
 
-  const v1 = (timeline?.video_clips ?? [])
-    .filter((c) => c.track === 1)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
-  const v2 = (timeline?.video_clips ?? [])
-    .filter((c) => c.track === 2)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const v1 = useMemo(
+    () =>
+      (timeline?.video_clips ?? [])
+        .filter((c) => c.track === 1)
+        .sort((a, b) => a.timeline_start - b.timeline_start),
+    [timeline]
+  );
+  const v2 = useMemo(
+    () =>
+      (timeline?.video_clips ?? [])
+        .filter((c) => c.track === 2)
+        .sort((a, b) => a.timeline_start - b.timeline_start),
+    [timeline]
+  );
 
-  const selectedClip =
-    (timeline?.video_clips ?? []).find((c) => c.id === selectedClipId) ?? null;
-  const selectedOverlay =
-    (timeline?.overlays ?? []).find((o) => o.id === selectedOverlayId) ?? null;
+  const selectedClip = useMemo(
+    () => (timeline?.video_clips ?? []).find((c) => c.id === selectedClipId) ?? null,
+    [timeline, selectedClipId]
+  );
+  const selectedOverlay = useMemo(
+    () => (timeline?.overlays ?? []).find((o) => o.id === selectedOverlayId) ?? null,
+    [timeline, selectedOverlayId]
+  );
 
   const activeRange: TimeRange = selectedClip
     ? {
@@ -567,27 +582,45 @@ export function TimelinePanel({
         end: Math.min(totalDur, currentTime + 5),
       };
 
-  const pendingHunks =
-    pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [];
+  const pendingHunks = useMemo(
+    () => pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [],
+    [pendingDiff]
+  );
 
-  const hunkForClip = (clipId: string): DiffHunk | undefined =>
-    pendingDiff?.hunks.find(
-      (h) => h.target_id === clipId && h.status === "pending"
-    );
+  const hunkByTargetId = useMemo(() => {
+    const map = new Map<string, DiffHunk>();
+    for (const h of pendingHunks) {
+      if (h.target_id) map.set(h.target_id, h);
+    }
+    return map;
+  }, [pendingHunks]);
 
-  const removedHunks =
-    pendingDiff?.hunks.filter(
-      (h) => h.kind === "remove_clip" && h.status === "pending" && h.before_clip
-    ) ?? [];
+  const hunkForClip = (clipId: string): DiffHunk | undefined => hunkByTargetId.get(clipId);
 
-  const voiceAudio = timeline?.audio_clips.find((a) => a.track === 1);
-  const voiceAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
-  const primaryAudio =
-    timeline?.audio_clips.find((a) => a.track !== 1) ??
-    (voiceAudio ? undefined : timeline?.audio_clips[0]);
-  const audioAsset = primaryAudio
-    ? assetById(assets, primaryAudio.asset_id)
-    : undefined;
+  const removedHunks = useMemo(
+    () =>
+      pendingHunks.filter((h) => h.kind === "remove_clip" && Boolean(h.before_clip)),
+    [pendingHunks]
+  );
+
+  const voiceAudio = useMemo(
+    () => timeline?.audio_clips.find((a) => a.track === 1),
+    [timeline]
+  );
+  const voiceAsset = useMemo(
+    () => (voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined),
+    [assets, voiceAudio]
+  );
+  const primaryAudio = useMemo(
+    () =>
+      timeline?.audio_clips.find((a) => a.track !== 1) ??
+      (voiceAudio ? undefined : timeline?.audio_clips[0]),
+    [timeline, voiceAudio]
+  );
+  const audioAsset = useMemo(
+    () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
+    [assets, primaryAudio]
+  );
 
   const snapTime = (rawSec: number, ignoreTime?: number): { time: number; snapped: boolean } => {
     if (!snapEnabled) return { time: Math.round(rawSec * 10) / 10, snapped: false };
@@ -780,35 +813,39 @@ export function TimelinePanel({
     }
   };
 
-  // Assign overlapping FX overlays into non-overlapping visual sub-layers (Final Cut Pro / CapCut style)
-  // Pack using ACTUAL rendered pixel bounds so minimum-width short stingers NEVER visually collide with neighbors!
-  const fxPlaced: Array<{ ov: OverlayClip; row: number; widthPx: number }> = [];
-  const fxRowEndPx: number[] = [];
-  for (const ov of [...(timeline?.overlays ?? [])].sort(
-    (a, b) => a.timeline_start - b.timeline_start || b.duration - a.duration
-  )) {
-    const leftPx = ov.timeline_start * pxPerSec;
-    const widthPx = Math.max(28, ov.duration * pxPerSec - 2);
-    let row = fxRowEndPx.findIndex((endPx) => endPx <= leftPx + 0.5);
-    if (row < 0) {
-      row = fxRowEndPx.length;
-      fxRowEndPx.push(leftPx + widthPx + 3);
-    } else {
-      fxRowEndPx[row] = leftPx + widthPx + 3;
+  // Assign overlapping FX overlays into non-overlapping visual sub-layers (memoized — zero 60fps playback work!)
+  const { fxPlaced, fxRowCount } = useMemo(() => {
+    const placed: Array<{ ov: OverlayClip; row: number; widthPx: number }> = [];
+    const rowEndPx: number[] = [];
+    for (const ov of [...(timeline?.overlays ?? [])].sort(
+      (a, b) => a.timeline_start - b.timeline_start || b.duration - a.duration
+    )) {
+      const leftPx = ov.timeline_start * pxPerSec;
+      const widthPx = Math.max(28, ov.duration * pxPerSec - 2);
+      let row = rowEndPx.findIndex((endPx) => endPx <= leftPx + 0.5);
+      if (row < 0) {
+        row = rowEndPx.length;
+        rowEndPx.push(leftPx + widthPx + 3);
+      } else {
+        rowEndPx[row] = leftPx + widthPx + 3;
+      }
+      placed.push({ ov, row, widthPx });
     }
-    fxPlaced.push({ ov, row, widthPx });
-  }
-  const fxRowCount = Math.max(1, fxRowEndPx.length);
+    return { fxPlaced: placed, fxRowCount: Math.max(1, rowEndPx.length) };
+  }, [timeline?.overlays, pxPerSec]);
   const fxRowPitch = fxRowCount >= 4 ? 23 : 27;
   const fxPillH = fxRowCount >= 4 ? 19 : 23;
   const isFxCollapsed = fxCollapsed && fxRowCount >= 2;
   const fxLaneHeight = isFxCollapsed ? 28 : fxRowCount * fxRowPitch + 4;
   const rulerMajorStep = pxPerSec >= 56 ? 1 : pxPerSec >= 26 ? 2 : pxPerSec >= 16 ? 5 : 10;
-  const trackGridStyle = {
-    backgroundImage: `repeating-linear-gradient(to right, rgba(255, 255, 255, 0.032) 0 1px, transparent 1px ${
-      rulerMajorStep * pxPerSec
-    }px)`,
-  };
+  const trackGridStyle = useMemo(
+    () => ({
+      backgroundImage: `repeating-linear-gradient(to right, rgba(255, 255, 255, 0.032) 0 1px, transparent 1px ${
+        rulerMajorStep * pxPerSec
+      }px)`,
+    }),
+    [rulerMajorStep, pxPerSec]
+  );
   const fmtPlayheadCode = (s: number) => {
     const safe = Math.max(0, s);
     const m = Math.floor(safe / 60);
@@ -1039,7 +1076,7 @@ export function TimelinePanel({
               data-testid="diff-banner"
             >
               <span style={{ fontSize: 11.5, color: "var(--green)", fontWeight: 600 }}>
-                {pendingHunks.length} diff
+                {pendingHunks.length} {pendingHunks.length === 1 ? "edit" : "edits"}
               </span>
               <button
                 className="btn btn-green btn-sm"
@@ -1165,7 +1202,7 @@ export function TimelinePanel({
               <button
                 className="btn btn-sm"
                 onClick={onAutoFixLint}
-                title="Run deterministic cinematic linter & beat-snap auto-fix"
+                title="Snap cuts to beats & check pacing"
                 data-testid="autofix-btn"
               >
                 <ShieldCheck
@@ -1178,7 +1215,7 @@ export function TimelinePanel({
                       : "var(--amber)"
                   }
                 />
-                {lintReport ? `Lint ${lintReport.score}` : "Beat-Snap"}
+                {lintReport ? `Polish ${lintReport.score}` : "Auto-Polish"}
               </button>
             </>
           )}
@@ -1956,7 +1993,7 @@ export function TimelinePanel({
                             top: 4,
                             bottom: 0,
                             borderLeft: "1px solid rgba(255,255,255,0.16)",
-                            paddingLeft: 4,
+                            paddingLeft: sec === 0 ? 8 : 4,
                             fontSize: 10,
                             fontVariantNumeric: "tabular-nums",
                             color: "var(--text-3)",
@@ -2829,7 +2866,7 @@ export function TimelinePanel({
                           <button
                             className="btn btn-green btn-sm"
                             style={{ padding: "2px 4px" }}
-                            title="Accept hunk"
+                            title="Apply change"
                             onClick={() => onResolveHunk(hunk.id, "accepted")}
                           >
                             <Check size={10} />
@@ -2837,7 +2874,7 @@ export function TimelinePanel({
                           <button
                             className="btn btn-red btn-sm"
                             style={{ padding: "2px 4px" }}
-                            title="Reject hunk"
+                            title="Discard change"
                             onClick={() => onResolveHunk(hunk.id, "rejected")}
                           >
                             <X size={10} />

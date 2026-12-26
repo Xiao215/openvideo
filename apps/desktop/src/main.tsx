@@ -1,8 +1,11 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import { SceneRenderHarness } from "./scene3d/SceneRenderHarness";
 import "./styles.css";
+
+const SceneRenderHarness = lazy(() =>
+  import("./scene3d/SceneRenderHarness").then((m) => ({ default: m.SceneRenderHarness }))
+);
 
 const isSceneRender =
   typeof window !== "undefined" &&
@@ -10,6 +13,12 @@ const isSceneRender =
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isSceneRender ? <SceneRenderHarness /> : <App />}
+    {isSceneRender ? (
+      <Suspense fallback={null}>
+        <SceneRenderHarness />
+      </Suspense>
+    ) : (
+      <App />
+    )}
   </React.StrictMode>
 );

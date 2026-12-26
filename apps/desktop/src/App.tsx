@@ -31,6 +31,7 @@ import {
   type ChatAttachment,
   type ColorLook,
   type ConnectorConfig,
+  type DuelCard,
   type MediaAsset,
   type OpenAiConfig,
   type OverlayClip,
@@ -92,6 +93,15 @@ function loadSavedAiConfig(): OpenAiConfig {
   return DEFAULT_AI_CONFIG;
 }
 
+const EMPTY_ASSETS: MediaAsset[] = [];
+const EMPTY_DUELS: DuelCard[] = [];
+
+function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
+  return useCallback(((...args: never[]) => fnRef.current(...args)) as T, []);
+}
+
 export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
@@ -121,6 +131,9 @@ export default function App() {
   const [aiConnected, setAiConnected] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(0);
+  const currentTimeRef = useRef(0);
+  currentTimeRef.current = currentTime;
+  const getCurrentTime = useCallback(() => currentTimeRef.current, []);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isScrubbingTimeline, setIsScrubbingTimeline] = useState(false);
   const [seekSeq, setSeekSeq] = useState(0);
@@ -330,14 +343,14 @@ export default function App() {
 
   const handleSplitAtPlayhead = useCallback((): boolean => {
     if (!project || !activeBaseTimeline) return false;
-    const split = splitClipAtTime(activeBaseTimeline, currentTime, project.assets);
+    const split = splitClipAtTime(activeBaseTimeline, currentTimeRef.current, project.assets);
     if (!split) return false;
     void persistProject({
       ...project,
       branches: { ...project.branches, [project.active_branch]: split },
     });
     return true;
-  }, [project, activeBaseTimeline, currentTime, persistProject]);
+  }, [project, activeBaseTimeline, persistProject]);
 
   // Pro NLE Global Keyboard Shortcuts (iMovie / FCPX / Premiere / CapCut muscle memory)
   useEffect(() => {
@@ -453,7 +466,7 @@ export default function App() {
         const didSplit = handleSplitAtPlayhead();
         flashToast(
           didSplit
-            ? `✂ Split clip at ${currentTime.toFixed(1)}s`
+            ? `✂ Split clip at ${currentTimeRef.current.toFixed(1)}s`
             : "Move playhead inside a clip to split"
         );
         return;
@@ -488,39 +501,39 @@ export default function App() {
         setIsPlaying(false);
       } else if (key === "j") {
         e.preventDefault();
-        setCurrentTime((t) => Math.max(0, t - (e.shiftKey ? 5 : 2)));
+        handleUserSeek(Math.max(0, currentTimeRef.current - (e.shiftKey ? 5 : 2)));
       } else if (key === "l") {
         e.preventDefault();
-        setCurrentTime((t) => Math.min(total, t + (e.shiftKey ? 5 : 2)));
+        handleUserSeek(Math.min(total, currentTimeRef.current + (e.shiftKey ? 5 : 2)));
       } else if (e.key === "ArrowLeft" || e.key === ",") {
         e.preventDefault();
-        setCurrentTime((t) => Math.max(0, t - (e.shiftKey ? 1.0 : frameStep)));
+        handleUserSeek(Math.max(0, currentTimeRef.current - (e.shiftKey ? 1.0 : frameStep)));
       } else if (e.key === "ArrowRight" || e.key === ".") {
         e.preventDefault();
-        setCurrentTime((t) => Math.min(total, t + (e.shiftKey ? 1.0 : frameStep)));
+        handleUserSeek(Math.min(total, currentTimeRef.current + (e.shiftKey ? 1.0 : frameStep)));
       } else if (e.key === "ArrowUp") {
         // Jump to Previous Cut (iMovie / FCPX)
         e.preventDefault();
         const v1 = (activeBaseTimeline?.video_clips ?? [])
           .filter((c) => c.track === 1)
           .sort((a, b) => a.timeline_start - b.timeline_start);
-        const prev = [...v1].reverse().find((c) => c.timeline_start < currentTime - 0.12);
-        setCurrentTime(prev ? prev.timeline_start : 0);
+        const prev = [...v1].reverse().find((c) => c.timeline_start < currentTimeRef.current - 0.12);
+        handleUserSeek(prev ? prev.timeline_start : 0);
       } else if (e.key === "ArrowDown") {
         // Jump to Next Cut (iMovie / FCPX)
         e.preventDefault();
         const v1 = (activeBaseTimeline?.video_clips ?? [])
           .filter((c) => c.track === 1)
           .sort((a, b) => a.timeline_start - b.timeline_start);
-        const next = v1.find((c) => c.timeline_start > currentTime + 0.12);
-        setCurrentTime(next ? next.timeline_start : total);
+        const next = v1.find((c) => c.timeline_start > currentTimeRef.current + 0.12);
+        handleUserSeek(next ? next.timeline_start : total);
       } else if (e.key === "Home" || (!mod && e.key === "0")) {
         e.preventDefault();
-        setCurrentTime(0);
+        handleUserSeek(0);
         flashToast("⏮ Start (00:00.0)");
       } else if (e.key === "End") {
         e.preventDefault();
-        setCurrentTime(total);
+        handleUserSeek(total);
         flashToast(`⏭ End (${total.toFixed(1)}s)`);
       } else if (!mod && key === "m") {
         e.preventDefault();
@@ -580,7 +593,7 @@ export default function App() {
                   kind: "lower_third",
                   text: "NEW TITLE",
                   subtext: "Edit text below",
-                  timeline_start: Math.round(currentTime * 10) / 10,
+                  timeline_start: Math.round(currentTimeRef.current * 10) / 10,
                   duration: 2.6,
                   x: 0.08,
                   y: 0.78,
@@ -595,7 +608,7 @@ export default function App() {
           },
         });
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
-        flashToast(`✦ Added graphic at ${currentTime.toFixed(1)}s (T)`);
+        flashToast(`✦ Added graphic at ${currentTimeRef.current.toFixed(1)}s (T)`);
       } else if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
         const idToRemove = selectedClipId;
@@ -619,11 +632,11 @@ export default function App() {
     handleUndo,
     handleRedo,
     handleSplitAtPlayhead,
+    handleUserSeek,
     activeBaseTimeline,
     selectedClipId,
     project,
     persistProject,
-    currentTime,
     showShortcutsModal,
     showExportModal,
     showAiModal,
@@ -661,10 +674,8 @@ export default function App() {
         { name: proj.name, projectDir: proj.project_dir, assetCount: 0 },
         ...prev.filter((p) => p.projectDir !== proj.project_dir),
       ]);
-      pushMsg(
-        "assistant",
-        `Created blank project "${proj.name}". Drag & drop photos, videos, audio, CSVs, or docs anywhere onto the Media bin or chat — or describe any custom animation you want to generate!`
-      );
+      setMessages([]);
+      flashToast(`Created "${proj.name}"`);
     } finally {
       setBusy(false);
       setBusyLabel("");
@@ -773,7 +784,7 @@ export default function App() {
         : null;
 
       if (captured && captured.frames.length > 0) {
-        setBusyLabel("VLM Visual Critic inspecting rendered 2×2 contact sheet...");
+        setBusyLabel("Reviewing rendered frames...");
         const report = await critiqueRenderedFrames(
           aiConfig,
           project,
@@ -822,7 +833,7 @@ export default function App() {
       setVlmCritique(review);
       pushMsg(
         "assistant",
-        `VLM Cut Review (${review.score}/100): ${review.improvements[0] ?? "Looking sharp!"}`
+        `Visual Review (${review.score}/100): ${review.improvements[0] ?? "Looking sharp!"}`
       );
     } catch (e) {
       pushMsg(
@@ -1067,14 +1078,14 @@ export default function App() {
             setProject(linted.project);
             pushMsg(
               "assistant",
-              `Autopilot assembled "${plan.title}" (${linted.report.score}/100 lint score) — ready to play or export MP4!`,
+              `Assembled "${plan.title}" (${linted.report.score}/100 polish score) — ready to play or export!`,
               plan.beats.map((b) => `${b.title}: ${b.goal}`)
             );
           } else {
             await persistProject(next);
             pushMsg(
               "assistant",
-              `Drafted Story Plan "${plan.title}" (${plan.beats.length} beats). Review or prune beats on the Story Plan card above, then click Proceed to assemble a Timeline Diff.`
+              `Drafted Story Plan "${plan.title}" (${plan.beats.length} beats). Adjust any beats above, then click Assemble Cut.`
             );
           }
         } else {
@@ -1126,7 +1137,7 @@ export default function App() {
 
           setBusyLabel(
             forceExecute
-              ? "Building approved animations & Timeline Diff..."
+              ? "Building approved cut..."
               : "Directing & planning your edit..."
           );
           const workingTl = curProj.pending_diff
@@ -1172,7 +1183,7 @@ export default function App() {
                   workingProjInit.story_plan ??
                     buildDeterministicStoryPlan(workingProjInit, prompt, skill)
                 ),
-                reply: "Re-assembled timeline deterministically.",
+                reply: "Re-assembled timeline.",
               };
 
           if (res.mode === "clarify" && res.clarify) {
@@ -1391,7 +1402,7 @@ export default function App() {
             }
 
             const steps = [
-              `${finalRes.diff.hunks.length} diff hunks ready — toggle Before/Split/After in the preview or click Accept All.`,
+              `${finalRes.diff.hunks.length} proposed ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
             ];
             if (passHistory.length >= 2) {
               const revertedPass = passHistory.find((p) => p.reverted);
@@ -1575,7 +1586,7 @@ export default function App() {
   const handleAssembleFromPlan = async () => {
     if (!project || !project.story_plan) return;
     setBusy(true);
-    setBusyLabel("Pass 2: Assembling Timeline Diff + Close-Call Duels...");
+    setBusyLabel("Assembling cut & alternate takes...");
     try {
       const res = aiConnected
         ? await assembleTimelineFromPlan(
@@ -1597,7 +1608,7 @@ export default function App() {
       await persistProject(next);
       pushMsg(
         "assistant",
-        `Assembled ${res.proposed.video_clips.length} clips as a non-destructive Timeline Diff (${res.diff.hunks.length} hunks) + ${res.duelCards.length} Close-Call Duels. Preview Before/After, then Accept All or pick individual hunks.`
+        `Assembled ${res.proposed.video_clips.length} clips (${res.diff.hunks.length} changes)${res.duelCards.length > 0 ? ` and ${res.duelCards.length} alternate takes` : ""}. Preview Before/After, then click Apply All.`
       );
     } catch (e) {
       pushMsg(
@@ -1662,7 +1673,7 @@ export default function App() {
     setProject(linted.project);
     pushMsg(
       "assistant",
-      `Committed Timeline Diff and ran beat-snap auto-fix (Lint score: ${linted.report.score}/100).`
+      `Applied changes and beat-snapped cuts (Polish score: ${linted.report.score}/100).`
     );
   };
 
@@ -1983,35 +1994,113 @@ export default function App() {
       ...project,
       branches: { ...project.branches, [project.active_branch]: tl },
     });
-    pushMsg("assistant", `Added "${asset.filename}" as V2 Picture-in-Picture at ${currentTime.toFixed(1)}s.`);
+    flashToast(`Layered PiP · ${asset.filename}`);
   };
+
+  // Stable callbacks so memoized TopBar, MediaBin & AgentPanel skip 60fps playback re-renders
+  const stableOpenFolder = useCallback(() => setShowOpenModal(true), []);
+  const stableOpenAiSettings = useCallback(() => setShowAiModal(true), []);
+  const stableOpenExport = useCallback(() => setShowExportModal(true), []);
+  const stableOpenShortcuts = useCallback(() => setShowShortcutsModal(true), []);
+  const stableToggleAutoReview = useCallback(() => setAutoReview((v) => !v), []);
+  const stableOpenConnectors = useCallback((tab: "gdrive" | "gmail" | "mcp") => setConnectorsModalTab(tab), []);
+  const stableSeekToTime = useCallback((t: number) => {
+    setIsPlaying(false);
+    handleUserSeek(t);
+  }, [handleUserSeek]);
+
+  const stableAddAssetToTimeline = useStableCallback((a: MediaAsset) => void handleAddAssetToTimeline(a));
+  const stableAddAssetAsPip = useStableCallback((a: MediaAsset) => void handleAddAssetAsPip(a));
+  const stableAddAudioUrl = useStableCallback((url: string) => handleAddAudioUrl(url));
+  const stableRestoreCulled = useStableCallback((id: string) => {
+    const cur = projectRef.current;
+    if (!cur) return;
+    void persistProject({
+      ...cur,
+      assets: cur.assets.map((a) =>
+        a.id === id
+          ? { ...a, signals: { ...a.signals, culled: false, cull_reason: null } }
+          : a
+      ),
+    });
+  });
+  const stableUploadFilesToBin = useStableCallback(async (files: File[]) => {
+    const added = await handleAttachFiles(files);
+    if (added.length > 0) {
+      flashToast(`Imported ${added.length === 1 ? added[0]!.name : `${added.length} files`}`);
+    }
+  });
+
+  const stableRemoveStoryBeat = useStableCallback((beatId: string) => {
+    const cur = projectRef.current;
+    if (!cur?.story_plan) return;
+    void persistProject({
+      ...cur,
+      story_plan: {
+        ...cur.story_plan,
+        beats: cur.story_plan.beats.filter((b) => b.id !== beatId),
+      },
+    });
+  });
+  const stableAssembleFromPlan = useStableCallback(() => handleAssembleFromPlan());
+  const stableResolveDuel = useStableCallback((id: string, pick: "a" | "b") => void handleResolveDuel(id, pick));
+  const stableResolveHunk = useStableCallback((id: string, status: "accepted" | "rejected") => void handleResolveHunk(id, status));
+  const stableAcceptAllDiff = useStableCallback(() => void handleAcceptAllDiff());
+  const stableRejectAllDiff = useStableCallback(() => void handleRejectAllDiff());
+  const stableSendPrompt = useStableCallback((text: string, attachments?: ChatAttachment[]) => handleSendPrompt(text, attachments));
+  const stableCreateBranch = useStableCallback((name?: string) => handleCreateNamedBranch(name));
+  const stableCompactChat = useStableCallback(() => handleCompactChat());
+  const stableClearChat = useStableCallback(() => handleClearChat());
+  const stableApproveProposal = useStableCallback((msgId: string, execPrompt: string) => handleApproveProposal(msgId, execPrompt));
+  const stableVisualIndex = useStableCallback(() => handleVisualIndex());
+  const stableCritiqueCut = useStableCallback(() => handleCritiqueCut());
+  const stableRefineFromReview = useStableCallback((report: VisualReviewReport, origPrompt?: string) => handleRefineFromReview(report, origPrompt));
+
+  const stableSwitchProject = useStableCallback((dir: string) => {
+    abortRef.current?.abort();
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setQueuedPrompts([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedClipId(null);
+    setVlmCritique(null);
+    void loadProject(dir).then((loaded) => {
+      setProject(loaded);
+      setIsPlaying(false);
+      setCurrentTime(0);
+    });
+  });
+  const stableCreateBlankProject = useStableCallback(() => void handleCreateBlankProject("Untitled Cut"));
+  const stableSwitchBranch = useStableCallback((b: string) => {
+    const cur = projectRef.current;
+    if (!cur || cur.active_branch === b) return;
+    setIsPlaying(false);
+    setSelectedClipId(null);
+    setCurrentTime(0);
+    void persistProject({ ...cur, active_branch: b }, false);
+  });
+  const stableCreateVerticalBranch = useStableCallback(() => {
+    const cur = projectRef.current;
+    if (!cur) return;
+    const branched = createTimelineBranch(cur, "shorts-9x16", {
+      width: 1080,
+      height: 1920,
+    });
+    void persistProject(branched);
+  });
+
+  const projectAssets = project?.assets ?? EMPTY_ASSETS;
+  const projectDuels = project?.duel_cards ?? EMPTY_DUELS;
 
   const mediaBinEl = (
     <MediaBin
-      assets={project?.assets ?? []}
-      onAddAssetToTimeline={(a) => void handleAddAssetToTimeline(a)}
-      onAddAssetAsPip={(a) => void handleAddAssetAsPip(a)}
-      onAddAudioUrl={handleAddAudioUrl}
-      onRestoreCulled={(id) => {
-        if (!project) return;
-        void persistProject({
-          ...project,
-          assets: project.assets.map((a) =>
-            a.id === id
-              ? { ...a, signals: { ...a.signals, culled: false, cull_reason: null } }
-              : a
-          ),
-        });
-      }}
-      onUploadFiles={async (files) => {
-        const added = await handleAttachFiles(files);
-        if (added.length > 0) {
-          pushMsg(
-            "assistant",
-            `Uploaded ${added.map((a) => a.name).join(", ")} into the Media & Signals bin.`
-          );
-        }
-      }}
+      assets={projectAssets}
+      onAddAssetToTimeline={stableAddAssetToTimeline}
+      onAddAssetAsPip={stableAddAssetAsPip}
+      onAddAudioUrl={stableAddAudioUrl}
+      onRestoreCulled={stableRestoreCulled}
+      onUploadFiles={stableUploadFilesToBin}
       busyAudio={busyAudio}
     />
   );
@@ -2108,58 +2197,46 @@ export default function App() {
 
   const agentEl = (
     <AgentPanel
-      assets={project?.assets ?? []}
+      assets={projectAssets}
       timeline={displayTimeline}
-      currentTime={currentTime}
+      getCurrentTime={getCurrentTime}
       selectedClipId={selectedClipId}
       skill={skill}
       onSkillChange={setSkill}
       styleRules={styleRules}
       onStyleRulesChange={setStyleRules}
       storyPlan={project?.story_plan ?? null}
-      onRemoveStoryBeat={(beatId) => {
-        if (!project?.story_plan) return;
-        void persistProject({
-          ...project,
-          story_plan: {
-            ...project.story_plan,
-            beats: project.story_plan.beats.filter((b) => b.id !== beatId),
-          },
-        });
-      }}
-      onAssembleFromPlan={handleAssembleFromPlan}
-      duelCards={project?.duel_cards ?? []}
-      onResolveDuel={(id, pick) => void handleResolveDuel(id, pick)}
+      onRemoveStoryBeat={stableRemoveStoryBeat}
+      onAssembleFromPlan={stableAssembleFromPlan}
+      duelCards={projectDuels}
+      onResolveDuel={stableResolveDuel}
       pendingDiff={project?.pending_diff ?? null}
-      onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
-      onAcceptAllDiff={() => void handleAcceptAllDiff()}
-      onRejectAllDiff={() => void handleRejectAllDiff()}
+      onResolveHunk={stableResolveHunk}
+      onAcceptAllDiff={stableAcceptAllDiff}
+      onRejectAllDiff={stableRejectAllDiff}
       messages={messages}
       queuedPrompts={queuedPrompts}
-      onSendPrompt={handleSendPrompt}
+      onSendPrompt={stableSendPrompt}
       onAttachFiles={handleAttachFiles}
-      onOpenFolder={() => setShowOpenModal(true)}
-      onOpenExport={() => setShowExportModal(true)}
-      onOpenAiSettings={() => setShowAiModal(true)}
+      onOpenFolder={stableOpenFolder}
+      onOpenExport={stableOpenExport}
+      onOpenAiSettings={stableOpenAiSettings}
       onUndo={handleUndo}
       canUndo={undoStack.length > 0}
-      onCreateBranch={handleCreateNamedBranch}
-      onCompactChat={handleCompactChat}
-      onClearChat={handleClearChat}
+      onCreateBranch={stableCreateBranch}
+      onCompactChat={stableCompactChat}
+      onClearChat={stableClearChat}
       connectors={connectors}
-      onOpenConnectors={(tab) => setConnectorsModalTab(tab)}
-      onApproveProposal={handleApproveProposal}
+      onOpenConnectors={stableOpenConnectors}
+      onApproveProposal={stableApproveProposal}
       onCancelCurrent={handleCancelCurrent}
       onRemoveQueued={handleRemoveQueued}
-      onVisualIndex={handleVisualIndex}
-      onCritiqueCut={handleCritiqueCut}
-      onRefineFromReview={handleRefineFromReview}
-      onSeekToTime={(t) => {
-        setIsPlaying(false);
-        setCurrentTime(t);
-      }}
+      onVisualIndex={stableVisualIndex}
+      onCritiqueCut={stableCritiqueCut}
+      onRefineFromReview={stableRefineFromReview}
+      onSeekToTime={stableSeekToTime}
       autoReview={autoReview}
-      onToggleAutoReview={() => setAutoReview((v) => !v)}
+      onToggleAutoReview={stableToggleAutoReview}
       autonomy={autonomy}
       onAutonomyChange={setAutonomy}
       critique={vlmCritique}
@@ -2570,7 +2647,7 @@ export default function App() {
         void persistProject({ ...project, pending_diff: diff });
         pushMsg(
           "assistant",
-          `Removed ${res.removedSec.toFixed(1)}s of dead silence across ${res.cutsCreated} jump-cut punch-ins and enabled Studio Voice EQ (${diff.hunks.length} diff hunks ready to review).`
+          `Removed ${res.removedSec.toFixed(1)}s of silence across ${res.cutsCreated} cuts and enabled Studio Voice EQ (${diff.hunks.length} changes ready).`
         );
       }}
       onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
@@ -2579,11 +2656,8 @@ export default function App() {
       onAutoFixLint={() => {
         if (!project) return;
         void lintAndFixProject(project.project_dir, true).then(({ project: p, report }) => {
-          setProject(p);
-          pushMsg(
-            "assistant",
-            `Lint & Beat-Snap complete: ${report.score}/100 (${report.issues.length} notices).`
-          );
+          void persistProject(p, true);
+          flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
         });
       }}
       cmdKOpen={cmdKOpen}
@@ -2612,47 +2686,20 @@ export default function App() {
       <TopBar
         project={project}
         availableProjects={availableProjects}
-        onSwitchProject={(dir) => {
-          abortRef.current?.abort();
-          setIsPlaying(false);
-          setCurrentTime(0);
-          setQueuedPrompts([]);
-          setUndoStack([]);
-          setRedoStack([]);
-          setSelectedClipId(null);
-          setVlmCritique(null);
-          void loadProject(dir).then((loaded) => {
-            setProject(loaded);
-            setIsPlaying(false);
-            setCurrentTime(0);
-          });
-        }}
-        onOpenFolder={() => setShowOpenModal(true)}
-        onCreateBlankProject={() => void handleCreateBlankProject("Untitled Cut")}
-        onSwitchBranch={(b) => {
-          if (!project || project.active_branch === b) return;
-          setIsPlaying(false);
-          setSelectedClipId(null);
-          setCurrentTime(0);
-          void persistProject({ ...project, active_branch: b }, false);
-        }}
-        onCreateVerticalBranch={() => {
-          if (!project) return;
-          const branched = createTimelineBranch(project, "shorts-9x16", {
-            width: 1080,
-            height: 1920,
-          });
-          void persistProject(branched);
-        }}
-        onOpenAiSettings={() => setShowAiModal(true)}
-        onOpenExport={() => setShowExportModal(true)}
+        onSwitchProject={stableSwitchProject}
+        onOpenFolder={stableOpenFolder}
+        onCreateBlankProject={stableCreateBlankProject}
+        onSwitchBranch={stableSwitchBranch}
+        onCreateVerticalBranch={stableCreateVerticalBranch}
+        onOpenAiSettings={stableOpenAiSettings}
+        onOpenExport={stableOpenExport}
         aiConnected={aiConnected}
         aiModel={aiConfig.model}
         canUndo={undoStack.length > 0}
         onUndo={handleUndo}
         canRedo={redoStack.length > 0}
         onRedo={handleRedo}
-        onOpenShortcuts={() => setShowShortcutsModal(true)}
+        onOpenShortcuts={stableOpenShortcuts}
       />
 
       {layoutMode === "compact" ? (

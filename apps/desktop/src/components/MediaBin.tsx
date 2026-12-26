@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Database, Globe, Music, Plus, Search, Sparkles, Upload } from "lucide-react";
 import type { MediaAsset } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
@@ -13,7 +13,7 @@ interface MediaBinProps {
   busyAudio: boolean;
 }
 
-export function MediaBin({
+export const MediaBin = memo(function MediaBin({
   assets,
   onAddAssetToTimeline,
   onAddAssetAsPip,
@@ -100,7 +100,7 @@ export function MediaBin({
   return (
     <aside
       className={`panel mediabin-drop-root ${osDragActive ? "drag-active" : ""}`}
-      aria-label="Media & Signal Bin"
+      aria-label="Media Bin"
       onDragEnter={(e) => {
         if (!onUploadFiles || !isOsFileDrag(e)) return;
         e.preventDefault();
@@ -515,4 +515,4 @@ export function MediaBin({
       </div>
     </aside>
   );
-}
+});

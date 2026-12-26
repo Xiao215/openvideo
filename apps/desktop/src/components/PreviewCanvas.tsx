@@ -25,7 +25,7 @@ import {
   type TravelGlobeSceneConfig,
 } from "@video-editor/shared";
 import { mapSnapshotUrl, mediaUrl } from "../api/studioApi";
-import { TravelGlobeRenderer } from "../scene3d/TravelGlobeRenderer";
+import type { TravelGlobeRenderer as TravelGlobeRendererType } from "../scene3d/TravelGlobeRenderer";
 import {
   extractGeoMapRequests,
   runCustomCanvasOverlay,
@@ -168,7 +168,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{ id: string; x: number; y: number } | null>(null);
   const dragPipRef = useRef<{ id: string; x: number; y: number } | null>(null);
-  const globeRendererRef = useRef<TravelGlobeRenderer | null>(null);
+  const globeRendererRef = useRef<TravelGlobeRendererType | null>(null);
+  const globeLoadingRef = useRef(false);
   const globeConfigSigRef = useRef<string>("");
   const [pinMode, setPinMode] = useState(false);
   const [imgLoadTick, setImgLoadTick] = useState(0);
@@ -676,12 +677,28 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       ) {
         const cfg = asset.scene_config as unknown as TravelGlobeSceneConfig;
         if (!globeRendererRef.current) {
-          const r = new TravelGlobeRenderer(cw, ch, "/textures/earth");
-          globeRendererRef.current = r;
-          void r.waitUntilReady().then(() => setImgLoadTick((k) => k + 1));
-        } else {
-          globeRendererRef.current.resize(cw, ch);
+          if (!globeLoadingRef.current) {
+            globeLoadingRef.current = true;
+            void import("../scene3d/TravelGlobeRenderer")
+              .then(({ TravelGlobeRenderer }) => {
+                const r = new TravelGlobeRenderer(cw, ch, "/textures/earth");
+                globeRendererRef.current = r;
+                return r.waitUntilReady();
+              })
+              .then(() => setImgLoadTick((k) => k + 1))
+              .catch(() => {
+                globeLoadingRef.current = false;
+              });
+          }
+          ctx.fillStyle = "#080b12";
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.fillStyle = "#9aa7c0";
+          ctx.font = "600 16px -apple-system, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("Loading 3D scene…", cw / 2, ch / 2);
+          return;
         }
+        globeRendererRef.current.resize(cw, ch);
         const sig = `${asset.id}:${cfg.style}:${cfg.legs.length}:${cfg.durationSec}`;
         if (globeConfigSigRef.current !== sig) {
           globeRendererRef.current.setConfig(cfg);
@@ -2325,7 +2342,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             title="Click anywhere on the video frame to zoom or direct the agent spatially"
           >
             <Crosshair size={13} />
-            <span className="transport-pin-label">{pinMode ? "Click Frame…" : "Spatial Pin"}</span>
+            <span className="transport-pin-label">{pinMode ? "Click Frame…" : "Pin Target"}</span>
           </button>
 
           {hasPendingDiff && (

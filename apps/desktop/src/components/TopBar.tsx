@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Download,
   FolderOpen,
@@ -29,7 +30,7 @@ interface TopBarProps {
   onOpenShortcuts: () => void;
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   project,
   availableProjects,
   onSwitchProject,
@@ -167,7 +168,7 @@ export function TopBar({
             (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0)
           }
           onClick={onOpenExport}
-          title="Export MP4 / FCPXML (⌘E)"
+          title="Export Video (⌘E)"
           aria-label="Export MP4"
           data-testid="export-mp4-btn"
         >
@@ -176,4 +177,4 @@ export function TopBar({
       </div>
     </header>
   );
-}
+});
