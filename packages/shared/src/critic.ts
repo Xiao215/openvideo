@@ -47,12 +47,12 @@ export function pickInspectionTimestamps(
   if (customOverlays.length >= 2) {
     const isSubtitleOnly = (o: Timeline["overlays"][number]) =>
       /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
         o.render_code ?? ""
       );
     const isCreditOrScrim = (o: Timeline["overlays"][number]) =>
       (/fx\.sourceCredit\s*\(/.test(o.render_code ?? "") &&
-        !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+        !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
           o.render_code ?? ""
         )) ||
       /^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`);
@@ -187,7 +187,7 @@ export function isSubtitleOverlay(o: Timeline["overlays"][number]): boolean {
     o.kind === "subtitle" ||
     (o.kind === "custom_canvas" &&
       /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
         o.render_code ?? ""
       ))
   );
@@ -200,7 +200,7 @@ export function isHeroSceneOverlay(o: Timeline["overlays"][number]): boolean {
   const code = o.render_code ?? "";
   if (
     /fx\.sourceCredit\s*\(/.test(code) &&
-    !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+    !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
       code
     )
   ) {
@@ -516,10 +516,11 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 6. Caption / Narration vs. On-Screen Graphic Desync (CRITICAL): Compare the visible subtitle text (and Active Caption in the panel legend) against the chart/map/slide shown in that exact panel! If the caption is still talking about the PREVIOUS section (e.g. citing GDP percentages while the slide already jumped to "Three Solutions") OR talking about the NEXT section before the graphic appears -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & motion_flow (<55), verdict "refine", and specify the exact overlay timeline_start/duration adjustment needed to lock graphics to the matching caption cues!
 7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number (e.g. "1 2 3 4" / "01 02"), axis label, and diagram card! If step numbers or badges look tiny/speck-sized relative to their container, OR if cards are huge mostly-empty dark boxes (>65% dead space around a small label) -> IMMEDIATELY mark severity "high" on typography (<70) & composition (<72), verdict "refine", and require bold larger badges/titles and tighter proportional card sizing!
+8. Poor Page Harmony or Low Legibility (视觉协调 & 可读性 — HIGH): Step back and judge EACH frame as a cohesive magazine/cinema layout! Penalize ANY element that is hard to read at a glance (low-contrast text over bright or busy footage without a soft scrim, muted dark text on dark panels, truncated/clipped words, crowded spacing) OR feels visually uncoordinated (clashing accent colors, lopsided margins, mismatched card widths/heights, inconsistent style between scenes) -> mark severity "high" on composition/typography (<72), verdict "refine", and prescribe concrete contrast, scrim, proportion, or palette alignment fixes!
 
 Score 5 axes (0-100):
-- "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), contrast, editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
-- "composition": balance, focal clarity, negative space, clean upper/lower separation, zero HUD clutter
+- "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), effortless legibility at a glance (strong contrast over every background, generous readable sizes — zero tiny specks!), editorial hierarchy, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
+- "composition": overall visual harmony (视觉协调), balanced proportions & breathing room, cohesive color palette between footage and graphics, focal clarity, clean upper/lower separation, zero hollow bloated boxes or HUD clutter
 - "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale (penalize tiny <5% specks or faint invisible ripples!), zero additive blowout, clean vector pins/icons (ZERO double-ring shadow clones!)
 - "motion_flow": cross-panel progression (#1 -> #2 -> #3 -> #4), smooth animation & pacing
 - "prompt_fidelity": how impressively the rendered output delivers the user's vision

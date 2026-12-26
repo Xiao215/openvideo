@@ -629,17 +629,47 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const watermarkedRe =
       /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|criticalpast|british\s*path[eé]|ap\s*archive|reuters\s*archive|periscopefilm|motionelements|footage\s*island|\bb[\s-]?roll\s*[-:]|watermark\s*preview|preview\s*only|promo\s*video/i;
 
-    return entries
-      .filter((e) => {
-        if (!e || !e.id) return false;
-        if (e.is_live || e.live_status === "is_live") return false;
-        const d = Number(e.duration) || 0;
-        if (d > 0 && (d < minDur || d > maxDur)) return false;
-        const metaStr = `${e.title || ""} ${e.uploader || ""} ${e.channel || ""}`;
-        if (watermarkedRe.test(metaStr)) return false;
-        if (/\b24\/7\b|\blive\s*(?:radio|stream)\b/i.test(metaStr)) return false;
-        return true;
-      })
+    const qTokens = String(qStr || "")
+      .toLowerCase()
+      .split(/[^a-z0-9\u4e00-\u9fff]+/)
+      .filter((t) => t.length >= 3 && !["the", "and", "for", "with", "from", "drone", "aerial", "video", "clip", "footage", "cinematic", "broll", "roll"].includes(t));
+    const listicleNoiseRe =
+      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|podcast|interview|unboxing|shorts?\b/i;
+    const pureBrollRe =
+      /\b(?:drone|aerial|b[\s-]?roll|ambient|timelapse|time[\s-]?lapse|scenic|flyover|flying\s+over|4k|8k|cinematic|stock\s+video|relaxing)\b/i;
+
+    const filtered = entries.filter((e) => {
+      if (!e || !e.id) return false;
+      if (e.is_live || e.live_status === "is_live") return false;
+      const d = Number(e.duration) || 0;
+      if (d > 0 && (d < minDur || d > maxDur)) return false;
+      const metaStr = `${e.title || ""} ${e.uploader || ""} ${e.channel || ""}`;
+      if (watermarkedRe.test(metaStr)) return false;
+      if (/\b24\/7\b|\blive\s*(?:radio|stream)\b/i.test(metaStr)) return false;
+      return true;
+    });
+
+    if (kind === "video") {
+      filtered.sort((a, b) => {
+        const scoreEntry = (e) => {
+          const title = String(e.title || "").toLowerCase();
+          const meta = `${title} ${String(e.uploader || e.channel || "").toLowerCase()}`;
+          let sc = 0;
+          for (const tok of qTokens) {
+            if (meta.includes(tok)) sc += 30;
+          }
+          if (pureBrollRe.test(title)) sc += 22;
+          if (listicleNoiseRe.test(title)) sc -= 42;
+          const dur = Number(e.duration) || 0;
+          if (dur >= 12 && dur <= 240) sc += 12;
+          else if (dur > 480) sc -= 12;
+          return sc;
+        };
+        return scoreEntry(b) - scoreEntry(a);
+      });
+    }
+
+    return filtered
       .slice(0, limit)
       .map((e) => {
         const dur = Number(e.duration) || 0;

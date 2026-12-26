@@ -208,6 +208,29 @@ export interface NarrativePrimitives {
       alpha?: number;
     }
   ) => void;
+  galleryFrame: (
+    progress: number,
+    opts?: {
+      color?: string;
+      startInset?: number;
+      endInset?: number;
+      expandStart?: number;
+      expandEnd?: number;
+      innerBorderColor?: string;
+      topLabel?: string;
+      bottomLabel?: string;
+    }
+  ) => void;
+  editorialNotes: (
+    title: string,
+    rows: Array<{ label: string; items: string[] }>,
+    progress: number,
+    opts?: {
+      backdropDim?: number;
+      accentColor?: string;
+      typewriter?: boolean;
+    }
+  ) => void;
 }
 
 interface NarrativeDeps {
@@ -2072,12 +2095,12 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     const clean = String(text || "").trim();
     if (!clean) return;
     const pos = opts.position || "top-right";
-    const alpha = clamp(opts.alpha ?? 0.72, 0.1, 1);
+    const alpha = clamp(opts.alpha ?? 0.82, 0.1, 1);
 
     ctx.save();
     ctx.globalAlpha = alpha;
-    ctx.font = `500 ${Math.round(16 * s)}px ${CJK_SANS}`;
-    ctx.fillStyle = "rgba(226, 232, 244, 0.88)";
+    ctx.font = `500 ${Math.round(19 * s)}px ${CJK_SANS}`;
+    ctx.fillStyle = "rgba(236, 240, 248, 0.92)";
     ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
     ctx.shadowBlur = 8 * s;
     ctx.shadowOffsetY = 1 * s;
@@ -2097,6 +2120,179 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     ctx.restore();
   };
 
+  const galleryFrame: NarrativePrimitives["galleryFrame"] = (progress, opts = {}) => {
+    const p = clamp(progress, 0, 1);
+    const startInset = clamp(opts.startInset ?? 0.095, 0, 0.28);
+    const endInset = clamp(opts.endInset ?? 0.0, 0, 0.28);
+    const expandStart = clamp(opts.expandStart ?? 0.72, 0, 0.98);
+    const expandEnd = clamp(opts.expandEnd ?? 1.0, expandStart + 0.02, 1.0);
+    const rawExpand = clamp((p - expandStart) / Math.max(0.01, expandEnd - expandStart), 0, 1);
+    // Smooth cubic easeInOut for cinematic full-bleed matte expansion
+    const easedExpand =
+      rawExpand < 0.5
+        ? 4 * rawExpand * rawExpand * rawExpand
+        : 1 - Math.pow(-2 * rawExpand + 2, 3) / 2;
+    const inset = lerp(startInset, endInset, easedExpand);
+    if (inset <= 0.0008) return;
+
+    // Equal optical matte thickness on all 4 sides (anchored to min(w,h) so 16:9 side bars aren't 1.8x thicker than top/bottom!)
+    const baseUnit = Math.min(w, h);
+    const padY = Math.round(baseUnit * inset);
+    const padX = Math.round(baseUnit * inset * 1.08);
+    const frameColor = opts.color || "#d4d8dc";
+
+    ctx.save();
+    ctx.fillStyle = frameColor;
+    // Top, Bottom, Left, Right museum matte bars (leaves live V1 video 100% crisp inside!)
+    ctx.fillRect(0, 0, w, padY);
+    ctx.fillRect(0, h - padY, w, padY);
+    ctx.fillRect(0, padY, padX, h - padY * 2);
+    ctx.fillRect(w - padX, padY, padX, h - padY * 2);
+
+    if (opts.innerBorderColor) {
+      ctx.strokeStyle = opts.innerBorderColor;
+      ctx.lineWidth = Math.max(1, 1.2 * s);
+      ctx.strokeRect(padX, padY, w - padX * 2, h - padY * 2);
+    }
+
+    // Subtle museum gallery captions on the matte (gracefully fade out before expansion)
+    const labelAlpha = clamp(1 - rawExpand * 3.5, 0, 1) * easeOut(clamp(p / 0.08, 0, 1));
+    if (labelAlpha > 0.02 && padY >= 28 * s) {
+      const isLightMatte = /^#(?:[c-f]|fff|eee|ddd|e|f)/i.test(frameColor.trim());
+      const ink = isLightMatte ? "rgba(20, 24, 32, 0.84)" : "rgba(236, 240, 248, 0.88)";
+      ctx.globalAlpha = labelAlpha;
+      ctx.fillStyle = ink;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      if (opts.topLabel) {
+        ctx.font = `600 ${Math.round(22 * s)}px ${MONO_FONT}`;
+        ctx.fillText(opts.topLabel.toUpperCase(), w * 0.5, padY * 0.52, w - padX * 2);
+      }
+      if (opts.bottomLabel) {
+        ctx.font = `500 ${Math.round(23 * s)}px ${EDITORIAL_SERIF}`;
+        ctx.fillText(opts.bottomLabel, w * 0.5, h - padY * 0.48, w - padX * 2);
+      }
+    }
+    ctx.restore();
+  };
+
+  const editorialNotes: NarrativePrimitives["editorialNotes"] = (
+    title,
+    rows,
+    progress,
+    opts = {}
+  ) => {
+    const p = clamp(progress, 0, 1);
+    const masterAlpha = easeOut(clamp(p / 0.14, 0, 1));
+    if (masterAlpha <= 0.01) return;
+
+    const dim = clamp(opts.backdropDim ?? 0.56, 0, 0.85);
+    const ac = opts.accentColor || "#e2e8f0";
+    const useTypewriter = opts.typewriter !== false;
+
+    ctx.save();
+    ctx.globalAlpha = masterAlpha;
+
+    // Smooth atmospheric scrim keeping live footage alive while guaranteeing effortless text legibility
+    if (dim > 0) {
+      const g = ctx.createRadialGradient(w * 0.5, h * 0.48, 0, w * 0.5, h * 0.48, w * 0.68);
+      g.addColorStop(0, `rgba(6, 10, 18, ${(Math.min(0.84, dim * 1.18)).toFixed(3)})`);
+      g.addColorStop(0.65, `rgba(8, 12, 22, ${(dim * 0.94).toFixed(3)})`);
+      g.addColorStop(1, `rgba(6, 10, 18, ${(Math.min(0.88, dim * 1.12)).toFixed(3)})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    const rowList = rows.slice(0, 4);
+    const totalRows = Math.max(1, rowList.length);
+    const blockStartY = totalRows === 1 ? h * 0.31 : totalRows === 2 ? h * 0.25 : h * 0.20;
+
+    // Centered luxury serif hero title (unboxed, high-contrast!)
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.82)";
+    ctx.shadowBlur = 22 * s;
+    ctx.shadowOffsetY = 4 * s;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `600 ${Math.round(68 * s)}px ${EDITORIAL_SERIF}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(title, w * 0.5, blockStartY, w * 0.84);
+
+    // Subtle hairline rule beneath title
+    const ruleP = easeOut(clamp((p - 0.06) / 0.18, 0, 1));
+    ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = `${ac}88`;
+    const ruleW = 96 * s * ruleP;
+    ctx.fillRect(w * 0.5 - ruleW / 2, blockStartY + 52 * s, ruleW, 2 * s);
+    ctx.restore();
+
+    // Unboxed two-column editorial guide rows (Left: Bold Serif Category | Right: Crisp Stacked Details)
+    const rowGap = totalRows <= 2 ? 156 * s : 122 * s;
+    const rowsTopY = blockStartY + 126 * s;
+    const leftColRightX = w * 0.465;
+    const dividerX = w * 0.50;
+    const rightColLeftX = w * 0.538;
+
+    rowList.forEach((row, rIdx) => {
+      const rStart = 0.12 + rIdx * 0.18;
+      const rp = clamp((p - rStart) / 0.28, 0, 1);
+      if (rp <= 0.01) return;
+
+      const rowY = rowsTopY + rIdx * rowGap;
+      const labelReveal = useTypewriter
+        ? row.label.slice(0, Math.max(1, Math.ceil(row.label.length * easeOut(clamp(rp / 0.65, 0, 1)))))
+        : row.label;
+
+      ctx.save();
+      ctx.globalAlpha = masterAlpha * easeOut(clamp(rp / 0.25, 0, 1));
+      ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+      ctx.shadowBlur = 16 * s;
+      ctx.shadowOffsetY = 3 * s;
+
+      // Left column: bold luxury serif category
+      ctx.textAlign = "right";
+      ctx.textBaseline = "top";
+      ctx.font = `600 ${Math.round(42 * s)}px ${EDITORIAL_SERIF}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(labelReveal, leftColRightX, rowY, w * 0.42);
+
+      // Subtle vertical divider between category and details
+      const itemCount = Math.max(1, row.items.length);
+      const lineH = 44 * s;
+      const divH = Math.max(54 * s, itemCount * lineH - 4 * s);
+      ctx.save();
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.fillStyle = `${ac}66`;
+      ctx.fillRect(dividerX, rowY + 4 * s, 2 * s, divH * easeOut(rp));
+      ctx.restore();
+
+      // Right column: crisp stacked details with staggered typewriter reveal
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.font = `400 ${Math.round(31 * s)}px ${EDITORIAL_SERIF}`;
+      ctx.fillStyle = "rgba(248, 250, 252, 0.96)";
+      row.items.slice(0, 4).forEach((item, iIdx) => {
+        const ip = clamp((p - (rStart + 0.10 + iIdx * 0.08)) / 0.22, 0, 1);
+        if (ip <= 0.01) return;
+        const shown = useTypewriter
+          ? item.slice(0, Math.max(1, Math.ceil(item.length * easeOut(ip))))
+          : item;
+        ctx.save();
+        ctx.globalAlpha = masterAlpha * easeOut(clamp(ip * 2.4, 0, 1));
+        ctx.fillText(shown, rightColLeftX, rowY + 2 * s + iIdx * lineH, w * 0.42);
+        ctx.restore();
+      });
+
+      ctx.restore();
+    });
+
+    ctx.restore();
+  };
+
   return {
     docHeader,
     tacticalMap,
@@ -2111,5 +2307,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     comparisonBars,
     processFlow,
     sourceCredit,
+    galleryFrame,
+    editorialNotes,
   };
 }
