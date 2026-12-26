@@ -454,13 +454,17 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.stroke();
       ctx.restore();
 
-      const textCol = style === "dark" ? "rgba(241,245,249,0.72)" : "rgba(48,40,30,0.75)";
-      ctx.font = `800 ${Math.round(22 * s)}px ${CJK_SANS}`;
+      const textCol = style === "dark" ? "rgba(241,245,249,0.78)" : "rgba(48,40,30,0.82)";
+      ctx.save();
+      ctx.font = `800 ${Math.round(28 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = textCol;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
+      ctx.shadowColor = style === "dark" ? "rgba(0,0,0,0.55)" : "rgba(255,250,240,0.85)";
+      ctx.shadowBlur = 8 * s;
       if (config.border.labelLeft) ctx.fillText(config.border.labelLeft, x + cw * 0.25, y + ch * 0.22);
       if (config.border.labelRight) ctx.fillText(config.border.labelRight, x + cw * 0.77, y + ch * 0.22);
+      ctx.restore();
     }
 
     // Animated multi-routes (transit lines OR tactical military dashed arrows)
@@ -580,24 +584,24 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         ctx.stroke();
       }
 
-      // Crisp pill label clamped safely inside map bounds (broadcast-legible 20px at 1080p)
+      // Crisp pill label clamped safely inside map bounds (broadcast-legible 24px at 1080p)
       if (mk.label && mk.label.trim()) {
-        ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
-        const tw = ctx.measureText(mk.label).width + 24 * s;
-        const th = 34 * s;
+        ctx.font = `700 ${Math.round(24 * s)}px ${CJK_SANS}`;
+        const tw = ctx.measureText(mk.label).width + 28 * s;
+        const th = 38 * s;
         const bx = clamp(mx - tw / 2, x + 10 * s, x + cw - tw - 10 * s);
         const by = clamp(my - th - 14 * s, y + 36 * s, y + ch - th - 10 * s);
         ctx.save();
         ctx.shadowColor = "rgba(0,0,0,0.28)";
         ctx.shadowBlur = 10 * s;
         ctx.shadowOffsetY = 3 * s;
-        rrect(ctx, bx, by, tw, th, 8 * s);
-        ctx.fillStyle = style === "dark" ? "rgba(11,15,24,0.92)" : "rgba(255,253,246,0.95)";
+        rrect(ctx, bx, by, tw, th, 9 * s);
+        ctx.fillStyle = style === "dark" ? "rgba(11,15,24,0.92)" : "rgba(255,253,246,0.96)";
         ctx.fill();
         ctx.restore();
-        rrect(ctx, bx, by, tw, th, 8 * s);
-        ctx.strokeStyle = style === "dark" ? "rgba(255,255,255,0.2)" : "rgba(40,32,20,0.24)";
-        ctx.lineWidth = 1.2 * s;
+        rrect(ctx, bx, by, tw, th, 9 * s);
+        ctx.strokeStyle = style === "dark" ? "rgba(255,255,255,0.22)" : "rgba(40,32,20,0.26)";
+        ctx.lineWidth = 1.3 * s;
         ctx.stroke();
         ctx.fillStyle = style === "dark" ? "#f8fafc" : "#1c1917";
         ctx.textAlign = "center";
@@ -938,18 +942,35 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     if (!items.length) return;
     const isPaper = opts.theme === "paper";
     const maxVal = Math.max(1, ...items.map((it) => it.value));
-    const padTop = opts.title ? 68 * s : 28 * s;
+    const padX = 24 * s;
+    const padTop = opts.title ? 104 * s : 52 * s;
     const padBot = 58 * s;
+    const innerX = x + padX;
+    const innerW = Math.max(80 * s, cw - padX * 2);
     const chartH = Math.max(40, ch - padTop - padBot);
     const baseY = y + padTop + chartH;
 
     ctx.save();
+    // Frosted card plate so scaleCompare stays crisp & un-cluttered over terrain maps
+    ctx.save();
+    ctx.shadowColor = isPaper ? "rgba(40,30,18,0.18)" : "rgba(0,0,0,0.36)";
+    ctx.shadowBlur = 22 * s;
+    ctx.shadowOffsetY = 8 * s;
+    rrect(ctx, x, y, cw, ch, 16 * s);
+    ctx.fillStyle = isPaper ? "rgba(249,244,232,0.93)" : "rgba(14,19,30,0.88)";
+    ctx.fill();
+    ctx.restore();
+    rrect(ctx, x, y, cw, ch, 16 * s);
+    ctx.strokeStyle = isPaper ? "rgba(110,88,58,0.28)" : "rgba(255,255,255,0.14)";
+    ctx.lineWidth = 1.4 * s;
+    ctx.stroke();
+
     if (opts.title) {
       ctx.font = `800 ${Math.round(28 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isPaper ? "#1c1917" : "#f8fafc";
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.fillText(opts.title, x, y);
+      ctx.fillText(opts.title, innerX, y + 20 * s, innerW);
     }
 
     // Horizontal reference elevation rules
@@ -958,18 +979,18 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     for (let g = 0; g <= 4; g++) {
       const gy = baseY - (chartH * g) / 4;
       ctx.beginPath();
-      ctx.moveTo(x, gy);
-      ctx.lineTo(x + cw, gy);
+      ctx.moveTo(innerX, gy);
+      ctx.lineTo(innerX + innerW, gy);
       ctx.stroke();
     }
 
-    const slotW = cw / items.length;
+    const slotW = innerW / items.length;
     const barW = Math.min(110 * s, slotW * 0.52);
 
     items.forEach((it, idx) => {
       const lp = easeOut(clamp((progress - idx * 0.14) / 0.55, 0, 1));
       const bh = Math.max(6 * s, (it.value / maxVal) * chartH * lp);
-      const bx = x + slotW * (idx + 0.5) - barW / 2;
+      const bx = innerX + slotW * (idx + 0.5) - barW / 2;
       const by = baseY - bh;
       const col = it.color || (it.highlight ? "#38bdf8" : isPaper ? "#64748b" : "#475569");
 
@@ -985,17 +1006,17 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       rrect(ctx, bx, by, barW, bh, 10 * s);
       ctx.fill();
 
-      // Animated value above bar
+      // Animated value above bar (guaranteed clear of header title)
       const shownVal = (it.value * lp).toFixed(it.value % 1 === 0 ? 0 : 1);
-      ctx.font = `900 ${Math.round((it.highlight ? 32 : 24) * s)}px ${MONO_FONT}`;
+      ctx.font = `900 ${Math.round((it.highlight ? 30 : 24) * s)}px ${MONO_FONT}`;
       ctx.fillStyle = it.highlight ? col : isPaper ? "#1c1917" : "#f8fafc";
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
       ctx.fillText(`${shownVal}${it.unit || ""}`, bx + barW / 2, by - 10 * s);
 
       // Label below baseline
-      ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
-      ctx.fillStyle = isPaper ? "#44403c" : "#cbd5e1";
+      ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isPaper ? "#3b2f24" : "#cbd5e1";
       ctx.textBaseline = "top";
       ctx.fillText(it.label, bx + barW / 2, baseY + 14 * s);
       ctx.restore();

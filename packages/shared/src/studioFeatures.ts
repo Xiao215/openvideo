@@ -1429,9 +1429,58 @@ function isSubtitleLikeOverlay(ov: OverlayClip): boolean {
   return false;
 }
 
+function hasInlineSubtitleBar(ov: OverlayClip): boolean {
+  return (
+    ov.kind === "custom_canvas" &&
+    typeof ov.render_code === "string" &&
+    /fx\.subtitleBar\s*\(/.test(ov.render_code) &&
+    !isSubtitleLikeOverlay(ov)
+  );
+}
+
 /**
- * Synchronizes Director-authored subtitle overlays, V1 clip coverage, and A2 BGM duration
- * to the EXACT measured timestamps returned by TTS voiceover synthesis (`cues`).
+ * Safely strips inline `fx.subtitleBar(...)` calls from composite scene overlays
+ * (handling nested parentheses and string literals) so subtitles are driven exclusively
+ * by millisecond-accurate standalone overlays synced to measured TTS cues.
+ */
+function stripInlineSubtitleBarCalls(code: string): string {
+  let out = "";
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const rest = code.slice(i);
+    const m = rest.match(/^fx\.subtitleBar\s*\(/);
+    if (!m) {
+      out += code[i++];
+      continue;
+    }
+    let j = i + m[0].length;
+    let depth = 1;
+    let quote: string | null = null;
+    while (j < n && depth > 0) {
+      const ch = code[j]!;
+      if (quote) {
+        if (ch === "\\" && j + 1 < n) {
+          j += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else {
+        if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+        else if (ch === "(") depth++;
+        else if (ch === ")") depth--;
+      }
+      j++;
+    }
+    out += "void 0";
+    i = j;
+  }
+  return out;
+}
+
+/**
+ * Synchronizes Director-authored subtitle overlays, V1 clip coverage, closing scene overlays,
+ * and A2 BGM duration to the EXACT measured timestamps returned by TTS voiceover synthesis (`cues`).
  * Guarantees spoken voiceover, on-screen subtitles, and Transcript panel match to the millisecond.
  */
 export function syncTimelineAndSubtitlesToVoiceover(
@@ -1444,12 +1493,20 @@ export function syncTimelineAndSubtitlesToVoiceover(
   );
   if (validCues.length === 0) return tl;
 
+  const oldTimelineEnd = timelineDuration(tl);
   const existingSubs = tl.overlays.filter(isSubtitleLikeOverlay);
-  const nonSubOverlays = tl.overlays.filter((ov) => !isSubtitleLikeOverlay(ov));
+  const inlineSubHosts = tl.overlays.filter(hasInlineSubtitleBar);
+  const nonSubOverlays = tl.overlays
+    .filter((ov) => !isSubtitleLikeOverlay(ov))
+    .map((ov) =>
+      hasInlineSubtitleBar(ov) && typeof ov.render_code === "string"
+        ? { ...ov, render_code: stripInlineSubtitleBarCalls(ov.render_code) }
+        : ov
+    );
 
-  // Detect preferred subtitle style from Director's guessed subtitles (default: clean unboxed)
+  // Detect preferred subtitle style from Director's standalone OR inline fx.subtitleBar calls
   let preferredStyle: "clean" | "capsule" | "bilingual" | "broadcast" = "clean";
-  for (const sub of existingSubs) {
+  for (const sub of [...existingSubs, ...inlineSubHosts]) {
     const code = sub.render_code || "";
     const m = code.match(/style\s*:\s*['"](clean|capsule|bilingual|broadcast)['"]/);
     if (m?.[1]) {
@@ -1458,15 +1515,55 @@ export function syncTimelineAndSubtitlesToVoiceover(
     }
   }
 
-  // Rebuild subtitle overlays locked 1-to-1 to exact measured TTS cues (only when Director emitted subtitles)
-  let syncedOverlays = tl.overlays;
-  if (existingSubs.length > 0) {
+  // Ensure V1 clips, closing scene overlays & A2 BGM cover the full spoken voiceover!
+  const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, oldTimelineEnd));
+
+  // If the voiceover extended the timeline past its planned end, also extend the final scene
+  // overlay (e.g. closing map/card) so the last ~1-2s never abruptly snaps back to raw V1 footage.
+  let extendedNonSubOverlays = nonSubOverlays;
+  if (targetMinDur > oldTimelineEnd + 0.05 && nonSubOverlays.length > 0) {
+    let lastClosingIdx = -1;
+    let maxEnd = -1;
+    for (let i = 0; i < nonSubOverlays.length; i++) {
+      const ov = nonSubOverlays[i]!;
+      const ovEnd = ov.timeline_start + ov.duration;
+      if (ovEnd >= oldTimelineEnd - 1.5 && ovEnd > maxEnd) {
+        maxEnd = ovEnd;
+        lastClosingIdx = i;
+      }
+    }
+    if (lastClosingIdx >= 0) {
+      extendedNonSubOverlays = nonSubOverlays.map((ov, i) =>
+        i === lastClosingIdx
+          ? { ...ov, duration: round2(Math.max(ov.duration, targetMinDur - ov.timeline_start)) }
+          : ov
+      );
+    }
+  }
+
+  // Rebuild subtitle overlays locked 1-to-1 to exact measured TTS cues
+  let syncedOverlays = extendedNonSubOverlays;
+  if (existingSubs.length > 0 || inlineSubHosts.length > 0) {
+    const templateBase: OverlayClip = existingSubs[0] ?? {
+      id: "sub_vo_1",
+      kind: "custom_canvas",
+      timeline_start: 0,
+      duration: 2,
+      text: "",
+      x: 0.5,
+      y: 0.91,
+      font_size: 36,
+      color: "#FFFFFF",
+      bg_color: "transparent",
+      animation: "fade",
+      render_code: "",
+    };
     const alignedSubs: OverlayClip[] = validCues.map((cue, idx) => {
       const start = round2(Math.max(0, cue.start_sec));
       const dur = round2(Math.max(0.45, cue.end_sec - cue.start_sec));
       const cleanText = cue.text.trim();
       const escaped = JSON.stringify(cleanText);
-      const template = existingSubs[idx] ?? existingSubs[0]!;
+      const template = existingSubs[idx] ?? templateBase;
       return {
         ...template,
         id: template.id && idx < existingSubs.length ? template.id : `sub_vo_${idx + 1}`,
@@ -1477,11 +1574,9 @@ export function syncTimelineAndSubtitlesToVoiceover(
         render_code: `fx.subtitleBar(${escaped},null,{style:'${preferredStyle}'});`,
       };
     });
-    syncedOverlays = [...nonSubOverlays, ...alignedSubs];
+    syncedOverlays = [...extendedNonSubOverlays, ...alignedSubs];
   }
 
-  // Ensure V1 clips & A2 BGM cover the full spoken voiceover so the final sentence is never cut off!
-  const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, timelineDuration(tl)));
   let nextVideoClips = tl.video_clips;
   const v1 = tl.video_clips
     .filter((c) => c.track === 1)

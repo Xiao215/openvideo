@@ -2466,8 +2466,8 @@ export default function App() {
                       latestSheet = capNext.contactSheetDataUrl;
 
                       if (bestScore >= Math.max(84, reviewThreshold)) break;
-                    // Skip slow Pass 3 when Pass 2 already reached solid craft (>=72) or barely moved (<5 pts)
-                    if (refPass === 2 && (bestScore >= 72 || bestScore - rev1.overall_score < 5)) break;
+                    // Skip slow Pass 3 when Pass 2 already reached solid craft (>=68) or barely moved (<5 pts)
+                    if (refPass === 2 && (bestScore >= 68 || bestScore - rev1.overall_score < 5)) break;
                     } catch (passErr) {
                       console.warn(`[Visual Self-Review] Pass ${refPass} skipped (keeping best ${bestScore}/100):`, passErr);
                       finalRes = bestRes;

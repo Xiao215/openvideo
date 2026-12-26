@@ -1257,4 +1257,67 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(synced.video_clips[0]!.duration).toBeGreaterThanOrEqual(6.7);
     expect(synced.audio_clips[0]!.duration).toBeGreaterThanOrEqual(6.7);
   });
+
+  it("extracts inline fx.subtitleBar from composite map overlays and extends closing map to voiceover end", () => {
+    const tl: Timeline = {
+      id: "tl-map",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      color_look: "warm_golden",
+      video_clips: [
+        {
+          id: "v1",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 0,
+          duration: 8,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.08, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "Map",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [],
+      overlays: [
+        {
+          id: "o_map",
+          kind: "custom_canvas",
+          timeline_start: 0,
+          duration: 7.5,
+          text: "Fuyuan Map",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code:
+            "fx.tacticalMap({markers:[]},0,0,w,h,p,{style:'parchment'}); var s=t<4?'A':'B'; fx.subtitleBar(s,null,{style:'capsule'});",
+        },
+      ],
+      markers: [],
+    };
+    const synced = syncTimelineAndSubtitlesToVoiceover(
+      tl,
+      [
+        { text: "一江之隔，是常住约62万人的伯力。", start_sec: 0.3, end_sec: 4.5 },
+        { text: "而抚远，常住人口只有9.7万。", start_sec: 4.7, end_sec: 9.6 },
+      ],
+      9.6
+    );
+    const mapOv = synced.overlays.find((o) => o.id === "o_map")!;
+    expect(mapOv.render_code).not.toContain("fx.subtitleBar");
+    expect(mapOv.duration).toBeGreaterThanOrEqual(9.9);
+    const subs = synced.overlays.filter((o) => o.render_code?.includes("fx.subtitleBar"));
+    expect(subs.length).toBe(2);
+    expect(subs[0]!.render_code).toContain("style:'capsule'");
+    expect(subs[1]!.timeline_start).toBeCloseTo(4.7, 2);
+    expect(subs[1]!.duration).toBeCloseTo(4.9, 2);
+  });
 });

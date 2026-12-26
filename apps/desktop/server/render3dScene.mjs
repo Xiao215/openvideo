@@ -315,7 +315,12 @@ function isStaticCanvasOverlay(overlay) {
 function isOpaqueCanvasOverlay(overlay) {
   const code = String(overlay?.render_code || "").trim();
   if (!code) return false;
-  return /fx\.(?:paperBg|auroraBg)\s*\(/.test(code);
+  if (/fx\.(?:paperBg|auroraBg)\s*\(/.test(code)) return true;
+  // Full-bleed maps drawn at (0, 0, w, h) without whole-scene fade are 100% opaque -> 8x faster JPEG->H.264!
+  const isFullFrameMap =
+    /fx\.(?:tacticalMap|mapRoute)\s*\([\s\S]*?,\s*0\s*,\s*0\s*,\s*w\s*,\s*h\b/.test(code);
+  const fadesWholeMap = /ctx\.globalAlpha\s*=[\s\S]{0,120}fx\.(?:tacticalMap|mapRoute)/.test(code);
+  return isFullFrameMap && !fadesWholeMap;
 }
 
 async function renderOverlayFrameShard({
