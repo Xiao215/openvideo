@@ -25,6 +25,7 @@ interface StudioSelectProps {
   align?: "left" | "right";
   direction?: "down" | "up";
   minMenuWidth?: number;
+  onOpen?: () => void;
 }
 
 interface FloatingMenuPos {
@@ -47,6 +48,7 @@ export function StudioSelect({
   align = "left",
   direction = "down",
   minMenuWidth = 176,
+  onOpen,
 }: StudioSelectProps) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<FloatingMenuPos | null>(null);
@@ -125,6 +127,10 @@ export function StudioSelect({
       window.removeEventListener("resize", onResize);
     };
   }, [open, computePos]);
+
+  useEffect(() => {
+    if (open) onOpen?.();
+  }, [open, onOpen]);
 
   const active = options.find((o) => o.value === value) ?? options[0];
   const resolvedFooterActions = footerActions ?? (footerAction ? [footerAction] : []);

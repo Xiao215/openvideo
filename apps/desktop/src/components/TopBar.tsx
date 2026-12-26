@@ -19,6 +19,7 @@ import { StudioSelect } from "./StudioSelect";
 interface TopBarProps {
   project: Project | null;
   availableProjects: ProjectSummary[];
+  onRefreshProjects?: () => void;
   onSwitchProject: (projectDir: string) => void;
   onOpenFolder: () => void;
   onCreateBlankProject: () => void;
@@ -41,6 +42,7 @@ interface TopBarProps {
 export const TopBar = memo(function TopBar({
   project,
   availableProjects,
+  onRefreshProjects,
   onSwitchProject,
   onOpenFolder,
   onCreateBlankProject,
@@ -90,6 +92,7 @@ export const TopBar = memo(function TopBar({
               meta: `${p.assetCount}`,
             }))}
             onChange={onSwitchProject}
+            onOpen={onRefreshProjects}
             footerActions={[
               {
                 label: "+ New Project",

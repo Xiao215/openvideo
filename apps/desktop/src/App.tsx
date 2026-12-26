@@ -783,6 +783,20 @@ export default function App() {
     void listConnectors().then(setConnectors).catch(() => {});
   }, []);
 
+  const refreshAvailableProjects = useCallback(() => {
+    void getHealth()
+      .then((h) => {
+        if (h.projects) setAvailableProjects(h.projects);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onFocus = () => refreshAvailableProjects();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshAvailableProjects]);
+
   useEffect(() => {
     void getHealth()
       .then(async (h) => {
@@ -5114,6 +5128,7 @@ export default function App() {
       <TopBar
         project={project}
         availableProjects={availableProjects}
+        onRefreshProjects={refreshAvailableProjects}
         onSwitchProject={stableSwitchProject}
         onOpenFolder={stableOpenFolder}
         onCreateBlankProject={stableCreateBlankProject}
