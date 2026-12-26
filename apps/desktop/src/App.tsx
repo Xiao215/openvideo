@@ -26,11 +26,14 @@ import {
   generateWordCaptions,
   listOpenAiModels,
   materializeDiff,
+  needsResourceScout,
   pickInspectionTimestamps,
+  planResourceScoutTasks,
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveAllHunks,
+  selectBestResourceCandidate,
   setHunkStatus,
   smartAutoReframeTimeline,
   splitClipAtTime,
@@ -53,7 +56,9 @@ import {
   type OpenAiConfig,
   type OverlayClip,
   type Project,
+  type ResourceCandidate,
   type SkillId,
+  type SourcedResourceSummary,
   type SpatialPin,
   type Timeline,
   type TimeRange,
@@ -69,6 +74,7 @@ import {
   createBlankProject,
   exportFcpxml,
   getHealth,
+  importOnlineResource,
   indexFolder,
   lintAndFixProject,
   listConnectors,
@@ -76,6 +82,7 @@ import {
   readThumbBase64,
   renderMp4,
   saveProject,
+  searchOnlineResources,
   synthesizeVoiceover,
   transcribeAsset,
   uploadProjectFile,
@@ -371,6 +378,7 @@ export default function App() {
         | "review_history"
         | "review_prompt"
         | "highlights"
+        | "sourced_resources"
       >
     ) => {
       setMessages((prev) => [
@@ -1343,12 +1351,196 @@ export default function App() {
             );
           }
         } else {
-          // Auto-analyze any pasted Bilibili / YouTube reference video URL so the Director sees its style, chapters & cover!
+          // ── Dedicated Resource Scout Agent (BGM, SFX, Stock B-Roll, Archival Photos & URL Clipping) ──
           let effectiveAttachments: ChatAttachment[] = attachments ? [...attachments] : [];
+          const sourcedResources: SourcedResourceSummary[] = [];
+          const scoutNotes: string[] = [];
+          let analyzedRefUrlAlready = false;
+
+          if (aiConnected && needsResourceScout(prompt) && !controller.signal.aborted) {
+            try {
+              stepThinking("Resource Scout: planning online media search...");
+              const scoutPlan = await planResourceScoutTasks(
+                aiConfig,
+                prompt,
+                workingProjInit,
+                controller.signal
+              );
+              if (scoutPlan.shouldScout && scoutPlan.tasks.length > 0 && !controller.signal.aborted) {
+                addThinkingReasoning(`Resource Scout: ${scoutPlan.rationale}`);
+                for (const task of scoutPlan.tasks) {
+                  if (controller.signal.aborted) break;
+                  if (task.kind === "url_reference" && task.url) {
+                    analyzedRefUrlAlready = true;
+                    stepThinking(`Resource Scout: inspecting reference link...`);
+                    try {
+                      const refInfo = await analyzeReferenceVideo(task.url);
+                      if (refInfo.ok && refInfo.title) {
+                        const chapterStr =
+                          refInfo.chapters && refInfo.chapters.length > 0
+                            ? `\nChapters:\n${refInfo.chapters
+                                .map(
+                                  (c, i) =>
+                                    `  ${i + 1}. ${c.title} (${Math.round(c.start_time)}s–${Math.round(
+                                      c.end_time
+                                    )}s)`
+                                )
+                                .join("\n")}`
+                            : "";
+                        const refText = `REFERENCE VIDEO ANALYZED AUTOMATICALLY:\nURL: ${refInfo.url}\nTitle: ${refInfo.title}\nCreator: ${refInfo.uploader || "Unknown"}\nDuration: ${Math.round(refInfo.duration_sec || 0)}s\nTags: ${(refInfo.tags ?? []).join(", ")}${chapterStr}\nDescription:\n${refInfo.description || ""}`;
+                        effectiveAttachments.push({
+                          id: `ref-meta-${Date.now()}`,
+                          name: "reference_video_style.txt",
+                          mimeType: "text/plain",
+                          kind: "document",
+                          sizeBytes: refText.length,
+                          textContent: refText,
+                        });
+                        if (refInfo.thumbnailDataUrl) {
+                          effectiveAttachments.push({
+                            id: `ref-thumb-${Date.now()}`,
+                            name: `${refInfo.title.slice(0, 32)}_cover.jpg`,
+                            mimeType: "image/jpeg",
+                            kind: "image",
+                            sizeBytes: Math.round((refInfo.thumbnailDataUrl.length * 3) / 4),
+                            dataUrl: refInfo.thumbnailDataUrl,
+                          });
+                        }
+                      }
+                    } catch {
+                      // Non-fatal
+                    }
+                    continue;
+                  }
+
+                  if ((task.kind === "url_video" || task.kind === "url_audio") && task.url) {
+                    analyzedRefUrlAlready = true;
+                    stepThinking(
+                      `Resource Scout: importing ${task.kind === "url_audio" ? "audio" : "video clip"} from URL...`
+                    );
+                    try {
+                      const imported = await importOnlineResource({
+                        projectDir: workingProjInit.project_dir,
+                        url: task.url,
+                        kind: task.kind === "url_audio" ? "audio" : "video",
+                        title: task.role,
+                        source: /bilibili|b23\.tv/i.test(task.url) ? "bilibili" : "youtube",
+                        startSec: task.startSec,
+                        endSec: task.endSec,
+                      });
+                      workingProjInit = imported.project;
+                      await persistProject(workingProjInit, false);
+                      sourcedResources.push({
+                        assetId: imported.asset.id,
+                        kind: imported.asset.kind === "audio" ? "audio" : imported.asset.kind === "photo" ? "photo" : "video",
+                        role: task.role,
+                        title: imported.asset.filename,
+                        source: /bilibili|b23\.tv/i.test(task.url) ? "bilibili" : "url",
+                        license: "User-provided URL",
+                        reason:
+                          task.startSec !== undefined && task.endSec !== undefined
+                            ? `Clipped ${task.startSec}s–${task.endSec}s directly from URL`
+                            : "Imported directly from pasted URL",
+                        durationSec: imported.asset.duration_sec,
+                      });
+                      scoutNotes.push(
+                        `- Imported ${imported.asset.id} (${imported.asset.kind}, ${imported.asset.duration_sec.toFixed(1)}s) for "${task.role}" [slot: ${task.targetSlot}]`
+                      );
+                    } catch (urlErr) {
+                      scoutNotes.push(
+                        `- URL import failed for ${task.url}: ${urlErr instanceof Error ? urlErr.message : String(urlErr)}`
+                      );
+                    }
+                    continue;
+                  }
+
+                  // Online multi-provider search (BGM, SFX, Stock B-Roll Video, Archival Photos)
+                  stepThinking(`Resource Scout: searching ${task.role}...`);
+                  try {
+                    const searchRes = await searchOnlineResources({
+                      kind:
+                        task.kind === "audio_bgm" ||
+                        task.kind === "audio_sfx" ||
+                        task.kind === "photo"
+                          ? task.kind
+                          : "video",
+                      query: task.query,
+                      orientation: task.orientation,
+                      limit: 6,
+                    });
+                    if (searchRes.candidates.length === 0) {
+                      scoutNotes.push(`- No online candidates found for "${task.query}"`);
+                      continue;
+                    }
+                    const picked = await selectBestResourceCandidate(
+                      aiConfig,
+                      task,
+                      searchRes.candidates,
+                      controller.signal
+                    );
+                    if (!picked) continue;
+
+                    const tryOrder = [picked.best, ...picked.alternates.slice(0, 1)];
+                    let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
+                    let chosenCand = picked.best;
+                    for (const cand of tryOrder) {
+                      if (controller.signal.aborted) break;
+                      stepThinking(`Resource Scout: downloading "${cand.title.slice(0, 32)}"...`);
+                      try {
+                        importedResult = await importOnlineResource({
+                          projectDir: workingProjInit.project_dir,
+                          url: cand.downloadUrl,
+                          kind: cand.kind,
+                          title: cand.title,
+                          source: cand.source,
+                          license: cand.license,
+                          startSec: cand.clipStartSec,
+                          endSec: cand.clipEndSec,
+                        });
+                        chosenCand = cand;
+                        break;
+                      } catch {
+                        // Try next alternate candidate cleanly
+                      }
+                    }
+
+                    if (importedResult?.asset) {
+                      workingProjInit = importedResult.project;
+                      await persistProject(workingProjInit, false);
+                      const remainingAlts = searchRes.candidates
+                        .filter((c) => c.id !== chosenCand.id)
+                        .slice(0, 3);
+                      sourcedResources.push({
+                        assetId: importedResult.asset.id,
+                        kind: chosenCand.kind,
+                        role: task.role,
+                        title: chosenCand.title,
+                        source: chosenCand.source,
+                        license: chosenCand.license,
+                        reason: picked.reason,
+                        thumbnailUrl: chosenCand.thumbnailUrl,
+                        durationSec: importedResult.asset.duration_sec,
+                        alternates: remainingAlts,
+                      });
+                      scoutNotes.push(
+                        `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${chosenCand.title}" from ${chosenCand.source}) for "${task.role}" [slot: ${task.targetSlot}]`
+                      );
+                    }
+                  } catch {
+                    // Non-fatal: continue with other scout tasks
+                  }
+                }
+              }
+            } catch {
+              // Non-fatal: proceed directly to Director
+            }
+          }
+
+          // Fallback: auto-analyze any pasted Bilibili / YouTube reference video URL if Scout didn't already process it
           const refUrlMatch = prompt.match(
             /https?:\/\/(?:www\.)?(?:bilibili\.com\/video\/BV[A-Za-z0-9]+|b23\.tv\/[A-Za-z0-9]+|youtube\.com\/watch\?[^\s]+|youtu\.be\/[A-Za-z0-9_-]+)[^\s]*/i
           );
-          if (refUrlMatch && !controller.signal.aborted) {
+          if (refUrlMatch && !analyzedRefUrlAlready && !controller.signal.aborted) {
             try {
               setBusyLabel("Inspecting reference video style, chapters & cover...");
               const refInfo = await analyzeReferenceVideo(refUrlMatch[0]);
@@ -1389,14 +1581,20 @@ export default function App() {
             }
           }
 
+          const directorPrompt =
+            scoutNotes.length > 0
+              ? `${prompt}\n\n[RESOURCE SCOUT AGENT RESULTS — USE THESE NEWLY IMPORTED ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
+              : prompt;
+
           stepThinking(
             forceExecute
               ? "Building approved cut..."
               : "Directing & planning your edit..."
           );
-          const workingTl = curProj.pending_diff
-            ? materializeDiff(curBaseTl!, curProj.pending_diff, true)
-            : curBaseTl!;
+          const workingBaseTl = workingProjInit.branches[workingProjInit.active_branch] ?? curBaseTl!;
+          const workingTl = workingProjInit.pending_diff
+            ? materializeDiff(workingBaseTl, workingProjInit.pending_diff, true)
+            : workingBaseTl;
           const total = Math.max(
             timelineDuration(workingTl),
             20
@@ -1417,7 +1615,7 @@ export default function App() {
             ? await applyInlineRangeEdit(
                 aiConfig,
                 workingProjInit,
-                prompt,
+                directorPrompt,
                 { start: 0, end: total },
                 activePin,
                 {
@@ -1456,7 +1654,7 @@ export default function App() {
             });
           } else {
             let finalRes = res;
-            let workingProj: Project = curProj;
+            let workingProj: Project = workingProjInit;
             // Auto-synthesize spoken Voiceover (TTS) onto track A1 + auto-duck A2 music whenever the Director includes voiceover segments!
             if (
               res.voiceover &&
@@ -1603,7 +1801,7 @@ export default function App() {
                       }
                     );
                     if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
-                    const candidateProj: Project = { ...curProj, pending_diff: refined.diff };
+                    const candidateProj: Project = { ...workingProj, pending_diff: refined.diff };
                     await persistProject(candidateProj, false);
 
                     setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
@@ -1690,6 +1888,7 @@ export default function App() {
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
               review_prompt: prompt,
+              sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
             });
           }
         }
@@ -2615,6 +2814,82 @@ export default function App() {
     }
   });
 
+  const stableImportOnlineResource = useStableCallback(
+    async (params: {
+      url: string;
+      kind?: "auto" | "audio" | "video" | "photo";
+      title?: string;
+      source?: string;
+      license?: string;
+      startSec?: number;
+      endSec?: number;
+    }) => {
+      const curProj = projectRef.current;
+      if (!curProj) return null;
+      setBusyAudio(true);
+      try {
+        const res = await importOnlineResource({
+          projectDir: curProj.project_dir,
+          ...params,
+        });
+        await persistProject(res.project);
+        flashToast(`Imported ${res.asset.filename} (${res.asset.id})`);
+        return res.asset;
+      } catch (err) {
+        pushMsg(
+          "assistant",
+          `Online import error: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return null;
+      } finally {
+        setBusyAudio(false);
+      }
+    }
+  );
+
+  const stableSwapSourcedResource = useStableCallback(
+    async (oldAssetId: string, candidate: ResourceCandidate) => {
+      const curProj = projectRef.current;
+      if (!curProj) return;
+      setBusyAudio(true);
+      try {
+        const imported = await importOnlineResource({
+          projectDir: curProj.project_dir,
+          url: candidate.downloadUrl,
+          kind: candidate.kind,
+          title: candidate.title,
+          source: candidate.source,
+          license: candidate.license,
+          startSec: candidate.clipStartSec,
+          endSec: candidate.clipEndSec,
+        });
+        const newAsset = imported.asset;
+        const proj = imported.project;
+        const tl = proj.branches[proj.active_branch]!;
+        const updatedTl: Timeline = {
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.asset_id === oldAssetId ? { ...c, asset_id: newAsset.id, label: candidate.title.slice(0, 28) } : c
+          ),
+          audio_clips: tl.audio_clips.map((a) =>
+            a.asset_id === oldAssetId ? { ...a, asset_id: newAsset.id, source_in: 0 } : a
+          ),
+        };
+        const updatedProj: Project = {
+          ...proj,
+          pending_diff: null,
+          branches: { ...proj.branches, [proj.active_branch]: updatedTl },
+        };
+        await persistProject(updatedProj);
+        flashToast(`Swapped ${oldAssetId} → ${newAsset.id} (${candidate.title.slice(0, 24)})`);
+      } catch (err) {
+        flashToast(err instanceof Error ? err.message : "Swap failed");
+      } finally {
+        setBusyAudio(false);
+      }
+    }
+  );
+
   const projectAssets = project?.assets ?? EMPTY_ASSETS;
   const projectDuels = project?.duel_cards ?? EMPTY_DUELS;
 
@@ -2624,6 +2899,7 @@ export default function App() {
       onAddAssetToTimeline={stableAddAssetToTimeline}
       onAddAssetAsPip={stableAddAssetAsPip}
       onAddAudioUrl={stableAddAudioUrl}
+      onImportOnlineResource={stableImportOnlineResource}
       onRestoreCulled={stableRestoreCulled}
       onUploadFiles={stableUploadFilesToBin}
       busyAudio={busyAudio}
@@ -2755,6 +3031,7 @@ export default function App() {
       onFindHighlights={stableFindHighlights}
       onColorMatchClips={stableColorMatchClips}
       onForkHighlight={stableForkHighlight}
+      onSwapSourcedResource={stableSwapSourcedResource}
       onCompactChat={stableCompactChat}
       onClearChat={stableClearChat}
       connectors={connectors}

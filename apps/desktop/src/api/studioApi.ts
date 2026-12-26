@@ -1,5 +1,11 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type { ConnectorConfig, LintReport, MediaAsset, Project } from "@video-editor/shared";
+import type {
+  ConnectorConfig,
+  LintReport,
+  MediaAsset,
+  Project,
+  ResourceCandidate,
+} from "@video-editor/shared";
 
 function isTauri(): boolean {
   return (
@@ -328,4 +334,28 @@ export function mapSnapshotUrl(
   )}&lon=${encodeURIComponent(String(lon))}&zoom=${encodeURIComponent(
     String(zoom)
   )}&style=${encodeURIComponent(style)}`;
+}
+
+export async function searchOnlineResources(params: {
+  kind: "audio_bgm" | "audio_sfx" | "video" | "photo";
+  query: string;
+  orientation?: "landscape" | "portrait";
+  limit?: number;
+  pexelsKey?: string;
+  pixabayKey?: string;
+}): Promise<{ ok: boolean; query: string; kind: string; candidates: ResourceCandidate[] }> {
+  return postJson("/api/resources/search", params);
+}
+
+export async function importOnlineResource(params: {
+  projectDir: string;
+  url: string;
+  kind?: "auto" | "audio" | "video" | "photo";
+  title?: string;
+  source?: string;
+  license?: string;
+  startSec?: number;
+  endSec?: number;
+}): Promise<{ ok: boolean; asset: MediaAsset; project: Project }> {
+  return postJson("/api/resources/import", params);
 }

@@ -1,13 +1,39 @@
 import { memo, useMemo, useRef, useState } from "react";
-import { Database, Globe, Music, Plus, Search, Sparkles, Upload } from "lucide-react";
-import type { MediaAsset } from "@video-editor/shared";
-import { mediaUrl } from "../api/studioApi";
+import {
+  Database,
+  Download,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Link2,
+  Loader2,
+  Music,
+  Plus,
+  Search,
+  Sparkles,
+  Upload,
+} from "lucide-react";
+import {
+  parseTimeRangeHint,
+  type MediaAsset,
+  type ResourceCandidate,
+} from "@video-editor/shared";
+import { mediaUrl, searchOnlineResources } from "../api/studioApi";
 
 interface MediaBinProps {
   assets: MediaAsset[];
   onAddAssetToTimeline: (asset: MediaAsset) => void;
   onAddAssetAsPip?: (asset: MediaAsset) => void;
   onAddAudioUrl: (url: string) => Promise<void>;
+  onImportOnlineResource?: (params: {
+    url: string;
+    kind?: "auto" | "audio" | "video" | "photo";
+    title?: string;
+    source?: string;
+    license?: string;
+    startSec?: number;
+    endSec?: number;
+  }) => Promise<MediaAsset | null>;
   onRestoreCulled: (assetId: string) => void;
   onUploadFiles?: (files: File[]) => Promise<void>;
   busyAudio: boolean;
@@ -18,13 +44,21 @@ export const MediaBin = memo(function MediaBin({
   onAddAssetToTimeline,
   onAddAssetAsPip,
   onAddAudioUrl,
+  onImportOnlineResource,
   onRestoreCulled,
   onUploadFiles,
   busyAudio,
 }: MediaBinProps) {
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<"kept" | "data" | "audio" | "culled">("kept");
-  const [audioUrl, setAudioUrl] = useState("");
+  const [tab, setTab] = useState<"kept" | "data" | "audio" | "online" | "culled">("kept");
+  const [onlineKind, setOnlineKind] = useState<"audio_bgm" | "video" | "photo" | "audio_sfx" | "url">("audio_bgm");
+  const [onlineQuery, setOnlineQuery] = useState("");
+  const [urlMode, setUrlMode] = useState<"video" | "audio">("audio");
+  const [urlRange, setUrlRange] = useState("");
+  const [onlineResults, setOnlineResults] = useState<ResourceCandidate[]>([]);
+  const [searchingOnline, setSearchingOnline] = useState(false);
+  const [importingId, setImportingId] = useState<string | null>(null);
+  const [onlineError, setOnlineError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [osDragActive, setOsDragActive] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -72,12 +106,77 @@ export const MediaBin = memo(function MediaBin({
     });
   }, [assets, tab, query]);
 
-  const handleFetchAudio = async () => {
-    const trimmed = audioUrl.trim();
-    if (!trimmed) return;
-    await onAddAudioUrl(trimmed);
-    setAudioUrl("");
-    setTab("audio");
+  const handleOnlineSearch = async () => {
+    const q = onlineQuery.trim();
+    if (!q) return;
+    setOnlineError(null);
+    if (onlineKind === "url") {
+      if (!onImportOnlineResource) {
+        await onAddAudioUrl(q);
+        setOnlineQuery("");
+        setTab("audio");
+        return;
+      }
+      setImportingId("__url__");
+      try {
+        const range = parseTimeRangeHint(urlRange.trim());
+        const added = await onImportOnlineResource({
+          url: q,
+          kind: urlMode,
+          source: /bilibili|b23\.tv/i.test(q) ? "bilibili" : "youtube",
+          startSec: range.startSec,
+          endSec: range.endSec,
+        });
+        if (added) {
+          setOnlineQuery("");
+          setUrlRange("");
+          setTab(added.kind === "audio" ? "audio" : "kept");
+        }
+      } finally {
+        setImportingId(null);
+      }
+      return;
+    }
+
+    setSearchingOnline(true);
+    try {
+      const res = await searchOnlineResources({
+        kind: onlineKind,
+        query: q,
+        orientation: "landscape",
+        limit: 8,
+      });
+      setOnlineResults(res.candidates);
+      if (res.candidates.length === 0) {
+        setOnlineError("No matching results — try simpler English keywords.");
+      }
+    } catch (err) {
+      setOnlineError(err instanceof Error ? err.message : "Search failed");
+    } finally {
+      setSearchingOnline(false);
+    }
+  };
+
+  const handleImportCandidate = async (cand: ResourceCandidate) => {
+    if (!onImportOnlineResource) return;
+    setImportingId(cand.id);
+    setOnlineError(null);
+    try {
+      const added = await onImportOnlineResource({
+        url: cand.downloadUrl,
+        kind: cand.kind,
+        title: cand.title,
+        source: cand.source,
+        license: cand.license,
+        startSec: cand.clipStartSec,
+        endSec: cand.clipEndSec,
+      });
+      if (added) {
+        setTab(added.kind === "audio" ? "audio" : "kept");
+      }
+    } finally {
+      setImportingId(null);
+    }
   };
 
   const handleUpload = async (files: File[]) => {
@@ -217,17 +316,222 @@ export const MediaBin = memo(function MediaBin({
             Audio {counts.audio}
           </button>
           <button
-            className={`pill-btn ${tab === "culled" ? "active" : ""}`}
+            className={`pill-btn ${tab === "online" ? "active" : ""}`}
             style={{ flex: 1, fontSize: 10, padding: "4px 2px", whiteSpace: "nowrap" }}
-            onClick={() => setTab("culled")}
+            onClick={() => setTab("online")}
+            data-testid="mediabin-online-tab"
+            title="Search royalty-free BGM, stock video, photos, SFX or import YouTube/Bilibili URLs"
           >
-            Culled {counts.culled}
+            Online
           </button>
+          {counts.culled > 0 && (
+            <button
+              className={`pill-btn ${tab === "culled" ? "active" : ""}`}
+              style={{ flex: 1, fontSize: 10, padding: "4px 2px", whiteSpace: "nowrap" }}
+              onClick={() => setTab("culled")}
+            >
+              Culled {counts.culled}
+            </button>
+          )}
         </div>
       </div>
 
       <div className="panel-scroll">
-        {filtered.length === 0 ? (
+        {tab === "online" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "2px 0" }}>
+            <div className="pill-group" style={{ width: "100%" }}>
+              {(
+                [
+                  ["audio_bgm", "BGM"],
+                  ["video", "Video"],
+                  ["photo", "Photo"],
+                  ["audio_sfx", "SFX"],
+                  ["url", "URL"],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`pill-btn ${onlineKind === k ? "active" : ""}`}
+                  style={{ flex: 1, fontSize: 10, padding: "4px 2px" }}
+                  onClick={() => {
+                    setOnlineKind(k);
+                    setOnlineError(null);
+                  }}
+                  data-testid={`online-kind-${k}`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", gap: 5 }}>
+              <input
+                type="text"
+                placeholder={
+                  onlineKind === "url"
+                    ? "YouTube / Bilibili / direct URL..."
+                    : onlineKind === "audio_bgm"
+                    ? "dark documentary ambient..."
+                    : onlineKind === "audio_sfx"
+                    ? "rain ambience, typing, whoosh..."
+                    : onlineKind === "photo"
+                    ? "Wall Street, Tokyo skyline..."
+                    : "Tokyo rain night street B-roll..."
+                }
+                value={onlineQuery}
+                onChange={(e) => setOnlineQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleOnlineSearch();
+                }}
+                style={{ flex: 1, fontSize: 11.5 }}
+                data-testid="online-search-input"
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleOnlineSearch()}
+                disabled={searchingOnline || importingId !== null || busyAudio || !onlineQuery.trim()}
+                data-testid="online-search-submit"
+              >
+                {searchingOnline || importingId === "__url__" ? (
+                  <Loader2 size={12} className="spin-live" />
+                ) : onlineKind === "url" ? (
+                  <Download size={12} />
+                ) : (
+                  <Search size={12} />
+                )}
+              </button>
+            </div>
+
+            {onlineKind === "url" && (
+              <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                <div className="pill-group" style={{ flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className={`pill-btn ${urlMode === "audio" ? "active" : ""}`}
+                    style={{ fontSize: 10, padding: "3px 7px" }}
+                    onClick={() => setUrlMode("audio")}
+                  >
+                    Audio
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${urlMode === "video" ? "active" : ""}`}
+                    style={{ fontSize: 10, padding: "3px 7px" }}
+                    onClick={() => setUrlMode("video")}
+                  >
+                    Video
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Optional clip e.g. 0:10-0:24"
+                  value={urlRange}
+                  onChange={(e) => setUrlRange(e.target.value)}
+                  style={{ flex: 1, fontSize: 11 }}
+                  data-testid="online-url-range"
+                />
+              </div>
+            )}
+
+            {onlineError && (
+              <div style={{ fontSize: 11, color: "var(--amber)", padding: "2px 2px" }}>
+                {onlineError}
+              </div>
+            )}
+
+            {onlineKind !== "url" && onlineResults.length === 0 && !searchingOnline && (
+              <div className="empty-state" style={{ padding: 14 }}>
+                <Link2 size={16} color="var(--text-3)" />
+                <div style={{ fontSize: 11.5 }}>
+                  Search Openverse, Wikimedia, NASA & stock clips — or ask the Video Agent directly in chat.
+                </div>
+              </div>
+            )}
+
+            {onlineKind !== "url" && onlineResults.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }} data-testid="online-results-list">
+                {onlineResults.map((cand) => (
+                  <div
+                    key={cand.id}
+                    className="artifact-card"
+                    style={{
+                      marginBottom: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      {cand.thumbnailUrl ? (
+                        <img
+                          src={cand.thumbnailUrl}
+                          alt={cand.title}
+                          style={{
+                            width: 48,
+                            height: 32,
+                            objectFit: "cover",
+                            borderRadius: 4,
+                            flexShrink: 0,
+                            background: "var(--bg-1)",
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: 36,
+                            height: 32,
+                            borderRadius: 4,
+                            background: "var(--bg-1)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {cand.kind === "audio" ? (
+                            <Music size={14} color="var(--green)" />
+                          ) : cand.kind === "photo" ? (
+                            <ImageIcon size={14} color="var(--accent)" />
+                          ) : (
+                            <Film size={14} color="var(--accent)" />
+                          )}
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="media-title" title={cand.title}>
+                          {cand.title}
+                        </div>
+                        <div style={{ fontSize: 10, color: "var(--text-3)" }}>
+                          {cand.source}
+                          {cand.durationSec ? ` · ${Math.round(cand.durationSec)}s` : ""}
+                          {cand.width && cand.height ? ` · ${cand.width}×${cand.height}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ flexShrink: 0, fontSize: 10.5, padding: "3px 7px" }}
+                        disabled={importingId !== null || busyAudio}
+                        onClick={() => void handleImportCandidate(cand)}
+                        data-testid={`online-import-${cand.id}`}
+                      >
+                        {importingId === cand.id ? (
+                          <Loader2 size={11} className="spin-live" />
+                        ) : (
+                          <>
+                            <Plus size={11} /> Import
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="empty-state" style={{ padding: 18 }}>
             <Sparkles size={18} color="var(--text-3)" />
             <div style={{ fontSize: 12 }}>
@@ -482,36 +786,6 @@ export const MediaBin = memo(function MediaBin({
             ))}
           </div>
         )}
-      </div>
-
-      <div
-        style={{
-          padding: "8px 10px",
-          borderTop: "1px solid var(--border)",
-          display: "flex",
-          gap: 6,
-        }}
-      >
-        <input
-          type="text"
-          placeholder="YouTube audio URL..."
-          value={audioUrl}
-          onChange={(e) => setAudioUrl(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void handleFetchAudio();
-          }}
-          style={{ flex: 1, fontSize: 11.5 }}
-          disabled={busyAudio}
-        />
-        <button
-          className="btn btn-sm"
-          onClick={() => void handleFetchAudio()}
-          disabled={busyAudio || !audioUrl.trim()}
-          title="Download & beat-index audio via yt-dlp"
-        >
-          <Music size={12} />
-          {busyAudio ? "..." : "Fetch"}
-        </button>
       </div>
     </aside>
   );

@@ -26,6 +26,7 @@ import {
   MapPin,
   Mic,
   Minimize2,
+  Music,
   Palette,
   Paperclip,
   Play,
@@ -55,6 +56,7 @@ import {
   type DuelCard,
   type HighlightCandidate,
   type MediaAsset,
+  type ResourceCandidate,
   type SkillId,
   type StoryPlan,
   type Timeline,
@@ -118,6 +120,7 @@ interface AgentPanelProps {
   onFindHighlights?: () => void;
   onColorMatchClips?: () => void;
   onForkHighlight?: (cand: HighlightCandidate) => void;
+  onSwapSourcedResource?: (oldAssetId: string, candidate: ResourceCandidate) => Promise<void>;
   onCompactChat: () => void;
   onClearChat: () => void;
   connectors: ConnectorConfig[];
@@ -285,6 +288,7 @@ export const AgentPanel = memo(function AgentPanel({
   onFindHighlights,
   onColorMatchClips,
   onForkHighlight,
+  onSwapSourcedResource,
   onCompactChat,
   onClearChat,
   connectors,
@@ -1272,6 +1276,108 @@ export const AgentPanel = memo(function AgentPanel({
                       <Wand2 size={12} /> Auto-Refine Visual Issues
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* Resource Scout Sourced Media Card */}
+              {m.sourced_resources && m.sourced_resources.length > 0 && (
+                <div
+                  className="scout-cards"
+                  data-testid="scout-cards-list"
+                  style={{
+                    marginTop: 8,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  {m.sourced_resources.map((sr) => (
+                    <div
+                      key={`${sr.assetId}-${sr.role}`}
+                      style={{
+                        border: "1px solid var(--border)",
+                        background: "rgba(255,255,255,0.025)",
+                        borderRadius: 8,
+                        padding: "7px 9px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        {sr.kind === "audio" ? (
+                          <Music size={12} color="var(--green)" />
+                        ) : sr.kind === "photo" ? (
+                          <ImageIcon size={12} color="var(--accent)" />
+                        ) : (
+                          <Film size={12} color="var(--accent)" />
+                        )}
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            color: "var(--text-1)",
+                            flex: 1,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={sr.title}
+                        >
+                          {sr.title}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: "var(--accent)",
+                            background: "rgba(108,140,255,0.12)",
+                            padding: "1px 5px",
+                            borderRadius: 4,
+                          }}
+                        >
+                          {sr.assetId}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--text-3)",
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: 6,
+                        }}
+                      >
+                        <span>{sr.role}</span>
+                        <span>· {sr.source}</span>
+                        {sr.license && <span>· {sr.license}</span>}
+                        {sr.durationSec ? <span>· {sr.durationSec.toFixed(1)}s</span> : null}
+                      </div>
+                      {sr.alternates && sr.alternates.length > 0 && onSwapSourcedResource && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 1 }}>
+                          {sr.alternates.slice(0, 2).map((alt) => (
+                            <button
+                              key={alt.id}
+                              type="button"
+                              className="btn btn-sm"
+                              style={{
+                                fontSize: 10,
+                                padding: "2px 6px",
+                                maxWidth: "100%",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              onClick={() => void onSwapSourcedResource(sr.assetId, alt)}
+                              title={`Swap ${sr.assetId} with "${alt.title}" (${alt.source})`}
+                            >
+                              Swap: {alt.title.slice(0, 22)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
 

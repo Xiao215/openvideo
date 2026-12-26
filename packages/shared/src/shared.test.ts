@@ -21,8 +21,10 @@ import {
   forkHighlightBranch,
   generateWordCaptions,
   materializeDiff,
+  needsResourceScout,
   normalizeBaseUrl,
   parseRelaxedJson,
+  parseTimeRangeHint,
   pickInspectionTimestamps,
   polishPacingWithDropsAndJLCuts,
   recommendSkill,
@@ -952,5 +954,21 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
         "custom"
       )
     ).toBe(false);
+  });
+
+  it("detects online resource sourcing intent and parses URL clip time ranges", () => {
+    expect(needsResourceScout("Make the title slightly larger")).toBe(false);
+    expect(needsResourceScout("Add a subtle film grain and warm color look")).toBe(false);
+    expect(needsResourceScout("帮我换一首暗黑悬疑的纪录片背景音乐")).toBe(true);
+    expect(needsResourceScout("Find Tokyo rainy night street B-roll footage")).toBe(true);
+    expect(needsResourceScout("把 https://youtu.be/abc123 的 0:12-0:26 截进来当素材")).toBe(true);
+    expect(parseTimeRangeHint("clip 0:12-0:26 from this video")).toEqual({
+      startSec: 12,
+      endSec: 26,
+    });
+    expect(parseTimeRangeHint("截取 1:05到1:20 的片段")).toEqual({
+      startSec: 65,
+      endSec: 80,
+    });
   });
 });

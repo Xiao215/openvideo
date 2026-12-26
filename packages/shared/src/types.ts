@@ -477,6 +477,38 @@ export interface AgentThinkingTrace {
   reasoning?: string;
 }
 
+export interface ResourceCandidate {
+  id: string;
+  kind: "video" | "photo" | "audio";
+  title: string;
+  source: string;
+  license: string;
+  creator?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  downloadUrl: string;
+  previewUrl?: string;
+  thumbnailUrl?: string;
+  pageUrl?: string;
+  clipStartSec?: number;
+  clipEndSec?: number;
+  tags?: string[];
+}
+
+export interface SourcedResourceSummary {
+  assetId: string;
+  kind: "video" | "photo" | "audio";
+  role: string;
+  title: string;
+  source: string;
+  license: string;
+  reason?: string;
+  thumbnailUrl?: string;
+  durationSec?: number;
+  alternates?: ResourceCandidate[];
+}
+
 export interface AgentMessage {
   id: string;
   role: "user" | "assistant" | "system";
@@ -491,4 +523,5 @@ export interface AgentMessage {
   review_history?: VisualReviewPassSummary[];
   review_prompt?: string;
   highlights?: HighlightCandidate[];
+  sourced_resources?: SourcedResourceSummary[];
 }

@@ -25,6 +25,7 @@ import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 import { synthesizeVoiceoverTrack } from "./ttsSynth.mjs";
 import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
 import { getMapSnapshotPng } from "./mapSnapshot.mjs";
+import { importOnlineResource, searchOnlineResources } from "./resourceScout.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1361,6 +1362,35 @@ const server = http.createServer(async (req, res) => {
         asset,
         project: proj,
       });
+    }
+
+    if (req.method === "POST" && pathname === "/api/resources/search") {
+      const body = await readJsonBody(req);
+      const resSearch = await searchOnlineResources({
+        kind: body.kind || "video",
+        query: body.query || "",
+        orientation: body.orientation || "landscape",
+        limit: body.limit || 6,
+        pexelsKey: body.pexelsKey || "",
+        pixabayKey: body.pixabayKey || "",
+      });
+      return sendJson(res, 200, { ok: true, ...resSearch }, req);
+    }
+
+    if (req.method === "POST" && pathname === "/api/resources/import") {
+      const body = await readJsonBody(req);
+      const imported = await importOnlineResource({
+        projectDir: String(body.projectDir || ""),
+        url: String(body.url || ""),
+        kind: String(body.kind || "auto"),
+        title: String(body.title || ""),
+        source: String(body.source || "online"),
+        license: String(body.license || ""),
+        startSec: body.startSec,
+        endSec: body.endSec,
+        runCli,
+      });
+      return sendJson(res, 200, imported, req);
     }
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {

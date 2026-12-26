@@ -1,0 +1,1035 @@
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const USER_AGENT =
+  "OpenVideo/1.0 (https://github.com/Xiao215/openvideo; local desktop studio)";
+
+function safeSlug(str, fallback = "media") {
+  const cleaned = String(str || "")
+    .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function isYtDlpPlatformUrl(url) {
+  return /^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|bilibili\.com|b23\.tv|vimeo\.com|soundcloud\.com|dailymotion\.com|twitch\.tv|tiktok\.com|twitter\.com|x\.com)\//i.test(
+    String(url || "").trim()
+  );
+}
+
+function isBilibiliUrl(url) {
+  return /^https?:\/\/(?:www\.|m\.)?(?:bilibili\.com|b23\.tv)\//i.test(String(url || "").trim());
+}
+
+function formatSectionTime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = (s % 60).toFixed(1).replace(/\.0$/, "");
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
+async function fetchJsonWithTimeout(url, opts = {}, timeoutMs = 9000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...opts,
+      headers: {
+        "User-Agent": USER_AGENT,
+        ...(opts.headers || {}),
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadFileDirect(url, destPath, maxBytes = 120 * 1024 * 1024, timeoutMs = 45000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = { "User-Agent": USER_AGENT };
+    if (isBilibiliUrl(url)) headers.Referer = "https://www.bilibili.com/";
+    const res = await fetch(url, { headers, redirect: "follow", signal: controller.signal });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const contentLen = Number(res.headers.get("content-length") || 0);
+    if (contentLen > maxBytes) {
+      throw new Error(`Remote file too large (${Math.round(contentLen / 1024 / 1024)} MB > limit)`);
+    }
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength === 0) throw new Error("Downloaded empty file");
+    if (ab.byteLength > maxBytes) {
+      throw new Error(`Downloaded file exceeded ${Math.round(maxBytes / 1024 / 1024)} MB limit`);
+    }
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, Buffer.from(ab));
+    return {
+      bytes: ab.byteLength,
+      contentType: res.headers.get("content-type") || "",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── Provider Search Functions ────────────────────────────────────────────────
+
+async function searchOpenverseAudio(query, isSfx, limit = 6) {
+  try {
+    const u = `https://api.openverse.org/v1/audio/?q=${encodeURIComponent(query)}&page_size=${Math.min(12, limit * 2)}`;
+    const data = await fetchJsonWithTimeout(u, {}, 8000);
+    const results = Array.isArray(data.results) ? data.results : [];
+    return results
+      .filter((r) => {
+        if (!r || typeof r.url !== "string" || !r.url.startsWith("http")) return false;
+        const durSec = Number(r.duration || 0) / 1000;
+        if (isSfx) return durSec > 0.3 && durSec <= 45;
+        return durSec >= 12 && durSec <= 600;
+      })
+      .slice(0, limit)
+      .map((r, idx) => ({
+        id: `ov_a_${idx}_${String(r.id || "").slice(0, 8)}`,
+        kind: "audio",
+        title: String(r.title || query).trim().slice(0, 90),
+        source: r.source ? `openverse/${r.source}` : "openverse",
+        license: r.license ? `CC-${String(r.license).toUpperCase()}` : "CC",
+        creator: String(r.creator || ""),
+        durationSec: Math.round((Number(r.duration || 0) / 1000) * 10) / 10,
+        downloadUrl: r.url,
+        previewUrl: r.url,
+        pageUrl: r.foreign_landing_url || r.url,
+        thumbnailUrl: r.thumbnail || "",
+        tags: Array.isArray(r.tags) ? r.tags.map((t) => String(t?.name || t)).slice(0, 5) : [],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchOpenverseImages(query, orientation = "landscape", limit = 6) {
+  try {
+    const aspect = orientation === "portrait" ? "&aspect_ratio=tall" : "&aspect_ratio=wide";
+    const u = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}${aspect}&page_size=${Math.min(14, limit * 2)}`;
+    const data = await fetchJsonWithTimeout(u, {}, 8000);
+    const results = Array.isArray(data.results) ? data.results : [];
+    return results
+      .filter((r) => {
+        if (!r || typeof r.url !== "string" || !r.url.startsWith("http")) return false;
+        const w = Number(r.width) || 0;
+        const h = Number(r.height) || 0;
+        if (w < 640 || h < 400) return false;
+        if (/\.svg(\?|$)/i.test(r.url)) return false;
+        return true;
+      })
+      .slice(0, limit)
+      .map((r, idx) => ({
+        id: `ov_i_${idx}_${String(r.id || "").slice(0, 8)}`,
+        kind: "photo",
+        title: String(r.title || query).trim().slice(0, 90),
+        source: r.source ? `openverse/${r.source}` : "openverse",
+        license: r.license ? `CC-${String(r.license).toUpperCase()}` : "CC",
+        creator: String(r.creator || ""),
+        width: Number(r.width) || 1280,
+        height: Number(r.height) || 720,
+        downloadUrl: r.url,
+        thumbnailUrl: r.thumbnail || r.url,
+        pageUrl: r.foreign_landing_url || r.url,
+        tags: Array.isArray(r.tags) ? r.tags.map((t) => String(t?.name || t)).slice(0, 5) : [],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchWikimediaImages(query, limit = 6) {
+  try {
+    const u =
+      "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=" +
+      encodeURIComponent(query) +
+      `&gsrlimit=${Math.min(12, limit * 2)}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=1600&format=json`;
+    const data = await fetchJsonWithTimeout(u, {}, 8000);
+    const pages = Object.values(data?.query?.pages || {});
+    return pages
+      .map((p) => {
+        const info = Array.isArray(p?.imageinfo) ? p.imageinfo[0] : null;
+        if (!info) return null;
+        const mime = String(info.mime || "");
+        if (!/^image\/(jpeg|png|webp)$/i.test(mime)) return null;
+        const w = Number(info.width) || 0;
+        const h = Number(info.height) || 0;
+        if (w < 700 || h < 450) return null;
+        const cleanTitle = String(p.title || "")
+          .replace(/^File:/i, "")
+          .replace(/\.[a-z0-9]+$/i, "")
+          .replace(/_/g, " ")
+          .trim();
+        const lic = info.extmetadata?.LicenseShortName?.value || "Wikimedia Commons";
+        const artist = String(info.extmetadata?.Artist?.value || "")
+          .replace(/<[^>]+>/g, "")
+          .trim()
+          .slice(0, 60);
+        return {
+          id: `wm_${p.pageid || Math.random().toString(36).slice(2, 8)}`,
+          kind: "photo",
+          title: cleanTitle.slice(0, 90),
+          source: "wikimedia",
+          license: String(lic).replace(/<[^>]+>/g, "").slice(0, 32),
+          creator: artist,
+          width: Number(info.thumbwidth) || w,
+          height: Number(info.thumbheight) || h,
+          downloadUrl: info.thumburl || info.url,
+          thumbnailUrl: info.thumburl || info.url,
+          pageUrl: info.descriptionurl || info.url,
+          tags: ["wikimedia", "archival"],
+        };
+      })
+      .filter(Boolean)
+      .slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+async function searchNasaVideos(query, limit = 4) {
+  try {
+    const u = `https://images-api.nasa.gov/search?q=${encodeURIComponent(query)}&media_type=video&page_size=${limit}`;
+    const data = await fetchJsonWithTimeout(u, {}, 7000);
+    const items = data?.collection?.items || [];
+    const out = [];
+    for (const item of items.slice(0, limit)) {
+      const meta = item?.data?.[0];
+      const thumb = (item?.links || []).find((l) => l.rel === "preview")?.href || "";
+      if (!meta || !item.href) continue;
+      try {
+        const assetList = await fetchJsonWithTimeout(item.href, {}, 5000);
+        const mp4 =
+          (Array.isArray(assetList) ? assetList : []).find(
+            (u2) => typeof u2 === "string" && /~medium\.mp4$|~orig\.mp4$/i.test(u2)
+          ) ||
+          (Array.isArray(assetList) ? assetList : []).find(
+            (u2) => typeof u2 === "string" && /\.mp4$/i.test(u2)
+          );
+        if (!mp4) continue;
+        out.push({
+          id: `nasa_${safeSlug(meta.nasa_id, String(out.length))}`,
+          kind: "video",
+          title: String(meta.title || query).slice(0, 90),
+          source: "nasa",
+          license: "Public Domain (NASA)",
+          creator: "NASA",
+          durationSec: 15,
+          downloadUrl: mp4,
+          thumbnailUrl: thumb,
+          pageUrl: mp4,
+          clipStartSec: 0,
+          clipEndSec: 14,
+          tags: Array.isArray(meta.keywords) ? meta.keywords.slice(0, 5).map(String) : ["nasa"],
+        });
+      } catch {
+        // skip item if manifest fails
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function searchPexels(query, kind, orientation, apiKey, limit = 6) {
+  const key = (apiKey || process.env.PEXELS_API_KEY || "").trim();
+  if (!key) return [];
+  try {
+    const orientParam = orientation === "portrait" ? "portrait" : "landscape";
+    const endpoint =
+      kind === "video"
+        ? `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&orientation=${orientParam}&per_page=${limit}`
+        : `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&orientation=${orientParam}&per_page=${limit}`;
+    const data = await fetchJsonWithTimeout(endpoint, { headers: { Authorization: key } }, 8000);
+    if (kind === "video") {
+      return (data.videos || [])
+        .map((v) => {
+          const files = Array.isArray(v.video_files) ? v.video_files : [];
+          const pick =
+            files.find((f) => f.file_type === "video/mp4" && f.width >= 1280 && f.width <= 1920) ||
+            files.find((f) => f.file_type === "video/mp4") ||
+            files[0];
+          if (!pick?.link) return null;
+          return {
+            id: `pexels_v_${v.id}`,
+            kind: "video",
+            title: `${query} — Pexels #${v.id}`,
+            source: "pexels",
+            license: "Pexels Free License",
+            creator: String(v.user?.name || ""),
+            width: Number(pick.width) || Number(v.width) || 1920,
+            height: Number(pick.height) || Number(v.height) || 1080,
+            durationSec: Number(v.duration) || 10,
+            downloadUrl: pick.link,
+            thumbnailUrl: v.image || "",
+            pageUrl: v.url || pick.link,
+            tags: ["pexels", "stock"],
+          };
+        })
+        .filter(Boolean);
+    }
+    return (data.photos || []).map((p) => ({
+      id: `pexels_p_${p.id}`,
+      kind: "photo",
+      title: String(p.alt || query).slice(0, 90),
+      source: "pexels",
+      license: "Pexels Free License",
+      creator: String(p.photographer || ""),
+      width: Number(p.width) || 1920,
+      height: Number(p.height) || 1080,
+      downloadUrl: p.src?.large2x || p.src?.large || p.src?.original,
+      thumbnailUrl: p.src?.medium || p.src?.small || "",
+      pageUrl: p.url || "",
+      tags: ["pexels", "stock"],
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchPixabay(query, kind, apiKey, limit = 6) {
+  const key = (apiKey || process.env.PIXABAY_API_KEY || "").trim();
+  if (!key) return [];
+  try {
+    const endpoint =
+      kind === "video"
+        ? `https://pixabay.com/api/videos/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(query)}&per_page=${limit}`
+        : `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(query)}&image_type=photo&per_page=${limit}`;
+    const data = await fetchJsonWithTimeout(endpoint, {}, 8000);
+    if (kind === "video") {
+      return (data.hits || [])
+        .map((h) => {
+          const vid = h.videos?.medium || h.videos?.large || h.videos?.small;
+          if (!vid?.url) return null;
+          return {
+            id: `pixabay_v_${h.id}`,
+            kind: "video",
+            title: String(h.tags || query).slice(0, 90),
+            source: "pixabay",
+            license: "Pixabay Free License",
+            creator: String(h.user || ""),
+            width: Number(vid.width) || 1280,
+            height: Number(vid.height) || 720,
+            durationSec: Number(h.duration) || 12,
+            downloadUrl: vid.url,
+            thumbnailUrl: vid.thumbnail || "",
+            pageUrl: h.pageURL || vid.url,
+            tags: String(h.tags || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 5),
+          };
+        })
+        .filter(Boolean);
+    }
+    return (data.hits || []).map((h) => ({
+      id: `pixabay_p_${h.id}`,
+      kind: "photo",
+      title: String(h.tags || query).slice(0, 90),
+      source: "pixabay",
+      license: "Pixabay Free License",
+      creator: String(h.user || ""),
+      width: Number(h.imageWidth) || 1920,
+      height: Number(h.imageHeight) || 1080,
+      downloadUrl: h.largeImageURL || h.webformatURL,
+      thumbnailUrl: h.previewURL || h.webformatURL || "",
+      pageUrl: h.pageURL || "",
+      tags: String(h.tags || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 5),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
+  try {
+    const suffix =
+      kind === "audio_bgm"
+        ? "no copyright background music"
+        : kind === "audio_sfx"
+        ? "sound effect no copyright"
+        : "free stock footage no copyright no watermark";
+    const searchExpr = `ytsearch${Math.min(10, limit + 4)}:${query} ${suffix}`;
+    const { stdout } = await execFileAsync(
+      "yt-dlp",
+      ["--dump-single-json", "--flat-playlist", "--no-warnings", searchExpr],
+      { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout);
+    const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
+    const maxDur = kind === "audio_sfx" ? 90 : 1200;
+    const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
+    const watermarkedRe =
+      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|watermark\s*preview/i;
+
+    return entries
+      .filter((e) => {
+        if (!e || !e.id) return false;
+        const d = Number(e.duration) || 0;
+        if (d > 0 && (d < minDur || d > maxDur)) return false;
+        const metaStr = `${e.title || ""} ${e.uploader || ""} ${e.channel || ""}`;
+        if (watermarkedRe.test(metaStr)) return false;
+        return true;
+      })
+      .slice(0, limit)
+      .map((e) => {
+        const dur = Number(e.duration) || 0;
+        const ytUrl = `https://www.youtube.com/watch?v=${e.id}`;
+        const thumb =
+          (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
+          `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`;
+        const isAudio = kind === "audio_bgm" || kind === "audio_sfx";
+        const clipStartSec = !isAudio && dur > 20 ? 2 : 0;
+        const clipEndSec = isAudio
+          ? dur > 90
+            ? 60
+            : undefined
+          : dur > 18
+          ? Math.min(dur, clipStartSec + 14)
+          : undefined;
+        return {
+          id: `yt_${e.id}`,
+          kind: isAudio ? "audio" : "video",
+          title: String(e.title || query).trim().slice(0, 96),
+          source: "youtube",
+          license: "YouTube (check creator terms)",
+          creator: String(e.uploader || e.channel || ""),
+          durationSec: dur,
+          downloadUrl: ytUrl,
+          thumbnailUrl: thumb,
+          pageUrl: ytUrl,
+          clipStartSec,
+          clipEndSec,
+          tags: [isAudio ? "bgm" : "broll", "youtube"],
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Multi-provider online resource search (zero API keys required; automatically boosts with Pexels/Pixabay if configured).
+ */
+export async function searchOnlineResources({
+  kind = "video",
+  query = "",
+  orientation = "landscape",
+  limit = 6,
+  pexelsKey = "",
+  pixabayKey = "",
+}) {
+  const q = String(query || "").trim();
+  if (!q) return { query: "", kind, candidates: [] };
+  const cap = Math.max(2, Math.min(12, Number(limit) || 6));
+
+  let batches = [];
+  if (kind === "audio_bgm" || kind === "audio") {
+    batches = await Promise.all([
+      searchOpenverseAudio(q, false, Math.ceil(cap * 0.6)),
+      searchYouTubeWithYtDlp(q, "audio_bgm", Math.ceil(cap * 0.6)),
+    ]);
+  } else if (kind === "audio_sfx") {
+    batches = await Promise.all([
+      searchOpenverseAudio(q, true, cap),
+      searchYouTubeWithYtDlp(q, "audio_sfx", Math.max(2, Math.floor(cap / 2))),
+    ]);
+  } else if (kind === "photo") {
+    batches = await Promise.all([
+      searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
+      searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
+      searchOpenverseImages(q, orientation, Math.ceil(cap * 0.6)),
+      searchWikimediaImages(q, Math.ceil(cap * 0.6)),
+    ]);
+  } else {
+    // video B-roll
+    const wantsSpace = /space|earth|planet|nasa|rocket|orbit|galaxy|cosmos|satellite|moon|mars|太空|宇宙|地球|火箭|星球/i.test(
+      q
+    );
+    batches = await Promise.all([
+      searchPexels(q, "video", orientation, pexelsKey, Math.ceil(cap * 0.5)),
+      searchPixabay(q, "video", pixabayKey, Math.ceil(cap * 0.5)),
+      searchYouTubeWithYtDlp(q, "video", cap),
+      wantsSpace ? searchNasaVideos(q, 3) : Promise.resolve([]),
+    ]);
+  }
+
+  // Interleave results across providers so top picks show diversity
+  const merged = [];
+  const seenUrls = new Set();
+  const maxLen = Math.max(0, ...batches.map((b) => b.length));
+  for (let i = 0; i < maxLen; i++) {
+    for (const list of batches) {
+      const item = list[i];
+      if (!item || !item.downloadUrl || seenUrls.has(item.downloadUrl)) continue;
+      seenUrls.add(item.downloadUrl);
+      merged.push(item);
+      if (merged.length >= cap) break;
+    }
+    if (merged.length >= cap) break;
+  }
+
+  return { query: q, kind, candidates: merged };
+}
+
+// ── Media Probing, Keyframe Extraction & Project Registration ────────────────
+
+async function probeMediaFile(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,r_frame_rate",
+        "-of",
+        "json",
+        filePath,
+      ],
+      { maxBuffer: 5 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout);
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const vStream = streams.find((s) => s.codec_type === "video");
+    const aStream = streams.find((s) => s.codec_type === "audio");
+    let fps = 30;
+    if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes("/")) {
+      const [num, den] = String(vStream.r_frame_rate).split("/").map(Number);
+      if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+    }
+    const duration = Number(parsed.format?.duration);
+    return {
+      width: Number(vStream?.width) || 0,
+      height: Number(vStream?.height) || 0,
+      duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+      fps: Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : 30,
+      hasAudio: Boolean(aStream),
+    };
+  } catch {
+    return { width: 0, height: 0, duration: 0, fps: 30, hasAudio: false };
+  }
+}
+
+async function extractVideoKeyframes(videoPath, thumbDir, assetId, durationSec) {
+  fs.mkdirSync(thumbDir, { recursive: true });
+  const fractions = durationSec >= 25 ? [0.08, 0.24, 0.42, 0.58, 0.76, 0.9] : [0.12, 0.36, 0.62, 0.85];
+  const keyframes = [];
+  for (let i = 0; i < fractions.length; i++) {
+    const t = Math.max(0, Math.min(Math.max(0, durationSec - 0.15), durationSec * fractions[i]));
+    const kfOut = path.join(thumbDir, `${assetId}_kf${i}.jpg`);
+    try {
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        t.toFixed(2),
+        "-i",
+        videoPath,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale='min(420,iw)':-2",
+        "-q:v",
+        "4",
+        kfOut,
+      ]);
+      if (fs.existsSync(kfOut)) {
+        keyframes.push({
+          time: Math.round(t * 10) / 10,
+          thumb_path: kfOut,
+          caption: null,
+        });
+      }
+    } catch {
+      // skip single frame error
+    }
+  }
+  return keyframes;
+}
+
+function nextAssetId(project, prefix) {
+  const existing = new Set((project.assets || []).map((a) => a.id));
+  let n = (project.assets || []).filter((a) => a.id?.startsWith(prefix)).length + 1;
+  while (existing.has(`${prefix}${String(n).padStart(2, "0")}`)) n++;
+  return `${prefix}${String(n).padStart(2, "0")}`;
+}
+
+/**
+ * Download & index an online video, photo, audio track, or YouTube/Bilibili URL (with optional start/end clipping!)
+ * straight into an active OpenVideo `.vproj` project.
+ */
+export async function importOnlineResource({
+  projectDir,
+  url,
+  kind = "auto",
+  title = "",
+  source = "online",
+  license = "",
+  startSec,
+  endSec,
+  runCli,
+}) {
+  const cleanUrl = String(url || "").trim();
+  if (!/^https?:\/\/\S+/i.test(cleanUrl)) {
+    throw new Error("Please provide a valid http(s) media URL.");
+  }
+  const pfile = path.join(projectDir, "project.json");
+  if (!projectDir || !fs.existsSync(pfile)) {
+    throw new Error("Active project not found.");
+  }
+
+  const uploadDir = path.join(projectDir, "uploads");
+  const thumbDir = path.join(projectDir, "thumbs");
+  const proxyDir = path.join(projectDir, "proxies");
+  fs.mkdirSync(uploadDir, { recursive: true });
+  fs.mkdirSync(thumbDir, { recursive: true });
+  fs.mkdirSync(proxyDir, { recursive: true });
+
+  const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+  const hasRange =
+    Number.isFinite(Number(startSec)) &&
+    Number.isFinite(Number(endSec)) &&
+    Number(endSec) > Number(startSec);
+  const clipStart = hasRange ? Math.max(0, Number(startSec)) : null;
+  const clipEnd = hasRange ? Math.max(clipStart + 1, Number(endSec)) : null;
+
+  // Resolve "auto" kind from URL extension or platform
+  let resolvedKind = kind;
+  if (resolvedKind === "auto") {
+    if (/\.(mp3|wav|m4a|ogg|flac|aac)(\?|$)/i.test(cleanUrl)) resolvedKind = "audio";
+    else if (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(cleanUrl)) resolvedKind = "photo";
+    else if (/\.(mp4|mov|webm|m4v)(\?|$)/i.test(cleanUrl)) resolvedKind = "video";
+    else resolvedKind = "video";
+  }
+  if (resolvedKind === "audio_bgm" || resolvedKind === "audio_sfx") resolvedKind = "audio";
+
+  const stamp = Date.now().toString(36);
+  const slug = safeSlug(title || path.basename(new URL(cleanUrl).pathname), resolvedKind);
+
+  // ── 1. AUDIO IMPORT (direct MP3/WAV OR YouTube/Bilibili via yt-dlp) ──
+  if (resolvedKind === "audio") {
+    let localAudioPath = "";
+    let finalTitle = title;
+    if (isYtDlpPlatformUrl(cleanUrl)) {
+      const outTpl = path.join(uploadDir, `${slug}_${stamp}.%(ext)s`);
+      const args = [
+        "--no-playlist",
+        "--no-warnings",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "2",
+        "--print",
+        "after_move:filepath",
+        "-o",
+        outTpl,
+      ];
+      if (isBilibiliUrl(cleanUrl)) {
+        args.push("--referer", "https://www.bilibili.com/", "--user-agent", USER_AGENT);
+      }
+      if (hasRange) {
+        args.push("--download-sections", `*${formatSectionTime(clipStart)}-${formatSectionTime(clipEnd)}`);
+      } else {
+        // Probe duration first so 3-hour compilations never hang download; cap smoothly to 90s!
+        try {
+          const { stdout: infoRaw } = await execFileAsync(
+            "yt-dlp",
+            ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", cleanUrl],
+            { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
+          );
+          const info = JSON.parse(infoRaw);
+          if (!finalTitle && info.title) finalTitle = String(info.title);
+          if (Number(info.duration) > 360) {
+            args.push("--download-sections", "*0:00-1:30");
+          }
+        } catch {
+          // proceed normally
+        }
+      }
+      args.push(cleanUrl);
+      try {
+        const { stdout } = await execFileAsync("yt-dlp", args, {
+          timeout: 60000,
+          maxBuffer: 10 * 1024 * 1024,
+        });
+        localAudioPath = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop();
+      } catch (err) {
+        const msg = err?.stderr || err?.message || String(err);
+        if (
+          isBilibiliUrl(cleanUrl) &&
+          /412|567|403|cookie|login|vip|no video formats|unable to extract/i.test(msg)
+        ) {
+          throw new Error(
+            "Bilibili blocked anonymous audio download for this URL (requires login/region access). Try a YouTube/Openverse track or ask Resource Scout to find a similar royalty-free BGM."
+          );
+        }
+        const cleanMsg = String(msg).split("; please report this issue")[0].trim();
+        throw new Error(`Audio download failed: ${cleanMsg.slice(0, 220)}`);
+      }
+    } else {
+      const extMatch = cleanUrl.match(/\.(mp3|wav|m4a|ogg|flac|aac)(?:\?|$)/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "mp3";
+      localAudioPath = path.join(uploadDir, `${slug}_${stamp}.${ext}`);
+      await downloadFileDirect(cleanUrl, localAudioPath, 40 * 1024 * 1024);
+      if (hasRange) {
+        const trimmed = path.join(uploadDir, `${slug}_${stamp}_trim.mp3`);
+        await execFileAsync("ffmpeg", [
+          "-y",
+          "-loglevel",
+          "error",
+          "-ss",
+          String(clipStart),
+          "-to",
+          String(clipEnd),
+          "-i",
+          localAudioPath,
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "192k",
+          trimmed,
+        ]);
+        fs.rmSync(localAudioPath, { force: true });
+        localAudioPath = trimmed;
+      }
+    }
+
+    if (!localAudioPath || !fs.existsSync(localAudioPath)) {
+      throw new Error("Audio file could not be saved locally.");
+    }
+
+    // Use Rust video-cli add-audio to compute real BPM, beat grid, energy curve & speech segments!
+    if (typeof runCli === "function") {
+      try {
+        const analyzed = await runCli([
+          "add-audio",
+          "--file",
+          localAudioPath,
+          "--project",
+          projectDir,
+        ]);
+        const refreshed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const target = refreshed.assets.find((a) => a.id === analyzed.id);
+        if (target) {
+          target.signals.visual_caption = `${finalTitle || target.filename} (${source}${license ? ` · ${license}` : ""})`;
+          target.signals.tags = Array.from(
+            new Set([...(target.signals.tags || []), "sourced", source, "audio"])
+          );
+          fs.writeFileSync(pfile, JSON.stringify(refreshed, null, 2));
+        }
+        return { ok: true, asset: target || analyzed, project: refreshed };
+      } catch {
+        // fall through to ffprobe registration
+      }
+    }
+
+    const meta = await probeMediaFile(localAudioPath);
+    const id = nextAssetId(project, "a");
+    const asset = {
+      id,
+      path: localAudioPath,
+      filename: path.basename(localAudioPath),
+      kind: "audio",
+      width: 0,
+      height: 0,
+      duration_sec: Math.round((meta.duration || 30) * 100) / 100,
+      fps: 0,
+      has_audio: true,
+      proxy_path: localAudioPath,
+      thumb_path: "",
+      keyframes: [],
+      captured_at: null,
+      data_preview: null,
+      scene_config: null,
+      signals: {
+        sharpness: 50,
+        brightness: 0.5,
+        contrast: 0.5,
+        saturation: 0.4,
+        quality_score: 90,
+        orientation: "landscape",
+        scene_group: 0,
+        culled: false,
+        cull_reason: null,
+        dominant_hex: "#20242c",
+        beats: [],
+        bpm: null,
+        energy_curve: [],
+        speech_segments: [],
+        transcript: null,
+        visual_caption: `${finalTitle || path.basename(localAudioPath)} (${source}${license ? ` · ${license}` : ""})`,
+        tags: ["sourced", source, "audio"],
+      },
+    };
+    project.assets.push(asset);
+    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+    return { ok: true, asset, project };
+  }
+
+  // ── 2. PHOTO IMPORT (Openverse / Wikimedia / Pexels / direct image URL) ──
+  if (resolvedKind === "photo") {
+    const id = nextAssetId(project, "p");
+    const rawPath = path.join(uploadDir, `${id}_${slug}_${stamp}.img`);
+    await downloadFileDirect(cleanUrl, rawPath, 25 * 1024 * 1024);
+
+    const proxyPath = path.join(proxyDir, `${id}.jpg`);
+    const thumbPath = path.join(thumbDir, `${id}.jpg`);
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-loglevel",
+      "error",
+      "-i",
+      rawPath,
+      "-vf",
+      "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease",
+      "-frames:v",
+      "1",
+      "-q:v",
+      "2",
+      proxyPath,
+    ]);
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-loglevel",
+      "error",
+      "-i",
+      proxyPath,
+      "-vf",
+      "scale='min(360,iw)':'min(360,ih)':force_original_aspect_ratio=decrease",
+      "-frames:v",
+      "1",
+      "-q:v",
+      "4",
+      thumbPath,
+    ]);
+    fs.rmSync(rawPath, { force: true });
+
+    const meta = await probeMediaFile(proxyPath);
+    const w = meta.width || 1920;
+    const h = meta.height || 1080;
+    const sceneNum =
+      Math.max(0, ...project.assets.map((a) => Number(a.signals?.scene_group) || 0)) + 1;
+    const asset = {
+      id,
+      path: proxyPath,
+      filename: `${slug}.jpg`,
+      kind: "photo",
+      width: w,
+      height: h,
+      duration_sec: 3.0,
+      fps: 30,
+      has_audio: false,
+      proxy_path: proxyPath,
+      thumb_path: thumbPath,
+      keyframes: [],
+      captured_at: null,
+      data_preview: null,
+      scene_config: null,
+      signals: {
+        sharpness: 86,
+        brightness: 0.45,
+        contrast: 0.5,
+        saturation: 0.5,
+        quality_score: 90,
+        orientation: h > w ? "portrait" : "landscape",
+        scene_group: sceneNum,
+        culled: false,
+        cull_reason: null,
+        dominant_hex: "#20242c",
+        beats: [],
+        bpm: null,
+        energy_curve: [],
+        speech_segments: [],
+        transcript: null,
+        visual_caption: title
+          ? `${title} (${source}${license ? ` · ${license}` : ""})`
+          : `Sourced photo from ${source}`,
+        tags: ["sourced", source, "photo"],
+      },
+    };
+    project.assets.push(asset);
+    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+    return { ok: true, asset, project };
+  }
+
+  // ── 3. VIDEO B-ROLL / URL CLIP IMPORT (yt-dlp OR direct MP4) ──
+  const id = nextAssetId(project, "v");
+  const localVideoPath = path.join(uploadDir, `${id}_${slug}_${stamp}.mp4`);
+  let finalTitle = title;
+
+  if (isYtDlpPlatformUrl(cleanUrl)) {
+    let effStart = clipStart;
+    let effEnd = clipEnd;
+    if (!hasRange) {
+      try {
+        const { stdout: infoRaw } = await execFileAsync(
+          "yt-dlp",
+          ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", cleanUrl],
+          { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
+        );
+        const info = JSON.parse(infoRaw);
+        if (!finalTitle && info.title) finalTitle = String(info.title);
+        const dur = Number(info.duration) || 0;
+        if (dur > 35) {
+          // Auto-clip a clean 14s representative window so long videos download in seconds
+          effStart = 2;
+          effEnd = Math.min(dur, 16);
+        }
+      } catch {
+        // proceed with default
+      }
+    }
+
+    const args = [
+      "--no-playlist",
+      "--no-warnings",
+      "-f",
+      "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+      "--merge-output-format",
+      "mp4",
+      "-o",
+      localVideoPath,
+    ];
+    if (isBilibiliUrl(cleanUrl)) {
+      args.push("--referer", "https://www.bilibili.com/", "--user-agent", USER_AGENT);
+    }
+    if (effStart !== null && effEnd !== null && effEnd > effStart) {
+      args.push(
+        "--download-sections",
+        `*${formatSectionTime(effStart)}-${formatSectionTime(effEnd)}`,
+        "--force-keyframes-at-cuts"
+      );
+    }
+    args.push(cleanUrl);
+    try {
+      await execFileAsync("yt-dlp", args, {
+        timeout: 90000,
+        maxBuffer: 12 * 1024 * 1024,
+      });
+    } catch (err) {
+      const msg = err?.stderr || err?.message || String(err);
+      if (
+        isBilibiliUrl(cleanUrl) &&
+        /412|567|403|cookie|login|vip|no video formats|unable to extract/i.test(msg)
+      ) {
+        throw new Error(
+          "Bilibili blocked anonymous video download for this URL (requires login/region access). OpenVideo can still use it as a style reference or scout royalty-free stock footage instead."
+        );
+      }
+      const cleanMsg = String(msg).split("; please report this issue")[0].trim();
+      throw new Error(`Video download failed: ${cleanMsg.slice(0, 220)}`);
+    }
+  } else {
+    const rawTmp = path.join(uploadDir, `${id}_${slug}_${stamp}_raw.mp4`);
+    await downloadFileDirect(cleanUrl, rawTmp, 120 * 1024 * 1024);
+    if (hasRange) {
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        String(clipStart),
+        "-to",
+        String(clipEnd),
+        "-i",
+        rawTmp,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        localVideoPath,
+      ]);
+      fs.rmSync(rawTmp, { force: true });
+    } else {
+      fs.renameSync(rawTmp, localVideoPath);
+    }
+  }
+
+  if (!fs.existsSync(localVideoPath)) {
+    throw new Error("Video clip could not be saved locally.");
+  }
+
+  const meta = await probeMediaFile(localVideoPath);
+  const w = meta.width || 1280;
+  const h = meta.height || 720;
+  const dur = Math.round((meta.duration || 8.0) * 100) / 100;
+  const keyframes = await extractVideoKeyframes(localVideoPath, thumbDir, id, dur);
+  const thumbPath = keyframes[0]?.thumb_path || "";
+  const sceneNum =
+    Math.max(0, ...project.assets.map((a) => Number(a.signals?.scene_group) || 0)) + 1;
+
+  const asset = {
+    id,
+    path: localVideoPath,
+    filename: `${slug}.mp4`,
+    kind: "video",
+    width: w,
+    height: h,
+    duration_sec: dur,
+    fps: meta.fps || 30,
+    has_audio: meta.hasAudio,
+    proxy_path: localVideoPath,
+    thumb_path: thumbPath,
+    keyframes,
+    captured_at: null,
+    data_preview: null,
+    scene_config: null,
+    signals: {
+      sharpness: 84,
+      brightness: 0.42,
+      contrast: 0.5,
+      saturation: 0.5,
+      quality_score: 89,
+      orientation: h > w ? "portrait" : "landscape",
+      scene_group: sceneNum,
+      culled: false,
+      cull_reason: null,
+      dominant_hex: "#1c2230",
+      beats: [],
+      bpm: null,
+      energy_curve: [],
+      speech_segments: [],
+      transcript: null,
+      visual_caption: finalTitle
+        ? `${finalTitle} (${dur.toFixed(1)}s · ${source}${license ? ` · ${license}` : ""})`
+        : `Sourced video (${dur.toFixed(1)}s, ${w}×${h} · ${source})`,
+      tags: ["sourced", source, "video", "broll"],
+    },
+  };
+  project.assets.push(asset);
+  fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+  return { ok: true, asset, project };
+}
