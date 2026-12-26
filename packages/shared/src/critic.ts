@@ -353,6 +353,21 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
         fix_directive: `Replace ${ov.id} render_code with fx.wordCaption(words, t, dur, { style: "clean" }).`,
       });
     }
+
+    // 5b. Microscopic raw canvas font sizes (<16px) outside source credits
+    if (
+      !/fx\.sourceCredit\s*\(/.test(code) &&
+      !/^(?:credit|cr\d+)/i.test(ov.id) &&
+      /ctx\.font\s*=\s*['"`][^'"`]*\b(?:[89]|1[0-5])px\b/.test(code)
+    ) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: midT,
+        axis: "typography",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") draws microscopic <16px text that becomes unreadable on 1080p/mobile playback.`,
+        fix_directive: `Increase font sizes in ${ov.id} to >=24px for badges/labels and >=36px for headings, or use built-in fx.* helpers.`,
+      });
+    }
   }
 
   // 6. Scene-vs-Caption Boundary & Tail Sync Check: flag graphic scene switches that jump mid-sentence
@@ -500,6 +515,7 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 6. Caption / Narration vs. On-Screen Graphic Desync (CRITICAL): Compare the visible subtitle text (and Active Caption in the panel legend) against the chart/map/slide shown in that exact panel! If the caption is still talking about the PREVIOUS section (e.g. citing GDP percentages while the slide already jumped to "Three Solutions") OR talking about the NEXT section before the graphic appears -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & motion_flow (<55), verdict "refine", and specify the exact overlay timeline_start/duration adjustment needed to lock graphics to the matching caption cues!
+7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number (e.g. "1 2 3 4" / "01 02"), axis label, and diagram card! If step numbers or badges look tiny/speck-sized relative to their container, OR if cards are huge mostly-empty dark boxes (>65% dead space around a small label) -> IMMEDIATELY mark severity "high" on typography (<70) & composition (<72), verdict "refine", and require bold larger badges/titles and tighter proportional card sizing!
 
 Score 5 axes (0-100):
 - "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), contrast, editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)

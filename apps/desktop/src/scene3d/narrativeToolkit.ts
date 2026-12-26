@@ -713,33 +713,37 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
   ) => {
     if (!nodes.length) return;
     const isDark = opts.theme === "dark";
-    const arrCol = opts.arrowColor || (isDark ? "#94a3b8" : "#44403c");
+    const arrCol = opts.arrowColor || (isDark ? "#cbd5e1" : "#44403c");
     const n = nodes.length;
-    const arrowGap = 48 * s;
+    const arrowGap = Math.max(46 * s, Math.min(66 * s, cw * 0.04));
     const boxW = (cw - arrowGap * (n - 1)) / n;
+    const hasAnySub = nodes.some((nd) => Boolean(nd.subtitle));
+    // Keep cards compact and proportional — never stretch into giant hollow dark squares!
+    const boxH = Math.min(ch, (hasAnySub ? 276 : 224) * s);
+    const baseY = y + (ch - boxH) / 2;
 
     ctx.save();
     nodes.forEach((node, i) => {
       const lp = easeBack(clamp((progress - i * 0.16) / 0.55, 0, 1));
       if (lp <= 0.01) return;
       const bx = x + i * (boxW + arrowGap);
-      const by = y + (1 - clamp(lp, 0, 1)) * 20 * s;
+      const by = baseY + (1 - clamp(lp, 0, 1)) * 20 * s;
       const ac = node.accent || accent;
 
       ctx.save();
       ctx.globalAlpha = clamp(lp * 1.4, 0, 1);
       ctx.save();
-      ctx.shadowColor = "rgba(0,0,0,0.25)";
-      ctx.shadowBlur = 20 * s;
-      ctx.shadowOffsetY = 8 * s;
-      rrect(ctx, bx, by, boxW, ch, 12 * s);
-      ctx.fillStyle = isDark ? "rgba(18,22,34,0.94)" : "#faf5e8";
+      ctx.shadowColor = "rgba(0,0,0,0.34)";
+      ctx.shadowBlur = 24 * s;
+      ctx.shadowOffsetY = 10 * s;
+      rrect(ctx, bx, by, boxW, boxH, 14 * s);
+      ctx.fillStyle = isDark ? "rgba(18,22,34,0.92)" : "#faf5e8";
       ctx.fill();
       ctx.restore();
 
-      rrect(ctx, bx, by, boxW, ch, 12 * s);
-      ctx.strokeStyle = isDark ? `${ac}66` : "rgba(60,48,32,0.22)";
-      ctx.lineWidth = 1.4 * s;
+      rrect(ctx, bx, by, boxW, boxH, 14 * s);
+      ctx.strokeStyle = isDark ? `${ac}77` : "rgba(60,48,32,0.22)";
+      ctx.lineWidth = 1.6 * s;
       ctx.stroke();
 
       // Top accent strip
@@ -749,19 +753,38 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const nodeMaxW = Math.max(80 * s, boxW - 28 * s);
+      const nodeMaxW = Math.max(80 * s, boxW - 32 * s);
+      const centerX = bx + boxW / 2;
       if (node.badge) {
-        ctx.font = `700 ${Math.round(18 * s)}px ${MONO_FONT}`;
-        ctx.fillStyle = ac;
-        ctx.fillText(node.badge, bx + boxW / 2, by + ch * 0.24, nodeMaxW);
+        const rawBadge = String(node.badge).trim();
+        const isShortNum = rawBadge.length <= 3;
+        const badgeText = /^\d$/.test(rawBadge) ? `0${rawBadge}` : rawBadge;
+        const badgeFontPx = Math.round((isShortNum ? 26 : 22) * s);
+        ctx.font = `800 ${badgeFontPx}px ${MONO_FONT}`;
+        const pillY = by + boxH * (node.subtitle ? 0.24 : 0.30);
+        const textW = Math.min(nodeMaxW - 24 * s, ctx.measureText(badgeText).width);
+        const pillH = Math.round((isShortNum ? 44 : 38) * s);
+        const pillW = Math.max(pillH, textW + 28 * s);
+        rrect(ctx, centerX - pillW / 2, pillY - pillH / 2, pillW, pillH, pillH / 2);
+        ctx.fillStyle = isDark ? `${ac}26` : `${ac}1a`;
+        ctx.fill();
+        ctx.strokeStyle = isDark ? `${ac}88` : `${ac}66`;
+        ctx.lineWidth = 1.5 * s;
+        ctx.stroke();
+        ctx.fillStyle = isDark ? "#f8fafc" : ac;
+        ctx.fillText(badgeText, centerX, pillY + 1 * s, pillW - 14 * s);
       }
-      ctx.font = `800 ${Math.round(32 * s)}px ${CJK_SANS}`;
+      const titleFontPx = Math.round((n >= 5 ? 34 : 40) * s);
+      ctx.font = `800 ${titleFontPx}px ${CJK_SANS}`;
       ctx.fillStyle = isDark ? "#ffffff" : "#1c1917";
-      ctx.fillText(node.title, bx + boxW / 2, by + ch * (node.subtitle ? 0.52 : 0.56), nodeMaxW);
+      const titleY = node.badge
+        ? by + boxH * (node.subtitle ? 0.56 : 0.67)
+        : by + boxH * (node.subtitle ? 0.42 : 0.52);
+      ctx.fillText(node.title, centerX, titleY, nodeMaxW);
       if (node.subtitle) {
-        ctx.font = `500 ${Math.round(20 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = isDark ? "#94a3b8" : "#57534e";
-        ctx.fillText(node.subtitle, bx + boxW / 2, by + ch * 0.78, nodeMaxW);
+        ctx.font = `500 ${Math.round(22 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isDark ? "#cbd5e1" : "#57534e";
+        ctx.fillText(node.subtitle, centerX, by + boxH * 0.81, nodeMaxW);
       }
       ctx.restore();
 
@@ -769,22 +792,23 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       if (i < n - 1) {
         const ap = easeOut(clamp((progress - i * 0.16 - 0.18) / 0.35, 0, 1));
         if (ap > 0.01) {
-          const ax0 = bx + boxW + 6 * s;
-          const ax1 = bx + boxW + arrowGap - 6 * s;
-          const ay = y + ch / 2;
+          const ax0 = bx + boxW + 8 * s;
+          const ax1 = bx + boxW + arrowGap - 8 * s;
+          const ay = baseY + boxH / 2;
           const curX = lerp(ax0, ax1, ap);
           ctx.save();
           ctx.strokeStyle = arrCol;
           ctx.fillStyle = arrCol;
-          ctx.lineWidth = 3 * s;
+          ctx.lineWidth = 3.6 * s;
+          ctx.lineCap = "round";
           ctx.beginPath();
           ctx.moveTo(ax0, ay);
-          ctx.lineTo(curX, ay);
+          ctx.lineTo(curX - 4 * s, ay);
           ctx.stroke();
           ctx.beginPath();
           ctx.moveTo(curX, ay);
-          ctx.lineTo(curX - 9 * s, ay - 6 * s);
-          ctx.lineTo(curX - 9 * s, ay + 6 * s);
+          ctx.lineTo(curX - 12 * s, ay - 8 * s);
+          ctx.lineTo(curX - 12 * s, ay + 8 * s);
           ctx.closePath();
           ctx.fill();
           ctx.restore();
@@ -1948,13 +1972,24 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.textBaseline = "middle";
 
       const numLabel = step.num ?? `0${idx + 1}`;
-      ctx.font = `600 ${Math.round(19 * s * cScale)}px ${MONO_FONT}`;
-      ctx.fillStyle = stepAcc;
-      ctx.fillText(numLabel, centerX, yy + cardH * 0.22);
+      const pillFontPx = Math.round(24 * s * cScale);
+      ctx.font = `800 ${pillFontPx}px ${MONO_FONT}`;
+      const pillY = yy + cardH * (step.subtitle ? 0.23 : 0.28);
+      const pillTextW = ctx.measureText(numLabel).width;
+      const pillH = Math.round(40 * s * cScale);
+      const pillW = Math.max(pillH, pillTextW + 24 * s * cScale);
+      rrect(ctx, centerX - pillW / 2, pillY - pillH / 2, pillW, pillH, pillH / 2);
+      ctx.fillStyle = `${stepAcc}26`;
+      ctx.fill();
+      ctx.strokeStyle = `${stepAcc}88`;
+      ctx.lineWidth = 1.4 * s;
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillText(numLabel, centerX, pillY + 1 * s);
 
-      ctx.font = `700 ${Math.round((n >= 5 ? 32 : 40) * s * cScale)}px ${EDITORIAL_SERIF}`;
+      ctx.font = `700 ${Math.round((n >= 5 ? 34 : 42) * s * cScale)}px ${EDITORIAL_SERIF}`;
       ctx.fillStyle = "#f6f8fc";
-      ctx.fillText(step.title, centerX, yy + cardH * (step.subtitle ? 0.52 : 0.58), cardW - padX * 2);
+      ctx.fillText(step.title, centerX, yy + cardH * (step.subtitle ? 0.56 : 0.65), cardW - padX * 2);
 
       if (step.subtitle) {
         ctx.font = `400 ${Math.round(21 * s * cScale)}px ${CJK_SANS}`;
