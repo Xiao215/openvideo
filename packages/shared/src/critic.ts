@@ -316,6 +316,8 @@ USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cu
 PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
 ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${staticAlertBlock}
 
+NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, or layout adjustments — never suggest generating new AI artwork or stock photos.
+
 STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
 2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).

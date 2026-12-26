@@ -314,6 +314,11 @@ function findEnergyPeaks(curve: number[]): number[] {
   return peaks.slice(0, 8);
 }
 
+const NON_GENERATIVE_CORE_RULE = `NON-GENERATIVE MEDIA PRINCIPLE (STRICT — NEVER VIOLATE IN PLANS, PROPOSALS, CLARIFICATIONS, OR EDITS):
+- NEVER generate, request, or propose AI-generated images, AI-generated video clips, or fake external image URLs.
+- Build EVERY visual exclusively from the user's real Media Bin footage + deterministic programmatic motion graphics (Canvas2D \`fx.*\`, WebGL2 3D, FFmpeg color/motion/transitions).
+- When real visual assets exist on V1, layer deterministic code animations transparently or with a translucent \`backdropDim\` scrim over the user's real footage so their clips stay alive — never replace their footage with opaque slides unless they have 0 footage or explicitly ask for pure motion graphics.`;
+
 /**
  * Pass 1: Propose an interactive Story Plan / Beat Sheet before touching the timeline.
  */
@@ -337,6 +342,8 @@ export async function generateStoryPlan(
       role: "system",
       content: `You are OpenVideo, an award-winning Video Director Agent.
 ${skill.systemDirectives}${rulesBlock}
+
+${NON_GENERATIVE_CORE_RULE}
 
 Your task is Pass 1 (Story Plan): design a tight, emotionally resonant Beat Sheet BEFORE assembling the timeline so the human can review and steer it in 10 seconds.
 Rules:
@@ -437,6 +444,8 @@ export async function assembleTimelineFromPlan(
       role: "system",
       content: `You are OpenVideo, an expert Video Assembly Agent.
 ${skill.systemDirectives}${rulesBlock}
+
+${NON_GENERATIVE_CORE_RULE}
 
 Your task is Pass 2 (Timeline Assembly): convert the approved Story Plan into a frame-accurate, rhythmically compelling Timeline JSON PLUS 1-3 Close-Call Duel Cards for genuinely competitive alternate shots.
 
@@ -652,6 +661,8 @@ You can choose one of 3 response modes based on how clear the user's intended vi
       role: "system",
       content: `You are OpenVideo, an award-winning Video Director & Motion Graphics Agent.
 ${skill.systemDirectives}${styleRulesBlock}
+
+${NON_GENERATIVE_CORE_RULE}
 
 STRICT LANGUAGE RULE: Match the EXACT language of the user's INSTRUCTION below — if INSTRUCTION is written in English, EVERY field (reply, clarify, proposal, execution_prompt) MUST be in English; if INSTRUCTION is written in Chinese, respond in natural Chinese.
 Target range: [${range.start.toFixed(2)}s .. ${range.end.toFixed(2)}s]${
