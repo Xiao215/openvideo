@@ -185,6 +185,31 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
         fix_directive: `Balance every ctx.save() with a matching ctx.restore() inside ${ov.id}.`,
       });
     }
+
+    // 4. Aesthetic anti-pattern: heavy cartoon strokeText outlines (thick black stroke around text)
+    if (/\bstrokeText\s*\(/.test(code) && /lineWidth\s*=\s*(?:[4-9]|\d{2,}|Math\.max\(\s*[4-9])/.test(code)) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: midT,
+        axis: "typography",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") uses a thick cartoon strokeText outline instead of soft cinema drop shadow or fx.wordCaption().`,
+        fix_directive: `Replace thick strokeText in ${ov.id} with fx.wordCaption(...) or soft shadowColor/shadowBlur typography.`,
+      });
+    }
+
+    // 5. Aesthetic anti-pattern: hand-rolled caption loop instead of versioned fx.wordCaption()
+    if (
+      (ov.id.startsWith("cap_") || (ov.subtext || "").startsWith("caption:")) &&
+      !/fx\.wordCaption\s*\(/.test(code)
+    ) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: midT,
+        axis: "typography",
+        observation: `Caption ${ov.id} uses frozen hand-rolled Canvas2D code instead of the versioned fx.wordCaption() primitive.`,
+        fix_directive: `Replace ${ov.id} render_code with fx.wordCaption(words, t, dur, { style: "clean" }).`,
+      });
+    }
   }
   return issues;
 }
@@ -265,7 +290,7 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
 2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
 3. Texture / Map Pixelation or Crude Hand-Rolled Cards: blurry low-res terrain, awkward hand-coded cards/maps/burns when built-in fx.* helpers exist, or flat plastic shading -> mark severity "high" on graphics_craft (<72).
-4. HUD / Subject Collision or Weak Hierarchy: text colliding with focal subjects, cramped bottom cards, or generic uniform typography lacking display personality -> mark severity "high" on typography/composition.
+4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
 
 Score 5 axes (0-100):

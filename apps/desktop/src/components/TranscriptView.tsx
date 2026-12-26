@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Captions,
   Film,
@@ -49,11 +49,26 @@ export const TranscriptView = memo(function TranscriptView({
   busy = false,
 }: TranscriptViewProps) {
   const [captionStyle, setCaptionStyle] = useState<CaptionStyle>("clean");
+  const hasExistingCaptions = useMemo(
+    () =>
+      Boolean(
+        timeline?.overlays.some(
+          (o) => o.id.startsWith("cap_") || (o.subtext || "").startsWith("caption:")
+        )
+      ),
+    [timeline]
+  );
   const [selectedStart, setSelectedStart] = useState<number | null>(null);
   const [selectedEnd, setSelectedEnd] = useState<number | null>(null);
   const [scriptOpen, setScriptOpen] = useState(false);
   const [scriptDraft, setScriptDraft] = useState("");
   const [transcribing, setTranscribing] = useState(false);
+
+  useEffect(() => {
+    const onOpenScript = () => setScriptOpen(true);
+    window.addEventListener("cutgraph:open-transcript-script", onOpenScript);
+    return () => window.removeEventListener("cutgraph:open-transcript-script", onOpenScript);
+  }, []);
 
   const segments = useMemo(
     () => (timeline ? buildTimelineTranscript(timeline, assets) : []),
@@ -117,9 +132,9 @@ export const TranscriptView = memo(function TranscriptView({
           {selectedStart !== null && selectedEnd !== null && (
             <button
               type="button"
-              className="btn btn-red btn-sm"
+              className="btn btn-sm"
               onClick={handleCutSelection}
-              title="Delete selected words from the video timeline"
+              title="Delete the selected words from your video timeline (⌘Z to undo)"
               data-testid="transcript-cut-selection-btn"
             >
               <Trash2 size={11} />
@@ -142,14 +157,19 @@ export const TranscriptView = memo(function TranscriptView({
 
           {segments.length > 0 && (
             <>
-              <div className="pill-group" title="Caption animation style">
+              <div className="pill-group" title="Caption style (updates live if captions exist)">
                 {(["clean", "pop", "cinema"] as const).map((s) => (
                   <button
                     key={s}
                     type="button"
                     className={`pill-btn ${captionStyle === s ? "active" : ""}`}
                     style={{ padding: "2px 7px", fontSize: 10.5, textTransform: "capitalize" }}
-                    onClick={() => setCaptionStyle(s)}
+                    onClick={() => {
+                      setCaptionStyle(s);
+                      if (hasExistingCaptions) {
+                        onGenerateCaptions(s);
+                      }
+                    }}
                   >
                     {s}
                   </button>

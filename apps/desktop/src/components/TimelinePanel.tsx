@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart2,
+  Captions,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Command,
   Copy,
+  Crop,
   FileText,
+  Film,
   FlipHorizontal,
   Layers,
   LayoutGrid,
@@ -119,6 +122,8 @@ interface TimelinePanelProps {
   onToggleVoiceEnhance: () => void;
   onTightenSpeech: () => void;
   onColorMatchClips?: () => void;
+  onSmartReframe?: () => void;
+  onFindHighlights?: () => void;
   onDeleteTranscriptRange?: (startSec: number, endSec: number) => void;
   onRemoveFillers?: () => void;
   onGenerateCaptions?: (style: CaptionStyle) => void;
@@ -184,6 +189,8 @@ export function TimelinePanel({
   onToggleVoiceEnhance,
   onTightenSpeech,
   onColorMatchClips,
+  onSmartReframe,
+  onFindHighlights,
   onDeleteTranscriptRange,
   onRemoveFillers,
   onGenerateCaptions,
@@ -229,6 +236,8 @@ export function TimelinePanel({
   const [draggingOsFiles, setDraggingOsFiles] = useState(false);
   const timelineOsDragDepthRef = useRef(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement | null>(null);
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
@@ -389,13 +398,29 @@ export function TimelinePanel({
         });
       }
     };
+    const onOpenTranscriptScript = () => {
+      setViewMode("transcript");
+    };
     window.addEventListener("cutgraph:select-overlay", onSelectOv);
     window.addEventListener("cutgraph:edit-overlay", onEditOv);
+    window.addEventListener("cutgraph:open-transcript-script", onOpenTranscriptScript);
     return () => {
       window.removeEventListener("cutgraph:select-overlay", onSelectOv);
       window.removeEventListener("cutgraph:edit-overlay", onEditOv);
+      window.removeEventListener("cutgraph:open-transcript-script", onOpenTranscriptScript);
     };
   }, [onSelectClip]);
+
+  useEffect(() => {
+    if (!toolsMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) {
+        setToolsMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [toolsMenuOpen]);
 
   useEffect(() => {
     const onBinDrag = (e: Event) => {
@@ -504,6 +529,7 @@ export function TimelinePanel({
         setSelectedOverlayId(null);
         setAudioSelected(false);
         setStyleMenuOpen(false);
+        setToolsMenuOpen(false);
         setClipMoreOpen(false);
         setCtxMenu(null);
         return;
@@ -1118,11 +1144,115 @@ export function TimelinePanel({
 
           {timeline && (v1.length > 0 || (timeline.overlays?.length ?? 0) > 0) && (
             <>
+              {/* Discoverable 1-Click AI Tools Menu (zero clutter, zero hidden slash commands) */}
+              <div ref={toolsRef} style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${toolsMenuOpen ? "toolbar-btn-active" : ""}`}
+                  onClick={() => {
+                    setToolsMenuOpen((v) => !v);
+                    setStyleMenuOpen(false);
+                  }}
+                  title="One-click AI editing tools"
+                  data-testid="ai-tools-popover-btn"
+                >
+                  <Sparkles size={12} color="var(--accent)" />
+                  AI Tools
+                </button>
+                {toolsMenuOpen && (
+                  <div className="tools-popover" data-testid="ai-tools-popover">
+                    {onGenerateCaptions && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onGenerateCaptions("clean");
+                        }}
+                      >
+                        <Captions size={14} color="var(--accent)" />
+                        <div>
+                          <div className="tools-menu-title">Auto-Captions</div>
+                          <div className="tools-menu-sub">Word-synced animated subtitles</div>
+                        </div>
+                      </button>
+                    )}
+                    {onFindHighlights && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onFindHighlights();
+                        }}
+                      >
+                        <Scissors size={14} color="var(--amber)" />
+                        <div>
+                          <div className="tools-menu-title">Find Highlights</div>
+                          <div className="tools-menu-sub">Extract best short-form clips</div>
+                        </div>
+                      </button>
+                    )}
+                    {onAutoMatchBRoll && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onAutoMatchBRoll();
+                        }}
+                      >
+                        <Film size={14} color="var(--green)" />
+                        <div>
+                          <div className="tools-menu-title">Match B-Roll</div>
+                          <div className="tools-menu-sub">Auto-layer V2 visual cutaways</div>
+                        </div>
+                      </button>
+                    )}
+                    {onSmartReframe && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onSmartReframe();
+                        }}
+                      >
+                        <Crop size={14} color="var(--accent)" />
+                        <div>
+                          <div className="tools-menu-title">Auto-Reframe 9:16</div>
+                          <div className="tools-menu-sub">Subject-centered vertical short</div>
+                        </div>
+                      </button>
+                    )}
+                    {onColorMatchClips && v1.length >= 2 && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onColorMatchClips();
+                        }}
+                      >
+                        <Palette size={14} color="var(--text-2)" />
+                        <div>
+                          <div className="tools-menu-title">Color Match Clips</div>
+                          <div className="tools-menu-sub">Balance brightness &amp; color</div>
+                        </div>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Single Clean Style Popover replacing 5 cluttered finishing buttons */}
               <div ref={styleRef} style={{ position: "relative" }}>
                 <button
                   className={`btn btn-sm ${styleMenuOpen ? "toolbar-btn-active" : ""}`}
-                  onClick={() => setStyleMenuOpen((v) => !v)}
+                  onClick={() => {
+                    setStyleMenuOpen((v) => !v);
+                    setToolsMenuOpen(false);
+                  }}
                   data-testid="style-popover-btn"
                 >
                   <Palette size={12} />
@@ -1245,7 +1375,7 @@ export function TimelinePanel({
               <button
                 className="btn btn-sm"
                 onClick={onAutoFixLint}
-                title="Snap cuts to beats & check pacing"
+                title="Snap cuts to beats & musical drops, add J-cuts & check pacing (⌘Z to undo)"
                 data-testid="autofix-btn"
               >
                 <ShieldCheck

@@ -713,10 +713,10 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(segs.length).toBeGreaterThan(0);
     expect(segs[0]!.words.length).toBe(7);
 
-    // Generate word-synced animated karaoke captions
+    // Generate word-synced animated captions via versioned fx.wordCaption primitive
     const capRes = generateWordCaptions(baseTl, proj.assets, "pop");
     expect(capRes.count).toBeGreaterThan(0);
-    expect(capRes.timeline.overlays.some((o) => o.id.startsWith("cap_") && o.render_code?.includes("styleMode"))).toBe(true);
+    expect(capRes.timeline.overlays.some((o) => o.id.startsWith("cap_") && o.render_code?.includes("fx.wordCaption"))).toBe(true);
 
     // One-click filler removal slices out "um" cleanly
     const fillerRes = removeFillerWordsFromTimeline(baseTl, proj.assets);
@@ -774,5 +774,29 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(drops.length).toBeGreaterThan(0);
     const paced = polishPacingWithDropsAndJLCuts(tl, proj.assets);
     expect(paced.timeline.markers.some((m) => m.kind === "drop")).toBe(true);
+
+    // 6. Aesthetic critic catches cartoon thick strokeText & frozen hand-rolled captions
+    const uglyTl = {
+      ...tl,
+      overlays: [
+        {
+          id: "cap_01",
+          kind: "custom_canvas" as const,
+          timeline_start: 1,
+          duration: 2,
+          text: "Hello",
+          subtext: "caption:pop",
+          x: 0.5,
+          y: 0.85,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "ctx.lineWidth = 6; ctx.strokeText('Hello', 100, 100);",
+        },
+      ],
+    };
+    const aestheticIssues = auditCustomCanvasCode(uglyTl);
+    expect(aestheticIssues.some((i) => i.observation.includes("strokeText"))).toBe(true);
+    expect(aestheticIssues.some((i) => i.observation.includes("fx.wordCaption"))).toBe(true);
   });
 });

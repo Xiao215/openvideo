@@ -600,6 +600,7 @@ export default function App() {
       } else if (!mod && key === "t" && project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
         e.preventDefault();
         const id = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const tStart = Math.round(currentTimeRef.current * 10) / 10;
         void persistProject({
           ...project,
           branches: {
@@ -610,16 +611,16 @@ export default function App() {
                 ...activeBaseTimeline.overlays,
                 {
                   id,
-                  kind: "lower_third",
-                  text: "NEW TITLE",
-                  subtext: "Edit text below",
-                  timeline_start: Math.round(currentTimeRef.current * 10) / 10,
-                  duration: 2.6,
-                  x: 0.08,
-                  y: 0.78,
-                  font_size: 40,
+                  kind: "title",
+                  text: "Your Title",
+                  subtext: "",
+                  timeline_start: tStart,
+                  duration: 3.0,
+                  x: 0.5,
+                  y: 0.5,
+                  font_size: 52,
                   color: "#ffffff",
-                  bg_color: "rgba(10,14,22,0.72)",
+                  bg_color: "rgba(10,14,22,0.65)",
                   animation: "slide_up",
                   accent_color: "#6c8cff",
                 },
@@ -627,8 +628,10 @@ export default function App() {
             },
           },
         });
+        // Nudge playhead +0.45s inside the entrance animation so the new title is immediately visible on canvas!
+        handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
-        flashToast(`✦ Added graphic at ${currentTimeRef.current.toFixed(1)}s (T)`);
+        flashToast(`✦ Added title at ${tStart.toFixed(1)}s (T)`);
       } else if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
         const idToRemove = selectedClipId;
@@ -2214,20 +2217,21 @@ export default function App() {
     flashToast(`Cut ${res.removedCount} filler words (−${res.removedSec.toFixed(1)}s)`);
   });
 
-  const stableGenerateCaptions = useStableCallback((style: CaptionStyle = "pop") => {
+  const stableGenerateCaptions = useStableCallback((style: CaptionStyle = "clean") => {
     const cur = projectRef.current;
     const tl = cur ? cur.branches[cur.active_branch] : null;
     if (!cur || !tl) return;
     const res = generateWordCaptions(tl, cur.assets, style);
     if (res.count === 0) {
-      flashToast("Transcribe speech or add narration in the Transcript tab first");
+      window.dispatchEvent(new CustomEvent("cutgraph:open-transcript-script"));
+      flashToast("Add narration or sync a script below to generate captions");
       return;
     }
     void persistProject({
       ...cur,
       branches: { ...cur.branches, [cur.active_branch]: res.timeline },
     });
-    flashToast(`Generated ${res.count} animated word captions (${style})`);
+    flashToast(`Updated ${res.count} word captions (${style})`);
   });
 
   const stableAutoMatchBRoll = useStableCallback(() => {
@@ -2782,27 +2786,30 @@ export default function App() {
       }
       onAddGraphic={(atTime: number) => {
         const newId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const tStart = Math.round(atTime * 10) / 10;
         void updateActiveTimeline((tl) => ({
           ...tl,
           overlays: [
             ...tl.overlays,
             {
               id: newId,
-              kind: "lower_third",
+              kind: "title",
               animation: "slide_up",
-              timeline_start: Math.round(atTime * 10) / 10,
+              timeline_start: tStart,
               duration: 3.0,
-              text: "NEW CHAPTER",
-              subtext: "PROGRAMMATIC MOTION GRAPHIC",
+              text: "Your Title",
+              subtext: "",
               x: 0.5,
-              y: 0.78,
-              font_size: 42,
+              y: 0.5,
+              font_size: 52,
               color: "#FFFFFF",
               bg_color: "rgba(10,12,18,0.65)",
               accent_color: "#6c8cff",
             },
           ],
         }));
+        // Nudge playhead +0.45s past entrance fade so the new title is immediately visible on canvas!
+        handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
       }}
       onRecordVoiceover={async (blob: Blob, startSec: number, durationSec: number) => {
@@ -2932,6 +2939,8 @@ export default function App() {
         );
       }}
       onColorMatchClips={stableColorMatchClips}
+      onSmartReframe={stableCreateVerticalBranch}
+      onFindHighlights={stableFindHighlights}
       onDeleteTranscriptRange={stableDeleteTranscriptRange}
       onRemoveFillers={stableRemoveFillers}
       onGenerateCaptions={stableGenerateCaptions}

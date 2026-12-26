@@ -163,6 +163,20 @@ export interface EditorialMotionToolkit
     size: number,
     color?: string
   ) => void;
+  /**
+   * Studio-grade word-timed caption renderer (Clean frosted glass, Pop kinetic highlight, Cinema film subtitle).
+   * Declarative & versioned so caption typography upgrades automatically across all saved projects.
+   */
+  wordCaption: (
+    words: Array<{ word: string; relStart: number; relEnd: number }>,
+    t: number,
+    dur: number,
+    opts?: {
+      style?: "clean" | "pop" | "cinema" | "bilingual";
+      yNorm?: number;
+      accentColor?: string;
+    }
+  ) => void;
 }
 
 type CompiledRenderFn = (
@@ -1228,6 +1242,147 @@ function createToolkit(
     ctx.restore();
   };
 
+  const wordCaption: EditorialMotionToolkit["wordCaption"] = (
+    words,
+    t,
+    dur,
+    opts
+  ) => {
+    if (!Array.isArray(words) || words.length === 0) return;
+    const styleMode = opts?.style ?? "clean";
+    const isVert = h > w;
+    const yNorm = opts?.yNorm ?? (isVert ? 0.76 : 0.87);
+    const accentCol = opts?.accentColor || accent || "#6c8cff";
+    const fadeIn = clamp(t / 0.16, 0, 1);
+    const fadeOut = clamp((dur - t) / 0.16, 0, 1);
+    const alpha = Math.min(fadeIn, fadeOut);
+    if (alpha <= 0.01) return;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const basePx = Math.round(Math.min(w, h) * (isVert ? 0.048 : 0.036));
+    const weight = styleMode === "pop" ? 700 : styleMode === "cinema" ? 500 : 600;
+    ctx.font = `${weight} ${basePx}px ${CJK_SANS}`;
+    ctx.textBaseline = "middle";
+
+    const spaceW = Math.round(basePx * 0.34);
+    const measured = words.map((item) => ({
+      ...item,
+      width: ctx.measureText(item.word).width,
+    }));
+    const rawTotalW =
+      measured.reduce((sum, item) => sum + item.width, 0) +
+      Math.max(0, measured.length - 1) * spaceW;
+    // Auto-fit gracefully if a long phrase approaches horizontal safe bounds
+    const maxLineW = w * 0.84;
+    const fitScale = rawTotalW > maxLineW && rawTotalW > 1 ? maxLineW / rawTotalW : 1;
+    const effPx = Math.max(16, Math.round(basePx * fitScale));
+    if (fitScale < 1) {
+      ctx.font = `${weight} ${effPx}px ${CJK_SANS}`;
+      for (const item of measured) {
+        item.width = ctx.measureText(item.word).width;
+      }
+    }
+    const effSpaceW = Math.round(effPx * 0.34);
+    const totalW =
+      measured.reduce((sum, item) => sum + item.width, 0) +
+      Math.max(0, measured.length - 1) * effSpaceW;
+
+    const easeIn = easeOut(clamp(t / 0.2, 0, 1));
+    const y = h * yNorm + (1 - easeIn) * 8 * s;
+
+    let activeIdx = measured.findIndex((item) => t >= item.relStart && t < item.relEnd);
+    if (activeIdx < 0) {
+      for (let i = measured.length - 1; i >= 0; i--) {
+        if (t >= measured[i]!.relStart) {
+          activeIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (styleMode === "clean" || styleMode === "bilingual") {
+      const padX = Math.round(effPx * 0.65);
+      const padY = Math.round(effPx * 0.36);
+      const boxW = Math.min(w * 0.9, totalW + padX * 2);
+      const boxH = effPx + padY * 2;
+      const boxX = (w - boxW) * 0.5;
+      const boxY = y - boxH * 0.5;
+      const radius = Math.round(boxH * 0.28);
+
+      ctx.save();
+      ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+      ctx.shadowBlur = 22 * s;
+      ctx.shadowOffsetY = 6 * s;
+      ctx.fillStyle = "rgba(10, 12, 16, 0.68)";
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, radius);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1, radius);
+      ctx.stroke();
+    }
+
+    let curX = (w - totalW) * 0.5;
+    for (let i = 0; i < measured.length; i++) {
+      const item = measured[i]!;
+      const isActive = i === activeIdx;
+      const isPast = activeIdx >= 0 && i < activeIdx;
+      const wordCenterX = curX + item.width * 0.5;
+
+      ctx.save();
+      if (styleMode === "pop") {
+        const prog = isActive ? clamp((t - item.relStart) / 0.12, 0, 1) : 0;
+        const scale = isActive ? 1 + 0.07 * Math.sin(prog * Math.PI * 0.5) : 1;
+        ctx.translate(wordCenterX, y);
+        ctx.scale(scale, scale);
+        ctx.textAlign = "center";
+        ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
+        ctx.shadowBlur = 14 * s;
+        ctx.shadowOffsetY = 3 * s;
+        ctx.fillStyle = isActive
+          ? "#fde047"
+          : isPast
+          ? "#ffffff"
+          : "rgba(255, 255, 255, 0.72)";
+        ctx.fillText(item.word, 0, 0);
+      } else if (styleMode === "cinema") {
+        ctx.textAlign = "left";
+        ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+        ctx.shadowBlur = 14 * s;
+        ctx.shadowOffsetY = 2 * s;
+        ctx.fillStyle = isActive
+          ? "#ffffff"
+          : isPast
+          ? "rgba(255, 255, 255, 0.9)"
+          : "rgba(255, 255, 255, 0.62)";
+        ctx.fillText(item.word, curX, y);
+      } else {
+        ctx.textAlign = "left";
+        ctx.fillStyle = isActive
+          ? "#ffffff"
+          : isPast
+          ? "rgba(255, 255, 255, 0.92)"
+          : "rgba(255, 255, 255, 0.5)";
+        ctx.fillText(item.word, curX, y);
+        if (isActive) {
+          const barY = y + effPx * 0.56;
+          ctx.fillStyle = accentCol;
+          ctx.beginPath();
+          ctx.roundRect(curX, barY, item.width, Math.max(2, Math.round(effPx * 0.065)), 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+      curX += item.width + effSpaceW;
+    }
+    ctx.restore();
+  };
+
   const motionPrimitives = createMotionEffectsPrimitives({
     ctx,
     w,
@@ -1279,6 +1434,7 @@ function createToolkit(
     dataChart,
     chapterRail,
     drawEmblem,
+    wordCaption,
     ...motionPrimitives,
     ...narrativePrimitives,
   };

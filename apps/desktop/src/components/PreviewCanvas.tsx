@@ -1323,8 +1323,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
         if (ov.subtext && ov.subtext.trim()) {
           ctx.globalAlpha = Math.max(0, alpha * subP);
-          ctx.font = `600 ${Math.round(fpx * 0.34)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.fillStyle = "#cde0ff";
+          ctx.font = `500 ${Math.round(fpx * 0.34)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
           ctx.fillText(ov.subtext, cw / 2, ruleY + fpx * 0.48 + (1 - subP) * 12);
         }
         ctx.restore();
@@ -1399,8 +1399,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         const ty = ch / 2 - (ov.subtext ? fpx * 0.24 : 0) + (1 - inP) * 18;
         ctx.fillText(ov.text.trim() || "NEXT CHAPTER", cw / 2, ty);
         if (ov.subtext && ov.subtext.trim()) {
-          ctx.font = `600 ${Math.round(fpx * 0.38)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.fillStyle = "#cde0ff";
+          ctx.font = `500 ${Math.round(fpx * 0.38)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
           ctx.fillText(ov.subtext, cw / 2, ty + fpx * 0.72);
         }
         ctx.restore();
@@ -1596,113 +1596,174 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       nextHits.push({ id: ov.id, x0: rx / cw, y0: ry / ch, x1: (rx + rw) / cw, y1: (ry + rh) / ch });
 
       if (ov.kind === "callout") {
-        // Glowing anchor dot + leader line + frosted glass badge (matches graphics.rs!)
+        // Refined frosted glass badge + delicate glowing anchor dot & hairline leader
         const dotX = rx + 10 * scaleFactor;
         const dotY = ry + rh / 2;
         const pillX = rx + calloutLead;
         const pillW = rw - calloutLead;
 
-        ctx.fillStyle = accent;
+        ctx.save();
+        ctx.fillStyle = "rgba(255,255,255,0.22)";
         ctx.beginPath();
-        ctx.arc(dotX, dotY, 8 * scaleFactor, 0, Math.PI * 2);
+        ctx.arc(dotX, dotY, 7.5 * scaleFactor, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = "#ffffff";
+        ctx.fillStyle = accent;
         ctx.beginPath();
         ctx.arc(dotX, dotY, 4 * scaleFactor, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 2.5 * scaleFactor;
+        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.lineWidth = 1.4 * scaleFactor;
         ctx.beginPath();
-        ctx.moveTo(dotX + 8 * scaleFactor, dotY);
+        ctx.moveTo(dotX + 7.5 * scaleFactor, dotY);
         ctx.lineTo(pillX, dotY);
         ctx.stroke();
 
-        ctx.fillStyle = ov.bg_color || "rgba(10,14,24,0.78)";
+        ctx.shadowColor = "rgba(0,0,0,0.42)";
+        ctx.shadowBlur = 18 * scaleFactor;
+        ctx.shadowOffsetY = 5 * scaleFactor;
+        ctx.fillStyle = ov.bg_color || "rgba(10,12,18,0.72)";
         ctx.beginPath();
         ctx.roundRect(pillX, ry, pillW, rh, 10 * scaleFactor);
         ctx.fill();
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.6 * scaleFactor;
+        ctx.restore();
+
+        ctx.strokeStyle = "rgba(255,255,255,0.14)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(pillX + 0.5, ry + 0.5, pillW - 1, rh - 1, 10 * scaleFactor);
         ctx.stroke();
 
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.fillStyle = ov.color || "#ffffff";
         ctx.fillText(visibleText, pillX + 16 * scaleFactor, ty);
         if (hasSub) {
-          ctx.font = `600 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.fillStyle = "#cde0ff";
+          ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
           ctx.fillText(ov.subtext!, pillX + 16 * scaleFactor, ty + fontPx * 0.85);
         }
         ctx.restore();
         continue;
       }
 
-
       if (ov.kind === "subtitle") {
-        // Modern creator subtitle pill with accent bottom glow line (matches graphics.rs!)
-        ctx.fillStyle = "rgba(8,10,16,0.82)";
+        // Editorial frosted dark capsule (Apple TV+ / modern cinema style — zero harsh neon bar)
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 20 * scaleFactor;
+        ctx.shadowOffsetY = 5 * scaleFactor;
+        ctx.fillStyle = "rgba(10,12,16,0.68)";
         ctx.beginPath();
-        ctx.roundRect(rx, ry, rw, rh, 11 * scaleFactor);
+        ctx.roundRect(rx, ry, rw, rh, Math.min(14 * scaleFactor, rh * 0.3));
         ctx.fill();
-        ctx.fillStyle = accent;
-        ctx.fillRect(rx + 10 * scaleFactor, ry + rh - 3 * scaleFactor, rw - 20 * scaleFactor, 3 * scaleFactor);
+        ctx.restore();
+
+        ctx.strokeStyle = "rgba(255,255,255,0.12)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1, Math.min(14 * scaleFactor, rh * 0.3));
+        ctx.stroke();
 
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.fillStyle = ov.color || "#ffffff";
         ctx.fillText(visibleText, cx, ry + rh / 2);
         ctx.restore();
         continue;
       }
 
+      if (ov.kind === "title") {
+        // Boxless Cinematic Title: soft feathered radial scrim + crisp floating typography + expanding hairline rule
+        // (Matches crates/video-core/src/graphics.rs draw_cinematic_title_frame — zero PowerPoint gray box!)
+        const scrimR = Math.max(rw * 0.68, rh * 1.45);
+        const scrim = ctx.createRadialGradient(cx, ry + rh * 0.5, scrimR * 0.12, cx, ry + rh * 0.5, scrimR);
+        scrim.addColorStop(0, "rgba(6, 8, 12, 0.48)");
+        scrim.addColorStop(0.65, "rgba(6, 8, 12, 0.18)");
+        scrim.addColorStop(1, "rgba(6, 8, 12, 0)");
+        ctx.fillStyle = scrim;
+        ctx.fillRect(cx - scrimR, ry + rh * 0.5 - scrimR, scrimR * 2, scrimR * 2);
 
-      ctx.fillStyle = ov.bg_color || "rgba(8,11,18,0.68)";
+        const ruleP = 1 - Math.pow(1 - Math.min(1, elapsed / 0.42), 3);
+        const halfRule = Math.min(contentW * 0.32, 90 * scaleFactor) * ruleP;
+        const ruleY = ty + fontPx * 0.54;
+        ctx.fillStyle = accent;
+        ctx.globalAlpha *= 0.85;
+        ctx.fillRect(cx - halfRule, ruleY, halfRule * 2, Math.max(1.5, 2 * scaleFactor));
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
+        ctx.shadowBlur = 18 * scaleFactor;
+        ctx.shadowOffsetY = 3 * scaleFactor;
+        ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif`;
+        ctx.fillStyle = ov.color || "#ffffff";
+        ctx.fillText(visibleText, cx, ty);
+
+        if (hasSub) {
+          ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.76)";
+          ctx.fillText(ov.subtext!, cx, ty + fontPx * 0.94);
+        }
+        ctx.restore();
+        ctx.restore();
+        continue;
+      }
+
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.42)";
+      ctx.shadowBlur = 20 * scaleFactor;
+      ctx.shadowOffsetY = 6 * scaleFactor;
+      ctx.fillStyle = ov.bg_color || "rgba(10,12,18,0.68)";
       ctx.beginPath();
-      ctx.roundRect(rx, ry, rw, rh, 12 * scaleFactor);
+      ctx.roundRect(rx, ry, rw, rh, 11 * scaleFactor);
       ctx.fill();
+      ctx.restore();
 
-      // Subtle 1px frosted glass top border
-      ctx.strokeStyle = "rgba(255,255,255,0.14)";
+      // Subtle 1px frosted glass border
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
       ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1, 11 * scaleFactor);
       ctx.stroke();
 
       ctx.textBaseline = "middle";
       if (ov.kind === "lower_third") {
-        // Left-aligned inside card with crisp clearance from growing left accent bar (ZERO overflow!)
+        // Left-aligned inside frosted glass card with subtle vertical accent hairline
         ctx.fillStyle = accent;
         ctx.beginPath();
         ctx.roundRect(
-          rx,
-          ry,
-          stripeW,
-          rh * Math.min(1, elapsed / 0.28),
-          [12 * scaleFactor, 0, 0, 12 * scaleFactor]
+          rx + 4 * scaleFactor,
+          ry + 8 * scaleFactor,
+          Math.max(3, 3.5 * scaleFactor),
+          Math.max(8, (rh - 16 * scaleFactor) * Math.min(1, elapsed / 0.28)),
+          2
         );
         ctx.fill();
 
         const textLeft = rx + stripeW + stripeGap;
         ctx.textAlign = "left";
-        ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.fillStyle = ov.color || "#ffffff";
         ctx.fillText(visibleText, textLeft, ty);
 
         if (hasSub) {
-          ctx.font = `600 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.fillStyle = "#cde0ff";
+          ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
           ctx.fillText(ov.subtext!, textLeft, ty + fontPx * 0.85);
         }
       } else {
-        // Centered cinematic Title / StatCounter with expanding center hairline rule
-        if (ov.kind === "title" || ov.kind === "stat_counter") {
+        // Centered StatCounter with subtle expanding hairline rule
+        if (ov.kind === "stat_counter") {
           const ruleP = 1 - Math.pow(1 - Math.min(1, elapsed / 0.4), 3);
-          const halfRule = (contentW * 0.46) * ruleP;
+          const halfRule = (contentW * 0.36) * ruleP;
           const ruleY = ty + fontPx * 0.56;
           ctx.fillStyle = accent;
-          ctx.fillRect(cx - halfRule, ruleY, halfRule * 2, Math.max(2, 2.5 * scaleFactor));
+          ctx.fillRect(cx - halfRule, ruleY, halfRule * 2, Math.max(2, 2 * scaleFactor));
         }
 
         ctx.textAlign = "center";
@@ -1711,8 +1772,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         ctx.fillText(visibleText, cx, ty);
 
         if (hasSub) {
-          ctx.font = `600 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.fillStyle = "#cde0ff";
+          ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
           ctx.fillText(ov.subtext!, cx, ty + fontPx * 0.92);
         }
       }
