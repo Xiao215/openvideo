@@ -30,7 +30,9 @@ interface MediaBinProps {
     kind?: "auto" | "audio" | "video" | "photo";
     title?: string;
     source?: string;
+    creator?: string;
     license?: string;
+    pageUrl?: string;
     startSec?: number;
     endSec?: number;
   }) => Promise<MediaAsset | null>;
@@ -140,11 +142,27 @@ export const MediaBin = memo(function MediaBin({
 
     setSearchingOnline(true);
     try {
+      const pexelsKey = (() => {
+        try {
+          return localStorage.getItem("openvideo.pexelsKey") || "";
+        } catch {
+          return "";
+        }
+      })();
+      const pixabayKey = (() => {
+        try {
+          return localStorage.getItem("openvideo.pixabayKey") || "";
+        } catch {
+          return "";
+        }
+      })();
       const res = await searchOnlineResources({
         kind: onlineKind,
         query: q,
         orientation: "landscape",
         limit: 8,
+        pexelsKey,
+        pixabayKey,
       });
       setOnlineResults(res.candidates);
       if (res.candidates.length === 0) {
@@ -167,7 +185,9 @@ export const MediaBin = memo(function MediaBin({
         kind: cand.kind,
         title: cand.title,
         source: cand.source,
+        creator: cand.creator,
         license: cand.license,
+        pageUrl: cand.pageUrl,
         startSec: cand.clipStartSec,
         endSec: cand.clipEndSec,
       });
@@ -652,6 +672,21 @@ export const MediaBin = memo(function MediaBin({
                     ? ` · ${a.signals.beats.length} beats`
                     : ""}
                 </div>
+                {a.attribution && (
+                  <div
+                    style={{
+                      fontSize: 10,
+                      color: "var(--text-3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={`${a.attribution.creator ? `${a.attribution.creator} · ` : ""}${a.attribution.source}${a.attribution.license ? ` (${a.attribution.license})` : ""}`}
+                  >
+                    Source: {a.attribution.source}
+                    {a.attribution.license ? ` · ${a.attribution.license}` : ""}
+                  </div>
+                )}
                 <button
                   className="btn btn-sm"
                   onClick={() => onAddAssetToTimeline(a)}
@@ -776,6 +811,8 @@ export const MediaBin = memo(function MediaBin({
                   <div className="media-caption">
                     {a.signals.culled
                       ? a.signals.cull_reason || "Culled"
+                      : a.attribution
+                      ? `${a.attribution.source}${a.attribution.license ? ` · ${a.attribution.license}` : ""}`
                       : a.signals.visual_caption ||
                         `${a.signals.orientation} · sharp ${Math.round(
                           a.signals.sharpness

@@ -5,6 +5,7 @@ import {
   auditCustomCanvasCode,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
+  buildCreditsTextBlock,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
@@ -19,6 +20,8 @@ import {
   extractFirstJsonObject,
   findHighlightMoments,
   forkHighlightBranch,
+  formatAssetAttribution,
+  generateSourceCreditOverlays,
   generateWordCaptions,
   materializeDiff,
   needsResourceScout,
@@ -42,6 +45,7 @@ import {
   timelineDuration,
   type MediaAsset,
   type Project,
+  type Timeline,
 } from "./index";
 
 function makeAsset(id: string, scene: number, quality: number): MediaAsset {
@@ -78,7 +82,7 @@ function makeAsset(id: string, scene: number, quality: number): MediaAsset {
 function makeProject(): Project {
   return {
     version: 1,
-    name: "Winter Trip",
+    name: "Sample Project",
     root_dir: "/tmp",
     project_dir: "/tmp/.vproj",
     assets: [
@@ -153,7 +157,7 @@ describe("openaiClient helpers", () => {
 describe("deterministic story plan, diff, branching & spatial pins", () => {
   it("builds a diverse beat-synced cut with duel cards and selective diff commit", () => {
     let proj = makeProject();
-    const plan = buildDeterministicStoryPlan(proj, "Chill winter memories");
+    const plan = buildDeterministicStoryPlan(proj, "Chill travel montage");
     expect(plan.beats.length).toBeGreaterThanOrEqual(2);
 
     const { proposed, diff, duelCards } = buildDeterministicCut(proj, plan);
@@ -490,7 +494,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
   it("parses travel itinerary CSV into a deterministic 3D Travel Globe scene config", () => {
     const csv = [
       "Date,From,To,Country,Mode,Service,Status",
-      "2026-01-12,Toronto,Tokyo,Japan,Flight,AC 1,Verified",
+      "2026-01-12,New York,Tokyo,Japan,Flight,NH 109,Verified",
       "2026-01-18,Tokyo,Kyoto,Japan,Train,Nozomi,Verified",
       "2026-02-02,Kyoto,Osaka,Japan,Bus,Local,Unconfirmed",
     ].join("\n");
@@ -607,7 +611,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
           color: "#fff",
           bg_color: "transparent",
           render_code:
-            "ctx.save(); ctx.shadowColor='rgba(0,0,0,0.55)'; ctx.shadowBlur=36; ctx.shadowOffsetY=10; ctx.fillRect(0,0,100,100); ctx.shadowColor='#f5b642'; ctx.shadowBlur=14; ctx.stroke(); ctx.shadowBlur=0; ctx.fillText('Harbourfront', 10, 20); ctx.restore();",
+            "ctx.save(); ctx.shadowColor='rgba(0,0,0,0.55)'; ctx.shadowBlur=36; ctx.shadowOffsetY=10; ctx.fillRect(0,0,100,100); ctx.shadowColor='#f5b642'; ctx.shadowBlur=14; ctx.stroke(); ctx.shadowBlur=0; ctx.fillText('Central Station', 10, 20); ctx.restore();",
         },
         {
           id: "ov_burn2",
@@ -640,7 +644,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
           ? {
               ...o,
               render_code:
-                "fx.mapRoute([{x:0.15,y:0.7,label:'Maple Park'},{x:0.5,y:0.5,label:'Harbourfront'},{x:0.85,y:0.2,label:'CN Tower'}], w*0.56, h*0.08, w*0.38, h*0.46, p, { title: 'THE ROUTE' });",
+                "fx.mapRoute([{x:0.15,y:0.7,label:'North Gate'},{x:0.5,y:0.5,label:'Central Plaza'},{x:0.85,y:0.2,label:'Skyline Overlook'}], w*0.56, h*0.08, w*0.38, h*0.46, p, { title: 'THE ROUTE' });",
             }
           : o
       ),
@@ -697,7 +701,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
   it("supports text-based transcript editing, filler removal & word-level auto-captions", () => {
     const proj = makeProject();
     const words = alignScriptToSpeechSegments(
-      "Welcome um to Toronto harbor sunset views",
+      "Welcome um to coastal city sunset views",
       [{ start: 0, end: 6 }],
       6
     );
@@ -707,7 +711,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     proj.assets[0]!.kind = "video";
     proj.assets[0]!.duration_sec = 6;
     proj.assets[0]!.has_audio = true;
-    proj.assets[0]!.signals.transcript = "Welcome um to Toronto harbor sunset views";
+    proj.assets[0]!.signals.transcript = "Welcome um to coastal city sunset views";
     proj.assets[0]!.signals.transcript_words = words;
 
     const baseTl = buildDeterministicCut(proj, buildDeterministicStoryPlan(proj, "Test")).proposed;
@@ -739,16 +743,16 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
   it("supports Smart Auto-Reframe, Auto Color Match, Semantic B-Roll, Highlight Finder & Drop/J-Cut pacing", () => {
     const proj = makeProject();
     proj.assets[0]!.signals.brightness = 0.28;
-    proj.assets[0]!.signals.visual_caption = "Sunset red autumn trees along harborfront";
+    proj.assets[0]!.signals.visual_caption = "Warm sunset over coastal cliffside";
     proj.assets[1]!.signals.brightness = 0.65;
-    proj.assets[1]!.signals.visual_caption = "Kayaks lined up near lake pier";
+    proj.assets[1]!.signals.visual_caption = "Boats moored along sunlit pier";
     proj.assets[2]!.signals.brightness = 0.5;
     proj.assets[2]!.signals.visual_caption = "City skyline lights at night";
     const audioAsset = proj.assets.find((a) => a.kind === "audio")!;
     audioAsset.duration_sec = 18;
     audioAsset.signals.energy_curve = [0.2, 0.22, 0.24, 0.21, 0.25, 0.78, 0.82, 0.4, 0.35, 0.3, 0.28, 0.85];
 
-    const tl = buildDeterministicCut(proj, buildDeterministicStoryPlan(proj, "Harbor trip")).proposed;
+    const tl = buildDeterministicCut(proj, buildDeterministicStoryPlan(proj, "Coastal trip")).proposed;
     proj.branches.main = tl;
 
     // 1. Smart Auto-Reframe centers subject focal point & adapts 9:16 safe zones
@@ -970,5 +974,77 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
       startSec: 65,
       endSec: 80,
     });
+
+    // Attribution formatting, on-screen corner credit overlays & copyable description credits
+    const sourcedPhoto: MediaAsset = {
+      id: "p09",
+      path: "/p09.jpg",
+      filename: "wall_street.jpg",
+      kind: "photo",
+      width: 1600,
+      height: 1066,
+      duration_sec: 3,
+      fps: 30,
+      has_audio: false,
+      proxy_path: "/p09.jpg",
+      thumb_path: "/p09_t.jpg",
+      attribution: {
+        source: "Wikimedia Commons",
+        title: "New York Stock Exchange",
+        creator: "Jane Doe",
+        license: "CC-BY 4.0",
+        url: "https://commons.wikimedia.org/wiki/File:NYSE.jpg",
+      },
+      signals: {
+        sharpness: 85,
+        brightness: 0.4,
+        contrast: 0.5,
+        saturation: 0.4,
+        quality_score: 90,
+        orientation: "landscape",
+        scene_group: 9,
+        culled: false,
+        dominant_hex: "#20242c",
+        beats: [],
+        energy_curve: [],
+        speech_segments: [],
+        tags: ["sourced", "wikimedia"],
+      },
+    };
+    expect(formatAssetAttribution(sourcedPhoto, "zh")).toContain("素材来源：Jane Doe · Wikimedia Commons · CC-BY 4.0");
+    const miniTl: Timeline = {
+      id: "tl",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [
+        {
+          id: "c1",
+          asset_id: "p09",
+          track: 1,
+          timeline_start: 0,
+          duration: 4,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.05, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "NYSE",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [],
+      overlays: [],
+      markers: [],
+    };
+    const credited = generateSourceCreditOverlays(miniTl, [sourcedPhoto], "zh");
+    expect(credited.addedCount).toBe(1);
+    expect(credited.timeline.overlays[0]?.render_code).toContain("fx.sourceCredit");
+    const descBlock = buildCreditsTextBlock(miniTl, [sourcedPhoto]);
+    expect(descBlock).toContain("New York Stock Exchange");
+    expect(descBlock).toContain("CC-BY 4.0");
   });
 });

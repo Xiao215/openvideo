@@ -5,7 +5,7 @@ import {
   type ChatMessage,
 } from "./openaiClient";
 import { BUILTIN_SKILLS, recommendSkill } from "./skills";
-import { detectMusicDrops } from "./studioFeatures";
+import { detectMusicDrops, formatAssetAttribution } from "./studioFeatures";
 import type {
   AudioClip,
   AutonomyMode,
@@ -235,6 +235,7 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
         keyframes: kfs && kfs.length > 0 ? kfs : undefined,
         speech_sec: speechSegs,
         transcript: a.signals.transcript ? a.signals.transcript.slice(0, 260) : undefined,
+        credit: formatAssetAttribution(a) || undefined,
       };
     });
 
@@ -261,6 +262,7 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
         music_drops_sec: drops.length > 0 ? drops : undefined,
         energy_peaks_sec: findEnergyPeaks(a.signals.energy_curve),
         transcript: a.signals.transcript ? a.signals.transcript.slice(0, 240) : undefined,
+        credit: formatAssetAttribution(a) || undefined,
       };
     });
 
@@ -713,6 +715,7 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
       * fx.diagonalSplit({ title, eyebrow, subtitle, assetId: "p01" }, { title, eyebrow, subtitle, assetId: "p03" }, p, { angleDeg: 14, centerBadge: "VS", inactiveSide: "left" }) — ~75° glowing diagonal slash compositing 2 real Media Bin assets with automatic inactive-side dimming, Ken Burns drift, centered frosted pill badge & clean side labels!
       * fx.comparisonBars([{ label: "2025", value: 20, unit: "%" }, { label: "2026", value: 40, unit: "%", highlight: true }], w*0.07, h*0.09, w*0.86, h*0.82, p, { title, subtitle, source, backdropDim: 0.74 }) — translucent frosted-glass vs brushed metallic steel-silver vertical comparison bars over darkened live B-roll with micro source citation & hairline grid!
       * fx.processFlow([{ num: "01", title, subtitle, connector: "Then" }, { num: "02", title, subtitle, connector: "Next" }, { num: "03", title, subtitle }], p, { title, subtitle, caption, source, backdropDim: 0.74, showDots: true }) — 3-5 horizontal frosted-glass bilingual cards linked by animated vector double chevrons (»») + floating connector labels + subtle dot-matrix texture + optional unboxed bottom subtitle over darkened live B-roll!
+      * fx.sourceCredit("Source: Creator · Wikimedia (CC-BY)", { position: "top-right" | "bottom-right" | "bottom-left", alpha: 0.72 }) — restrained documentary corner source/music citation for externally sourced clips!
       * fx.docHeader(dateStr, subtitle, chapterPill, { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date/context stamp + optional top-right chapter pill!
       * fx.tacticalMap({ routes: [{ points: [[x0,y0],[x1,y1]], color, dashed, arrow, label }], border: { points, labelLeft, labelRight, color }, markers: [{ x, y, label, kind: "city"|"battle"|"blockade"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat, lon, zoom, style: "voyager"|"dark"|"light"|"terrain" } }) — pass optional \`geo\` for real street/dark/terrain map tiles underneath your routes when depicting real locations!
       * fx.pictogramCard(x, y, cw, ch, { title, totalIcons, activeIcons, valueText, sublabel }, progress, { theme: "paper"|"dark" })

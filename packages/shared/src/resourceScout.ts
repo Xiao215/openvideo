@@ -1,5 +1,5 @@
-import { chatCompletionJson, type ChatMessage } from "./openaiClient";
-import type { OpenAiConfig, Project, ResourceCandidate } from "./types";
+import { chatCompletionJson, type ChatContentPart, type ChatMessage } from "./openaiClient";
+import type { MediaAsset, OpenAiConfig, Project, ResourceCandidate } from "./types";
 
 export type ResourceScoutTaskKind =
   | "audio_bgm"
@@ -339,6 +339,102 @@ Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
       best: sorted[0]!,
       alternates: sorted.slice(1, 4),
       reason: "Highest relevance & format match.",
+    };
+  }
+}
+
+export interface SourcedQualityCheck {
+  passed: boolean;
+  hasWatermark: boolean;
+  hasHeavyBars: boolean;
+  qualityScore: number;
+  reason: string;
+}
+
+/**
+ * Resource Scout Agent — Pass 3 (VLM Visual Watermark & Quality Gatekeeper):
+ * Inspects actual downloaded keyframe(s) / thumbnail pixels BEFORE accepting a sourced video or photo.
+ * Automatically rejects stock watermarks (MotionPlaces, Shutterstock, Getty, Pond5, Vecteezy,
+ * TikTok/Bilibili logos), severe blur, or ugly pillarbox bars so only clean broadcast-ready media lands in the cut!
+ */
+export async function inspectSourcedAssetQuality(
+  cfg: OpenAiConfig,
+  asset: Pick<MediaAsset, "id" | "filename" | "kind">,
+  framesBase64: string[],
+  expectedRole: string,
+  signal?: AbortSignal
+): Promise<SourcedQualityCheck> {
+  if (framesBase64.length === 0) {
+    return {
+      passed: true,
+      hasWatermark: false,
+      hasHeavyBars: false,
+      qualityScore: 7,
+      reason: "No preview frame available.",
+    };
+  }
+
+  const parts: ChatContentPart[] = [
+    {
+      type: "text",
+      text: `You are a strict Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".
+Check EVERY frame carefully for disqualifying defects:
+1. "hasWatermark": true if ANY stock agency watermark/text overlay appears ANYWHERE (even faint center text like MotionPlaces, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Videezy, 123RF, Adobe Stock, Alamy, Envato, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, or channel logos).
+2. "hasHeavyBars": true if thick black letterbox/pillarbox bars waste >20% of the frame.
+3. "qualityScore": 1-10 (10 = crisp cinema photography/footage matching the brief; <=5 = blurry, pixelated, irrelevant, or amateur).
+4. "matchesBrief": true if the visual genuinely fits "${expectedRole}".
+
+Return ONLY valid JSON:
+{"hasWatermark": false, "hasHeavyBars": false, "matchesBrief": true, "qualityScore": 8, "reason": "Crisp watermark-free footage matching brief"}`,
+    },
+  ];
+  for (const b64 of framesBase64.slice(0, 2)) {
+    parts.push({
+      type: "image_url",
+      image_url: { url: `data:image/jpeg;base64,${b64}`, detail: "low" },
+    });
+  }
+
+  try {
+    const raw = await chatCompletionJson<{
+      hasWatermark?: boolean;
+      hasHeavyBars?: boolean;
+      matchesBrief?: boolean;
+      qualityScore?: number;
+      reason?: string;
+    }>(cfg, [{ role: "user", content: parts }], {
+      modelOverride: cfg.visionModel || cfg.model,
+      maxTokens: 240,
+      signal,
+    });
+    const hasWatermark = Boolean(raw.hasWatermark);
+    const hasHeavyBars = Boolean(raw.hasHeavyBars);
+    const matchesBrief = raw.matchesBrief !== false;
+    const qualityScore = Math.max(1, Math.min(10, Math.round(Number(raw.qualityScore) || 7)));
+    const passed = !hasWatermark && !hasHeavyBars && matchesBrief && qualityScore >= 6;
+    return {
+      passed,
+      hasWatermark,
+      hasHeavyBars,
+      qualityScore,
+      reason: String(
+        raw.reason ||
+          (hasWatermark
+            ? "Detected stock watermark overlay"
+            : hasHeavyBars
+            ? "Heavy black letterbox/pillarbox bars"
+            : !matchesBrief
+            ? "Visual does not match requested scene"
+            : "Clean quality verified")
+      ).slice(0, 140),
+    };
+  } catch {
+    return {
+      passed: true,
+      hasWatermark: false,
+      hasHeavyBars: false,
+      qualityScore: 7,
+      reason: "QC skipped (vision call unavailable).",
     };
   }
 }

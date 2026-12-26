@@ -468,6 +468,7 @@ mod tests {
             captured_at: None,
             data_preview: None,
             scene_config: None,
+            attribution: None,
             signals: AssetSignals {
                 orientation: Orientation::Square,
                 ..Default::default()

@@ -147,6 +147,20 @@ export function AiSettingsModal({
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<OpenAiConfig>(config);
+  const [pexelsKey, setPexelsKey] = useState(() => {
+    try {
+      return localStorage.getItem("openvideo.pexelsKey") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [pixabayKey, setPixabayKey] = useState(() => {
+    try {
+      return localStorage.getItem("openvideo.pixabayKey") || "";
+    } catch {
+      return "";
+    }
+  });
   const [models, setModels] = useState<string[]>([]);
   const [status, setStatus] = useState("");
 
@@ -267,6 +281,40 @@ export function AiSettingsModal({
 
         <div
           style={{
+            marginTop: 10,
+            paddingTop: 10,
+            borderTop: "1px solid var(--border)",
+          }}
+        >
+          <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-2)", marginBottom: 6 }}>
+            Optional Stock Media Keys (4K Watermark-Free Footage &amp; Photos)
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div className="field-row">
+              <label className="field-label">Pexels API Key (free)</label>
+              <input
+                type="password"
+                style={{ width: "100%" }}
+                placeholder="Optional (pexels.com/api)"
+                value={pexelsKey}
+                onChange={(e) => setPexelsKey(e.target.value)}
+              />
+            </div>
+            <div className="field-row">
+              <label className="field-label">Pixabay API Key (free)</label>
+              <input
+                type="password"
+                style={{ width: "100%" }}
+                placeholder="Optional (pixabay.com/api)"
+                value={pixabayKey}
+                onChange={(e) => setPixabayKey(e.target.value)}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -286,6 +334,14 @@ export function AiSettingsModal({
           <button
             className="btn btn-primary"
             onClick={() => {
+              try {
+                if (pexelsKey.trim()) localStorage.setItem("openvideo.pexelsKey", pexelsKey.trim());
+                else localStorage.removeItem("openvideo.pexelsKey");
+                if (pixabayKey.trim()) localStorage.setItem("openvideo.pixabayKey", pixabayKey.trim());
+                else localStorage.removeItem("openvideo.pixabayKey");
+              } catch {
+                // ignore
+              }
               onSave(draft);
               onClose();
             }}
@@ -301,6 +357,7 @@ export function AiSettingsModal({
 export function ExportModal({
   branchName,
   pendingDiffCount = 0,
+  creditsText = "",
   onAcceptAllDiff,
   onRenderMp4,
   onExportXml,
@@ -308,12 +365,14 @@ export function ExportModal({
 }: {
   branchName: string;
   pendingDiffCount?: number;
+  creditsText?: string;
   onAcceptAllDiff?: () => Promise<void>;
   onRenderMp4: (crf: number) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
 }) {
   const [crf, setCrf] = useState(19);
+  const [copiedCredits, setCopiedCredits] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [renderedPath, setRenderedPath] = useState("");
@@ -508,6 +567,57 @@ export function ExportModal({
             >
               <Download size={12} /> Download
             </a>
+          </div>
+        )}
+
+        {creditsText && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--bg-1)",
+              border: "1px solid var(--border)",
+            }}
+            data-testid="export-credits-box"
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: 5,
+              }}
+            >
+              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-2)" }}>
+                Source Attributions &amp; Credits (for Video Description)
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ fontSize: 10.5, padding: "2px 7px" }}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(creditsText);
+                  setCopiedCredits(true);
+                  window.setTimeout(() => setCopiedCredits(false), 1600);
+                }}
+              >
+                {copiedCredits ? "Copied" : "Copy Credits"}
+              </button>
+            </div>
+            <pre
+              style={{
+                margin: 0,
+                fontSize: 10.5,
+                lineHeight: 1.45,
+                color: "var(--text-3)",
+                whiteSpace: "pre-wrap",
+                maxHeight: 90,
+                overflowY: "auto",
+              }}
+            >
+              {creditsText}
+            </pre>
           </div>
         )}
 

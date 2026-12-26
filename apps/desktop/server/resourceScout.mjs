@@ -366,8 +366,8 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
         ? "no copyright background music"
         : kind === "audio_sfx"
         ? "sound effect no copyright"
-        : "free stock footage no copyright no watermark";
-    const searchExpr = `ytsearch${Math.min(10, limit + 4)}:${query} ${suffix}`;
+        : "4k cinematic b roll no copyright no watermark";
+    const searchExpr = `ytsearch${Math.min(12, limit + 6)}:${query} ${suffix}`;
     const { stdout } = await execFileAsync(
       "yt-dlp",
       ["--dump-single-json", "--flat-playlist", "--no-warnings", searchExpr],
@@ -378,7 +378,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const maxDur = kind === "audio_sfx" ? 90 : 1200;
     const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
     const watermarkedRe =
-      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|watermark\s*preview/i;
+      /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|watermark\s*preview|preview\s*only/i;
 
     return entries
       .filter((e) => {
@@ -584,7 +584,9 @@ export async function importOnlineResource({
   kind = "auto",
   title = "",
   source = "online",
+  creator = "",
   license = "",
+  pageUrl = "",
   startSec,
   endSec,
   runCli,
@@ -625,6 +627,13 @@ export async function importOnlineResource({
 
   const stamp = Date.now().toString(36);
   const slug = safeSlug(title || path.basename(new URL(cleanUrl).pathname), resolvedKind);
+  const buildAttribution = (resolvedTitle) => ({
+    source: String(source || "online"),
+    title: String(resolvedTitle || title || slug).slice(0, 120),
+    creator: creator ? String(creator).slice(0, 80) : null,
+    license: license ? String(license).slice(0, 60) : null,
+    url: String(pageUrl || cleanUrl).slice(0, 300),
+  });
 
   // ── 1. AUDIO IMPORT (direct MP3/WAV OR YouTube/Bilibili via yt-dlp) ──
   if (resolvedKind === "audio") {
@@ -736,6 +745,7 @@ export async function importOnlineResource({
         const refreshed = JSON.parse(fs.readFileSync(pfile, "utf8"));
         const target = refreshed.assets.find((a) => a.id === analyzed.id);
         if (target) {
+          target.attribution = buildAttribution(finalTitle || target.filename);
           target.signals.visual_caption = `${finalTitle || target.filename} (${source}${license ? ` · ${license}` : ""})`;
           target.signals.tags = Array.from(
             new Set([...(target.signals.tags || []), "sourced", source, "audio"])
@@ -766,6 +776,7 @@ export async function importOnlineResource({
       captured_at: null,
       data_preview: null,
       scene_config: null,
+      attribution: buildAttribution(finalTitle || path.basename(localAudioPath)),
       signals: {
         sharpness: 50,
         brightness: 0.5,
@@ -850,6 +861,7 @@ export async function importOnlineResource({
       captured_at: null,
       data_preview: null,
       scene_config: null,
+      attribution: buildAttribution(title || slug),
       signals: {
         sharpness: 86,
         brightness: 0.45,
@@ -1007,6 +1019,7 @@ export async function importOnlineResource({
     captured_at: null,
     data_preview: null,
     scene_config: null,
+    attribution: buildAttribution(finalTitle || slug),
     signals: {
       sharpness: 84,
       brightness: 0.42,

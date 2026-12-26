@@ -453,6 +453,7 @@ pub fn prepare_assets(
                         captured_at: file_mtime_iso(path),
                         data_preview: None,
                         scene_config: None,
+                        attribution: None,
                         signals,
                     })
                 }
@@ -482,6 +483,7 @@ pub fn prepare_assets(
                         captured_at: captured_at.or_else(|| file_mtime_iso(path)),
                         data_preview: None,
                         scene_config: None,
+                        attribution: None,
                         signals,
                     })
                 }
@@ -503,6 +505,7 @@ pub fn prepare_assets(
                         captured_at: captured_at.or_else(|| file_mtime_iso(path)),
                         data_preview: None,
                         scene_config: None,
+                        attribution: None,
                         signals: AssetSignals::default(),
                     })
                 }
@@ -557,6 +560,7 @@ pub fn prepare_assets(
                         captured_at: file_mtime_iso(path),
                         data_preview: Some(preview),
                         scene_config: None,
+                        attribution: None,
                         signals,
                     })
                 }
@@ -576,6 +580,7 @@ pub fn prepare_assets(
                     captured_at: file_mtime_iso(path),
                     data_preview: None,
                     scene_config: None,
+                    attribution: None,
                     signals: AssetSignals {
                         quality_score: 98.0,
                         orientation: Orientation::Portrait,

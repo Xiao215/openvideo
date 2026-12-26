@@ -549,6 +549,7 @@ mod tests {
                 captured_at: None,
                 data_preview: None,
                 scene_config: None,
+                attribution: None,
                 signals: AssetSignals {
                     scene_group: 1,
                     orientation: Orientation::Landscape,
@@ -571,6 +572,7 @@ mod tests {
                 captured_at: None,
                 data_preview: None,
                 scene_config: None,
+                attribution: None,
                 signals: AssetSignals {
                     scene_group: 2,
                     orientation: Orientation::Landscape,
@@ -593,6 +595,7 @@ mod tests {
                 captured_at: None,
                 data_preview: None,
                 scene_config: None,
+                attribution: None,
                 signals: AssetSignals {
                     beats: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
                     bpm: Some(120.0),
@@ -695,6 +698,7 @@ mod tests {
             captured_at: None,
             data_preview: None,
             scene_config: None,
+            attribution: None,
             signals: AssetSignals::default(),
         }];
 

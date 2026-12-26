@@ -122,6 +122,7 @@ interface TimelinePanelProps {
   onToggleVoiceEnhance: () => void;
   onTightenSpeech: () => void;
   onColorMatchClips?: () => void;
+  onAddSourceCredits?: () => void;
   onSmartReframe?: () => void;
   onFindHighlights?: () => void;
   onDeleteTranscriptRange?: (startSec: number, endSec: number) => void;
@@ -189,6 +190,7 @@ export function TimelinePanel({
   onToggleVoiceEnhance,
   onTightenSpeech,
   onColorMatchClips,
+  onAddSourceCredits,
   onSmartReframe,
   onFindHighlights,
   onDeleteTranscriptRange,
@@ -1238,6 +1240,23 @@ export function TimelinePanel({
                         <div>
                           <div className="tools-menu-title">Color Match Clips</div>
                           <div className="tools-menu-sub">Balance brightness &amp; color</div>
+                        </div>
+                      </button>
+                    )}
+                    {onAddSourceCredits && assets.some((a) => Boolean(a.attribution)) && (
+                      <button
+                        type="button"
+                        className="tools-menu-item"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          onAddSourceCredits();
+                        }}
+                        data-testid="ai-tools-source-credits"
+                      >
+                        <Type size={14} color="var(--accent)" />
+                        <div>
+                          <div className="tools-menu-title">Add Source Credits</div>
+                          <div className="tools-menu-sub">Corner citations for online media</div>
                         </div>
                       </button>
                     )}

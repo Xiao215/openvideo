@@ -208,7 +208,7 @@ function listAvailableProjects() {
 function discoverDefaultProject() {
   const candidates = [
     path.join(REPO_ROOT, "eval/output/showcase_mixed.vproj"),
-    path.join(REPO_ROOT, "eval/output/icml_demo.vproj"),
+    path.join(REPO_ROOT, "eval/output/screen_demo.vproj"),
     path.join(REPO_ROOT, "eval/output/benchmark.vproj"),
     path.join(REPO_ROOT, ".vproj"),
   ];
@@ -1385,12 +1385,40 @@ const server = http.createServer(async (req, res) => {
         kind: String(body.kind || "auto"),
         title: String(body.title || ""),
         source: String(body.source || "online"),
+        creator: String(body.creator || ""),
         license: String(body.license || ""),
+        pageUrl: String(body.pageUrl || ""),
         startSec: body.startSec,
         endSec: body.endSec,
         runCli,
       });
       return sendJson(res, 200, imported, req);
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/remove-asset") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const assetId = String(body.assetId || "");
+      const pfile = path.join(projectDir, "project.json");
+      if (!projectDir || !assetId || !fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
+      }
+      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const target = (proj.assets || []).find((a) => a.id === assetId);
+      if (target) {
+        const cleanFile = (p) => {
+          if (p && typeof p === "string" && p.startsWith(projectDir) && fs.existsSync(p)) {
+            fs.rmSync(p, { force: true });
+          }
+        };
+        cleanFile(target.path);
+        cleanFile(target.proxy_path);
+        cleanFile(target.thumb_path);
+        for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
+        proj.assets = (proj.assets || []).filter((a) => a.id !== assetId);
+        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+      }
+      return sendJson(res, 200, { ok: true, project: proj }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {

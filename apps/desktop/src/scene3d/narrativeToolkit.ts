@@ -201,6 +201,13 @@ export interface NarrativePrimitives {
       dotOpacity?: number;
     }
   ) => void;
+  sourceCredit: (
+    text: string,
+    opts?: {
+      position?: "top-right" | "bottom-right" | "bottom-left";
+      alpha?: number;
+    }
+  ) => void;
 }
 
 interface NarrativeDeps {
@@ -1961,6 +1968,35 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     ctx.restore();
   };
 
+  const sourceCredit: NarrativePrimitives["sourceCredit"] = (text, opts = {}) => {
+    const clean = String(text || "").trim();
+    if (!clean) return;
+    const pos = opts.position || "top-right";
+    const alpha = clamp(opts.alpha ?? 0.72, 0.1, 1);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = `500 ${Math.round(16 * s)}px ${CJK_SANS}`;
+    ctx.fillStyle = "rgba(226, 232, 244, 0.88)";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+    ctx.shadowBlur = 8 * s;
+    ctx.shadowOffsetY = 1 * s;
+    if (pos === "top-right") {
+      ctx.textAlign = "right";
+      ctx.textBaseline = "top";
+      ctx.fillText(clean, w * 0.962, h * 0.042, w * 0.48);
+    } else if (pos === "bottom-left") {
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(clean, w * 0.038, h * 0.962, w * 0.48);
+    } else {
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(clean, w * 0.962, h * 0.962, w * 0.48);
+    }
+    ctx.restore();
+  };
+
   return {
     docHeader,
     tacticalMap,
@@ -1974,5 +2010,6 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     diagonalSplit,
     comparisonBars,
     processFlow,
+    sourceCredit,
   };
 }

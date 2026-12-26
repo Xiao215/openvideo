@@ -5,6 +5,7 @@ import {
   assembleTimelineFromPlan,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
+  buildCreditsTextBlock,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
@@ -22,8 +23,11 @@ import {
   duplicateClipInTimeline,
   findHighlightMoments,
   forkHighlightBranch,
+  formatAssetAttribution,
+  generateSourceCreditOverlays,
   generateStoryPlan,
   generateWordCaptions,
+  inspectSourcedAssetQuality,
   listOpenAiModels,
   materializeDiff,
   needsResourceScout,
@@ -80,6 +84,7 @@ import {
   listConnectors,
   loadProject,
   readThumbBase64,
+  removeProjectAsset,
   renderMp4,
   saveProject,
   searchOnlineResources,
@@ -1457,6 +1462,20 @@ export default function App() {
                   // Online multi-provider search (BGM, SFX, Stock B-Roll Video, Archival Photos)
                   stepThinking(`Resource Scout: searching ${task.role}...`);
                   try {
+                    const pexelsKey = (() => {
+                      try {
+                        return localStorage.getItem("openvideo.pexelsKey") || "";
+                      } catch {
+                        return "";
+                      }
+                    })();
+                    const pixabayKey = (() => {
+                      try {
+                        return localStorage.getItem("openvideo.pixabayKey") || "";
+                      } catch {
+                        return "";
+                      }
+                    })();
                     const searchRes = await searchOnlineResources({
                       kind:
                         task.kind === "audio_bgm" ||
@@ -1466,7 +1485,9 @@ export default function App() {
                           : "video",
                       query: task.query,
                       orientation: task.orientation,
-                      limit: 6,
+                      limit: 8,
+                      pexelsKey,
+                      pixabayKey,
                     });
                     if (searchRes.candidates.length === 0) {
                       scoutNotes.push(`- No online candidates found for "${task.query}"`);
@@ -1480,23 +1501,80 @@ export default function App() {
                     );
                     if (!picked) continue;
 
-                    const tryOrder = [picked.best, ...picked.alternates.slice(0, 1)];
+                    const tryOrder = [picked.best, ...picked.alternates.slice(0, 2)];
                     let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
                     let chosenCand = picked.best;
-                    for (const cand of tryOrder) {
+                    let qcReason = picked.reason;
+                    const rejectedIds = new Set<string>();
+
+                    for (let ci = 0; ci < tryOrder.length; ci++) {
+                      const cand = tryOrder[ci]!;
                       if (controller.signal.aborted) break;
                       stepThinking(`Resource Scout: downloading "${cand.title.slice(0, 32)}"...`);
                       try {
-                        importedResult = await importOnlineResource({
+                        const attempt = await importOnlineResource({
                           projectDir: workingProjInit.project_dir,
                           url: cand.downloadUrl,
                           kind: cand.kind,
                           title: cand.title,
                           source: cand.source,
+                          creator: cand.creator,
                           license: cand.license,
+                          pageUrl: cand.pageUrl,
                           startSec: cand.clipStartSec,
                           endSec: cand.clipEndSec,
                         });
+
+                        // VLM Watermark & Quality Gatekeeper for visual assets (videos & photos)
+                        if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
+                          stepThinking(
+                            `Resource Scout: inspecting "${cand.title.slice(0, 26)}" for watermarks & quality...`
+                          );
+                          const framePaths =
+                            attempt.asset.kind === "video" && (attempt.asset.keyframes?.length ?? 0) > 0
+                              ? [
+                                  attempt.asset.keyframes![0]!.thumb_path,
+                                  attempt.asset.keyframes![
+                                    Math.min(2, attempt.asset.keyframes!.length - 1)
+                                  ]!.thumb_path,
+                                ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
+                              : attempt.asset.thumb_path
+                              ? [attempt.asset.thumb_path]
+                              : [];
+                          const b64Frames = (
+                            await Promise.all(
+                              framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
+                            )
+                          ).filter(Boolean);
+
+                          const qc = await inspectSourcedAssetQuality(
+                            aiConfig,
+                            attempt.asset,
+                            b64Frames,
+                            task.role,
+                            controller.signal
+                          );
+
+                          if (!qc.passed && ci < tryOrder.length - 1) {
+                            addThinkingReasoning(
+                              `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : ""}${qc.reason}) — trying next clean take.`
+                            );
+                            rejectedIds.add(cand.id);
+                            try {
+                              const cleaned = await removeProjectAsset({
+                                projectDir: workingProjInit.project_dir,
+                                assetId: attempt.asset.id,
+                              });
+                              workingProjInit = cleaned.project;
+                            } catch {
+                              // non-fatal cleanup
+                            }
+                            continue;
+                          }
+                          qcReason = qc.passed ? `QC ${qc.qualityScore}/10 · ${qc.reason}` : qc.reason;
+                        }
+
+                        importedResult = attempt;
                         chosenCand = cand;
                         break;
                       } catch {
@@ -1508,8 +1586,13 @@ export default function App() {
                       workingProjInit = importedResult.project;
                       await persistProject(workingProjInit, false);
                       const remainingAlts = searchRes.candidates
-                        .filter((c) => c.id !== chosenCand.id)
+                        .filter((c) => c.id !== chosenCand.id && !rejectedIds.has(c.id))
                         .slice(0, 3);
+                      const isZhPrompt = /[\u4e00-\u9fff]/.test(prompt);
+                      const creditText = formatAssetAttribution(
+                        importedResult.asset,
+                        isZhPrompt ? "zh" : "en"
+                      );
                       sourcedResources.push({
                         assetId: importedResult.asset.id,
                         kind: chosenCand.kind,
@@ -1517,13 +1600,13 @@ export default function App() {
                         title: chosenCand.title,
                         source: chosenCand.source,
                         license: chosenCand.license,
-                        reason: picked.reason,
+                        reason: qcReason,
                         thumbnailUrl: chosenCand.thumbnailUrl,
                         durationSec: importedResult.asset.duration_sec,
                         alternates: remainingAlts,
                       });
                       scoutNotes.push(
-                        `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${chosenCand.title}" from ${chosenCand.source}) for "${task.role}" [slot: ${task.targetSlot}]`
+                        `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${chosenCand.title}" from ${chosenCand.source}) for "${task.role}" [slot: ${task.targetSlot}]${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
                       );
                     }
                   } catch {
@@ -2820,7 +2903,9 @@ export default function App() {
       kind?: "auto" | "audio" | "video" | "photo";
       title?: string;
       source?: string;
+      creator?: string;
       license?: string;
+      pageUrl?: string;
       startSec?: number;
       endSec?: number;
     }) => {
@@ -2859,7 +2944,9 @@ export default function App() {
           kind: candidate.kind,
           title: candidate.title,
           source: candidate.source,
+          creator: candidate.creator,
           license: candidate.license,
+          pageUrl: candidate.pageUrl,
           startSec: candidate.clipStartSec,
           endSec: candidate.clipEndSec,
         });
@@ -2889,6 +2976,27 @@ export default function App() {
       }
     }
   );
+
+  const stableAddSourceCredits = useStableCallback(() => {
+    const curProj = projectRef.current;
+    const tl = curProj?.branches[curProj.active_branch];
+    if (!curProj || !tl) return;
+    const isZh = (messagesRef.current ?? []).some((m) => /[\u4e00-\u9fff]/.test(m.content));
+    const { timeline: nextTl, addedCount } = generateSourceCreditOverlays(
+      tl,
+      curProj.assets,
+      isZh ? "zh" : "en"
+    );
+    if (addedCount === 0) {
+      flashToast("No externally sourced clips on timeline to credit");
+      return;
+    }
+    void persistProject({
+      ...curProj,
+      branches: { ...curProj.branches, [curProj.active_branch]: nextTl },
+    });
+    flashToast(`Added ${addedCount} subtle corner source credit${addedCount === 1 ? "" : "s"}`);
+  });
 
   const projectAssets = project?.assets ?? EMPTY_ASSETS;
   const projectDuels = project?.duel_cards ?? EMPTY_DUELS;
@@ -3463,6 +3571,7 @@ export default function App() {
         );
       }}
       onColorMatchClips={stableColorMatchClips}
+      onAddSourceCredits={stableAddSourceCredits}
       onSmartReframe={stableCreateVerticalBranch}
       onFindHighlights={stableFindHighlights}
       onDeleteTranscriptRange={stableDeleteTranscriptRange}
@@ -3644,6 +3753,9 @@ export default function App() {
         <ExportModal
           branchName={project.active_branch}
           pendingDiffCount={project.pending_diff?.hunks.length ?? 0}
+          creditsText={
+            displayTimeline ? buildCreditsTextBlock(displayTimeline, project.assets) : ""
+          }
           onAcceptAllDiff={handleAcceptAllDiff}
           onRenderMp4={async (crf) => {
             const latest = projectRef.current ?? project;

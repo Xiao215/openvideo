@@ -353,9 +353,18 @@ export async function importOnlineResource(params: {
   kind?: "auto" | "audio" | "video" | "photo";
   title?: string;
   source?: string;
+  creator?: string;
   license?: string;
+  pageUrl?: string;
   startSec?: number;
   endSec?: number;
 }): Promise<{ ok: boolean; asset: MediaAsset; project: Project }> {
   return postJson("/api/resources/import", params);
+}
+
+export async function removeProjectAsset(params: {
+  projectDir: string;
+  assetId: string;
+}): Promise<{ ok: boolean; project: Project }> {
+  return postJson("/api/project/remove-asset", params);
 }

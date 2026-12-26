@@ -147,6 +147,14 @@ export interface VideoKeyframe {
   caption?: string | null;
 }
 
+export interface MediaAttribution {
+  source: string;
+  title?: string | null;
+  creator?: string | null;
+  license?: string | null;
+  url?: string | null;
+}
+
 export interface MediaAsset {
   id: string;
   path: string;
@@ -163,6 +171,7 @@ export interface MediaAsset {
   captured_at?: string | null;
   data_preview?: string | null;
   scene_config?: Record<string, unknown> | null;
+  attribution?: MediaAttribution | null;
   signals: AssetSignals;
 }
 

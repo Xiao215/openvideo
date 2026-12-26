@@ -115,6 +115,19 @@ impl Default for AssetSignals {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaAttribution {
+    pub source: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaAsset {
     pub id: String,
     pub path: String,
@@ -135,6 +148,8 @@ pub struct MediaAsset {
     pub data_preview: Option<String>,
     #[serde(default)]
     pub scene_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub attribution: Option<MediaAttribution>,
     pub signals: AssetSignals,
 }
 

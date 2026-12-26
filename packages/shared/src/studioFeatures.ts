@@ -1291,3 +1291,119 @@ export function polishPacingWithDropsAndJLCuts(
     jCutsApplied,
   };
 }
+
+/**
+ * Format a compact, documentary-grade citation string for any externally sourced asset.
+ */
+export function formatAssetAttribution(asset: MediaAsset, lang: "zh" | "en" = "en"): string | null {
+  const attr = asset.attribution;
+  if (!attr || !attr.source) return null;
+  const parts: string[] = [];
+  if (attr.creator && attr.creator.trim()) parts.push(attr.creator.trim().slice(0, 36));
+  parts.push(attr.source.trim());
+  if (attr.license && attr.license.trim()) parts.push(attr.license.trim());
+  const prefix =
+    asset.kind === "audio"
+      ? lang === "zh"
+        ? "音乐来源："
+        : "Music: "
+      : lang === "zh"
+      ? "素材来源："
+      : "Source: ";
+  return `${prefix}${parts.join(" · ")}`;
+}
+
+/**
+ * Generate subtle, non-intrusive on-screen documentary corner credit overlays (`fx.sourceCredit`)
+ * for every externally sourced visual clip on the timeline + a closing BGM credit if sourced.
+ */
+export function generateSourceCreditOverlays(
+  tl: Timeline,
+  assets: MediaAsset[],
+  lang: "zh" | "en" = "en"
+): { timeline: Timeline; addedCount: number } {
+  const keptOverlays = tl.overlays.filter((o) => !o.id.startsWith("credit_"));
+  const credits: OverlayClip[] = [];
+
+  for (const clip of tl.video_clips) {
+    const asset = assetById(assets, clip.asset_id);
+    if (!asset?.attribution) continue;
+    const label = formatAssetAttribution(asset, lang);
+    if (!label) continue;
+    const escaped = JSON.stringify(label);
+    credits.push({
+      id: `credit_${clip.id}`,
+      kind: "custom_canvas",
+      timeline_start: round2(clip.timeline_start + 0.15),
+      duration: round2(Math.max(0.8, clip.duration - 0.3)),
+      text: label.slice(0, 48),
+      subtext: "source_credit",
+      x: 0.96,
+      y: 0.05,
+      font_size: 16,
+      color: "#e2e8f4",
+      bg_color: "transparent",
+      animation: "fade",
+      render_code: `var env=Math.min(1,t/0.35)*Math.min(1,(dur-t)/0.35);fx.sourceCredit(${escaped},{position:'top-right',alpha:0.74*env});`,
+    });
+  }
+
+  // Add subtle closing music credit in the final 3.2s if an external soundtrack is used
+  const total = timelineDuration(tl);
+  for (const ac of tl.audio_clips) {
+    const asset = assetById(assets, ac.asset_id);
+    if (!asset?.attribution) continue;
+    const label = formatAssetAttribution(asset, lang);
+    if (!label) continue;
+    const dur = Math.min(3.4, Math.max(1.5, total * 0.35));
+    const start = Math.max(0, round2(total - dur - 0.15));
+    const escaped = JSON.stringify(label);
+    credits.push({
+      id: `credit_${ac.id}`,
+      kind: "custom_canvas",
+      timeline_start: start,
+      duration: round2(dur),
+      text: label.slice(0, 48),
+      subtext: "source_credit",
+      x: 0.04,
+      y: 0.96,
+      font_size: 16,
+      color: "#e2e8f4",
+      bg_color: "transparent",
+      animation: "fade",
+      render_code: `var env=Math.min(1,t/0.4)*Math.min(1,(dur-t)/0.4);fx.sourceCredit(${escaped},{position:'bottom-left',alpha:0.72*env});`,
+    });
+    break;
+  }
+
+  return {
+    timeline: {
+      ...tl,
+      overlays: [...keptOverlays, ...credits],
+    },
+    addedCount: credits.length,
+  };
+}
+
+/**
+ * Build a copy-ready attribution & credits block (for YouTube / Bilibili descriptions or Export dialog).
+ */
+export function buildCreditsTextBlock(tl: Timeline, assets: MediaAsset[]): string {
+  const usedIds = new Set<string>([
+    ...tl.video_clips.map((c) => c.asset_id),
+    ...tl.audio_clips.map((a) => a.asset_id),
+  ]);
+  const lines: string[] = [];
+  for (const a of assets) {
+    if (!a.attribution) continue;
+    if (usedIds.size > 0 && !usedIds.has(a.id)) continue;
+    const attr = a.attribution;
+    const role = a.kind === "audio" ? "Music" : a.kind === "photo" ? "Photo" : "Footage";
+    const title = attr.title || a.filename;
+    const by = attr.creator ? ` by ${attr.creator}` : "";
+    const lic = attr.license ? ` (${attr.license})` : "";
+    const url = attr.url ? ` — ${attr.url}` : "";
+    lines.push(`• ${role}: "${title}"${by} via ${attr.source}${lic}${url}`);
+  }
+  return lines.join("\n");
+}
