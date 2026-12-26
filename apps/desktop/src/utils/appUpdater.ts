@@ -1,5 +1,13 @@
-import type { Update } from "@tauri-apps/plugin-updater";
-import { getUpdaterStatus, isDesktopApp, openExternalUrl } from "../api/studioApi";
+import type { UpdateChannel } from "@video-editor/shared";
+import {
+  checkChannelUpdateNative,
+  clearStagedUpdateNative,
+  downloadChannelUpdateNative,
+  getUpdaterStatus,
+  installChannelUpdateNative,
+  isDesktopApp,
+  openExternalUrl,
+} from "../api/studioApi";
 
 declare const __APP_VERSION__: string | undefined;
 
@@ -10,7 +18,9 @@ export const APP_VERSION: string =
 
 export const GITHUB_REPO = "Xiao215/openvideo";
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+export const GITHUB_BETA_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/tags/beta`;
 export const GITHUB_RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases/latest`;
+export const GITHUB_BETA_RELEASE_PAGE = `https://github.com/${GITHUB_REPO}/releases/tag/beta`;
 
 export type UpdatePhase =
   | "idle"
@@ -25,6 +35,7 @@ export type UpdatePhase =
 export interface UpdateInfo {
   version: string;
   currentVersion: string;
+  channel: UpdateChannel;
   releaseNotes: string;
   publishedAt: string | null;
   releaseUrl: string;
@@ -35,6 +46,7 @@ export interface UpdateInfo {
 
 export interface AppUpdateState {
   phase: UpdatePhase;
+  channel: UpdateChannel;
   currentVersion: string;
   nativeUpdaterConfigured: boolean;
   update: UpdateInfo | null;
@@ -119,12 +131,41 @@ export interface GithubReleaseAsset {
 
 export interface GithubReleasePayload {
   tag_name?: string;
+  name?: string;
   html_url?: string;
   body?: string;
   published_at?: string;
   draft?: boolean;
   prerelease?: boolean;
   assets?: GithubReleaseAsset[];
+}
+
+const SEMVER_SEARCH_RE = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/;
+
+/**
+ * Extract the semantic version from a GitHub Release payload.
+ * Handles both tagged releases (`tag_name: "v0.2.0"`) and rolling channel tags
+ * (`tag_name: "beta"`, `name: "OpenVideo Beta 0.1.1-beta.12"`).
+ */
+export function extractReleaseVersion(payload: GithubReleasePayload): string | null {
+  if (payload.tag_name && parseSemver(payload.tag_name)) {
+    return normalizeVersion(payload.tag_name);
+  }
+  if (payload.name) {
+    const fromName = SEMVER_SEARCH_RE.exec(payload.name);
+    if (fromName?.[1] && parseSemver(fromName[1])) {
+      return normalizeVersion(fromName[1]);
+    }
+  }
+  if (Array.isArray(payload.assets)) {
+    for (const asset of payload.assets) {
+      const fromAsset = SEMVER_SEARCH_RE.exec(asset.name);
+      if (fromAsset?.[1] && parseSemver(fromAsset[1])) {
+        return normalizeVersion(fromAsset[1]);
+      }
+    }
+  }
+  return null;
 }
 
 export function pickPlatformAssetUrl(
@@ -170,9 +211,13 @@ export function pickPlatformAssetUrl(
   return null;
 }
 
-export function createInitialUpdateState(currentVersion = APP_VERSION): AppUpdateState {
+export function createInitialUpdateState(
+  currentVersion = APP_VERSION,
+  channel: UpdateChannel = "stable"
+): AppUpdateState {
   return {
     phase: "idle",
+    channel,
     currentVersion,
     nativeUpdaterConfigured: false,
     update: null,
@@ -188,7 +233,11 @@ export function createInitialUpdateState(currentVersion = APP_VERSION): AppUpdat
 export interface AppUpdaterController {
   getState: () => AppUpdateState;
   subscribe: (listener: (state: AppUpdateState) => void) => () => void;
-  checkForUpdates: (opts?: { silent?: boolean; autoDownload?: boolean }) => Promise<AppUpdateState>;
+  checkForUpdates: (opts?: {
+    channel?: UpdateChannel;
+    silent?: boolean;
+    autoDownload?: boolean;
+  }) => Promise<AppUpdateState>;
   downloadUpdate: () => Promise<AppUpdateState>;
   restartToUpdate: (onBeforeRestart?: () => Promise<void> | void) => Promise<void>;
   openReleasePage: () => Promise<void>;
@@ -198,11 +247,15 @@ export interface AppUpdaterController {
 
 export function createAppUpdaterController(options?: {
   fetchImpl?: typeof fetch;
+  initialChannel?: UpdateChannel;
 }): AppUpdaterController {
   const fetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  let state: AppUpdateState = createInitialUpdateState(APP_VERSION);
+  let state: AppUpdateState = createInitialUpdateState(
+    APP_VERSION,
+    options?.initialChannel ?? "stable"
+  );
   const listeners = new Set<(s: AppUpdateState) => void>();
-  let pendingNativeUpdate: Update | null = null;
+  let nativeStaged = false;
   let nativeDownloaded = false;
   let activeCheckPromise: Promise<AppUpdateState> | null = null;
   let activeDownloadPromise: Promise<AppUpdateState> | null = null;
@@ -214,24 +267,22 @@ export function createAppUpdaterController(options?: {
     }
   };
 
-  const closeNativeUpdate = async () => {
-    if (!pendingNativeUpdate) return;
-    const prev = pendingNativeUpdate;
-    pendingNativeUpdate = null;
+  const resetNativeStaged = async () => {
+    if (!nativeStaged && !nativeDownloaded) return;
+    nativeStaged = false;
     nativeDownloaded = false;
-    try {
-      await prev.close();
-    } catch {
-      // ignore resource cleanup error
-    }
+    await clearStagedUpdateNative();
   };
 
   const checkGithubFallback = async (
+    channel: UpdateChannel,
     currentVersion: string,
     platform: string,
     arch: string
   ): Promise<UpdateInfo | null> => {
-    const res = await fetchFn(GITHUB_RELEASES_API, {
+    const endpoint = channel === "beta" ? GITHUB_BETA_RELEASE_API : GITHUB_RELEASES_API;
+    const defaultPage = channel === "beta" ? GITHUB_BETA_RELEASE_PAGE : GITHUB_RELEASES_PAGE;
+    const res = await fetchFn(endpoint, {
       headers: {
         Accept: "application/vnd.github+json",
       },
@@ -243,17 +294,18 @@ export function createAppUpdaterController(options?: {
       throw new Error(`Update check failed (HTTP ${res.status})`);
     }
     const data = (await res.json()) as GithubReleasePayload;
-    if (!data?.tag_name || data.draft) return null;
-    const latestVersion = normalizeVersion(data.tag_name);
-    if (!isNewerVersion(latestVersion, currentVersion)) {
+    if (!data || data.draft) return null;
+    const latestVersion = extractReleaseVersion(data);
+    if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
       return null;
     }
     return {
       version: latestVersion,
       currentVersion,
+      channel,
       releaseNotes: (data.body || "").trim(),
       publishedAt: data.published_at ?? null,
-      releaseUrl: data.html_url || GITHUB_RELEASES_PAGE,
+      releaseUrl: data.html_url || defaultPage,
       downloadUrl: pickPlatformAssetUrl(data.assets, platform, arch),
       canRestartToUpdate: false,
     };
@@ -261,14 +313,13 @@ export function createAppUpdaterController(options?: {
 
   const downloadUpdate = async (): Promise<AppUpdateState> => {
     if (activeDownloadPromise) return activeDownloadPromise;
-    if (!pendingNativeUpdate || !state.update?.canRestartToUpdate) {
+    if (!nativeStaged || !state.update?.canRestartToUpdate) {
       return state;
     }
     if (nativeDownloaded && state.phase === "ready_to_restart") {
       return state;
     }
 
-    const nativeUpdate = pendingNativeUpdate;
     activeDownloadPromise = (async () => {
       let downloadedBytes = 0;
       let totalBytes: number | null = null;
@@ -281,7 +332,7 @@ export function createAppUpdaterController(options?: {
       });
 
       try {
-        await nativeUpdate.download((event) => {
+        await downloadChannelUpdateNative((event) => {
           if (event.event === "Started") {
             totalBytes =
               typeof event.data.contentLength === "number" && event.data.contentLength > 0
@@ -337,6 +388,7 @@ export function createAppUpdaterController(options?: {
   };
 
   const checkForUpdates = async (opts?: {
+    channel?: UpdateChannel;
     silent?: boolean;
     autoDownload?: boolean;
   }): Promise<AppUpdateState> => {
@@ -345,16 +397,25 @@ export function createAppUpdaterController(options?: {
       return state;
     }
 
+    const channel: UpdateChannel = opts?.channel ?? state.channel;
     const silent = opts?.silent ?? false;
     const autoDownload = opts?.autoDownload ?? true;
+    const channelChanged = channel !== state.channel;
 
     activeCheckPromise = (async () => {
       const status = await getUpdaterStatus(APP_VERSION);
       const currentVersion = normalizeVersion(status.currentVersion || APP_VERSION);
 
-      // Keep ready_to_restart intact during silent periodic checks
-      if (silent && state.phase === "ready_to_restart" && pendingNativeUpdate) {
+      // Keep ready_to_restart intact during silent periodic checks on the same channel
+      if (
+        silent &&
+        !channelChanged &&
+        state.phase === "ready_to_restart" &&
+        nativeDownloaded &&
+        state.update?.channel === channel
+      ) {
         emit({
+          channel,
           currentVersion,
           nativeUpdaterConfigured: status.nativeUpdaterConfigured,
           lastCheckedAt: Date.now(),
@@ -362,8 +423,13 @@ export function createAppUpdaterController(options?: {
         return state;
       }
 
+      if (channelChanged) {
+        await resetNativeStaged();
+      }
+
       emit({
         phase: "checking",
+        channel,
         currentVersion,
         nativeUpdaterConfigured: status.nativeUpdaterConfigured,
         error: null,
@@ -372,35 +438,31 @@ export function createAppUpdaterController(options?: {
       try {
         if (isDesktopApp() && status.nativeUpdaterConfigured) {
           try {
-            const { check } = await import("@tauri-apps/plugin-updater");
-            const nativeUpdate = await check();
-            if (nativeUpdate && isNewerVersion(nativeUpdate.version, currentVersion)) {
-              const version = normalizeVersion(nativeUpdate.version);
-              // Reuse already-staged update for the exact same version
-              if (
-                pendingNativeUpdate &&
+            const nativeMeta = await checkChannelUpdateNative(channel);
+            if (nativeMeta && isNewerVersion(nativeMeta.version, currentVersion)) {
+              const version = normalizeVersion(nativeMeta.version);
+              const sameAlreadyDownloaded =
+                nativeStaged &&
                 nativeDownloaded &&
-                state.update?.version === version
-              ) {
-                try {
-                  await nativeUpdate.close();
-                } catch {
-                  // ignore
-                }
+                state.update?.version === version &&
+                state.update?.channel === channel;
+
+              if (sameAlreadyDownloaded) {
                 emit({
                   phase: "ready_to_restart",
+                  channel,
                   lastCheckedAt: Date.now(),
                   error: null,
                 });
                 return state;
               }
 
-              await closeNativeUpdate();
-              pendingNativeUpdate = nativeUpdate;
+              nativeStaged = true;
               nativeDownloaded = false;
 
               emit({
                 phase: "available",
+                channel,
                 lastCheckedAt: Date.now(),
                 error: null,
                 dismissedVersion:
@@ -408,9 +470,13 @@ export function createAppUpdaterController(options?: {
                 update: {
                   version,
                   currentVersion,
-                  releaseNotes: (nativeUpdate.body || "").trim(),
-                  publishedAt: nativeUpdate.date ?? null,
-                  releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v${version}`,
+                  channel,
+                  releaseNotes: (nativeMeta.body || "").trim(),
+                  publishedAt: nativeMeta.date ?? null,
+                  releaseUrl:
+                    channel === "beta"
+                      ? GITHUB_BETA_RELEASE_PAGE
+                      : `https://github.com/${GITHUB_REPO}/releases/tag/v${version}`,
                   downloadUrl: null,
                   canRestartToUpdate: true,
                 },
@@ -422,9 +488,10 @@ export function createAppUpdaterController(options?: {
               return state;
             }
 
-            await closeNativeUpdate();
+            await resetNativeStaged();
             emit({
               phase: "up_to_date",
+              channel,
               update: null,
               downloadProgress: null,
               lastCheckedAt: Date.now(),
@@ -432,17 +499,33 @@ export function createAppUpdaterController(options?: {
             });
             return state;
           } catch (nativeErr) {
-            // If latest.json isn't published on the latest release yet, fall back cleanly to GitHub Releases API
+            // If latest.json isn't published on that channel yet, fall back cleanly to GitHub Releases API
             const fallback = await checkGithubFallback(
+              channel,
               currentVersion,
               status.platform,
               status.arch
             ).catch(() => null);
             if (fallback) {
-              await closeNativeUpdate();
+              await resetNativeStaged();
               emit({
                 phase: "available",
+                channel,
                 update: fallback,
+                downloadProgress: null,
+                lastCheckedAt: Date.now(),
+                error: null,
+              });
+              return state;
+            }
+            // If no beta release exists yet (404), treat cleanly as up_to_date rather than alarming error
+            const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+            if (/404|not found/i.test(msg)) {
+              await resetNativeStaged();
+              emit({
+                phase: "up_to_date",
+                channel,
+                update: null,
                 downloadProgress: null,
                 lastCheckedAt: Date.now(),
                 error: null,
@@ -455,6 +538,7 @@ export function createAppUpdaterController(options?: {
 
         // Web Studio mode or unsigned desktop build: check GitHub Releases API
         const fallback = await checkGithubFallback(
+          channel,
           currentVersion,
           status.platform,
           status.arch
@@ -462,6 +546,7 @@ export function createAppUpdaterController(options?: {
         if (fallback) {
           emit({
             phase: "available",
+            channel,
             update: fallback,
             downloadProgress: null,
             lastCheckedAt: Date.now(),
@@ -470,6 +555,7 @@ export function createAppUpdaterController(options?: {
         } else {
           emit({
             phase: "up_to_date",
+            channel,
             update: null,
             downloadProgress: null,
             lastCheckedAt: Date.now(),
@@ -481,6 +567,7 @@ export function createAppUpdaterController(options?: {
         const message = err instanceof Error ? err.message : "Could not check for updates";
         emit({
           phase: silent ? (state.update ? "available" : "idle") : "error",
+          channel,
           lastCheckedAt: Date.now(),
           error: silent ? null : message,
         });
@@ -496,7 +583,7 @@ export function createAppUpdaterController(options?: {
   const restartToUpdate = async (onBeforeRestart?: () => Promise<void> | void) => {
     if (!state.update) return;
 
-    if (!pendingNativeUpdate || !state.update.canRestartToUpdate) {
+    if (!nativeStaged || !state.update.canRestartToUpdate) {
       await openExternalUrl(state.update.downloadUrl || state.update.releaseUrl);
       return;
     }
@@ -512,7 +599,7 @@ export function createAppUpdaterController(options?: {
       if (onBeforeRestart) {
         await onBeforeRestart();
       }
-      await pendingNativeUpdate.install();
+      await installChannelUpdateNative();
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     } catch (err) {
@@ -526,7 +613,9 @@ export function createAppUpdaterController(options?: {
   };
 
   const openReleasePage = async () => {
-    const url = state.update?.downloadUrl || state.update?.releaseUrl || GITHUB_RELEASES_PAGE;
+    const defaultPage =
+      state.channel === "beta" ? GITHUB_BETA_RELEASE_PAGE : GITHUB_RELEASES_PAGE;
+    const url = state.update?.downloadUrl || state.update?.releaseUrl || defaultPage;
     await openExternalUrl(url);
   };
 
@@ -538,7 +627,7 @@ export function createAppUpdaterController(options?: {
 
   const dispose = async () => {
     listeners.clear();
-    await closeNativeUpdate();
+    await resetNativeStaged();
   };
 
   return {

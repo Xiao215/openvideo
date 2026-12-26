@@ -19,6 +19,7 @@ import {
   detectMusicDrops,
   duplicateClipInTimeline,
   extractFirstJsonObject,
+  filterChatModels,
   findHighlightMoments,
   forkHighlightBranch,
   formatAssetAttribution,
@@ -150,6 +151,34 @@ describe("openaiClient helpers", () => {
     expect(normalizeBaseUrl("https://api.openai.com/v1/chat/completions")).toBe(
       "https://api.openai.com/v1"
     );
+    expect(normalizeBaseUrl("https://api.openai.com/v1/models")).toBe(
+      "https://api.openai.com/v1"
+    );
+    expect(normalizeBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai/")).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/openai"
+    );
+    expect(normalizeBaseUrl("https://open.bigmodel.cn/api/paas/v4")).toBe(
+      "https://open.bigmodel.cn/api/paas/v4"
+    );
+  });
+
+  it("filters obvious non-chat models while keeping chat models and local aliases", () => {
+    expect(
+      filterChatModels([
+        "gpt-4o",
+        "text-embedding-3-large",
+        "whisper-1",
+        "tts-1-hd",
+        "dall-e-3",
+        "omni-moderation-latest",
+        "gpt-4o-mini",
+        "gpt-4o",
+      ])
+    ).toEqual(["gpt-4o", "gpt-4o-mini"]);
+
+    expect(filterChatModels(["sonnet", "haiku"])).toEqual(["sonnet", "haiku"]);
+    // Fallback when every entry would otherwise be filtered out
+    expect(filterChatModels(["custom-embed-chat"])).toEqual(["custom-embed-chat"]);
   });
 
   it("extracts JSON from fenced markdown blocks", () => {

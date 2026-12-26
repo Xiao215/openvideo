@@ -1,0 +1,189 @@
+name: Rolling Beta Builds
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/desktop/**"
+      - "packages/shared/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+  workflow_dispatch:
+
+concurrency:
+  group: beta-release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare Beta Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Compute monotonic beta version & changelog
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BASE_VERSION="$(node -p "require('./package.json').version")"
+          BETA_VERSION="$(node -e '
+            const [maj, min, pat] = process.argv[1].split("-")[0].split(".").map(Number);
+            const run = Number(process.argv[2]);
+            console.log(`${maj}.${min}.${pat + 1}-beta.${run}`);
+          ' "$BASE_VERSION" "${{ github.run_number }}")"
+
+          echo "version=$BETA_VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "notes<<EOF"
+            echo "Rolling Beta build **v${BETA_VERSION}** from \`main\` (\`${SHORT_SHA}\`)."
+            echo ""
+            echo "### Recent Changes"
+            git log -n 6 --pretty=format:"- %s (%h)"
+            echo ""
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Reset rolling beta release & tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete beta --yes --cleanup-tag 2>/dev/null || true
+          git push origin :refs/tags/beta 2>/dev/null || true
+
+  publish-beta:
+    name: Beta Build (${{ matrix.label }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin --bundles app,dmg"
+          - label: macOS Intel
+            platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin --bundles app,dmg"
+          - label: Windows x64
+            platform: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            args: "--bundles nsis"
+          - label: Linux x64
+            platform: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            args: "--bundles appimage,deb"
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            build-essential \
+            curl \
+            wget \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stamp beta version for this build
+        shell: bash
+        env:
+          BETA_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const v = process.env.BETA_VERSION;
+
+            for (const p of ["apps/desktop/package.json", "apps/desktop/src-tauri/tauri.conf.json"]) {
+              const json = JSON.parse(fs.readFileSync(p, "utf8"));
+              json.version = v;
+              fs.writeFileSync(p, JSON.stringify(json, null, 2) + "\n");
+            }
+
+            const cargoPath = "Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const updatedCargo = cargo.replace(
+              /(\[workspace\.package\][\s\S]*?version\s*=\s*")[^"]+(")/,
+              `$1${v}$2`
+            );
+            fs.writeFileSync(cargoPath, updatedCargo);
+          '
+
+      - name: Configure updater build arguments
+        id: updater-cfg
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_SIGNING_KEY" = "true" ]; then
+            echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+            echo "include_updater_json=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and publish rolling Beta update
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          projectPath: apps/desktop
+          tagName: beta
+          releaseName: "OpenVideo Beta v${{ needs.prepare.outputs.version }}"
+          includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
+          releaseBody: ${{ needs.prepare.outputs.notes }}
+          releaseDraft: false
+          prerelease: true
+          args: ${{ matrix.args }} ${{ steps.updater-cfg.outputs.extra_args }}

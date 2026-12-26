@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  GITHUB_BETA_RELEASE_API,
   compareSemver,
   createAppUpdaterController,
+  extractReleaseVersion,
   isNewerVersion,
   pickPlatformAssetUrl,
   type GithubReleaseAsset,
@@ -18,8 +20,32 @@ describe("appUpdater semver & asset helpers", () => {
     expect(compareSemver("0.10.0", "0.9.9")).toBe(1);
 
     expect(isNewerVersion("v0.1.1", "0.1.0")).toBe(true);
+    expect(isNewerVersion("0.1.1-beta.12", "0.1.0")).toBe(true);
+    expect(isNewerVersion("0.1.1-beta.13", "0.1.1-beta.12")).toBe(true);
+    expect(isNewerVersion("0.1.1", "0.1.1-beta.99")).toBe(true);
     expect(isNewerVersion("0.1.0", "0.1.0")).toBe(false);
     expect(isNewerVersion("0.0.9", "0.1.0")).toBe(false);
+  });
+
+  it("extracts versions from both semver tags and rolling beta releases", () => {
+    expect(extractReleaseVersion({ tag_name: "v0.2.0" })).toBe("0.2.0");
+    expect(
+      extractReleaseVersion({
+        tag_name: "beta",
+        name: "OpenVideo Beta v0.1.1-beta.42",
+      })
+    ).toBe("0.1.1-beta.42");
+    expect(
+      extractReleaseVersion({
+        tag_name: "beta",
+        assets: [
+          {
+            name: "OpenVideo_0.1.1-beta.43_aarch64.dmg",
+            browser_download_url: "https://example.com/beta.dmg",
+          },
+        ],
+      })
+    ).toBe("0.1.1-beta.43");
   });
 
   it("picks the right platform installer asset from GitHub Releases", () => {
@@ -129,6 +155,40 @@ describe("createAppUpdaterController", () => {
     expect(manualResult.phase).toBe("error");
     expect(manualResult.error).toContain("Network offline");
 
+    await controller.dispose();
+  });
+
+  it("checks the rolling beta release endpoint when channel is beta", async () => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe(GITHUB_BETA_RELEASE_API);
+      return new Response(
+        JSON.stringify({
+          tag_name: "beta",
+          name: "OpenVideo Beta v0.1.1-beta.7",
+          html_url: "https://github.com/Xiao215/openvideo/releases/tag/beta",
+          body: "Rolling beta build from main.",
+          prerelease: true,
+          assets: [
+            {
+              name: "OpenVideo_0.1.1-beta.7_aarch64.dmg",
+              browser_download_url: "https://example.com/beta7.dmg",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const controller = createAppUpdaterController({
+      fetchImpl: mockFetch,
+      initialChannel: "beta",
+    });
+
+    const res = await controller.checkForUpdates({ channel: "beta", silent: false });
+    expect(res.phase).toBe("available");
+    expect(res.channel).toBe("beta");
+    expect(res.update?.channel).toBe("beta");
+    expect(res.update?.version).toBe("0.1.1-beta.7");
     await controller.dispose();
   });
 });

@@ -41,6 +41,7 @@ describe("AppSettings schema & helpers", () => {
         pexelsApiKey: " px_123 ",
       },
       updates: {
+        channel: "beta",
         autoCheck: false,
         autoDownload: false,
       },
@@ -65,6 +66,7 @@ describe("AppSettings schema & helpers", () => {
     expect(clean.studio.defaultPhotoDurationSec).toBe(10);
     expect(clean.studio.defaultTransition).toBe("crossfade");
     expect(clean.integrations.pexelsApiKey).toBe("px_123");
+    expect(clean.updates.channel).toBe("beta");
     expect(clean.updates.autoCheck).toBe(false);
     expect(clean.updates.autoDownload).toBe(false);
   });
@@ -80,12 +82,16 @@ describe("AppSettings schema & helpers", () => {
         defaultFps: 144,
         defaultExportCrf: 5,
       },
+      updates: {
+        channel: "nightly",
+      },
     });
     expect(clean.director.defaultMode).toBe(DEFAULT_APP_SETTINGS.director.defaultMode);
     expect(clean.director.editApproval).toBe(DEFAULT_APP_SETTINGS.director.editApproval);
     expect(clean.director.onlineSourcing).toBe(DEFAULT_APP_SETTINGS.director.onlineSourcing);
     expect(clean.studio.defaultFps).toBe(30);
     expect(clean.studio.defaultExportCrf).toBe(19);
+    expect(clean.updates.channel).toBe("stable");
   });
 
   it("merges user settings and project overrides cleanly, combining style rules", () => {

@@ -785,7 +785,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
                   >
                     <span
                       style={{
-                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        fontFamily: "var(--font-mono)",
                         fontSize: 11.5,
                         fontWeight: 600,
                         color: "var(--text-1)",

@@ -12,6 +12,7 @@ export type AutoReviewMode = "off" | "report_only" | "auto_fix";
 export type AudioDuckingStrength = "subtle" | "balanced" | "broadcast";
 export type CanvasPresetId = "16:9_1080p" | "9:16_1080p" | "16:9_4k" | "1:1_1080p";
 export type DefaultTransitionKind = "cut" | "crossfade" | "dip_black";
+export type UpdateChannel = "stable" | "beta";
 export type SettingsTabId = "ai" | "director" | "audio" | "studio" | "integrations";
 
 export interface AppSettings {
@@ -53,6 +54,7 @@ export interface AppSettings {
     pixabayApiKey: string;
   };
   updates: {
+    channel: UpdateChannel;
     autoCheck: boolean;
     autoDownload: boolean;
   };
@@ -104,17 +106,23 @@ export const STYLE_RULE_PRESETS: Array<{ id: string; label: string; rule: string
 ];
 
 export const TTS_VOICE_OPTIONS: Array<{ value: string; label: string; meta: string }> = [
-  { value: "auto", label: "Auto (Match Language)", meta: "Default" },
+  { value: "auto", label: "Auto (Best Available)", meta: "Free Neural / OpenAI" },
+  { value: "en-US-AvaMultilingualNeural", label: "Ava (Multilingual)", meta: "Free Neural · EN/ZH" },
+  { value: "en-US-AndrewMultilingualNeural", label: "Andrew (Multilingual)", meta: "Free Neural · EN/ZH" },
+  { value: "en-US-BrianMultilingualNeural", label: "Brian (Narrator)", meta: "Free Neural · Warm" },
+  { value: "en-GB-SoniaNeural", label: "Sonia (UK)", meta: "Free Neural · Crisp" },
+  { value: "zh-CN-XiaoxiaoNeural", label: "Xiaoxiao (晓晓)", meta: "Free Neural · ZH Female" },
+  { value: "zh-CN-YunxiNeural", label: "Yunxi (云希)", meta: "Free Neural · ZH Male" },
   { value: "nova", label: "Nova", meta: "OpenAI · Warm" },
   { value: "alloy", label: "Alloy", meta: "OpenAI · Neutral" },
   { value: "onyx", label: "Onyx", meta: "OpenAI · Deep" },
   { value: "echo", label: "Echo", meta: "OpenAI · Clear" },
   { value: "fable", label: "Fable", meta: "OpenAI · Expressive" },
   { value: "shimmer", label: "Shimmer", meta: "OpenAI · Bright" },
-  { value: "Samantha", label: "Samantha", meta: "macOS · EN Female" },
-  { value: "Daniel (English (UK))", label: "Daniel (UK)", meta: "macOS · EN Narrator" },
-  { value: "Tingting", label: "Tingting", meta: "macOS · ZH Female" },
-  { value: "Reed (Chinese (China mainland))", label: "Reed (ZH)", meta: "macOS · ZH Narrator" },
+  { value: "Samantha", label: "Samantha", meta: "macOS · Offline EN" },
+  { value: "Daniel (English (UK))", label: "Daniel (UK)", meta: "macOS · Offline EN" },
+  { value: "Tingting", label: "Tingting", meta: "macOS · Offline ZH" },
+  { value: "Reed (Chinese (China mainland))", label: "Reed (ZH)", meta: "macOS · Offline ZH" },
 ];
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -156,6 +164,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     pixabayApiKey: "",
   },
   updates: {
+    channel: "stable",
     autoCheck: true,
     autoDownload: true,
   },
@@ -177,6 +186,7 @@ const VALID_CAPTIONS = new Set<CaptionStyle>(["clean", "pop", "cinema", "bilingu
 const VALID_DUCKING = new Set<AudioDuckingStrength>(["subtle", "balanced", "broadcast"]);
 const VALID_CANVAS = new Set<CanvasPresetId>(["16:9_1080p", "9:16_1080p", "16:9_4k", "1:1_1080p"]);
 const VALID_TRANSITION = new Set<DefaultTransitionKind>(["cut", "crossfade", "dip_black"]);
+const VALID_UPDATE_CHANNEL = new Set<UpdateChannel>(["stable", "beta"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -309,6 +319,9 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
           : DEFAULT_APP_SETTINGS.integrations.pixabayApiKey,
     },
     updates: {
+      channel: VALID_UPDATE_CHANNEL.has(updates.channel as UpdateChannel)
+        ? (updates.channel as UpdateChannel)
+        : DEFAULT_APP_SETTINGS.updates.channel,
       autoCheck:
         typeof updates.autoCheck === "boolean"
           ? updates.autoCheck

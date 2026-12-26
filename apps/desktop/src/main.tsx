@@ -1,5 +1,7 @@
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
+import "@fontsource-variable/google-sans-flex/opsz.css";
+import "@fontsource-variable/google-sans-code";
 import App from "./App";
 import "./styles.css";
 

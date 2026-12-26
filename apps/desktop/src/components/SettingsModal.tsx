@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpCircle,
   Check,
+  ChevronDown,
   Code2,
   Cpu,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   HardDrive,
   Loader2,
@@ -28,7 +31,9 @@ import {
   DEFAULT_APP_SETTINGS,
   STYLE_RULE_PRESETS,
   TTS_VOICE_OPTIONS,
+  filterChatModels,
   listOpenAiModels,
+  normalizeBaseUrl,
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
   settingsToOpenAiConfig,
@@ -45,6 +50,7 @@ import {
   type ProjectSettingsOverride,
   type SettingsTabId,
   type SkillId,
+  type UpdateChannel,
 } from "@video-editor/shared";
 import {
   clearRenderCacheApi,
@@ -80,7 +86,7 @@ interface SettingsModalProps {
   connectors: ConnectorConfig[];
   initialTab?: SettingsTabId;
   updateState?: AppUpdateState;
-  onCheckForUpdates?: () => Promise<void> | void;
+  onCheckForUpdates?: (channel?: UpdateChannel) => Promise<void> | void;
   onDownloadUpdate?: () => Promise<void> | void;
   onRestartToUpdate?: () => Promise<void> | void;
   onOpenReleasePage?: () => Promise<void> | void;
@@ -96,6 +102,253 @@ const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Cpu }> = [
   { id: "studio", label: "Timeline & Export", icon: SlidersHorizontal },
   { id: "integrations", label: "Integrations & App", icon: Plug },
 ];
+
+interface ProviderQuickFill {
+  id: string;
+  label: string;
+  baseUrl: string;
+  isLocal?: boolean;
+  defaultModel?: string;
+  defaultVisionModel?: string;
+}
+
+const PROVIDER_QUICK_FILLS: ProviderQuickFill[] = [
+  {
+    id: "openai",
+    label: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4o",
+    defaultVisionModel: "",
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "",
+    defaultVisionModel: "",
+  },
+  {
+    id: "gemini",
+    label: "Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    defaultModel: "",
+    defaultVisionModel: "",
+  },
+  {
+    id: "ollama",
+    label: "Ollama",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    isLocal: true,
+    defaultModel: "",
+    defaultVisionModel: "",
+  },
+  {
+    id: "local_bridge",
+    label: "Local (:8787)",
+    baseUrl: "http://127.0.0.1:8787/v1",
+    isLocal: true,
+    defaultModel: "sonnet",
+    defaultVisionModel: "haiku",
+  },
+];
+
+interface ModelComboboxProps {
+  value: string;
+  models: string[];
+  onChange: (value: string) => void;
+  placeholder: string;
+  ariaLabel: string;
+  allowSameAsDirector?: boolean;
+  directorModel?: string;
+}
+
+function ModelCombobox({
+  value,
+  models,
+  onChange,
+  placeholder,
+  ariaLabel,
+  allowSameAsDirector = false,
+  directorModel,
+}: ModelComboboxProps) {
+  const [open, setOpen] = useState(false);
+  const [filterActive, setFilterActive] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setFilterActive(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        setFilterActive(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const query = filterActive ? value.trim().toLowerCase() : "";
+  const filteredModels = useMemo(() => {
+    if (!query) return models;
+    return models.filter((m) => m.toLowerCase().includes(query));
+  }, [models, query]);
+
+  const hasDropdown = models.length > 0 || allowSameAsDirector;
+  const trimmed = value.trim();
+  const hasExactMatch = models.some((m) => m === trimmed);
+
+  return (
+    <div ref={rootRef} className="settings-model-combobox">
+      <div className={`settings-model-input-wrap ${open ? "open" : ""}`}>
+        <input
+          ref={inputRef}
+          className="settings-model-input"
+          aria-label={ariaLabel}
+          placeholder={placeholder}
+          value={value}
+          onFocus={() => {
+            if (hasDropdown) {
+              setOpen(true);
+              setFilterActive(false);
+            }
+          }}
+          onChange={(e) => {
+            onChange(e.target.value);
+            if (hasDropdown) {
+              setOpen(true);
+              setFilterActive(true);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && open) {
+              if (filteredModels.length === 1 && filterActive) {
+                onChange(filteredModels[0]!);
+              }
+              setOpen(false);
+              setFilterActive(false);
+            } else if (e.key === "ArrowDown" && hasDropdown && !open) {
+              e.preventDefault();
+              setOpen(true);
+              setFilterActive(false);
+            }
+          }}
+        />
+        {hasDropdown && (
+          <button
+            type="button"
+            className="settings-model-chevron"
+            aria-label={`Show ${ariaLabel} options`}
+            tabIndex={-1}
+            onClick={() => {
+              setOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  setFilterActive(false);
+                  inputRef.current?.focus();
+                }
+                return next;
+              });
+            }}
+          >
+            <ChevronDown
+              size={13}
+              style={{
+                transform: open ? "rotate(180deg)" : "none",
+                transition: "transform 130ms ease",
+              }}
+            />
+          </button>
+        )}
+      </div>
+
+      {open && hasDropdown && (
+        <div role="listbox" aria-label={ariaLabel} className="studio-select-menu settings-model-menu">
+          {allowSameAsDirector && (
+            <>
+              <button
+                type="button"
+                role="option"
+                aria-selected={!trimmed}
+                className={`studio-select-item ${!trimmed ? "selected" : ""}`}
+                onClick={() => {
+                  onChange("");
+                  setOpen(false);
+                  setFilterActive(false);
+                }}
+              >
+                <span className="studio-select-check">
+                  {!trimmed ? <Check size={12} color="var(--accent)" /> : null}
+                </span>
+                <span style={{ flex: 1, textAlign: "left" }}>Same as Director</span>
+                <span style={{ fontSize: 10.5, color: "var(--text-3)" }}>
+                  {directorModel?.trim() || "Auto"}
+                </span>
+              </button>
+              {filteredModels.length > 0 && <div className="studio-select-divider" />}
+            </>
+          )}
+
+          {filteredModels.map((modelId) => {
+            const isSelected = modelId === trimmed;
+            return (
+              <button
+                key={modelId}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                className={`studio-select-item ${isSelected ? "selected" : ""}`}
+                onClick={() => {
+                  onChange(modelId);
+                  setOpen(false);
+                  setFilterActive(false);
+                }}
+              >
+                <span className="studio-select-check">
+                  {isSelected ? <Check size={12} color="var(--accent)" /> : null}
+                </span>
+                <span className="settings-model-option-label">{modelId}</span>
+              </button>
+            );
+          })}
+
+          {filteredModels.length === 0 && models.length > 0 && (
+            <div className="settings-model-empty">
+              No matching model in /models — press Enter to use &ldquo;{trimmed}&rdquo;
+            </div>
+          )}
+
+          {trimmed && !hasExactMatch && filteredModels.length > 0 && (
+            <>
+              <div className="studio-select-divider" />
+              <button
+                type="button"
+                className="studio-select-item footer"
+                onClick={() => {
+                  onChange(trimmed);
+                  setOpen(false);
+                  setFilterActive(false);
+                }}
+              >
+                Use custom: {trimmed}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SettingsModal({
   settings,
@@ -116,6 +369,8 @@ export function SettingsModal({
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
+  const [tabDir, setTabDir] = useState<"fade" | "up" | "down">("fade");
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState<AppSettings>(() => sanitizeAppSettings(settings));
   const [projDraft, setProjDraft] = useState<ProjectSettingsOverride>(() =>
     sanitizeProjectSettingsOverride(projectOverride)
@@ -127,7 +382,12 @@ export function SettingsModal({
 
   // AI provider model discovery
   const [models, setModels] = useState<string[]>([]);
+  const [aiFetchState, setAiFetchState] = useState<"idle" | "loading" | "connected" | "error">("idle");
   const [aiStatus, setAiStatus] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const autoPickModelRef = useRef(false);
+  const hasAutoFetchedOnceRef = useRef(false);
 
   // Voice preview state
   const [previewingVoice, setPreviewingVoice] = useState(false);
@@ -140,7 +400,17 @@ export function SettingsModal({
   const [cacheNotice, setCacheNotice] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const handleSelectTab = (nextTab: SettingsTabId) => {
+    if (nextTab === activeTab) return;
+    const prevIdx = TABS.findIndex((t) => t.id === activeTab);
+    const nextIdx = TABS.findIndex((t) => t.id === nextTab);
+    setTabDir(nextIdx > prevIdx ? "down" : nextIdx < prevIdx ? "up" : "fade");
+    setActiveTab(nextTab);
+    contentRef.current?.scrollTo({ top: 0 });
+  };
+
   useEffect(() => {
+    setTabDir("fade");
     setActiveTab(initialTab);
   }, [initialTab]);
 
@@ -215,18 +485,102 @@ export function SettingsModal({
     setJsonText(JSON.stringify(nextScope === "project" ? res.proj : res.user, null, 2));
   };
 
-  const handleFetchModels = async () => {
-    setAiStatus("Testing connection...");
-    const list = await listOpenAiModels(settingsToOpenAiConfig(draft));
-    if (list.length > 0) {
-      setModels(list);
-      setAiStatus(`Connected · Found ${list.length} models`);
-      if (!draft.ai.model) {
-        setDraft((d) => ({ ...d, ai: { ...d.ai, model: list[0]! } }));
+  const runModelDiscovery = useCallback(
+    async (baseUrl: string, apiKey: string, opts?: { autoPickIfMissing?: boolean }) => {
+      const trimmedUrl = baseUrl.trim();
+      fetchAbortRef.current?.abort();
+      if (!trimmedUrl || !/^https?:\/\/.+/i.test(trimmedUrl)) {
+        setModels([]);
+        setAiFetchState("idle");
+        setAiStatus(trimmedUrl ? "Enter a valid http:// or https:// URL" : "");
+        return;
       }
-    } else {
-      setAiStatus("Could not fetch /v1/models (check URL or server)");
-    }
+
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      setAiFetchState("loading");
+      setAiStatus("Fetching /models...");
+
+      const cfg = settingsToOpenAiConfig({
+        ...DEFAULT_APP_SETTINGS,
+        ai: { ...DEFAULT_APP_SETTINGS.ai, baseUrl: trimmedUrl, apiKey },
+      });
+      const rawList = await listOpenAiModels(cfg, controller.signal);
+      if (controller.signal.aborted) return;
+
+      if (rawList.length > 0) {
+        const filtered = filterChatModels(rawList);
+        setModels(filtered);
+        setAiFetchState("connected");
+        setAiStatus(
+          filtered.length < rawList.length
+            ? `Connected · ${filtered.length} chat models (${rawList.length} total)`
+            : `Connected · ${filtered.length} ${filtered.length === 1 ? "model" : "models"} available`
+        );
+        const shouldAutoPick = Boolean(opts?.autoPickIfMissing || autoPickModelRef.current);
+        autoPickModelRef.current = false;
+        setDraft((d) => {
+          const curr = d.ai.model.trim();
+          const nextModel =
+            !curr || (shouldAutoPick && !filtered.includes(curr)) ? filtered[0]! : d.ai.model;
+          const currVision = d.ai.visionModel.trim();
+          const nextVision =
+            shouldAutoPick && currVision && !filtered.includes(currVision)
+              ? ""
+              : d.ai.visionModel;
+          if (nextModel === d.ai.model && nextVision === d.ai.visionModel) return d;
+          return { ...d, ai: { ...d.ai, model: nextModel, visionModel: nextVision } };
+        });
+      } else {
+        setModels([]);
+        setAiFetchState("error");
+        const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(trimmedUrl);
+        setAiStatus(
+          !isLocal && !apiKey.trim()
+            ? "Add your API key to load models from /models (or type a model ID)"
+            : "Could not fetch /models — check URL/key or type any model ID"
+        );
+      }
+    },
+    []
+  );
+
+  // Auto-discover available models from /models whenever Base URL or API Key changes
+  useEffect(() => {
+    if (activeTab !== "ai" || jsonMode) return;
+    const delayMs = hasAutoFetchedOnceRef.current ? 420 : 0;
+    hasAutoFetchedOnceRef.current = true;
+    const timer = setTimeout(() => {
+      void runModelDiscovery(draft.ai.baseUrl, draft.ai.apiKey);
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [activeTab, jsonMode, draft.ai.baseUrl, draft.ai.apiKey, runModelDiscovery]);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleFetchModels = async () => {
+    await runModelDiscovery(draft.ai.baseUrl, draft.ai.apiKey);
+  };
+
+  const handleQuickFillProvider = (preset: ProviderQuickFill) => {
+    autoPickModelRef.current = true;
+    setModels([]);
+    setDraft((d) => ({
+      ...d,
+      ai: {
+        ...d.ai,
+        baseUrl: preset.baseUrl,
+        apiKey: preset.isLocal ? "" : d.ai.apiKey,
+        model: preset.defaultModel ?? "",
+        visionModel: preset.defaultVisionModel ?? "",
+      },
+    }));
   };
 
   const handlePreviewVoice = async () => {
@@ -238,7 +592,7 @@ export function SettingsModal({
         previewAudioRef.current.pause();
         previewAudioRef.current = null;
       }
-      const isZh = /tingting|reed|chinese/i.test(draft.audio.ttsVoice);
+      const isZh = /tingting|reed|chinese|zh-cn|xiaoxiao|yunxi/i.test(draft.audio.ttsVoice);
       const res = await previewVoiceoverTts({
         text: isZh
           ? "欢迎来到 OpenVideo，这是你当前的默认配音预览。"
@@ -250,8 +604,10 @@ export function SettingsModal({
       });
       const audio = new Audio(`data:${res.mimeType};base64,${res.base64}`);
       previewAudioRef.current = audio;
-      setVoicePreviewStatus(`Playing (${res.engine} · ${res.durationSec.toFixed(1)}s)`);
-      audio.onended = () => setVoicePreviewStatus(`Played (${res.engine})`);
+      const engineText = res.engineLabel || res.engine;
+      const fallbackTag = res.fallback ? ` · Fallback: ${engineText}` : ` · ${engineText}`;
+      setVoicePreviewStatus(`Playing${fallbackTag} (${res.durationSec.toFixed(1)}s)`);
+      audio.onended = () => setVoicePreviewStatus(`Played${fallbackTag}`);
       await audio.play();
     } catch (e) {
       setVoicePreviewStatus(e instanceof Error ? e.message : "Preview failed");
@@ -351,7 +707,7 @@ export function SettingsModal({
 
         {/* Body */}
         {jsonMode ? (
-          <div className="settings-json-body">
+          <div key="json-mode" className="settings-json-body settings-tab-panel settings-tab-panel--fade">
             <div className="settings-json-toolbar">
               <div className="settings-seg">
                 <button
@@ -399,7 +755,7 @@ export function SettingsModal({
                     key={t.id}
                     type="button"
                     className={`settings-tab-btn ${active ? "active" : ""}`}
-                    onClick={() => setActiveTab(t.id)}
+                    onClick={() => handleSelectTab(t.id)}
                     data-testid={`settings-tab-${t.id}`}
                   >
                     <Icon size={14} />
@@ -410,137 +766,124 @@ export function SettingsModal({
             </nav>
 
             {/* Right Panel */}
-            <div className="settings-content">
+            <div ref={contentRef} className="settings-content">
+              <div
+                key={activeTab}
+                className={`settings-tab-panel settings-tab-panel--${tabDir}`}
+              >
               {activeTab === "ai" && (
                 <div>
                   <div className="settings-section-title">AI Provider &amp; Models</div>
                   <div className="settings-section-desc">
-                    Connect any OpenAI-compatible API, local CLI bridge, or Ollama instance.
-                  </div>
-
-                  <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          ai: {
-                            ...d.ai,
-                            baseUrl: "http://127.0.0.1:8787/v1",
-                            apiKey: "",
-                            model: "sonnet",
-                            visionModel: "haiku",
-                          },
-                        }))
-                      }
-                    >
-                      CLI Bridge (localhost:8787)
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          ai: {
-                            ...d.ai,
-                            baseUrl: "http://127.0.0.1:11434/v1",
-                            apiKey: "",
-                            model: "qwen2.5:14b",
-                          },
-                        }))
-                      }
-                    >
-                      Ollama Local
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          ai: {
-                            ...d.ai,
-                            baseUrl: "https://api.openai.com/v1",
-                            model: "gpt-4o",
-                            visionModel: "gpt-4o-mini",
-                          },
-                        }))
-                      }
-                    >
-                      OpenAI
-                    </button>
+                    Paste any OpenAI-compatible API Base URL and key. Models are fetched automatically from{" "}
+                    <code>/models</code>.
                   </div>
 
                   <div className="field-row">
-                    <label className="field-label">Base URL (OpenAI-compatible /v1)</label>
+                    <label className="field-label">Base URL</label>
                     <input
                       style={{ width: "100%" }}
+                      placeholder="https://api.openai.com/v1"
                       value={draft.ai.baseUrl}
                       onChange={(e) =>
                         setDraft((d) => ({ ...d, ai: { ...d.ai, baseUrl: e.target.value } }))
                       }
                     />
+                    <div className="settings-quickfill-row">
+                      <span className="settings-quickfill-label">Quick fill:</span>
+                      {PROVIDER_QUICK_FILLS.map((preset) => {
+                        const isActive =
+                          normalizeBaseUrl(draft.ai.baseUrl) === normalizeBaseUrl(preset.baseUrl);
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`settings-quickfill-chip ${isActive ? "active" : ""}`}
+                            onClick={() => handleQuickFillProvider(preset)}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div className="field-row">
                     <label className="field-label">
-                      API Key (leave empty for local CLI bridge / Ollama)
+                      API Key <span className="settings-label-muted">(optional for localhost)</span>
                     </label>
-                    <input
-                      type="password"
-                      style={{ width: "100%" }}
-                      placeholder="sk-... (optional for local bridge)"
-                      value={draft.ai.apiKey}
-                      onChange={(e) =>
-                        setDraft((d) => ({ ...d, ai: { ...d.ai, apiKey: e.target.value } }))
-                      }
-                    />
+                    <div className="settings-secret-wrap">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        style={{ width: "100%", paddingRight: 32 }}
+                        placeholder="sk-..."
+                        value={draft.ai.apiKey}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, ai: { ...d.ai, apiKey: e.target.value } }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="settings-secret-toggle"
+                        aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                        onClick={() => setShowApiKey((v) => !v)}
+                      >
+                        {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-model-status-bar">
+                    <div className="settings-model-status-text">
+                      <span className={`settings-status-dot ${aiFetchState}`} />
+                      <span>
+                        {aiStatus || "Enter a Base URL to discover available models"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={aiFetchState === "loading"}
+                      onClick={() => void handleFetchModels()}
+                    >
+                      <RefreshCw
+                        size={11}
+                        className={aiFetchState === "loading" ? "spin" : ""}
+                      />
+                      Refresh
+                    </button>
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                    <div className="field-row">
+                    <div className="field-row" style={{ marginBottom: 4 }}>
                       <label className="field-label">Director Model</label>
-                      {models.length > 0 ? (
-                        <StudioSelect
-                          ariaLabel="Director Model"
-                          value={draft.ai.model}
-                          options={models.map((m) => ({ value: m, label: m }))}
-                          onChange={(val) =>
-                            setDraft((d) => ({ ...d, ai: { ...d.ai, model: val } }))
-                          }
-                          minMenuWidth={200}
-                        />
-                      ) : (
-                        <input
-                          style={{ width: "100%" }}
-                          value={draft.ai.model}
-                          onChange={(e) =>
-                            setDraft((d) => ({ ...d, ai: { ...d.ai, model: e.target.value } }))
-                          }
-                        />
-                      )}
-                    </div>
-
-                    <div className="field-row">
-                      <label className="field-label">Vision Model</label>
-                      <input
-                        style={{ width: "100%" }}
-                        placeholder="Same as Director (or e.g. haiku)"
-                        value={draft.ai.visionModel}
-                        onChange={(e) =>
-                          setDraft((d) => ({ ...d, ai: { ...d.ai, visionModel: e.target.value } }))
+                      <ModelCombobox
+                        ariaLabel="Director Model"
+                        value={draft.ai.model}
+                        models={models}
+                        placeholder={models[0] || "Select or type model ID"}
+                        onChange={(val) =>
+                          setDraft((d) => ({ ...d, ai: { ...d.ai, model: val } }))
                         }
                       />
                     </div>
-                  </div>
 
-                  <div className="settings-inline-action">
-                    <button type="button" className="btn btn-sm" onClick={() => void handleFetchModels()}>
-                      <RefreshCw size={12} /> Test &amp; Fetch Models
-                    </button>
-                    <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>{aiStatus}</span>
+                    <div className="field-row" style={{ marginBottom: 4 }}>
+                      <label className="field-label">
+                        Vision Model <span className="settings-label-muted">(optional)</span>
+                      </label>
+                      <ModelCombobox
+                        ariaLabel="Vision Model"
+                        value={draft.ai.visionModel}
+                        models={models}
+                        placeholder="Same as Director"
+                        allowSameAsDirector
+                        directorModel={draft.ai.model}
+                        onChange={(val) =>
+                          setDraft((d) => ({ ...d, ai: { ...d.ai, visionModel: val } }))
+                        }
+                      />
+                    </div>
                   </div>
 
                   <div className="settings-divider" />
@@ -860,10 +1203,10 @@ export function SettingsModal({
                     <div className="settings-row-info">
                       <div className="settings-row-label">Default Voiceover Voice</div>
                       <div className="settings-row-hint">
-                        Used by <code>/voiceover</code>, Script TTS, and AI-narrated edits (OpenAI TTS or local macOS voice).
+                        Used by <code>/voiceover</code> and Script TTS. Free Neural voices need no API key; OpenAI voices fall back to Free Neural if unavailable; macOS voices run offline.
                       </div>
                     </div>
-                    <div style={{ width: 225 }}>
+                    <div style={{ width: 245 }}>
                       <StudioSelect
                         ariaLabel="Default Voiceover Voice"
                         value={draft.audio.ttsVoice}
@@ -871,7 +1214,7 @@ export function SettingsModal({
                         onChange={(val) =>
                           setDraft((d) => ({ ...d, audio: { ...d.audio, ttsVoice: val } }))
                         }
-                        minMenuWidth={240}
+                        minMenuWidth={270}
                       />
                     </div>
                   </div>
@@ -1351,6 +1694,9 @@ export function SettingsModal({
                           <span style={{ fontSize: 12.5, fontWeight: 600 }}>
                             OpenVideo v{updateState.currentVersion}
                           </span>
+                          {draft.updates.channel === "beta" && (
+                            <span className="settings-update-badge downloading">Beta channel</span>
+                          )}
                           {updateState.phase === "ready_to_restart" && updateState.update && (
                             <span className="settings-update-badge ready">
                               v{updateState.update.version} ready to install
@@ -1439,7 +1785,7 @@ export function SettingsModal({
                               updateState.phase === "downloading" ||
                               updateState.phase === "installing"
                             }
-                            onClick={() => void onCheckForUpdates?.()}
+                            onClick={() => void onCheckForUpdates?.(draft.updates.channel)}
                             data-testid="settings-check-updates-btn"
                           >
                             {updateState.phase === "checking" ||
@@ -1463,6 +1809,38 @@ export function SettingsModal({
                   )}
 
                   <div className="settings-row" style={{ marginTop: 10 }}>
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Update channel</div>
+                      <div className="settings-row-hint">
+                        Stable receives tagged releases; Beta auto-updates from every app build on <code>main</code>.
+                      </div>
+                    </div>
+                    <div className="settings-seg">
+                      {(
+                        [
+                          ["stable", "Stable"],
+                          ["beta", "Beta"],
+                        ] as Array<[UpdateChannel, string]>
+                      ).map(([val, lbl]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={draft.updates.channel === val ? "active" : ""}
+                          onClick={() =>
+                            setDraft((d) => ({
+                              ...d,
+                              updates: { ...d.updates, channel: val },
+                            }))
+                          }
+                          data-testid={`settings-update-channel-${val}`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
                     <div className="settings-row-info">
                       <div className="settings-row-label">Check for updates automatically</div>
                       <div className="settings-row-hint">
@@ -1501,6 +1879,7 @@ export function SettingsModal({
                   </div>
                 </div>
               )}
+              </div>
             </div>
           </div>
         )}

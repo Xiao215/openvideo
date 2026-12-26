@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   ConnectorConfig,
@@ -7,6 +7,7 @@ import type {
   Project,
   ProjectSettingsOverride,
   ResourceCandidate,
+  UpdateChannel,
 } from "@video-editor/shared";
 
 function isTauri(): boolean {
@@ -500,6 +501,9 @@ export async function previewVoiceoverTts(params: {
   base64: string;
   durationSec: number;
   engine: string;
+  engineLabel?: string;
+  voiceUsed?: string;
+  fallback?: boolean;
 }> {
   return postJson("/api/audio/tts-preview", params);
 }
@@ -534,6 +538,49 @@ export async function getUpdaterStatus(fallbackVersion: string): Promise<Updater
     platform,
     arch,
   };
+}
+
+export interface ChannelUpdateMetaPayload {
+  version: string;
+  currentVersion: string;
+  date: string | null;
+  body: string | null;
+  channel: UpdateChannel;
+}
+
+export type NativeDownloadEvent =
+  | { event: "Started"; data: { contentLength?: number | null } }
+  | { event: "Progress"; data: { chunkLength: number } }
+  | { event: "Finished" };
+
+export async function checkChannelUpdateNative(
+  channel: UpdateChannel
+): Promise<ChannelUpdateMetaPayload | null> {
+  if (!isTauri()) return null;
+  return invoke<ChannelUpdateMetaPayload | null>("check_channel_update", { channel });
+}
+
+export async function downloadChannelUpdateNative(
+  onEvent: (event: NativeDownloadEvent) => void
+): Promise<void> {
+  if (!isTauri()) return;
+  const channel = new Channel<NativeDownloadEvent>();
+  channel.onmessage = (msg) => onEvent(msg);
+  await invoke("download_channel_update", { onEvent: channel });
+}
+
+export async function installChannelUpdateNative(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("install_channel_update");
+}
+
+export async function clearStagedUpdateNative(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke("clear_staged_update");
+  } catch {
+    // ignore cleanup error
+  }
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

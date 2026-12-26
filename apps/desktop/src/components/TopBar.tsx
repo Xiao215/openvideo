@@ -152,12 +152,12 @@ export const TopBar = memo(function TopBar({
             onClick={onClickUpdate}
             title={
               updateState.phase === "ready_to_restart"
-                ? `OpenVideo v${updateState.update.version} is ready — click to restart and update`
+                ? `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is ready — click to restart and update`
                 : updateState.phase === "downloading"
                 ? `Downloading OpenVideo v${updateState.update.version}...`
                 : updateState.phase === "installing"
                 ? `Installing OpenVideo v${updateState.update.version} and restarting...`
-                : `OpenVideo v${updateState.update.version} is available`
+                : `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is available`
             }
             data-testid="topbar-update-btn"
           >

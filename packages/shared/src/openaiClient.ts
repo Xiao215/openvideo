@@ -70,12 +70,39 @@ export function resolveActiveModelName(params: {
 }
 
 export function normalizeBaseUrl(baseUrl: string): string {
-  const clean = baseUrl.trim().replace(/\/+$/, "");
-  if (clean.endsWith("/v1")) return clean;
+  let clean = baseUrl.trim().replace(/\/+$/, "");
+  if (!clean) return "";
   if (clean.endsWith("/chat/completions")) {
-    return clean.slice(0, -"/chat/completions".length);
+    clean = clean.slice(0, -"/chat/completions".length);
+  } else if (clean.endsWith("/models")) {
+    clean = clean.slice(0, -"/models".length);
+  }
+  clean = clean.replace(/\/+$/, "");
+  if (/\/(?:v\d+(?:alpha|beta)?(?:\/openai)?|openai)$/i.test(clean)) {
+    return clean;
   }
   return `${clean}/v1`;
+}
+
+const NON_CHAT_MODEL_RE =
+  /(?:^|[/:_-])(?:text-embedding|embedding|embed|whisper|tts|dall-e|gpt-image|imagen|moderation|omni-moderation|babbage|davinci|curie|ada|transcribe|realtime|sora|rerank)(?:$|[/:_.-])/i;
+
+/**
+ * Filter obvious non-chat utility models (embeddings, TTS, Whisper, image-gen, etc.)
+ * from a provider's `/v1/models` list. Falls back to the full deduplicated list if
+ * filtering would remove every model.
+ */
+export function filterChatModels(models: string[]): string[] {
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const raw of models) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    deduped.push(id);
+  }
+  const filtered = deduped.filter((id) => !NON_CHAT_MODEL_RE.test(id));
+  return filtered.length > 0 ? filtered : deduped;
 }
 
 export function extractFirstJsonObject(text: string): string | null {
@@ -162,10 +189,18 @@ function shouldUseLocalDevProxy(): boolean {
   );
 }
 
-export async function listOpenAiModels(cfg: OpenAiConfig): Promise<string[]> {
+export async function listOpenAiModels(
+  cfg: OpenAiConfig,
+  externalSignal?: AbortSignal
+): Promise<string[]> {
   if (!cfg.baseUrl.trim()) return [];
   const url = `${normalizeBaseUrl(cfg.baseUrl)}/models`;
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) return [];
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), 8_000);
   try {
     const res = shouldUseLocalDevProxy()
@@ -182,14 +217,21 @@ export async function listOpenAiModels(cfg: OpenAiConfig): Promise<string[]> {
           signal: controller.signal,
         });
     if (!res.ok) return [];
-    const data = (await res.json()) as { data?: Array<{ id?: string }> };
-    return (data.data ?? [])
-      .map((m) => m.id)
-      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    const data = (await res.json()) as {
+      data?: Array<{ id?: string }>;
+      models?: Array<{ id?: string; name?: string }>;
+    };
+    const rawList = Array.isArray(data.data)
+      ? data.data.map((m) => m.id)
+      : Array.isArray(data.models)
+      ? data.models.map((m) => m.id ?? m.name)
+      : [];
+    return rawList.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
   } catch {
     return [];
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 

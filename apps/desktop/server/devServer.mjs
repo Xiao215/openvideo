@@ -228,7 +228,8 @@ function discoverDefaultProject() {
       return dir;
     }
   }
-  return null;
+  const available = listAvailableProjects();
+  return available.length > 0 ? available[0].projectDir : null;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -344,7 +345,7 @@ const server = http.createServer(async (req, res) => {
             video_clips: [],
             audio_clips: [],
             overlays: [],
-            captions: [],
+            markers: [],
           },
         },
         active_branch: "main",

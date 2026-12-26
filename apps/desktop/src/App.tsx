@@ -10,6 +10,7 @@ import {
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
   BUILTIN_SKILLS,
+  CANVAS_PRESETS,
   canvasDimensionsForPreset,
   captionMediaBatch,
   captionVideoKeyframes,
@@ -83,6 +84,7 @@ import {
   type Timeline,
   type TimeRange,
   type TransitionKind,
+  type UpdateChannel,
   type VideoClip,
   type VisualReviewPassSummary,
   type VisualReviewReport,
@@ -404,7 +406,9 @@ export default function App() {
 
   const updaterRef = useRef<AppUpdaterController | null>(null);
   if (!updaterRef.current) {
-    updaterRef.current = createAppUpdaterController();
+    updaterRef.current = createAppUpdaterController({
+      initialChannel: appSettings.updates.channel,
+    });
   }
   const [updateState, setUpdateState] = useState<AppUpdateState>(() =>
     updaterRef.current!.getState()
@@ -449,27 +453,35 @@ export default function App() {
     if (!controller) return;
     const runCheck = () => {
       void controller.checkForUpdates({
+        channel: effectiveSettingsRef.current.updates.channel,
         silent: true,
         autoDownload: effectiveSettingsRef.current.updates.autoDownload,
       });
     };
     const startupTimer = window.setTimeout(runCheck, 5000);
-    const periodicTimer = window.setInterval(runCheck, 4 * 60 * 60 * 1000);
+    const periodicTimer = window.setInterval(
+      runCheck,
+      appSettings.updates.channel === "beta" ? 30 * 60 * 1000 : 4 * 60 * 60 * 1000
+    );
     return () => {
       window.clearTimeout(startupTimer);
       window.clearInterval(periodicTimer);
     };
-  }, [appSettings.updates.autoCheck]);
+  }, [appSettings.updates.autoCheck, appSettings.updates.channel]);
 
-  const handleCheckForUpdates = useCallback(async () => {
+  const handleCheckForUpdates = useCallback(async (channelOverride?: UpdateChannel) => {
     const controller = updaterRef.current;
     if (!controller) return;
+    const targetChannel = channelOverride ?? effectiveSettingsRef.current.updates.channel;
     const res = await controller.checkForUpdates({
+      channel: targetChannel,
       silent: false,
       autoDownload: effectiveSettingsRef.current.updates.autoDownload,
     });
     if (res.phase === "up_to_date") {
-      flashToast(`✓ OpenVideo v${res.currentVersion} is up to date`);
+      flashToast(
+        `✓ OpenVideo v${res.currentVersion} is up to date (${targetChannel === "beta" ? "Beta" : "Stable"})`
+      );
     }
   }, [flashToast]);
 
@@ -658,8 +670,22 @@ export default function App() {
             "**FFmpeg not detected on this machine.** Video indexing and MP4 export require FFmpeg & FFprobe.\n\n- **macOS:** `brew install ffmpeg`\n- **Windows:** `winget install Gyan.FFmpeg`\n- **Linux:** `sudo apt install ffmpeg`\n\nRestart OpenVideo after installing."
           );
         }
-        if (h.defaultProjectDir) {
-          const loaded = await loadProject(h.defaultProjectDir);
+        const lastDir = (() => {
+          try {
+            return localStorage.getItem("cutgraph.lastProjectDir") || "";
+          } catch {
+            return "";
+          }
+        })();
+        const listedDirs = new Set((h.projects ?? []).map((p) => p.projectDir));
+        const initialDir =
+          (lastDir && listedDirs.has(lastDir) ? lastDir : null) ??
+          h.defaultProjectDir ??
+          h.projects?.[0]?.projectDir ??
+          null;
+        if (initialDir) {
+          const loaded = await loadProject(initialDir);
+          projectRef.current = loaded;
           setProject(loaded);
         }
       })
@@ -1056,8 +1082,16 @@ export default function App() {
     const cleanUser = sanitizeAppSettings(nextUser);
     const prevMode = appSettings.director.defaultMode;
     const prevSkill = appSettings.director.defaultSkill;
+    const prevUpdateChannel = appSettings.updates.channel;
     setAppSettings(cleanUser);
     syncSettingsToLocalStorage(cleanUser);
+    if (prevUpdateChannel !== cleanUser.updates.channel && updaterRef.current) {
+      void updaterRef.current.checkForUpdates({
+        channel: cleanUser.updates.channel,
+        silent: true,
+        autoDownload: cleanUser.updates.autoDownload,
+      });
+    }
     if (cleanUser.director.defaultMode !== prevMode) {
       setAutonomy(cleanUser.director.defaultMode);
     }
@@ -2413,8 +2447,29 @@ export default function App() {
   }, [busy, queuedPrompts, executePromptNow]);
 
   const handleSendPrompt = useCallback(
-    (prompt: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) => {
-      if (!projectRef.current) return;
+    async (prompt: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) => {
+      if (!projectRef.current) {
+        try {
+          const preset = CANVAS_PRESETS[effectiveSettingsRef.current.studio.defaultCanvasPreset];
+          const blank = await createBlankProject({
+            name: "Untitled Cut",
+            width: preset.width,
+            height: preset.height,
+            fps: effectiveSettingsRef.current.studio.defaultFps,
+          });
+          projectRef.current = blank;
+          setProject(blank);
+          setAvailableProjects((prev) => [
+            { name: blank.name, projectDir: blank.project_dir, assetCount: 0 },
+            ...prev.filter((p) => p.projectDir !== blank.project_dir),
+          ]);
+        } catch (err) {
+          flashToast(
+            err instanceof Error ? `Could not start project: ${err.message}` : "Could not start project"
+          );
+          return;
+        }
+      }
       if (busyRef.current) {
         setQueuedPrompts((q) => [
           ...q,
@@ -3015,7 +3070,10 @@ export default function App() {
   const stableResolveHunk = useStableCallback((id: string, status: "accepted" | "rejected") => void handleResolveHunk(id, status));
   const stableAcceptAllDiff = useStableCallback(() => void handleAcceptAllDiff());
   const stableRejectAllDiff = useStableCallback(() => void handleRejectAllDiff());
-  const stableSendPrompt = useStableCallback((text: string, attachments?: ChatAttachment[]) => handleSendPrompt(text, attachments));
+  const stableSendPrompt = useStableCallback(
+    (text: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) =>
+      void handleSendPrompt(text, attachments, autonomyOverride)
+  );
   const stableCreateBranch = useStableCallback((name?: string) => handleCreateNamedBranch(name));
   const stableCompactChat = useStableCallback(() => handleCompactChat());
   const stableClearChat = useStableCallback(() => handleClearChat());

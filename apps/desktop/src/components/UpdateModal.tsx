@@ -94,6 +94,9 @@ export function UpdateModal({
             <span className={`update-version-chip next ${isReady ? "ready" : ""}`}>
               v{update.version}
             </span>
+            {update.channel === "beta" && (
+              <span className="settings-update-badge downloading">Beta</span>
+            )}
             {publishedLabel && (
               <span style={{ fontSize: 11, color: "var(--text-3)", marginLeft: "auto" }}>
                 Released {publishedLabel}

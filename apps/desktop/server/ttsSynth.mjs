@@ -3,24 +3,125 @@ import path from "node:path";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 const execFileAsync = promisify(execFile);
 
-function hasCjk(text) {
-  return /[\u4e00-\u9fff]/.test(text);
+export const OPENAI_TTS_VOICES = new Set([
+  "alloy",
+  "echo",
+  "fable",
+  "onyx",
+  "nova",
+  "shimmer",
+]);
+
+const AUTO_VOICE_ALIASES = new Set(["", "auto", "male", "female", "narrator"]);
+const EDGE_NEURAL_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$/;
+const CHAT_ONLY_HOST_RE =
+  /(?:127\.0\.0\.1|localhost):(?:8787|11434)|openrouter\.ai|generativelanguage\.googleapis\.com|api\.anthropic\.com|api\.deepseek\.com|api\.groq\.com/i;
+
+export function hasCjk(text) {
+  return /[\u4e00-\u9fff]/.test(String(text || ""));
 }
 
-function pickMacVoice(text, requestedVoice = "auto") {
+export function classifyRequestedVoice(requestedVoice = "auto") {
   const v = String(requestedVoice || "auto").trim();
-  if (v && v !== "auto" && v !== "male" && v !== "female" && v !== "narrator") {
+  const lower = v.toLowerCase();
+  if (AUTO_VOICE_ALIASES.has(lower)) return "auto";
+  if (OPENAI_TTS_VOICES.has(lower)) return "openai";
+  if (EDGE_NEURAL_VOICE_RE.test(v)) return "edge-neural";
+  return "local";
+}
+
+export function canTryOpenAiSpeech(openaiBaseUrl, openaiApiKey) {
+  const base = String(openaiBaseUrl || "").trim();
+  const key = String(openaiApiKey || "").trim();
+  if (!base || !key) return false;
+  if (CHAT_ONLY_HOST_RE.test(base)) return false;
+  return true;
+}
+
+function isMalePreference(requestedVoice) {
+  const lower = String(requestedVoice || "").toLowerCase();
+  return (
+    lower === "male" ||
+    lower === "narrator" ||
+    lower === "onyx" ||
+    lower === "echo" ||
+    lower === "fable" ||
+    /andrew|brian|ryan|yunxi|yunjian|daniel|reed/i.test(lower)
+  );
+}
+
+export function pickEdgeVoice(text, requestedVoice = "auto") {
+  const v = String(requestedVoice || "auto").trim();
+  if (EDGE_NEURAL_VOICE_RE.test(v)) return v;
+
+  const male = isMalePreference(v);
+  if (hasCjk(text)) {
+    return male ? "zh-CN-YunxiNeural" : "zh-CN-XiaoxiaoNeural";
+  }
+
+  const lower = v.toLowerCase();
+  if (lower === "fable") return "en-GB-RyanNeural";
+  if (lower === "shimmer") return "en-GB-SoniaNeural";
+  if (lower === "alloy") return "en-US-BrianMultilingualNeural";
+  if (male) return "en-US-AndrewMultilingualNeural";
+  return "en-US-AvaMultilingualNeural";
+}
+
+export function pickMacVoice(text, requestedVoice = "auto") {
+  const v = String(requestedVoice || "auto").trim();
+  const kind = classifyRequestedVoice(v);
+  // Honor explicit local macOS voice names directly; map auto/cloud/neural names to valid local voices.
+  if (kind === "local" && v) {
     return v;
   }
+
+  const male = isMalePreference(v);
   if (hasCjk(text)) {
-    if (v === "male" || v === "narrator") return "Reed (Chinese (China mainland))";
-    return "Tingting";
+    return male ? "Reed (Chinese (China mainland))" : "Tingting";
   }
-  if (v === "male" || v === "narrator") return "Daniel (English (UK))";
-  return "Samantha";
+  return male ? "Daniel (English (UK))" : "Samantha";
+}
+
+export function speedToEdgeRate(speed = 1.0) {
+  const clamped = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
+  const pct = Math.round((clamped - 1.0) * 100);
+  return `${pct >= 0 ? "+" : ""}${pct}%`;
+}
+
+export function resolveEngineOrder({ requestedVoice = "auto", openaiBaseUrl = "", openaiApiKey = "" }) {
+  const kind = classifyRequestedVoice(requestedVoice);
+  const openAiReady = canTryOpenAiSpeech(openaiBaseUrl, openaiApiKey);
+
+  if (kind === "local") {
+    return ["local"];
+  }
+  if (kind === "edge-neural") {
+    return ["edge-neural", "local"];
+  }
+  if (kind === "openai") {
+    return openAiReady ? ["openai", "edge-neural", "local"] : ["edge-neural", "local"];
+  }
+  // "auto": use OpenAI when an OpenAI speech endpoint + key is configured, otherwise Free Edge Neural -> Local
+  return openAiReady ? ["openai", "edge-neural", "local"] : ["edge-neural", "local"];
+}
+
+export function formatEngineLabel(engine) {
+  switch (engine) {
+    case "openai":
+      return "OpenAI TTS";
+    case "edge-neural":
+      return "Edge Neural (Free)";
+    case "macos-say":
+      return "macOS Offline";
+    case "espeak":
+      return "eSpeak Offline";
+    default:
+      return engine;
+  }
 }
 
 async function probeDurationSec(filePath) {
@@ -41,35 +142,160 @@ async function probeDurationSec(filePath) {
   }
 }
 
-async function tryOpenAiSpeech(text, outPath, { openaiBaseUrl, openaiApiKey, voice }) {
-  if (!openaiBaseUrl || !openaiApiKey) return false;
-  // Skip local chat-only CLI bridge
-  if (/127\.0\.0\.1:8787|localhost:8787/i.test(openaiBaseUrl)) return false;
+async function tryOpenAiSpeech(text, outPath, { openaiBaseUrl, openaiApiKey, voice, speed = 1.0 }) {
+  if (!canTryOpenAiSpeech(openaiBaseUrl, openaiApiKey)) return null;
   try {
-    const base = openaiBaseUrl.replace(/\/+$/, "");
+    const base = String(openaiBaseUrl).trim().replace(/\/+$/, "");
     const url = base.endsWith("/v1") ? `${base}/audio/speech` : `${base}/v1/audio/speech`;
+    const lower = String(voice || "").trim().toLowerCase();
+    const resolvedVoice = OPENAI_TTS_VOICES.has(lower)
+      ? lower
+      : isMalePreference(lower)
+      ? "onyx"
+      : "nova";
+    const clampedSpeed = Math.max(0.25, Math.min(4.0, Number(speed) || 1.0));
     const res = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${openaiApiKey}`,
+        Authorization: `Bearer ${String(openaiApiKey).trim()}`,
       },
       body: JSON.stringify({
         model: "tts-1",
-        voice: voice && ["alloy", "echo", "fable", "onyx", "nova", "shimmer"].includes(voice) ? voice : "nova",
+        voice: resolvedVoice,
+        speed: clampedSpeed,
         input: text,
         response_format: "mp3",
       }),
       signal: AbortSignal.timeout(15000),
     });
-    if (!res.ok) return false;
+    if (!res.ok) return null;
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength < 256) return false;
+    if (buf.byteLength < 256) return null;
     fs.writeFileSync(outPath, buf);
-    return true;
+    return { engine: "openai", voiceUsed: resolvedVoice };
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function tryEdgeNeuralSpeech(text, outPath, { voice, speed = 1.0 }) {
+  const edgeVoice = pickEdgeVoice(text, voice);
+  const rate = speedToEdgeRate(speed);
+  const tts = new MsEdgeTTS();
+  let timeoutId;
+  try {
+    const synthPromise = (async () => {
+      await tts.setMetadata(edgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
+      const { audioStream } = tts.toStream(text, { rate });
+      const chunks = [];
+      for await (const chunk of audioStream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    })();
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error("Edge TTS timed out")), 15000);
+    });
+    const buf = await Promise.race([synthPromise, timeoutPromise]);
+    if (!buf || buf.byteLength < 256) return null;
+    fs.writeFileSync(outPath, buf);
+    return { engine: "edge-neural", voiceUsed: edgeVoice };
+  } catch {
+    return null;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    try {
+      tts.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+async function synthesizeLocalSpeech(text, outPath, { voice, speed = 1.0 }) {
+  if (process.platform === "darwin") {
+    const macVoice = pickMacVoice(text, voice);
+    const rateWpm = Math.round(
+      Math.max(120, Math.min(260, (hasCjk(text) ? 195 : 180) * (Number(speed) || 1)))
+    );
+    try {
+      await execFileAsync(
+        "say",
+        ["-v", macVoice, "-r", String(rateWpm), "-o", outPath, "--", text],
+        { timeout: 25000 }
+      );
+      return { engine: "macos-say", voiceUsed: macVoice };
+    } catch {
+      // If a custom macOS voice isn't installed on this machine, fall back to system default voice
+      const safeFallback = hasCjk(text) ? "Tingting" : "Samantha";
+      await execFileAsync(
+        "say",
+        ["-v", safeFallback, "-r", String(rateWpm), "-o", outPath, "--", text],
+        { timeout: 25000 }
+      );
+      return { engine: "macos-say", voiceUsed: safeFallback };
+    }
+  }
+  await execFileAsync("espeak-ng", ["-w", outPath, text], { timeout: 25000 });
+  return { engine: "espeak", voiceUsed: "espeak-ng" };
+}
+
+async function synthesizeSegmentAudio({
+  text,
+  voice = "auto",
+  speed = 1.0,
+  openaiBaseUrl,
+  openaiApiKey,
+  tmpDir,
+  prefix = "seg",
+}) {
+  const requestedKind = classifyRequestedVoice(voice);
+  const order = resolveEngineOrder({ requestedVoice: voice, openaiBaseUrl, openaiApiKey });
+  const mp3Path = path.join(tmpDir, `${prefix}_cloud.mp3`);
+  const localPath = path.join(tmpDir, `${prefix}_local.aiff`);
+
+  for (const engine of order) {
+    if (engine === "openai") {
+      const res = await tryOpenAiSpeech(text, mp3Path, {
+        openaiBaseUrl,
+        openaiApiKey,
+        voice,
+        speed,
+      });
+      if (res) {
+        return {
+          srcPath: mp3Path,
+          engine: res.engine,
+          engineLabel: formatEngineLabel(res.engine),
+          voiceUsed: res.voiceUsed,
+          fallback: false,
+        };
+      }
+    } else if (engine === "edge-neural") {
+      const res = await tryEdgeNeuralSpeech(text, mp3Path, { voice, speed });
+      if (res) {
+        return {
+          srcPath: mp3Path,
+          engine: res.engine,
+          engineLabel: formatEngineLabel(res.engine),
+          voiceUsed: res.voiceUsed,
+          fallback: requestedKind === "openai",
+        };
+      }
+    } else if (engine === "local") {
+      const res = await synthesizeLocalSpeech(text, localPath, { voice, speed });
+      return {
+        srcPath: localPath,
+        engine: res.engine,
+        engineLabel: formatEngineLabel(res.engine),
+        voiceUsed: res.voiceUsed,
+        fallback: requestedKind === "openai" || requestedKind === "edge-neural",
+      };
+    }
+  }
+
+  throw new Error("Unable to synthesize speech with any available TTS engine");
 }
 
 /**
@@ -107,38 +333,22 @@ export async function synthesizeVoiceoverTrack({
     const cues = [];
     const wavFiles = [];
     let cursorEnd = 0;
+    let lastEngine = "edge-neural";
 
     for (let i = 0; i < cleanSegments.length; i++) {
       const seg = cleanSegments[i];
-      const rawOut = path.join(tmpDir, `raw_${i}.aiff`);
-      const cloudMp3 = path.join(tmpDir, `cloud_${i}.mp3`);
       const normWav = path.join(tmpDir, `seg_${i}.wav`);
 
-      const usedCloud = await tryOpenAiSpeech(seg.text, cloudMp3, {
+      const synth = await synthesizeSegmentAudio({
+        text: seg.text,
+        voice: seg.voice,
+        speed,
         openaiBaseUrl,
         openaiApiKey,
-        voice: seg.voice,
+        tmpDir,
+        prefix: `seg_${i}`,
       });
-
-      let srcPath = cloudMp3;
-      if (!usedCloud) {
-        if (process.platform === "darwin") {
-          const macVoice = pickMacVoice(seg.text, seg.voice);
-          const rateWpm = Math.round(
-            Math.max(120, Math.min(260, (hasCjk(seg.text) ? 195 : 180) * (Number(speed) || 1)))
-          );
-          await execFileAsync(
-            "say",
-            ["-v", macVoice, "-r", String(rateWpm), "-o", rawOut, "--", seg.text],
-            { timeout: 25000 }
-          );
-          srcPath = rawOut;
-        } else {
-          // Cross-platform fallback via espeak-ng if installed
-          await execFileAsync("espeak-ng", ["-w", rawOut, seg.text], { timeout: 25000 });
-          srcPath = rawOut;
-        }
-      }
+      lastEngine = synth.engine;
 
       // Apply warm broadcast vocal EQ & normalize cleanly to 48kHz stereo WAV
       await execFileAsync(
@@ -148,7 +358,7 @@ export async function synthesizeVoiceoverTrack({
           "-loglevel",
           "error",
           "-i",
-          srcPath,
+          synth.srcPath,
           "-af",
           "highpass=f=85,equalizer=f=210:t=q:w=1.2:g=2.2,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-18dB:ratio=2.8:attack=6:release=60,alimiter=limit=0.92",
           "-ar",
@@ -216,6 +426,7 @@ export async function synthesizeVoiceoverTrack({
       filePath: outMp3,
       filename,
       totalDurationSec: Math.round(totalDurationSec * 100) / 100,
+      engine: lastEngine,
       cues,
     };
   } finally {
@@ -237,34 +448,16 @@ export async function synthesizeVoicePreviewBase64({
   const sampleText = String(text || "").trim() || "Welcome to OpenVideo. This is a voiceover preview.";
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-tts-prev-"));
   try {
-    const rawOut = path.join(tmpDir, "raw.aiff");
-    const cloudMp3 = path.join(tmpDir, "cloud.mp3");
     const outMp3 = path.join(tmpDir, "preview.mp3");
-
-    const usedCloud = await tryOpenAiSpeech(sampleText, cloudMp3, {
+    const synth = await synthesizeSegmentAudio({
+      text: sampleText,
+      voice,
+      speed,
       openaiBaseUrl,
       openaiApiKey,
-      voice,
+      tmpDir,
+      prefix: "preview",
     });
-
-    let srcPath = cloudMp3;
-    if (!usedCloud) {
-      if (process.platform === "darwin") {
-        const macVoice = pickMacVoice(sampleText, voice);
-        const rateWpm = Math.round(
-          Math.max(120, Math.min(260, (hasCjk(sampleText) ? 195 : 180) * (Number(speed) || 1)))
-        );
-        await execFileAsync(
-          "say",
-          ["-v", macVoice, "-r", String(rateWpm), "-o", rawOut, "--", sampleText],
-          { timeout: 20000 }
-        );
-        srcPath = rawOut;
-      } else {
-        await execFileAsync("espeak-ng", ["-w", rawOut, sampleText], { timeout: 20000 });
-        srcPath = rawOut;
-      }
-    }
 
     await execFileAsync(
       "ffmpeg",
@@ -273,7 +466,7 @@ export async function synthesizeVoicePreviewBase64({
         "-loglevel",
         "error",
         "-i",
-        srcPath,
+        synth.srcPath,
         "-af",
         "highpass=f=85,equalizer=f=210:t=q:w=1.2:g=2.2,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-18dB:ratio=2.8:attack=6:release=60,alimiter=limit=0.92",
         "-ar",
@@ -296,7 +489,10 @@ export async function synthesizeVoicePreviewBase64({
       mimeType: "audio/mpeg",
       base64: buf.toString("base64"),
       durationSec: Math.round(dur * 100) / 100,
-      engine: usedCloud ? "openai" : process.platform === "darwin" ? "macos-say" : "espeak",
+      engine: synth.engine,
+      engineLabel: synth.engineLabel,
+      voiceUsed: synth.voiceUsed,
+      fallback: synth.fallback,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

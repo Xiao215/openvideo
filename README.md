@@ -146,6 +146,8 @@ Add these GitHub Actions secrets in **Settings → Secrets and variables → Act
 - `TAURI_SIGNING_PUBLIC_KEY`: contents of `~/.tauri/openvideo.key.pub`
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` *(optional)*: key password if you set one
 
+**Rolling Beta Channel:** Every app code push to `main` automatically builds a signed rolling pre-release (`beta` tag, versioned `nextPatch-beta.<run_number>`) via [`.github/workflows/beta.yml`](./.github/workflows/beta.yml). Switch **Settings → Integrations & App → Update channel** to **Beta** to auto-update from every new `main` build.
+
 ### 4. Connect Your AI Model
 Click the model pill in the top-right bar to configure any OpenAI-compatible provider:
 - **Ollama (local & free):** `http://127.0.0.1:11434/v1`

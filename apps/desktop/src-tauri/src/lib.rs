@@ -4,8 +4,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(desktop)]
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Manager;
+#[cfg(desktop)]
+use tauri_plugin_updater::UpdaterExt;
 use video_core::linter::{auto_fix_timeline, lint_timeline};
 use video_core::media::{fetch_audio_from_url, prepare_assets, IndexOptions};
 use video_core::render::{export_fcpxml, render_timeline_to_mp4, RenderOptions};
@@ -55,6 +59,46 @@ struct UpdaterStatus {
     platform: String,
     arch: String,
 }
+
+#[cfg(desktop)]
+const STABLE_UPDATER_ENDPOINT: &str =
+    "https://github.com/Xiao215/openvideo/releases/latest/download/latest.json";
+#[cfg(desktop)]
+const BETA_UPDATER_ENDPOINT: &str =
+    "https://github.com/Xiao215/openvideo/releases/download/beta/latest.json";
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelUpdateMeta {
+    version: String,
+    current_version: String,
+    date: Option<String>,
+    body: Option<String>,
+    channel: String,
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", content = "data")]
+enum UpdateDownloadEvent {
+    #[serde(rename_all = "camelCase")]
+    Started { content_length: Option<u64> },
+    #[serde(rename_all = "camelCase")]
+    Progress { chunk_length: usize },
+    Finished,
+}
+
+#[cfg(desktop)]
+struct StagedUpdate {
+    channel: String,
+    update: tauri_plugin_updater::Update,
+    bytes: Option<Vec<u8>>,
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct StagedUpdateState(Mutex<Option<StagedUpdate>>);
 
 #[derive(Debug, Clone, Serialize)]
 struct ReferenceChapter {
@@ -671,6 +715,157 @@ fn get_updater_status(app: tauri::AppHandle) -> UpdaterStatus {
     }
 }
 
+#[cfg(desktop)]
+fn normalize_update_channel(channel: &str) -> &'static str {
+    if channel.eq_ignore_ascii_case("beta") {
+        "beta"
+    } else {
+        "stable"
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn check_channel_update(
+    app: tauri::AppHandle,
+    channel: String,
+) -> Result<Option<ChannelUpdateMeta>, String> {
+    let normalized = normalize_update_channel(&channel);
+    let endpoint_str = if normalized == "beta" {
+        BETA_UPDATER_ENDPOINT
+    } else {
+        STABLE_UPDATER_ENDPOINT
+    };
+    let endpoint = tauri::Url::parse(endpoint_str).map_err(|e| e.to_string())?;
+
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let maybe_update = updater.check().await.map_err(|e| e.to_string())?;
+    let state = app.state::<StagedUpdateState>();
+
+    if let Some(update) = maybe_update {
+        let meta = ChannelUpdateMeta {
+            version: update.version.clone(),
+            current_version: update.current_version.clone(),
+            date: update.date.map(|d| d.to_string()),
+            body: update.body.clone(),
+            channel: normalized.to_string(),
+        };
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "Updater state lock poisoned".to_string())?;
+        let keep_existing_bytes = guard
+            .as_ref()
+            .is_some_and(|s| s.channel == normalized && s.update.version == update.version && s.bytes.is_some());
+        if !keep_existing_bytes {
+            *guard = Some(StagedUpdate {
+                channel: normalized.to_string(),
+                update,
+                bytes: None,
+            });
+        }
+        Ok(Some(meta))
+    } else {
+        if let Ok(mut guard) = state.0.lock() {
+            *guard = None;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn download_channel_update(
+    app: tauri::AppHandle,
+    on_event: tauri::ipc::Channel<UpdateDownloadEvent>,
+) -> Result<(), String> {
+    let state = app.state::<StagedUpdateState>();
+    let (update, expected_version, expected_channel, already_downloaded) = {
+        let guard = state
+            .0
+            .lock()
+            .map_err(|_| "Updater state lock poisoned".to_string())?;
+        let staged = guard
+            .as_ref()
+            .ok_or_else(|| "No pending update to download".to_string())?;
+        (
+            staged.update.clone(),
+            staged.update.version.clone(),
+            staged.channel.clone(),
+            staged.bytes.is_some(),
+        )
+    };
+
+    if already_downloaded {
+        let _ = on_event.send(UpdateDownloadEvent::Finished);
+        return Ok(());
+    }
+
+    let mut first_chunk = true;
+    let bytes = update
+        .download(
+            |chunk_length, content_length| {
+                if first_chunk {
+                    first_chunk = false;
+                    let _ = on_event.send(UpdateDownloadEvent::Started { content_length });
+                }
+                let _ = on_event.send(UpdateDownloadEvent::Progress { chunk_length });
+            },
+            || {
+                let _ = on_event.send(UpdateDownloadEvent::Finished);
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "Updater state lock poisoned".to_string())?;
+    if let Some(staged) = guard.as_mut() {
+        if staged.update.version == expected_version && staged.channel == expected_channel {
+            staged.bytes = Some(bytes);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn install_channel_update(app: tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<StagedUpdateState>();
+    let (update, bytes) = {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "Updater state lock poisoned".to_string())?;
+        let staged = guard
+            .take()
+            .ok_or_else(|| "No staged update ready to install".to_string())?;
+        let bytes = staged
+            .bytes
+            .ok_or_else(|| "Update payload has not finished downloading".to_string())?;
+        (staged.update, bytes)
+    };
+
+    update.install(&bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn clear_staged_update(app: tauri::AppHandle) {
+    if let Ok(mut guard) = app.state::<StagedUpdateState>().0.lock() {
+        *guard = None;
+    }
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
@@ -708,7 +903,9 @@ pub fn run() {
                 updater_builder = updater_builder.pubkey(trimmed);
             }
         }
-        builder.plugin(updater_builder.build())
+        builder
+            .manage(StagedUpdateState::default())
+            .plugin(updater_builder.build())
     };
 
     builder
@@ -728,6 +925,10 @@ pub fn run() {
             render_mp4,
             export_xml,
             get_updater_status,
+            check_channel_update,
+            download_channel_update,
+            install_channel_update,
+            clear_staged_update,
             open_external_url,
         ])
         .run(tauri::generate_context!())
