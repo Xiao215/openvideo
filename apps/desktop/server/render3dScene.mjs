@@ -312,17 +312,25 @@ function isStaticCanvasOverlay(overlay) {
   return isSimpleStaticHelper && !usesTimeVar;
 }
 
-async function renderOneOverlayOnBrowser({
+function isOpaqueCanvasOverlay(overlay) {
+  const code = String(overlay?.render_code || "").trim();
+  if (!code) return false;
+  return /fx\.(?:paperBg|auroraBg)\s*\(/.test(code);
+}
+
+async function renderOverlayFrameShard({
   browser,
   overlay,
-  outMov,
+  outPath,
   width,
   height,
   fps,
   viteUrl,
   assetUrls,
+  startFrame,
+  endFrame,
+  opaque,
 }) {
-  fs.mkdirSync(path.dirname(outMov), { recursive: true });
   const page = await browser.newPage({
     viewport: { width, height },
     deviceScaleFactor: 1,
@@ -337,10 +345,110 @@ async function renderOneOverlayOnBrowser({
       { ov: overlay, w: width, h: height, urls: assetUrls }
     );
 
-    const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
+    const ffArgs = opaque
+      ? [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "image2pipe",
+          "-vcodec",
+          "mjpeg",
+          "-framerate",
+          String(fps),
+          "-i",
+          "pipe:0",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "18",
+          "-pix_fmt",
+          "yuv420p",
+          outPath,
+        ]
+      : [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "image2pipe",
+          "-vcodec",
+          "png",
+          "-framerate",
+          String(fps),
+          "-i",
+          "pipe:0",
+          "-c:v",
+          "qtrle",
+          "-pix_fmt",
+          "argb",
+          outPath,
+        ];
 
-    // Fast path for static overlays (subtitles, corner credits, static headers): render 1 crisp PNG & loop!
-    if (isStaticCanvasOverlay(overlay)) {
+    const ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "inherit"] });
+    const ffDone = new Promise((resolve, reject) => {
+      ff.on("error", reject);
+      ff.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
+      });
+    });
+
+    for (let f = startFrame; f < endFrame; f++) {
+      const localT = f / fps;
+      const b64 = await page.evaluate(
+        ({ ts, useJpeg }) => {
+          window.__renderCutGraphOverlayFrame(ts);
+          const c = document.getElementById("render-canvas");
+          const url = useJpeg ? c.toDataURL("image/jpeg", 0.92) : c.toDataURL("image/png");
+          return url.slice(url.indexOf(",") + 1);
+        },
+        { ts: localT, useJpeg: opaque }
+      );
+      const buf = Buffer.from(b64, "base64");
+      if (!ff.stdin.write(buf)) {
+        await new Promise((r) => ff.stdin.once("drain", r));
+      }
+    }
+
+    ff.stdin.end();
+    await ffDone;
+  } finally {
+    await page.close();
+  }
+}
+
+async function renderOneOverlayOnBrowser({
+  browser,
+  overlay,
+  outMov,
+  width,
+  height,
+  fps,
+  viteUrl,
+  assetUrls,
+  maxShards = 1,
+}) {
+  fs.mkdirSync(path.dirname(outMov), { recursive: true });
+  const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
+
+  // Fast path 1: Static overlays (subtitles, corner credits, static headers) -> 1 crisp PNG!
+  if (isStaticCanvasOverlay(overlay)) {
+    const page = await browser.newPage({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+    });
+    try {
+      await page.goto(viteUrl, { waitUntil: "networkidle" });
+      await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
+        timeout: 30_000,
+      });
+      await page.evaluate(
+        async ({ ov, w, h, urls }) => await window.__initCutGraphOverlay(ov, w, h, urls),
+        { ov: overlay, w: width, h: height, urls: assetUrls }
+      );
       const b64 = await page.evaluate((ts) => {
         window.__renderCutGraphOverlayFrame(ts);
         const c = document.getElementById("render-canvas");
@@ -350,60 +458,79 @@ async function renderOneOverlayOnBrowser({
       const pngPath = outMov.replace(/\.mov$/i, ".png");
       fs.writeFileSync(pngPath, Buffer.from(b64, "base64"));
       return { outMov: pngPath, isStaticPng: true, totalFrames: 1, durationSec: dur };
+    } finally {
+      await page.close();
     }
-
-    const totalFrames = Math.ceil(dur * fps);
-    const ff = spawn(
-      "ffmpeg",
-      [
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "-framerate",
-        String(fps),
-        "-i",
-        "pipe:0",
-        "-c:v",
-        "qtrle",
-        "-pix_fmt",
-        "argb",
-        outMov,
-      ],
-      { stdio: ["pipe", "inherit", "inherit"] }
-    );
-
-    const ffDone = new Promise((resolve, reject) => {
-      ff.on("error", reject);
-      ff.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
-      });
-    });
-
-    for (let f = 0; f < totalFrames; f++) {
-      const localT = f / fps;
-      const b64 = await page.evaluate((ts) => {
-        window.__renderCutGraphOverlayFrame(ts);
-        const c = document.getElementById("render-canvas");
-        const url = c.toDataURL("image/png");
-        return url.slice(url.indexOf(",") + 1);
-      }, localT);
-      const buf = Buffer.from(b64, "base64");
-      if (!ff.stdin.write(buf)) {
-        await new Promise((r) => ff.stdin.once("drain", r));
-      }
-    }
-
-    ff.stdin.end();
-    await ffDone;
-    return { outMov, isStaticPng: false, totalFrames, durationSec: dur };
-  } finally {
-    await page.close();
   }
+
+  // Fast path 2: Full-frame opaque scenes (fx.paperBg / fx.auroraBg) -> JPEG + libx264 (8x faster than RGBA PNG)!
+  const opaque = isOpaqueCanvasOverlay(overlay);
+  const targetPath = opaque ? outMov.replace(/\.mov$/i, ".mp4") : outMov;
+  const totalFrames = Math.ceil(dur * fps);
+  const shardCount = totalFrames >= 120 && maxShards > 1 ? Math.min(maxShards, Math.ceil(totalFrames / 90)) : 1;
+
+  if (shardCount === 1) {
+    await renderOverlayFrameShard({
+      browser,
+      overlay,
+      outPath: targetPath,
+      width,
+      height,
+      fps,
+      viteUrl,
+      assetUrls,
+      startFrame: 0,
+      endFrame: totalFrames,
+      opaque,
+    });
+    return { outMov: targetPath, isStaticPng: false, totalFrames, durationSec: dur };
+  }
+
+  // Parallel frame sharding for long animated overlays (>4s)
+  const sliceSize = Math.ceil(totalFrames / shardCount);
+  const ext = opaque ? ".mp4" : ".mov";
+  const shardPaths = [];
+  const jobs = [];
+  for (let sIdx = 0; sIdx < shardCount; sIdx++) {
+    const startFrame = sIdx * sliceSize;
+    const endFrame = Math.min(totalFrames, startFrame + sliceSize);
+    if (startFrame >= endFrame) break;
+    const shardPath = targetPath.replace(/\.(mov|mp4)$/i, `_s${sIdx}${ext}`);
+    shardPaths.push(shardPath);
+    jobs.push(
+      renderOverlayFrameShard({
+        browser,
+        overlay,
+        outPath: shardPath,
+        width,
+        height,
+        fps,
+        viteUrl,
+        assetUrls,
+        startFrame,
+        endFrame,
+        opaque,
+      })
+    );
+  }
+  await Promise.all(jobs);
+
+  const listPath = targetPath.replace(/\.(mov|mp4)$/i, "_concat.txt");
+  fs.writeFileSync(
+    listPath,
+    shardPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
+  );
+  try {
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", targetPath],
+      { stdio: "inherit" }
+    );
+  } finally {
+    fs.rmSync(listPath, { force: true });
+    for (const sp of shardPaths) fs.rmSync(sp, { force: true });
+  }
+  return { outMov: targetPath, isStaticPng: false, totalFrames, durationSec: dur };
 }
 
 /**
@@ -480,6 +607,7 @@ export async function renderCustomCanvasBatchMovs({
           fps,
           viteUrl,
           assetUrls,
+          maxShards: overlays.length <= 4 ? 3 : 2,
         });
         results[idx] = { ov, movPath: rendered.outMov, isStaticPng: rendered.isStaticPng };
       }

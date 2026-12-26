@@ -1004,19 +1004,33 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
     ctx.save();
     if (style === "clean") {
-      // Unboxed editorial / documentary cinema subtitle with soft feathered shadow (zero box, zero cartoon outline)
+      // Unboxed editorial / documentary cinema subtitle with soft dark readability halo (crisp over both dark space AND bright paper/sky!)
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
+      const mainFont = `600 ${Math.round(34 * s)}px ${CJK_SANS}`;
+      ctx.font = mainFont;
+      const mainW = Math.min(w * 0.88, ctx.measureText(primary).width);
+      // Soft feathered radial-like dark scrim strictly behind text so white letters never vanish on light paper maps
+      const padX = 56 * s;
+      const padY = secondary ? 46 * s : 28 * s;
+      const scrimY = secondary ? cy - 8 * s : cy;
+      const grad = ctx.createRadialGradient(w / 2, scrimY, mainW * 0.08, w / 2, scrimY, mainW * 0.56 + padX);
+      grad.addColorStop(0, "rgba(8, 10, 16, 0.52)");
+      grad.addColorStop(0.75, "rgba(8, 10, 16, 0.24)");
+      grad.addColorStop(1, "rgba(8, 10, 16, 0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(w / 2 - mainW * 0.6 - padX, scrimY - padY, (mainW * 0.6 + padX) * 2, padY * 2);
+
+      ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
       ctx.shadowBlur = 14 * s;
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 2 * s;
       if (secondary) {
         ctx.font = `500 ${Math.round(21 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
+        ctx.fillStyle = "rgba(226, 232, 240, 0.95)";
         ctx.fillText(secondary, w / 2, cy - 26 * s, w * 0.86);
       }
-      ctx.font = `600 ${Math.round(34 * s)}px ${CJK_SANS}`;
+      ctx.font = mainFont;
       ctx.fillStyle = "#ffffff";
       ctx.fillText(primary, w / 2, secondary ? cy + 10 * s : cy, w * 0.88);
     } else if (style === "capsule") {

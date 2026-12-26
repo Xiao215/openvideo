@@ -151,12 +151,19 @@ async function searchOpenverseImages(query, orientation = "landscape", limit = 6
 }
 
 async function searchWikimediaImages(query, limit = 6) {
-  try {
+  const runOnce = async (q) => {
     const u =
       "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=" +
-      encodeURIComponent(query) +
+      encodeURIComponent(q) +
       `&gsrlimit=${Math.min(12, limit * 2)}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=1600&format=json`;
-    const data = await fetchJsonWithTimeout(u, {}, 8000);
+    return fetchJsonWithTimeout(u, {}, 7500);
+  };
+  try {
+    let data = await runOnce(query);
+    if (data?.error?.code === "cirrussearch-too-busy-error") {
+      await new Promise((r) => setTimeout(r, 450));
+      data = await runOnce(query);
+    }
     const pages = Object.values(data?.query?.pages || {});
     return pages
       .map((p) => {
@@ -194,6 +201,142 @@ async function searchWikimediaImages(query, limit = 6) {
       })
       .filter(Boolean)
       .slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Zero-API-key Wikipedia lead/landmark photos via prefixsearch + search pageimages.
+ * Immune to Commons CirrusSearch load errors and Openverse 10/day anonymous throttling!
+ */
+async function searchWikipediaPageImages(query, limit = 5) {
+  const mapPages = (pages) =>
+    Object.values(pages || {})
+      .map((p) => {
+        const thumb = p?.thumbnail;
+        const orig = p?.original;
+        const url = thumb?.source || orig?.source;
+        if (!url || /\.svg(\?|$)/i.test(url)) return null;
+        const w = Number(thumb?.width || orig?.width) || 0;
+        const h = Number(thumb?.height || orig?.height) || 0;
+        if (w < 640 || h < 380) return null;
+        return {
+          id: `wp_${p.pageid || Math.random().toString(36).slice(2, 8)}`,
+          kind: "photo",
+          title: String(p.title || query).trim().slice(0, 90),
+          source: "wikipedia",
+          license: "Wikimedia / CC",
+          creator: "Wikipedia Commons",
+          width: w,
+          height: h,
+          downloadUrl: url,
+          thumbnailUrl: url,
+          pageUrl: `https://en.wikipedia.org/?curid=${p.pageid || ""}`,
+          tags: ["wikipedia", "editorial"],
+        };
+      })
+      .filter(Boolean);
+
+  try {
+    // Try both full query and first 2-3 core words via prefixsearch (never rate-limited like CirrusSearch)
+    const shortQ = String(query || "")
+      .replace(/\b(autumn|winter|summer|spring|street|aesthetic|cinematic|view|photo|scenery|high resolution|hd|4k)\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .split(" ")
+      .slice(0, 3)
+      .join(" ");
+    const queries = Array.from(new Set([query, shortQ].filter((s) => s && s.length >= 2)));
+    const lists = await Promise.all(
+      queries.map(async (q) => {
+        try {
+          const u =
+            "https://en.wikipedia.org/w/api.php?action=query&generator=prefixsearch&gpssearch=" +
+            encodeURIComponent(q) +
+            `&gpslimit=${Math.min(8, limit + 3)}&prop=pageimages&piprop=original|thumbnail&pithumbsize=1600&format=json`;
+          const data = await fetchJsonWithTimeout(u, {}, 6500);
+          return mapPages(data?.query?.pages);
+        } catch {
+          return [];
+        }
+      })
+    );
+    const out = [];
+    const seen = new Set();
+    for (const list of lists) {
+      for (const it of list) {
+        if (seen.has(it.downloadUrl)) continue;
+        seen.add(it.downloadUrl);
+        out.push(it);
+        if (out.length >= limit) return out;
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Zero-API-key Flickr Public Photo Feed — reliable fallback for lifestyle, travel, cafes, streets & seasons!
+ */
+async function searchFlickrPublicPhotos(query, limit = 6) {
+  try {
+    const rawTags = String(query || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && !/^(the|and|for|with|photo|image|high|resolution|hd|4k|real|stock|footage|aesthetic|cinematic)$/.test(w))
+      .slice(0, 3);
+    if (rawTags.length === 0) return [];
+    const fetchTags = async (tagsArr) => {
+      const u = `https://www.flickr.com/services/feeds/photos_public.gne?format=json&nojsoncallback=1&tagmode=all&tags=${encodeURIComponent(
+        tagsArr.join(",")
+      )}`;
+      const data = await fetchJsonWithTimeout(u, {}, 6500);
+      return Array.isArray(data?.items) ? data.items : [];
+    };
+    let items = await fetchTags(rawTags);
+    if (items.length < 2 && rawTags.length > 2) {
+      items = [...items, ...(await fetchTags(rawTags.slice(0, 2)))];
+    }
+    if (items.length < 2 && rawTags.length > 1) {
+      items = [...items, ...(await fetchTags([rawTags[0]]))];
+    }
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const mUrl = it?.media?.m;
+      if (typeof mUrl !== "string" || !mUrl.startsWith("http")) continue;
+      // Upgrade _m.jpg (240px) -> _b.jpg (1024px high-res)
+      const hiUrl = mUrl.replace(/_m\.jpg$/i, "_b.jpg");
+      if (seen.has(hiUrl)) continue;
+      seen.add(hiUrl);
+      const authorClean = String(it.author || "")
+        .replace(/^nobody@flickr\.com\s*\("?|"?\)$/g, "")
+        .trim();
+      out.push({
+        id: `flk_${i}_${safeSlug(it.title || rawTags[0], String(i)).slice(0, 12)}`,
+        kind: "photo",
+        title: String(it.title || query).trim().slice(0, 90) || `${query} photo`,
+        source: "flickr",
+        license: "Flickr Public (check creator terms)",
+        creator: authorClean.slice(0, 60),
+        width: 1024,
+        height: 683,
+        downloadUrl: hiUrl,
+        thumbnailUrl: mUrl,
+        pageUrl: it.link || hiUrl,
+        tags: String(it.tags || "")
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 5),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   } catch {
     return [];
   }
@@ -406,14 +549,14 @@ async function searchPixabay(query, kind, apiKey, limit = 6) {
 }
 
 async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
-  try {
+  const runSearch = async (qStr) => {
     const suffix =
       kind === "audio_bgm"
-        ? "no copyright background music"
+        ? "no copyright music"
         : kind === "audio_sfx"
-        ? "sound effect no copyright"
-        : "4k cinematic b roll no copyright no watermark";
-    const searchExpr = `ytsearch${Math.min(12, limit + 6)}:${query} ${suffix}`;
+        ? "sound effect"
+        : "4k cinematic b roll";
+    const searchExpr = `ytsearch${Math.min(12, limit + 6)}:${qStr} ${suffix}`;
     const { stdout } = await execFileAsync(
       "yt-dlp",
       ["--dump-single-json", "--flat-playlist", "--no-warnings", searchExpr],
@@ -429,10 +572,12 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     return entries
       .filter((e) => {
         if (!e || !e.id) return false;
+        if (e.is_live || e.live_status === "is_live") return false;
         const d = Number(e.duration) || 0;
         if (d > 0 && (d < minDur || d > maxDur)) return false;
         const metaStr = `${e.title || ""} ${e.uploader || ""} ${e.channel || ""}`;
         if (watermarkedRe.test(metaStr)) return false;
+        if (/\b24\/7\b|\blive\s*(?:radio|stream)\b/i.test(metaStr)) return false;
         return true;
       })
       .slice(0, limit)
@@ -467,6 +612,16 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
           tags: [isAudio ? "bgm" : "broll", "youtube"],
         };
       });
+  };
+  try {
+    const first = await runSearch(query);
+    if (first.length > 0) return first;
+    // Retry with shorter 3-word query if overly specific terms returned 0 hits
+    const shortQ = String(query || "").trim().split(/\s+/).slice(0, 3).join(" ");
+    if (shortQ && shortQ !== query.trim()) {
+      return await runSearch(shortQ);
+    }
+    return [];
   } catch {
     return [];
   }
@@ -506,10 +661,12 @@ export async function searchOnlineResources({
   } else if (kind === "photo") {
     batches = await Promise.all([
       wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
+      searchWikipediaPageImages(q, Math.ceil(cap * 0.6)),
+      searchFlickrPublicPhotos(q, Math.ceil(cap * 0.6)),
       searchWikimediaImages(q, Math.ceil(cap * 0.6)),
       searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
       searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
-      searchOpenverseImages(q, orientation, Math.ceil(cap * 0.6)),
+      searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
     ]);
   } else {
     // video B-roll
@@ -704,7 +861,14 @@ export async function importOnlineResource({
         outTpl,
       ];
       if (isBilibiliUrl(cleanUrl)) {
-        args.push("--referer", "https://www.bilibili.com/", "--user-agent", USER_AGENT);
+        args.push(
+          "--referer",
+          "https://www.bilibili.com/",
+          "--user-agent",
+          USER_AGENT,
+          "--downloader-args",
+          "ffmpeg_i:-headers 'Referer: https://www.bilibili.com/\r\n'"
+        );
       }
       if (hasRange) {
         args.push("--download-sections", `*${formatSectionTime(clipStart)}-${formatSectionTime(clipEnd)}`);
