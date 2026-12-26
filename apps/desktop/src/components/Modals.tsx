@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Download, FileCode2, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 import { listOpenAiModels, type OpenAiConfig } from "@video-editor/shared";
-import { isDesktopApp, mediaUrl, pickFolderDialog } from "../api/studioApi";
+import { isDesktopApp, mediaUrl, pickFolderDialog, type RenderProgressEvent } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
 export function OpenFolderModal({
@@ -396,7 +396,7 @@ export function ExportModal({
   defaultCrf?: number;
   defaultExportDir?: string;
   onAcceptAllDiff?: () => Promise<void>;
-  onRenderMp4: (crf: number) => Promise<string>;
+  onRenderMp4: (crf: number, onProgress?: (ev: RenderProgressEvent) => void) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
 }) {
@@ -404,6 +404,7 @@ export function ExportModal({
   const [copiedCredits, setCopiedCredits] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [liveProgress, setLiveProgress] = useState<RenderProgressEvent | null>(null);
   const [renderedPath, setRenderedPath] = useState("");
   const [xmlPath, setXmlPath] = useState("");
   const [err, setErr] = useState("");
@@ -420,27 +421,33 @@ export function ExportModal({
     return () => window.clearInterval(id);
   }, [busy]);
 
-  const renderStage =
-    elapsedSec < 2.5
-      ? "Preparing timeline & video clips…"
-      : elapsedSec < 7
-      ? "Compositing transitions, FX & audio mix…"
-      : "Finalizing MP4 video…";
-  const renderPct = Math.min(94, Math.round(12 + (1 - Math.exp(-elapsedSec / 8)) * 82));
+  const hasRealProgress = Boolean(liveProgress && liveProgress.percent > 0);
+  const renderStage = liveProgress?.stage || "Starting export…";
+  const renderDetail = liveProgress?.detail || "";
+  const renderPct = hasRealProgress ? Math.max(1, Math.min(100, liveProgress!.percent)) : 0;
+  const etaLabel =
+    typeof liveProgress?.etaSec === "number" && liveProgress.etaSec > 0
+      ? liveProgress.etaSec >= 60
+        ? `~${Math.floor(liveProgress.etaSec / 60)}m ${liveProgress.etaSec % 60}s left`
+        : `~${liveProgress.etaSec}s left`
+      : "";
 
   const handleRender = async (acceptPendingFirst = false) => {
     setBusy(true);
+    setLiveProgress({ status: "running", percent: 1, stage: "Preparing project & timeline…", detail: "" });
     setErr("");
     try {
       if (acceptPendingFirst && onAcceptAllDiff) {
+        setLiveProgress({ status: "running", percent: 2, stage: "Applying pending edits…", detail: "" });
         await onAcceptAllDiff();
       }
-      const out = await onRenderMp4(crf);
+      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev));
       setRenderedPath(out);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+      setLiveProgress(null);
     }
   };
 
@@ -526,12 +533,32 @@ export function ExportModal({
             <div className="export-progress-head">
               <span>{renderStage}</span>
               <span style={{ fontVariantNumeric: "tabular-nums", color: "var(--text-2)" }}>
-                {renderPct}% · {elapsedSec.toFixed(1)}s
+                {hasRealProgress ? `${renderPct}% · ` : ""}
+                {elapsedSec.toFixed(1)}s{etaLabel ? ` · ${etaLabel}` : ""}
               </span>
             </div>
             <div className="export-progress-track">
-              <div className="export-progress-fill" style={{ width: `${renderPct}%` }} />
+              <div
+                className="export-progress-fill"
+                style={{ width: `${Math.max(4, renderPct)}%` }}
+              />
             </div>
+            {renderDetail && (
+              <div
+                style={{
+                  marginTop: 5,
+                  fontSize: 11,
+                  color: "var(--text-3)",
+                  fontVariantNumeric: "tabular-nums",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={renderDetail}
+              >
+                {renderDetail}
+              </div>
+            )}
           </div>
         )}
 

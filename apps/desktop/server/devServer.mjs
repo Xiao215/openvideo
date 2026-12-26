@@ -1,7 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
@@ -98,6 +98,76 @@ async function readJsonBody(req) {
     err.statusCode = 400;
     throw err;
   }
+}
+
+const renderJobs = new Map();
+
+function updateRenderJob(renderId, patch) {
+  if (!renderId) return;
+  const now = Date.now();
+  const prev = renderJobs.get(renderId) || {
+    id: renderId,
+    startedAt: now,
+    status: "running",
+    percent: 0,
+    stage: "Starting export…",
+    detail: "",
+    etaSec: null,
+  };
+  const next = {
+    ...prev,
+    ...patch,
+    updatedAt: now,
+  };
+  renderJobs.set(renderId, next);
+  // Prune completed jobs older than 10 minutes
+  if (renderJobs.size > 40) {
+    for (const [k, v] of renderJobs.entries()) {
+      if (now - (v.updatedAt || now) > 10 * 60 * 1000) renderJobs.delete(k);
+    }
+  }
+}
+
+function runFfmpegWithProgress(args, totalDurationSec, onProgress) {
+  return new Promise((resolve, reject) => {
+    const fullArgs = ["-progress", "pipe:1", "-nostats", ...args];
+    const child = spawn("ffmpeg", fullArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let curSpeed = "";
+    const safeDur = Math.max(0.5, Number(totalDurationSec) || 10);
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() || "";
+      for (const line of lines) {
+        const idx = line.indexOf("=");
+        if (idx === -1) continue;
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k === "speed" && v && v !== "N/A") {
+          curSpeed = v;
+        } else if (k === "out_time_us" || k === "out_time_ms") {
+          const us = Number(v);
+          if (Number.isFinite(us) && us >= 0) {
+            const curSec = us / 1_000_000;
+            const frac = Math.max(0, Math.min(1, curSec / safeDur));
+            if (onProgress) onProgress({ curSec, totalSec: safeDur, frac, speed: curSpeed });
+          }
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+      if (stderrBuf.length > 16000) stderrBuf = stderrBuf.slice(-16000);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}${stderrBuf ? `: ${stderrBuf.trim().slice(-400)}` : ""}`));
+    });
+  });
 }
 
 function safeJsonStringify(obj, space = 2) {
@@ -418,8 +488,39 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { project, report });
     }
 
+    if (req.method === "GET" && pathname === "/api/render/progress") {
+      const renderId = url.searchParams.get("id") || "";
+      const job = renderId ? renderJobs.get(renderId) : null;
+      if (!job) {
+        return sendJson(res, 200, {
+          ok: true,
+          found: false,
+          status: "running",
+          percent: 0,
+          stage: "Starting export…",
+          detail: "",
+          elapsedSec: 0,
+          etaSec: null,
+        });
+      }
+      const elapsedSec = Math.max(0, (Date.now() - job.startedAt) / 1000);
+      return sendJson(res, 200, {
+        ok: true,
+        found: true,
+        id: job.id,
+        status: job.status,
+        percent: job.percent,
+        stage: job.stage,
+        detail: job.detail || "",
+        elapsedSec: Math.round(elapsedSec * 10) / 10,
+        etaSec: job.etaSec ?? null,
+      });
+    }
+
     if (req.method === "POST" && pathname === "/api/render") {
       const body = await readJsonBody(req);
+      const renderId = typeof body.renderId === "string" && body.renderId.trim() ? body.renderId.trim() : null;
+      const renderStartedAt = Date.now();
       const customExportDir = expandHomePath(body.exportDir);
       const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
       fs.mkdirSync(exportBaseDir, { recursive: true });
@@ -442,6 +543,19 @@ const server = http.createServer(async (req, res) => {
           (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
         )
         .sort((a, b) => customOverlayZRank(a) - customOverlayZRank(b));
+      const estimatedTotalDur = Math.max(
+        1,
+        ...v1Clips.map((c) => (Number(c.timeline_start) || 0) + (Number(c.duration) || 0)),
+        ...customOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
+      );
+      const hasCustom = customOverlays.length > 0;
+      updateRenderJob(renderId, {
+        status: "running",
+        percent: 3,
+        stage: hasCustom ? "Rendering base video & audio mix…" : "Rendering MP4 timeline…",
+        detail: `${v1Clips.length} clip${v1Clips.length === 1 ? "" : "s"} · ${estimatedTotalDur.toFixed(1)}s`,
+        etaSec: null,
+      });
 
       const baseOut =
         customOverlays.length > 0
@@ -449,6 +563,7 @@ const server = http.createServer(async (req, res) => {
           : outPath;
 
       let result;
+      try {
       if (v1Clips.length === 0 && customOverlays.length > 0) {
         // Pure-animation / zero-footage documentary mode: synthesize obsidian base canvas + optional audio bed!
         const w = Number(activeTl?.width) || 1920;
@@ -556,7 +671,13 @@ const server = http.createServer(async (req, res) => {
           baseOut
         );
         try {
-          await execFileAsync("ffmpeg", baseArgs, { maxBuffer: 25 * 1024 * 1024 });
+          await runFfmpegWithProgress(baseArgs, totalDur, ({ curSec, totalSec, frac }) => {
+            updateRenderJob(renderId, {
+              percent: Math.round(4 + frac * 21),
+              stage: "Synthesizing base canvas & audio mix…",
+              detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s`,
+            });
+          });
         } finally {
           if (sfxWavToClean) fs.rmSync(sfxWavToClean, { force: true });
         }
@@ -572,6 +693,13 @@ const server = http.createServer(async (req, res) => {
           String(body.crf ?? 19),
         ];
         result = await runCli(args);
+        updateRenderJob(renderId, {
+          percent: hasCustom ? 25 : 96,
+          stage: hasCustom ? "Base video ready — preparing graphics…" : "Finalizing MP4…",
+          detail: hasCustom
+            ? `${customOverlays.length} motion graphic layer${customOverlays.length === 1 ? "" : "s"} queued`
+            : `${estimatedTotalDur.toFixed(1)}s rendered`,
+        });
       }
 
       // Composite any AI-authored `custom_canvas` animations (motion graphics, maps, stingers, VFX) with full alpha!
@@ -610,6 +738,7 @@ const server = http.createServer(async (req, res) => {
               assetUrls[key] = `http://127.0.0.1:${PORT}/api/map/snapshot?lat=${lat}&lon=${lon}&zoom=${z}&style=${st}`;
             }
           }
+          const gfxStartMs = Date.now();
           const movs = await renderCustomCanvasBatchMovs({
             overlays: customOverlays,
             tmpDir,
@@ -618,6 +747,21 @@ const server = http.createServer(async (req, res) => {
             fps,
             assetUrls,
             concurrency: 4,
+            onProgress: ({ completedFrames, totalFrames, completedOverlays, totalOverlays, currentLabel }) => {
+              const frac = Math.max(0, Math.min(1, completedFrames / Math.max(1, totalFrames)));
+              const pct = Math.min(60, Math.round(25 + frac * 35));
+              const gfxElapsed = (Date.now() - gfxStartMs) / 1000;
+              const etaSec =
+                completedFrames >= 12 && frac > 0.04
+                  ? Math.max(2, Math.round((gfxElapsed / frac) * (1 - frac) + estimatedTotalDur * 1.6))
+                  : null;
+              updateRenderJob(renderId, {
+                percent: pct,
+                stage: `Rendering graphics (${completedOverlays}/${totalOverlays} layers)…`,
+                detail: `${completedFrames.toLocaleString()} / ${totalFrames.toLocaleString()} frames${currentLabel ? ` · ${currentLabel}` : ""}`,
+                etaSec,
+              });
+            },
           });
           const ffArgs = ["-y", "-loglevel", "error", "-i", baseOut];
           const filters = [];
@@ -658,14 +802,50 @@ const server = http.createServer(async (req, res) => {
             "+faststart",
             outPath
           );
-          await execFileAsync("ffmpeg", ffArgs, { maxBuffer: 25 * 1024 * 1024 });
+          const encStartMs = Date.now();
+          const finalDur = Number(result?.duration_sec) || estimatedTotalDur;
+          updateRenderJob(renderId, {
+            percent: 61,
+            stage: "Compositing & encoding final MP4…",
+            detail: `0.0s / ${finalDur.toFixed(1)}s`,
+            etaSec: null,
+          });
+          await runFfmpegWithProgress(ffArgs, finalDur, ({ curSec, totalSec, frac, speed }) => {
+            const encElapsed = (Date.now() - encStartMs) / 1000;
+            const etaSec =
+              frac > 0.05 && encElapsed > 0.6
+                ? Math.max(1, Math.round((encElapsed / frac) * (1 - frac)))
+                : null;
+            updateRenderJob(renderId, {
+              percent: Math.min(99, Math.round(61 + frac * 38)),
+              stage: "Compositing & encoding final MP4…",
+              detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s encoded${speed ? ` · ${speed}` : ""}`,
+              etaSec,
+            });
+          });
           fs.rmSync(baseOut, { force: true });
           result.output = outPath;
         } finally {
           fs.rmSync(tmpDir, { recursive: true, force: true });
         }
       }
+      updateRenderJob(renderId, {
+        status: "done",
+        percent: 100,
+        stage: "Export complete",
+        detail: `${((Date.now() - renderStartedAt) / 1000).toFixed(1)}s total`,
+        etaSec: 0,
+      });
       return sendJson(res, 200, result);
+      } catch (renderErr) {
+        updateRenderJob(renderId, {
+          status: "error",
+          stage: "Export failed",
+          detail: renderErr instanceof Error ? renderErr.message : String(renderErr),
+          etaSec: null,
+        });
+        throw renderErr;
+      }
     }
 
     if (req.method === "POST" && pathname === "/api/ai/proxy") {

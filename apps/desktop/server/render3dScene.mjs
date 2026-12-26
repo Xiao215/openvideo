@@ -335,6 +335,7 @@ async function renderOverlayFrameShard({
   startFrame,
   endFrame,
   opaque,
+  onFramesDelta,
 }) {
   const page = await browser.newPage({
     viewport: { width, height },
@@ -401,6 +402,7 @@ async function renderOverlayFrameShard({
       });
     });
 
+    let pendingDelta = 0;
     for (let f = startFrame; f < endFrame; f++) {
       const localT = f / fps;
       const b64 = await page.evaluate(
@@ -415,6 +417,11 @@ async function renderOverlayFrameShard({
       const buf = Buffer.from(b64, "base64");
       if (!ff.stdin.write(buf)) {
         await new Promise((r) => ff.stdin.once("drain", r));
+      }
+      pendingDelta++;
+      if (onFramesDelta && (pendingDelta >= 8 || f === endFrame - 1)) {
+        onFramesDelta(pendingDelta);
+        pendingDelta = 0;
       }
     }
 
@@ -435,6 +442,7 @@ async function renderOneOverlayOnBrowser({
   viteUrl,
   assetUrls,
   maxShards = 1,
+  onFramesDelta,
 }) {
   fs.mkdirSync(path.dirname(outMov), { recursive: true });
   const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
@@ -462,6 +470,7 @@ async function renderOneOverlayOnBrowser({
       }, dur * 0.5);
       const pngPath = outMov.replace(/\.mov$/i, ".png");
       fs.writeFileSync(pngPath, Buffer.from(b64, "base64"));
+      if (onFramesDelta) onFramesDelta(1);
       return { outMov: pngPath, isStaticPng: true, totalFrames: 1, durationSec: dur };
     } finally {
       await page.close();
@@ -487,6 +496,7 @@ async function renderOneOverlayOnBrowser({
       startFrame: 0,
       endFrame: totalFrames,
       opaque,
+      onFramesDelta,
     });
     return { outMov: targetPath, isStaticPng: false, totalFrames, durationSec: dur };
   }
@@ -515,6 +525,7 @@ async function renderOneOverlayOnBrowser({
         startFrame,
         endFrame,
         opaque,
+        onFramesDelta,
       })
     );
   }
@@ -585,9 +596,29 @@ export async function renderCustomCanvasBatchMovs({
   viteUrl = "http://localhost:1425/?sceneRender=1",
   assetUrls = {},
   concurrency = 4,
+  onProgress,
 }) {
   if (!Array.isArray(overlays) || overlays.length === 0) return [];
   fs.mkdirSync(tmpDir, { recursive: true });
+  const totalFrames = overlays.reduce((acc, ov) => {
+    const dur = Math.max(0.5, Number(ov?.duration) || 3.0);
+    return acc + (isStaticCanvasOverlay(ov) ? 1 : Math.ceil(dur * fps));
+  }, 0);
+  let completedFrames = 0;
+  let completedOverlays = 0;
+  let activeLabel = "";
+  const emitProgress = () => {
+    if (!onProgress) return;
+    onProgress({
+      completedFrames: Math.min(totalFrames, completedFrames),
+      totalFrames: Math.max(1, totalFrames),
+      completedOverlays,
+      totalOverlays: overlays.length,
+      currentLabel: activeLabel,
+    });
+  };
+  emitProgress();
+
   const browser = await chromium.launch({
     executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
     headless: true,
@@ -602,6 +633,8 @@ export async function renderCustomCanvasBatchMovs({
         const idx = nextIdx++;
         if (idx >= overlays.length) break;
         const ov = overlays[idx];
+        const label = String(ov?.text || ov?.id || `Layer ${idx + 1}`).trim().slice(0, 28);
+        activeLabel = label;
         const outMov = path.join(tmpDir, `custom_${idx}.mov`);
         const rendered = await renderOneOverlayOnBrowser({
           browser,
@@ -613,7 +646,14 @@ export async function renderCustomCanvasBatchMovs({
           viteUrl,
           assetUrls,
           maxShards: overlays.length <= 4 ? 3 : 2,
+          onFramesDelta: (delta) => {
+            completedFrames += delta;
+            activeLabel = label;
+            emitProgress();
+          },
         });
+        completedOverlays++;
+        emitProgress();
         results[idx] = { ov, movPath: rendered.outMov, isStaticPng: rendered.isStaticPng };
       }
     });

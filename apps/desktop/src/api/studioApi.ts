@@ -175,22 +175,78 @@ export async function lintAndFixProject(
   });
 }
 
+export interface RenderProgressEvent {
+  status?: "running" | "done" | "error";
+  percent: number;
+  stage: string;
+  detail?: string;
+  elapsedSec?: number;
+  etaSec?: number | null;
+}
+
 export async function renderMp4(params: {
   projectDir: string;
   outPath?: string;
   exportDir?: string;
   crf?: number;
   duckMultiplier?: number;
+  onProgress?: (ev: RenderProgressEvent) => void;
 }): Promise<{ ok: boolean; output: string; duration_sec?: number }> {
+  const { onProgress, ...payload } = params;
   if (isTauri()) {
-    const output = await invoke<string>("render_mp4", {
-      projectDir: params.projectDir,
-      outPath: params.outPath || `${params.projectDir}/exports/cut.mp4`,
-      crf: params.crf ?? 19,
+    onProgress?.({
+      status: "running",
+      percent: 0,
+      stage: "Rendering MP4 via video-cli…",
+      detail: "Encoding timeline & audio mix",
+      etaSec: null,
     });
+    const output = await invoke<string>("render_mp4", {
+      projectDir: payload.projectDir,
+      outPath: payload.outPath || `${payload.projectDir}/exports/cut.mp4`,
+      crf: payload.crf ?? 19,
+    });
+    onProgress?.({ status: "done", percent: 100, stage: "Export complete", etaSec: 0 });
     return { ok: true, output };
   }
-  return postJson("/api/render", params);
+
+  const renderId = `rnd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  if (onProgress) {
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const res = await fetch(apiUrl(`/api/render/progress?id=${encodeURIComponent(renderId)}`));
+        if (!res.ok || stopped) return;
+        const data = (await res.json()) as RenderProgressEvent & { found?: boolean };
+        if (data.found) {
+          onProgress({
+            status: data.status,
+            percent: Math.max(0, Math.min(100, Math.round(Number(data.percent) || 0))),
+            stage: data.stage || "Rendering…",
+            detail: data.detail || "",
+            elapsedSec: data.elapsedSec,
+            etaSec: data.etaSec ?? null,
+          });
+        }
+      } catch {
+        // Non-fatal transient poll error
+      }
+    };
+    timer = setInterval(() => void poll(), 450);
+  }
+  try {
+    const res = await postJson<{ ok: boolean; output: string; duration_sec?: number }>("/api/render", {
+      ...payload,
+      renderId,
+    });
+    onProgress?.({ status: "done", percent: 100, stage: "Export complete", etaSec: 0 });
+    return res;
+  } finally {
+    stopped = true;
+    if (timer) clearInterval(timer);
+  }
 }
 
 export async function exportFcpxml(params: {

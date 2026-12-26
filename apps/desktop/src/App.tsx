@@ -5009,7 +5009,7 @@ export default function App() {
           defaultCrf={effectiveSettings.studio.defaultExportCrf}
           defaultExportDir={effectiveSettings.studio.defaultExportDir}
           onAcceptAllDiff={handleAcceptAllDiff}
-          onRenderMp4={async (crf) => {
+          onRenderMp4={async (crf, onProgress) => {
             const latest = projectRef.current ?? project;
             await saveProject(latest);
             const eff = effectiveSettingsRef.current;
@@ -5018,6 +5018,7 @@ export default function App() {
               crf,
               exportDir: eff.studio.defaultExportDir || undefined,
               duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
+              onProgress,
             });
             return res.output;
           }}
