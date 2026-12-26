@@ -64,7 +64,7 @@ const CASES: TestCase[] = [
     name: "Pacing + Noir B&W Style + Title",
     projectDir: path.join(ROOT, "eval/output/showcase_mixed.vproj"),
     prompt:
-      "Make the whole video punchier (~1.6s cuts), switch to Noir B&W look with 2.39:1 letterbox and film grain, and add a bold 'TORONTO NOIR' title.",
+      "Make the whole video punchier (~1.6s cuts), switch to Noir B&W look with 2.39:1 letterbox and film grain, and add a bold 'CITY NOIR' title.",
     check: (_proj, tl) => {
       const errs: string[] = [];
       if (tl.color_look !== "noir_bw") errs.push(`Expected color_look=noir_bw, got ${tl.color_look}`);
@@ -73,8 +73,8 @@ const CASES: TestCase[] = [
       const v1 = tl.video_clips.filter((c) => c.track === 1);
       const avg = v1.reduce((s, c) => s + c.duration, 0) / Math.max(1, v1.length);
       if (avg > 2.2) errs.push(`Expected punchy avg duration <=2.2s, got ${avg.toFixed(2)}s`);
-      const hasTitle = tl.overlays.some((o) => o.text.toUpperCase().includes("TORONTO NOIR"));
-      if (!hasTitle) errs.push("Missing 'TORONTO NOIR' title overlay");
+      const hasTitle = tl.overlays.some((o) => o.text.toUpperCase().includes("CITY NOIR"));
+      if (!hasTitle) errs.push("Missing 'CITY NOIR' title overlay");
       return errs;
     },
   },
@@ -83,7 +83,7 @@ const CASES: TestCase[] = [
     name: "Inline Range Cmd+K + Spatial Pin Zoom",
     projectDir: path.join(ROOT, "eval/output/showcase_mixed.vproj"),
     prompt:
-      "Zoom onto the yellow chair at the pinned spot and add a typewriter lower-third callout 'LAKEFRONT BENCH'.",
+      "Zoom onto the focal subject at the pinned spot and add a typewriter lower-third callout 'FOCAL POINT'.",
     range: { start: 5.0, end: 11.0 },
     pin: { x: 0.82, y: 0.8, time: 6.5 },
     check: (_proj, tl) => {
@@ -99,8 +99,8 @@ const CASES: TestCase[] = [
         if (clipAtPin.motion.end_x < 0.68)
           errs.push(`Expected end_x near 0.82 (>=0.68), got ${clipAtPin.motion.end_x}`);
       }
-      const ov = tl.overlays.find((o) => o.text.toUpperCase().includes("LAKEFRONT BENCH"));
-      if (!ov) errs.push("Missing 'LAKEFRONT BENCH' overlay");
+      const ov = tl.overlays.find((o) => o.text.toUpperCase().includes("FOCAL POINT"));
+      if (!ov) errs.push("Missing 'FOCAL POINT' overlay");
       else if (ov.animation !== "typewriter")
         errs.push(`Expected animation=typewriter, got ${ov.animation}`);
       return errs;
@@ -149,11 +149,11 @@ const CASES: TestCase[] = [
     },
   },
   {
-    id: "p5_icml_spotlight_speed",
-    name: "ICML Demo: Spotlight Box + Intro Speedup",
-    projectDir: path.join(ROOT, "eval/output/icml_demo.vproj"),
+    id: "p5_demo_spotlight_speed",
+    name: "Screen Demo: Spotlight Box + Intro Speedup",
+    projectDir: path.join(ROOT, "eval/output/screen_demo.vproj"),
     prompt:
-      "Add a spotlight box around the theorem equation at (0.48, 0.48) from 0:11 to 0:15 labeled 'THEOREM 1' and speed up the opening intro clip to 1.4x.",
+      "Add a spotlight box around the key diagram at (0.48, 0.48) from 0:11 to 0:15 labeled 'KEY DIAGRAM' and speed up the opening intro clip to 1.4x.",
     check: (_proj, tl) => {
       const errs: string[] = [];
       const spot = tl.overlays.find(
@@ -175,19 +175,18 @@ const CASES: TestCase[] = [
     name: "Narrative Reorder: Night Hook + Dip-to-Black Flashback",
     projectDir: path.join(ROOT, "eval/output/showcase_mixed.vproj"),
     prompt:
-      "Open with the Toronto Night aerial skyline video first as a mystery hook, then transition with a dip-to-black into the autumn daytime photos.",
+      "Open with the night skyline video clip first as a mystery hook, then transition with a dip-to-black into the daytime photos.",
     check: (proj, tl) => {
       const errs: string[] = [];
-      const nightAsset = proj.assets.find((a) => {
-        const lower = a.filename.toLowerCase();
-        return lower.includes("toronto") && lower.includes("night");
-      });
+      const nightAsset =
+        proj.assets.find((a) => a.kind === "video" && a.filename.toLowerCase().includes("night")) ||
+        proj.assets.find((a) => a.kind === "video");
       const v1 = tl.video_clips.filter((c) => c.track === 1);
       if (!nightAsset) {
-        errs.push("Test fixture missing Toronto Night asset");
+        errs.push("Test fixture missing video asset");
       } else if (v1[0]?.asset_id !== nightAsset.id) {
         errs.push(
-          `Expected first clip to be Toronto Night (${nightAsset.id}), got ${v1[0]?.asset_id} (${v1[0]?.label})`
+          `Expected first clip to be night video (${nightAsset.id}), got ${v1[0]?.asset_id} (${v1[0]?.label})`
         );
       }
       const firstDayIdx = v1.findIndex((c) => c.asset_id !== nightAsset?.id);
@@ -204,18 +203,18 @@ const CASES: TestCase[] = [
     name: "Vector Callout Pointer + Leader Line",
     projectDir: path.join(ROOT, "eval/output/showcase_mixed.vproj"),
     prompt:
-      "Add a glowing vector callout pointer at (0.35, 0.42) from 0:04 to 0:08 reading 'CN TOWER' with subtext '553M OBSERVATION DECK' in amber (#f5b642).",
+      "Add a glowing vector callout pointer at (0.35, 0.42) from 0:04 to 0:08 reading 'SKYLINE TOWER' with subtext '500M OBSERVATION DECK' in amber (#f5b642).",
     check: (_proj, tl) => {
       const errs: string[] = [];
       const co = tl.overlays.find(
-        (o) => o.kind === "callout" && o.text.toUpperCase().includes("CN TOWER")
+        (o) => o.kind === "callout" && o.text.toUpperCase().includes("SKYLINE TOWER")
       );
-      if (!co) errs.push("Missing callout overlay 'CN TOWER'");
+      if (!co) errs.push("Missing callout overlay 'SKYLINE TOWER'");
       else {
         if (Math.abs(co.x - 0.35) > 0.12 || Math.abs(co.y - 0.42) > 0.12)
           errs.push(`Callout position (${co.x}, ${co.y}) far from (0.35, 0.42)`);
-        if (!co.subtext || !co.subtext.includes("553"))
-          errs.push(`Expected subtext containing '553', got ${co.subtext}`);
+        if (!co.subtext || !co.subtext.includes("500"))
+          errs.push(`Expected subtext containing '500', got ${co.subtext}`);
       }
       return errs;
     },
@@ -238,7 +237,7 @@ const CASES: TestCase[] = [
     name: "V2 Picture-in-Picture B-Roll + Per-Clip Color Grade",
     projectDir: path.join(ROOT, "eval/output/showcase_mixed.vproj"),
     prompt:
-      "Layer the Toronto Night aerial video as a V2 picture-in-picture cutaway (track 2) from 0:05 to 0:09 over the daytime clips, and warm up the first clip slightly (+0.08 brightness, 1.15 saturation).",
+      "Layer the night skyline aerial video as a V2 picture-in-picture cutaway (track 2) from 0:05 to 0:09 over the daytime clips, and warm up the first clip slightly (+0.08 brightness, 1.15 saturation).",
     check: (_proj, tl) => {
       const errs: string[] = [];
       const v2 = tl.video_clips.filter((c) => c.track === 2);
@@ -330,19 +329,19 @@ async function main() {
 
       // Save p9 (V2 PiP + Callout / Grade showcase) or p4 (9:16 vertical short) for real MP4 render testing!
       if (tc.id === "p4_vertical_short" && ok) {
-        const verticalDir = path.join(ROOT, "eval/output/toronto_vertical_short.vproj");
+        const verticalDir = path.join(ROOT, "eval/output/vertical_short.vproj");
         fs.mkdirSync(verticalDir, { recursive: true });
         fs.writeFileSync(
           path.join(verticalDir, "project.json"),
-          JSON.stringify({ ...committedProj, name: "Toronto Vertical Short (9:16)", project_dir: verticalDir }, null, 2)
+          JSON.stringify({ ...committedProj, name: "Vertical Short (9:16)", project_dir: verticalDir }, null, 2)
         );
       }
       if (tc.id === "p7_vector_callout" && ok) {
-        const calloutDir = path.join(ROOT, "eval/output/toronto_callout_test.vproj");
+        const calloutDir = path.join(ROOT, "eval/output/callout_test.vproj");
         fs.mkdirSync(calloutDir, { recursive: true });
         fs.writeFileSync(
           path.join(calloutDir, "project.json"),
-          JSON.stringify({ ...committedProj, name: "Toronto Callout Test", project_dir: calloutDir }, null, 2)
+          JSON.stringify({ ...committedProj, name: "Callout Test", project_dir: calloutDir }, null, 2)
         );
       }
     } catch (e) {
@@ -379,7 +378,7 @@ async function main() {
     });
 
     const turn2Prompt =
-      "Actually change that title to 'LAKE ONTARIO DUSK', switch its animation to typewriter, and move it 2 seconds earlier.";
+      "Actually change that title to 'COASTAL DUSK', switch its animation to typewriter, and move it 2 seconds earlier.";
     const r2 = await applyInlineRangeEdit(AI_CFG, afterTurn1, turn2Prompt, fullRange, null, {
       skillId: "travel_montage",
       history: [
@@ -394,12 +393,12 @@ async function main() {
     const finalTl = afterTurn2.branches[afterTurn2.active_branch]!;
     const errs: string[] = [];
     const updatedOv = finalTl.overlays.find((o) =>
-      o.text.toUpperCase().includes("LAKE ONTARIO DUSK")
+      o.text.toUpperCase().includes("COASTAL DUSK")
     );
     const staleOv = finalTl.overlays.find((o) =>
       o.text.toUpperCase().includes("GOLDEN HOUR")
     );
-    if (!updatedOv) errs.push("Missing updated 'LAKE ONTARIO DUSK' overlay");
+    if (!updatedOv) errs.push("Missing updated 'COASTAL DUSK' overlay");
     else {
       if (updatedOv.animation !== "typewriter")
         errs.push(`Expected animation=typewriter, got ${updatedOv.animation}`);

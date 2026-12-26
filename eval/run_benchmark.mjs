@@ -168,7 +168,7 @@ async function main() {
       "--out",
       PROJECT_DIR,
       "--name",
-      "Winter Memories",
+      "Sample Montage",
       "--min-name",
       MIN_NAME,
       "--max-files",

@@ -1661,8 +1661,8 @@ mod tests {
             Some(("".into(), 2.4, 1, "x FASTER".into()))
         );
         assert_eq!(
-            extract_stat_number("NORTH 43.6N"),
-            Some(("NORTH ".into(), 43.6, 1, "N".into()))
+            extract_stat_number("NORTH 35.6N"),
+            Some(("NORTH ".into(), 35.6, 1, "N".into()))
         );
     }
 

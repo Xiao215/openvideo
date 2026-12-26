@@ -102,7 +102,7 @@ Return ONLY JSON: {"typography_craft":9,"visual_cohesion":8,"framing_and_composi
 }
 
 async function upgradeAndCritiqueTravelShowcase() {
-  console.log("\n=== [PART A] Upgrading Toronto Day-to-Night with Programmatic Motion Graphics & Film Finishing ===");
+  console.log("\n=== [PART A] Upgrading Day-to-Night Showcase with Programmatic Motion Graphics & Film Finishing ===");
   const pdir = path.join(OUT_DIR, "showcase_mixed.vproj");
   const pfile = path.join(pdir, "project.json");
   const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
@@ -138,7 +138,7 @@ async function upgradeAndCritiqueTravelShowcase() {
       timeline_start: 0.4,
       duration: 3.3,
       text: "DAY INTO NIGHT",
-      subtext: "TORONTO WATERFRONT · AUTUMN",
+      subtext: "COASTAL WATERFRONT · AUTUMN",
       x: 0.5,
       y: 0.72,
       font_size: 56,
@@ -152,8 +152,8 @@ async function upgradeAndCritiqueTravelShowcase() {
       animation: "pop",
       timeline_start: 10.6,
       duration: 3.0,
-      text: "43.6°N · HARBOURFRONT",
-      subtext: "LAKE ONTARIO GOLDEN HOUR",
+      text: "35.6°N · BAYFRONT",
+      subtext: "GOLDEN HOUR HORIZON",
       x: 0.5,
       y: 0.74,
       font_size: 46,
@@ -168,7 +168,7 @@ async function upgradeAndCritiqueTravelShowcase() {
       timeline_start: 22.8,
       duration: 3.8,
       text: "AFTER DUSK",
-      subtext: "DOWNTOWN TORONTO SKYLINE",
+      subtext: "DOWNTOWN CITY SKYLINE",
       x: 0.32,
       y: 0.75,
       font_size: 38,
@@ -184,7 +184,7 @@ async function upgradeAndCritiqueTravelShowcase() {
   const lint = runCli(["lint", "--project", pdir, "--autofix"]);
   console.log(`   Upgraded Lint Score: ${lint.score}/100 (passed=${lint.passed}, issues=${lint.issues.length})`);
 
-  const mp4Out = path.join(OUT_DIR, "toronto_day_to_night_showcase.mp4");
+  const mp4Out = path.join(OUT_DIR, "day_to_night_showcase.mp4");
   const t0 = Date.now();
   runCli(["render", "--project", pdir, "--out", mp4Out, "--crf", "19"]);
   console.log(`   Rendered upgraded MP4 in ${((Date.now() - t0) / 1000).toFixed(1)}s -> ${mp4Out}`);
@@ -202,12 +202,12 @@ async function buildLaneCScreenDemo() {
     return;
   }
 
-  const stage = path.join(OUT_DIR, "icml_demo_stage");
-  const pdir = path.join(OUT_DIR, "icml_demo.vproj");
+  const stage = path.join(OUT_DIR, "screen_demo_stage");
+  const pdir = path.join(OUT_DIR, "screen_demo.vproj");
   fs.rmSync(stage, { recursive: true, force: true });
   fs.rmSync(pdir, { recursive: true, force: true });
   fs.mkdirSync(stage, { recursive: true });
-  fs.symlinkSync(demoVideo, path.join(stage, "ICML_demo_video.mp4"));
+  fs.symlinkSync(demoVideo, path.join(stage, "demo_walkthrough.mp4"));
   if (fs.existsSync(musicSrc)) {
     fs.symlinkSync(musicSrc, path.join(stage, "soundtrack.mp3"));
   }
@@ -219,7 +219,7 @@ async function buildLaneCScreenDemo() {
     "--out",
     pdir,
     "--name",
-    "ICML Product Demo",
+    "Screen Product Demo",
   ]);
   const vid = proj.assets.find((a) => a.kind === "video");
   const audio = proj.assets.find((a) => a.kind === "audio");
@@ -336,8 +336,8 @@ async function buildLaneCScreenDemo() {
       animation: "typewriter",
       timeline_start: 11.4,
       duration: 3.4,
-      text: "THEOREM 1 · COOPERATION",
-      subtext: "SUBGAME PERFECT EQUILIBRIUM",
+      text: "KEY WORKFLOW · AUTOMATION",
+      subtext: "REAL-TIME TIMELINE PIPELINE",
       x: 0.29,
       y: 0.87,
       font_size: 28,
@@ -363,7 +363,7 @@ async function buildLaneCScreenDemo() {
     : [];
 
   proj.story_plan = {
-    title: "ICML Product Walkthrough",
+    title: "Product Walkthrough",
     logline: vid.signals.visual_caption,
     skill: "screen_demo",
     target_duration_sec: Math.round(cursor),
@@ -383,12 +383,12 @@ async function buildLaneCScreenDemo() {
   const lint = runCli(["lint", "--project", pdir, "--autofix"]);
   console.log(`   Demo Lint Score: ${lint.score}/100 (passed=${lint.passed})`);
 
-  const mp4Out = path.join(OUT_DIR, "icml_demo_highlight.mp4");
+  const mp4Out = path.join(OUT_DIR, "screen_demo_highlight.mp4");
   const t0 = Date.now();
   runCli(["render", "--project", pdir, "--out", mp4Out, "--crf", "20"]);
   console.log(`   Rendered Lane C Demo MP4 in ${((Date.now() - t0) / 1000).toFixed(1)}s -> ${mp4Out}`);
 
-  const critique = await critiqueRenderedMp4(mp4Out, "icml_demo");
+  const critique = await critiqueRenderedMp4(mp4Out, "screen_demo");
   console.log("   Demo VLM Self-Critique:", JSON.stringify(critique, null, 2));
 }
 

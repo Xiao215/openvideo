@@ -72,11 +72,11 @@ async function main() {
   // 1. Live AI Prompt: 50/50 Side-by-Side Split-Screen + Reverse + Flash White + Freeze Frame + Blur + Mirror Flip + Procedural Sound FX!
   console.log("▶ [Cap 1-5] Prompting live Claude sonnet to combine Split-Screen, Reverse, Flash White, Freeze+Blur, Mirror Flip, Circle Open, and Procedural DSP SFX...");
   const capPrompt = `Create a 16-second showcase editing reel using 5 distinct clips that demonstrates real pro editing techniques (NOT just subtitles/color):
-1. Clip 1 (0..3.2s): Toronto Night aerial video (v02) played IN REVERSE (reverse: true, source_in: 4.0) with sound_fx: true enabled globally.
-2. Clip 2 (3.2..6.4s): Daytime waterfront photo with a Flash White transition (transition_in: "flash_white", transition_sec: 0.4) AND a V2 (track: 2) 50/50 side-by-side split-screen (layout: "split_right") showing the Toronto Night aerial (v02) on the right half from 3.4s to 6.2s!
-3. Clip 3 (6.4..9.2s): Eclipse sky video (v01) with FREEZE FRAME (freeze_frame: true, source_in: 5.0) and soft background depth blur (blur: 0.4) and a Circle Open transition (transition_in: "circle_open", transition_sec: 0.45), plus a glowing vector Callout badge ("TOTALITY HOLD").
-4. Clip 4 (9.2..12.4s): Autumn portrait/kayaks photo horizontally MIRRORED (flip_h: true) with a Radial sweep transition (transition_in: "radial", transition_sec: 0.45) and smooth pan_right motion.
-5. Clip 5 (12.4..16.0s): Toronto Night aerial (v02, source_in: 12.0) with real VIDEO ZOOM-IN motion (start_scale: 1.0, end_scale: 1.45, end_x: 0.55, end_y: 0.45) at 1.5x speed and a Slide Left transition.
+1. Clip 1 (0..3.2s): Night skyline aerial video (v02) played IN REVERSE (reverse: true, source_in: 4.0) with sound_fx: true enabled globally.
+2. Clip 2 (3.2..6.4s): Daytime waterfront photo with a Flash White transition (transition_in: "flash_white", transition_sec: 0.4) AND a V2 (track: 2) 50/50 side-by-side split-screen (layout: "split_right") showing the night skyline video (v02) on the right half from 3.4s to 6.2s!
+3. Clip 3 (6.4..9.2s): Dusk sky video (v01) with FREEZE FRAME (freeze_frame: true, source_in: 5.0) and soft background depth blur (blur: 0.4) and a Circle Open transition (transition_in: "circle_open", transition_sec: 0.45), plus a glowing vector Callout badge ("FREEZE HOLD").
+4. Clip 4 (9.2..12.4s): Daytime landscape photo horizontally MIRRORED (flip_h: true) with a Radial sweep transition (transition_in: "radial", transition_sec: 0.45) and smooth pan_right motion.
+5. Clip 5 (12.4..16.0s): Night skyline aerial (v02, source_in: 12.0) with real VIDEO ZOOM-IN motion (start_scale: 1.0, end_scale: 1.45, end_x: 0.55, end_y: 0.45) at 1.5x speed and a Slide Left transition.
 Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
 
   const res1 = await applyInlineRangeEdit(AI_CFG, mixedProj, capPrompt, fullRange, null, {
@@ -129,22 +129,22 @@ Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
   execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", "12.5", "-i", reelOut, "-frames:v", "1", "-strict", "unofficial", path.join(OUT_DIR, "verify_video_zoom_pan.jpg")]);
 
   // 2. Test Talking-Head / Demo Editing: Auto Silence Removal + Alternating Jump-Cut Punch-Ins + Studio Voice EQ + Synced 1.35x atempo + Split + Duplicate + FCPXML!
-  console.log("\n▶ [Cap 6-8] Testing ICML Demo: Auto-Cut Silences, Jump-Cut Punch-Ins, Studio Voice EQ, Synced 1.35x Video+Audio, Video Zoom, Split/Duplicate, and FCPXML...");
-  const icmlProj = loadProj(path.join(OUT_DIR, "icml_demo.vproj"));
-  const icmlBase = icmlProj.branches[icmlProj.active_branch]!;
+  console.log("\n▶ [Cap 6-8] Testing Screen Demo: Auto-Cut Silences, Jump-Cut Punch-Ins, Studio Voice EQ, Synced 1.35x Video+Audio, Video Zoom, Split/Duplicate, and FCPXML...");
+  const demoProj = loadProj(path.join(OUT_DIR, "screen_demo.vproj"));
+  const demoBase = demoProj.branches[demoProj.active_branch]!;
 
-  // Create a raw uncut 45s slice of ICML_demo_video.mp4 with real pauses so tightenSpeechTimeline removes silences!
+  // Create a raw uncut 38s slice of demo_walkthrough.mp4 with real pauses so tightenSpeechTimeline removes silences!
   const rawDemoClip = {
-    ...icmlBase.video_clips[0]!,
+    ...demoBase.video_clips[0]!,
     id: "raw01",
     source_in: 0,
     duration: 38,
     speed: 1.0,
     volume: 1.0,
-    label: "Raw ICML Talk",
+    label: "Raw Walkthrough Talk",
   };
   const rawDemoTl: Timeline = {
-    ...icmlBase,
+    ...demoBase,
     video_clips: [rawDemoClip],
     overlays: [
       {
@@ -165,7 +165,7 @@ Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
     ],
   };
 
-  const tightened = tightenSpeechTimeline(rawDemoTl, icmlProj.assets);
+  const tightened = tightenSpeechTimeline(rawDemoTl, demoProj.assets);
   // Keep first ~16s of tightened speech cuts and speed up clip 2 to 1.35x with video zoom-in to test synced atempo + video zoom!
   const tightClips = tightened.timeline.video_clips.slice(0, 4).map((c, idx) =>
     idx === 1
@@ -195,7 +195,7 @@ Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
   const splitTl = splitClipAtTime(
     editedDemoTl,
     longest.timeline_start + longest.duration / 2,
-    icmlProj.assets
+    demoProj.assets
   );
   const dupedTl = splitTl ? duplicateClipInTimeline(splitTl, splitTl.video_clips[0]!.id) : null;
   results.push({
@@ -209,9 +209,9 @@ Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
     detail: `orig=${editedDemoTl.video_clips.length} -> split=${splitTl?.video_clips.length} -> dup=${dupedTl?.video_clips.length}`,
   });
 
-  const demoOut = path.join(OUT_DIR, "icml_tightened_speech_demo.mp4");
-  const render2 = renderAndProbe(icmlProj, editedDemoTl, "icml_tightened_speech", demoOut);
-  execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", "3.0", "-i", demoOut, "-frames:v", "1", "-strict", "unofficial", path.join(OUT_DIR, "verify_icml_tightened.jpg")]);
+  const demoOut = path.join(OUT_DIR, "tightened_speech_demo.mp4");
+  const render2 = renderAndProbe(demoProj, editedDemoTl, "tightened_speech", demoOut);
+  execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", "3.0", "-i", demoOut, "-frames:v", "1", "-strict", "unofficial", path.join(OUT_DIR, "verify_speech_tightened.jpg")]);
 
   // Also test FCPXML export!
   const fcpxmlOut = path.join(OUT_DIR, "pro_editing_reel.fcpxml");
@@ -219,7 +219,7 @@ Keep the soundtrack on A2 trimmed to 16s with smooth fade-in/out.`;
   const xmlOk = fs.existsSync(fcpxmlOut) && fs.readFileSync(fcpxmlOut, "utf8").includes("<fcpxml");
 
   results.push({
-    capability: "ICML Speech Demo Render (Synced 1.35x atempo + Voice EQ + Video Zoom + SFX)",
+    capability: "Speech Demo Render (Synced 1.35x atempo + Voice EQ + Video Zoom + SFX)",
     ok: render2.rendered.ok === true && render2.probe.includes("codec_type=audio"),
     detail: `lint=${render2.lint.score}/100 | ${render2.probe.replace(/\n/g, " ; ")}`,
   });

@@ -60,38 +60,22 @@ export interface TravelGlobeSceneConfig {
 }
 
 const CITY_DB: Record<string, { lat: number; lon: number; country: string }> = {
-  // Canada
+  // North America
   vancouver: { lat: 49.1947, lon: -123.1792, country: "CA" },
   toronto: { lat: 43.6777, lon: -79.6248, country: "CA" },
-  mississauga: { lat: 43.589, lon: -79.6441, country: "CA" },
-  "london, on": { lat: 42.9849, lon: -81.2453, country: "CA" },
-  london: { lat: 51.47, lon: -0.4543, country: "GB" },
-  sarnia: { lat: 42.9794, lon: -82.3892, country: "CA" },
-  kitchener: { lat: 43.4516, lon: -80.4925, country: "CA" },
-  stratford: { lat: 43.37, lon: -80.9822, country: "CA" },
   ottawa: { lat: 45.4215, lon: -75.6972, country: "CA" },
-  sudbury: { lat: 46.625, lon: -80.7989, country: "CA" },
   halifax: { lat: 44.8808, lon: -63.5086, country: "CA" },
   calgary: { lat: 51.1215, lon: -114.0076, country: "CA" },
   montreal: { lat: 45.4706, lon: -73.7408, country: "CA" },
-  banff: { lat: 51.1784, lon: -115.5708, country: "CA" },
   quebec: { lat: 46.8139, lon: -71.208, country: "CA" },
-  // United States
   "new york": { lat: 40.7769, lon: -73.874, country: "US" },
   newark: { lat: 40.6895, lon: -74.1745, country: "US" },
   atlanta: { lat: 33.6407, lon: -84.4277, country: "US" },
-  orlando: { lat: 28.4312, lon: -81.3081, country: "US" },
-  "st. petersburg": { lat: 27.7676, lon: -82.6403, country: "US" },
-  tampa: { lat: 27.9755, lon: -82.5332, country: "US" },
   chicago: { lat: 41.9742, lon: -87.9073, country: "US" },
-  milwaukee: { lat: 43.0389, lon: -87.9065, country: "US" },
   "los angeles": { lat: 33.9416, lon: -118.4085, country: "US" },
   "san francisco": { lat: 37.6213, lon: -122.379, country: "US" },
   honolulu: { lat: 21.3187, lon: -157.9225, country: "US" },
   "new orleans": { lat: 29.9934, lon: -90.258, country: "US" },
-  charlotte: { lat: 35.214, lon: -80.9431, country: "US" },
-  minneapolis: { lat: 44.8848, lon: -93.2223, country: "US" },
-  detroit: { lat: 42.2162, lon: -83.3554, country: "US" },
   "las vegas": { lat: 36.084, lon: -115.1537, country: "US" },
   seattle: { lat: 47.4502, lon: -122.3088, country: "US" },
   boston: { lat: 42.3656, lon: -71.0096, country: "US" },
@@ -103,8 +87,6 @@ const CITY_DB: Record<string, { lat: number; lon: number; country: string }> = {
   kyoto: { lat: 35.0116, lon: 135.7681, country: "JP" },
   sapporo: { lat: 43.0618, lon: 141.3545, country: "JP" },
   "hong kong": { lat: 22.308, lon: 113.9185, country: "HK" },
-  guangzhou: { lat: 23.3924, lon: 113.2988, country: "CN" },
-  zhengzhou: { lat: 34.5197, lon: 113.8409, country: "CN" },
   shanghai: { lat: 31.1443, lon: 121.8083, country: "CN" },
   beijing: { lat: 40.0799, lon: 116.6031, country: "CN" },
   shenzhen: { lat: 22.6393, lon: 113.8107, country: "CN" },
@@ -116,6 +98,7 @@ const CITY_DB: Record<string, { lat: number; lon: number; country: string }> = {
   bangkok: { lat: 13.69, lon: 100.7501, country: "TH" },
   bali: { lat: -8.7482, lon: 115.1672, country: "ID" },
   // Europe / Middle East / Oceania
+  london: { lat: 51.47, lon: -0.4543, country: "GB" },
   paris: { lat: 49.0097, lon: 2.5479, country: "FR" },
   rome: { lat: 41.8003, lon: 12.2389, country: "IT" },
   milan: { lat: 45.6306, lon: 8.7281, country: "IT" },
@@ -131,50 +114,47 @@ const CITY_DB: Record<string, { lat: number; lon: number; country: string }> = {
 const AIRPORT_OVERRIDES: Record<string, { lat: number; lon: number; country: string }> = {
   YVR: { lat: 49.1947, lon: -123.1792, country: "CA" },
   YYZ: { lat: 43.6777, lon: -79.6248, country: "CA" },
-  YTZ: { lat: 43.6285, lon: -79.3962, country: "CA" },
-  YHZ: { lat: 44.8808, lon: -63.5086, country: "CA" },
-  YSB: { lat: 46.625, lon: -80.7989, country: "CA" },
-  YYC: { lat: 51.1215, lon: -114.0076, country: "CA" },
+  YUL: { lat: 45.4706, lon: -73.7408, country: "CA" },
   LGA: { lat: 40.7769, lon: -73.874, country: "US" },
   JFK: { lat: 40.6413, lon: -73.7781, country: "US" },
   EWR: { lat: 40.6895, lon: -74.1745, country: "US" },
   ATL: { lat: 33.6407, lon: -84.4277, country: "US" },
-  MCO: { lat: 28.4312, lon: -81.3081, country: "US" },
-  TPA: { lat: 27.9755, lon: -82.5332, country: "US" },
-  MDW: { lat: 41.7868, lon: -87.7522, country: "US" },
   ORD: { lat: 41.9742, lon: -87.9073, country: "US" },
   LAX: { lat: 33.9416, lon: -118.4085, country: "US" },
   SFO: { lat: 37.6213, lon: -122.379, country: "US" },
-  HNL: { lat: 21.3187, lon: -157.9225, country: "US" },
-  MSY: { lat: 29.9934, lon: -90.258, country: "US" },
-  CLT: { lat: 35.214, lon: -80.9431, country: "US" },
-  MSP: { lat: 44.8848, lon: -93.2223, country: "US" },
-  DTW: { lat: 42.2162, lon: -83.3554, country: "US" },
+  SEA: { lat: 47.4502, lon: -122.3088, country: "US" },
+  BOS: { lat: 42.3656, lon: -71.0096, country: "US" },
+  LHR: { lat: 51.47, lon: -0.4543, country: "GB" },
+  CDG: { lat: 49.0097, lon: 2.5479, country: "FR" },
+  FRA: { lat: 50.0379, lon: 8.5622, country: "DE" },
+  AMS: { lat: 52.3105, lon: 4.7683, country: "NL" },
+  DXB: { lat: 25.2532, lon: 55.3657, country: "AE" },
+  SIN: { lat: 1.3644, lon: 103.9915, country: "SG" },
   NRT: { lat: 35.772, lon: 140.3929, country: "JP" },
   HND: { lat: 35.5494, lon: 139.7798, country: "JP" },
   HKG: { lat: 22.308, lon: 113.9185, country: "HK" },
-  CAN: { lat: 23.3924, lon: 113.2988, country: "CN" },
-  CGO: { lat: 34.5197, lon: 113.8409, country: "CN" },
+  PVG: { lat: 31.1443, lon: 121.8083, country: "CN" },
+  PEK: { lat: 40.0799, lon: 116.6031, country: "CN" },
   ICN: { lat: 37.4602, lon: 126.4407, country: "KR" },
+  SYD: { lat: -33.9399, lon: 151.1753, country: "AU" },
 };
 
 const AIRLINE_PREFIX: Record<string, string> = {
-  PD: "Porter",
   AC: "Air Canada",
-  WS: "WestJet",
-  F8: "Flair",
-  F9: "Frontier",
-  ZG: "ZIPAIR",
   DL: "Delta",
   UA: "United",
   AA: "American",
+  BA: "British Airways",
+  AF: "Air France",
+  LH: "Lufthansa",
+  EK: "Emirates",
   KE: "Korean Air",
   CA: "Air China",
-  HB: "Greater Bay",
   NH: "ANA",
   JL: "JAL",
   CX: "Cathay Pacific",
   SQ: "Singapore Airlines",
+  QF: "Qantas",
 };
 
 export function prettifyService(raw: string, mode: TravelMode): string {
@@ -213,7 +193,7 @@ export function resolveGeoPoint(cityName: string, airportCode?: string): GeoPoin
   if (found) {
     return { name: clean, lat: found[1].lat, lon: found[1].lon, country: found[1].country };
   }
-  return { name: clean, lat: 43.65, lon: -79.38, country: "CA" };
+  return { name: clean, lat: 0, lon: 0, country: "" };
 }
 
 export function haversineKm(a: GeoPoint, b: GeoPoint): number {
@@ -228,72 +208,25 @@ export function haversineKm(a: GeoPoint, b: GeoPoint): number {
 }
 
 /**
- * Curated real-world highway & rail corridor waypoints ([lat, lon]) so ground journeys
- * follow realistic land corridors (e.g. Hwy 401/416 hugging Lake Ontario's north shore,
- * 401/403 through Kitchener/London, Shinkansen Tokyo->Kyoto->Osaka) instead of cutting across water.
+ * Curated major highway & high-speed rail corridor waypoints ([lat, lon]) so ground journeys
+ * follow realistic land corridors (e.g. Shinkansen Tokyo->Kyoto->Osaka, Eurostar Paris->London,
+ * Northeast Corridor New York->Boston) instead of cutting across water.
  */
 const GROUND_CORRIDORS: Record<string, Array<[number, number]>> = {
-  "toronto::ottawa": [
-    [43.6777, -79.6248],
-    [43.78, -79.18],
-    [43.89, -78.86],
-    [43.96, -78.17],
-    [44.17, -77.38],
-    [44.26, -76.50],
-    [44.58, -75.69],
-    [44.95, -75.64],
-    [45.4215, -75.6972],
+  "new york::boston": [
+    [40.7128, -74.006],
+    [41.05, -73.54],
+    [41.31, -72.92],
+    [41.82, -71.41],
+    [42.3656, -71.0096],
   ],
-  "toronto::london, on": [
-    [43.6777, -79.6248],
-    [43.59, -79.64],
-    [43.51, -79.88],
-    [43.44, -80.22],
-    [43.39, -80.42],
-    [43.13, -80.76],
-    [43.02, -80.98],
-    [42.9849, -81.2453],
-  ],
-  "mississauga::london, on": [
-    [43.589, -79.6441],
-    [43.51, -79.88],
-    [43.44, -80.22],
-    [43.39, -80.42],
-    [43.13, -80.76],
-    [42.9849, -81.2453],
-  ],
-  "toronto::kitchener": [
-    [43.6777, -79.6248],
-    [43.58, -79.72],
-    [43.50, -79.90],
-    [43.45, -80.24],
-    [43.4516, -80.4925],
-  ],
-  "toronto::stratford": [
-    [43.6777, -79.6248],
-    [43.52, -79.88],
-    [43.45, -80.48],
-    [43.39, -80.72],
-    [43.37, -80.9822],
-  ],
-  "kitchener::london, on": [
-    [43.4516, -80.4925],
-    [43.36, -80.66],
-    [43.18, -80.82],
-    [43.04, -81.05],
-    [42.9849, -81.2453],
-  ],
-  "stratford::london, on": [
-    [43.37, -80.9822],
-    [43.26, -81.14],
-    [43.12, -81.20],
-    [42.9849, -81.2453],
-  ],
-  "london, on::sarnia": [
-    [42.9849, -81.2453],
-    [42.97, -81.62],
-    [42.96, -81.98],
-    [42.9794, -82.3892],
+  "paris::london": [
+    [48.8566, 2.3522],
+    [49.89, 2.30],
+    [50.63, 3.06],
+    [50.95, 1.85],
+    [51.13, 1.31],
+    [51.47, -0.4543],
   ],
   "toronto::montreal": [
     [43.6777, -79.6248],
@@ -325,19 +258,6 @@ const GROUND_CORRIDORS: Record<string, Array<[number, number]>> = {
     [35.0116, 135.7681],
     [34.86, 135.63],
     [34.6937, 135.5023],
-  ],
-  "tampa::st. petersburg": [
-    [27.9506, -82.4572],
-    [27.93, -82.55],
-    [27.87, -82.61],
-    [27.7676, -82.6403],
-  ],
-  "tampa::orlando": [
-    [27.9506, -82.4572],
-    [28.03, -82.12],
-    [28.04, -81.95],
-    [28.25, -81.62],
-    [28.5383, -81.3792],
   ],
 };
 

@@ -663,7 +663,7 @@ export function ConnectorsModal({
                       placeholder={
                         active.kind === "gdrive"
                           ? "e.g. Script.md or Data.csv..."
-                          : "e.g. flight OR OnexBus OR itinerary 2026"
+                          : "e.g. flight OR train OR itinerary"
                       }
                       value={importQuery}
                       onChange={(e) => setImportQuery(e.target.value)}

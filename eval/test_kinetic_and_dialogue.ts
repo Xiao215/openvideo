@@ -48,11 +48,11 @@ async function main() {
   const fullRange = { start: 0, end: timelineDuration(mixedBase) };
 
   // ── TEST 1: Chinese open-ended prompt in Co-Pilot mode should clarify or propose in Chinese! ──
-  console.log("▶ [Test 1] Chinese Co-Pilot prompt: '帮我做一个开场动画吧，然后叫xiao'");
+  console.log("▶ [Test 1] Chinese Co-Pilot prompt: '帮我做一个开场动画吧，标题叫启程'");
   const resZh = await applyInlineRangeEdit(
     AI_CFG,
     mixedProj,
-    "帮我做一个开场动画吧，然后叫xiao",
+    "帮我做一个开场动画吧，标题叫启程",
     fullRange,
     null,
     { skillId: "travel_vlog", autonomy: "copilot" }
@@ -105,10 +105,10 @@ async function main() {
   // ── TEST 3: Approved Execution (forceExecute: true) + Full Kinetic Animations & Shader FX Showcase ──
   console.log("\n▶ [Test 3] Executing full Kinetic Animations & Shader FX Showcase (forceExecute: true)...");
   const showcasePrompt = `Build an awesome 12-second kinetic motion-graphics & dynamic FX showcase using 4 clips with sound_fx: true enabled globally. Include ALL 5 new kinetic overlays and ALL 4 per-clip dynamic shader FX:
-1. Clip 1 (0.0..3.0s): Toronto Night aerial video (v02, source_in: 2.0) — add a full-frame "kinetic_intro" overlay from 0.0 to 2.7s with text "XIAO · 启程" and subtext "TORONTO DAY TO NIGHT", accent "#38bdf8".
+1. Clip 1 (0.0..3.0s): Night skyline aerial video (v02, source_in: 2.0) — add a full-frame "kinetic_intro" overlay from 0.0 to 2.7s with text "STUDIO · 启程" and subtext "CITY DAY TO NIGHT", accent "#38bdf8".
 2. Clip 2 (3.0..6.2s): Daytime waterfront photo with zoom_punch: true and light_leak: true — bridge the cut from Clip 1 into Clip 2 with a "stinger_wipe" overlay from 2.65 to 3.45s with text "PART I" and accent "#f43f5e", PLUS add a "viewfinder" HUD overlay from 3.5 to 6.0s with text "24MM · F/1.8 · 4K" and accent "#38bdf8".
-3. Clip 3 (6.2..8.8s): Eclipse sky video (v01, source_in: 3.0) with transition_in: "flash_white" (0.35s) — add a "chapter_bumper" overlay from 6.3 to 8.5s with text "CHAPTER 02" and subtext "DUSK TO SKYLINE", accent "#a855f7".
-4. Clip 4 (8.8..12.0s): Toronto Night aerial video (v02, source_in: 10.0) with camera_shake: 0.65, rgb_glitch: 0.6, and transition_in: "circle_open" (0.4s) — add a "route_progress" overlay from 8.9 to 11.7s with text "HARBOURFRONT · ECLIPSE · SKYLINE" and accent "#10b981".
+3. Clip 3 (6.2..8.8s): Sunset sky video (v01, source_in: 3.0) with transition_in: "flash_white" (0.35s) — add a "chapter_bumper" overlay from 6.3 to 8.5s with text "CHAPTER 02" and subtext "DUSK TO SKYLINE", accent "#a855f7".
+4. Clip 4 (8.8..12.0s): Night skyline aerial video (v02, source_in: 10.0) with camera_shake: 0.65, rgb_glitch: 0.6, and transition_in: "circle_open" (0.4s) — add a "route_progress" overlay from 8.9 to 11.7s with text "WATERFRONT · DUSK · SKYLINE" and accent "#10b981".
 Trim A2 soundtrack cleanly to 12.0s with smooth fade-in and fade-out.`;
 
   const resExec = await applyInlineRangeEdit(
@@ -204,7 +204,7 @@ Trim A2 soundtrack cleanly to 12.0s with smooth fade-in and fade-out.`;
   };
 
   const frames = [
-    { file: "verify_kinetic_intro_cjk.jpg", sec: findPeakTime("kinetic_intro", 1.3), label: "Kinetic Intro (XIAO · 启程)" },
+    { file: "verify_kinetic_intro_cjk.jpg", sec: findPeakTime("kinetic_intro", 1.3), label: "Kinetic Intro (STUDIO · 启程)" },
     { file: "verify_stinger_wipe.jpg", sec: findPeakTime("stinger_wipe", 3.05), label: "Stinger Wipe (PART I)" },
     { file: "verify_viewfinder_leak.jpg", sec: findPeakTime("viewfinder", 4.7), label: "Viewfinder HUD + Light Leak" },
     { file: "verify_chapter_bumper.jpg", sec: findPeakTime("chapter_bumper", 7.4), label: "Chapter Bumper (CHAPTER 02)" },

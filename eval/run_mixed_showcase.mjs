@@ -112,7 +112,7 @@ function stageMixedMedia() {
 
 async function main() {
   const t0 = Date.now();
-  console.log("[1/5] Staging mixed real media (14 HEIC photos + Toronto Night.mp4 + Eclipse.mp4 + soundtrack)...");
+  console.log("[1/5] Staging mixed media (photos + video clips + soundtrack)...");
   stageMixedMedia();
 
   // Re-index fresh with upright EXIF pixel baking!
@@ -124,7 +124,7 @@ async function main() {
     "--out",
     PROJECT_DIR,
     "--name",
-    "Toronto Day to Night",
+    "Day to Night Showcase",
   ]);
   const kept = project.assets.filter((a) => a.kind !== "audio" && !a.signals.culled);
   const audioAsset = project.assets.find((a) => a.kind === "audio");
@@ -189,7 +189,7 @@ async function main() {
     [
       {
         role: "system",
-        content: `You are CutGraph Director Agent. Plan a 30-second cinematic "Day to Night" film blending autumn Toronto waterfront photos, dramatic eclipse sky video, and glowing Toronto Night video.
+        content: `You are OpenVideo Director Agent. Plan a 30-second cinematic "Day to Night" film blending daytime landscape photos, dramatic dusk sky footage, and evening city skyline video.
 Return ONLY JSON: {"title":"2-4 words","logline":"1 sentence","skill":"travel_montage","target_duration_sec":30,"aspect_ratio":"16:9","music_asset_id":"a01","beats":[{"id":"b1","title":"...","goal":"...","target_duration_sec":6,"energy":"medium","suggested_asset_ids":["p09","v01"]}]}`,
       },
       { role: "user", content: summary },
@@ -208,16 +208,16 @@ Return ONLY JSON: {"title":"2-4 words","logline":"1 sentence","skill":"travel_mo
 - Use rich transitions at chapter shifts: "crossfade", "slide_left", "zoom_in", "dip_black" (0.4s) + crisp "cut" on beats.
 - Set "color_look": "teal_orange" or "warm_golden", and "letterbox": true for a widescreen cinema feel!
 - Create 3 procedural animated overlays:
-  1. Opening Title (kind:"title", animation:"slide_up", 0.5s..3.8s, concise uppercase title + subtext:"TORONTO · AUTUMN")
+  1. Opening Title (kind:"title", animation:"slide_up", 0.5s..3.8s, concise uppercase title + subtext:"CITY · AUTUMN")
   2. Mid-film Chapter LowerThird (kind:"lower_third", animation:"typewriter", text:"AFTER DUSK", subtext:"DOWNTOWN NIGHT LIGHTS")
-  3. Subtle Spotlight or Closing LowerThird (kind:"lower_third", animation:"pop", text:"CITY OF LIGHTS", subtext:"CUTGRAPH STUDIO")
+  3. Subtle Spotlight or Closing LowerThird (kind:"lower_third", animation:"pop", text:"CITY OF LIGHTS", subtext:"OPENVIDEO STUDIO")
 - Emit 2 Close-Call Duel Cards.
 Return ONLY compact valid JSON:
 {
   "color_look": "teal_orange",
   "letterbox": true,
   "video_clips": [{"id":"c01","asset_id":"p09","timeline_start":0,"duration":2.8,"source_in":0,"speed":1.0,"motion":"zoom_in","transition_in":"cut","transition_sec":0,"label":"Hook","alternatives":["p08"]}],
-  "overlays": [{"id":"ov01","kind":"title","animation":"slide_up","timeline_start":0.5,"duration":3.2,"text":"DAY TO NIGHT","subtext":"TORONTO WATERFRONT","x":0.5,"y":0.76,"font_size":56}],
+  "overlays": [{"id":"ov01","kind":"title","animation":"slide_up","timeline_start":0.5,"duration":3.2,"text":"DAY TO NIGHT","subtext":"WATERFRONT SKYLINE","x":0.5,"y":0.76,"font_size":56}],
   "duel_cards": [{"id":"duel-1","title":"Hook","reason":"...","clip_id":"c01","option_a":{"asset_id":"p09","label":"...","note":"..."},"option_b":{"asset_id":"p08","label":"...","note":"..."}}]
 }`,
       },
@@ -302,7 +302,7 @@ Return ONLY compact valid JSON:
   const lint = runCli(["lint", "--project", PROJECT_DIR, "--autofix"]);
   console.log(`   Lint: passed=${lint.passed}, score=${lint.score}/100`);
 
-  const mp4Out = path.join(OUT_DIR, "toronto_day_to_night_showcase.mp4");
+  const mp4Out = path.join(OUT_DIR, "day_to_night_showcase.mp4");
   console.log(`[5/5] Rendering 1080p Mixed Video+Photo+Animation MP4 -> ${mp4Out} ...`);
   const renderRes = runCli(["render", "--project", PROJECT_DIR, "--out", mp4Out, "--crf", "19"]);
 

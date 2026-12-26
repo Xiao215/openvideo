@@ -561,8 +561,8 @@ export class TravelGlobeRenderer {
 
   /**
    * Stitch crisp Copernicus Sentinel-2 cloudless satellite tiles (EOX CC BY 4.0)
-   * over the top zoomed-in regional ground clusters so close-up views (e.g. Ontario Great Lakes,
-   * Japan, Florida) look razor-sharp instead of blurry 2K equirectangular pixels.
+   * over the top zoomed-in regional ground clusters so close-up views (e.g. Europe,
+   * Japan, North America) look razor-sharp instead of blurry 2K equirectangular pixels.
    * Graceful offline fallback: if tiles cannot be fetched, silently keeps the base topology Earth.
    */
   private async loadRegionalSentinelPatches(config: TravelGlobeSceneConfig): Promise<void> {
