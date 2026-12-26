@@ -501,13 +501,30 @@ const server = http.createServer(async (req, res) => {
             );
           }
           if (copy.visual_review && typeof copy.visual_review === "object") {
+            const safeMsgId = String(copy.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+            const reviewDir = path.join(projectDir, "review_frames");
             copy.visual_review = {
               ...copy.visual_review,
               sampled_frames: Array.isArray(copy.visual_review.sampled_frames)
-                ? copy.visual_review.sampled_frames.map((f) => ({
-                    ...f,
-                    data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
-                  }))
+                ? copy.visual_review.sampled_frames.map((f, idx) => {
+                    const rawUrl = typeof f?.data_url === "string" ? f.data_url : "";
+                    const dataMatch = rawUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i);
+                    if (dataMatch) {
+                      try {
+                        fs.mkdirSync(reviewDir, { recursive: true });
+                        const ext = dataMatch[1].toLowerCase() === "png" ? "png" : dataMatch[1].toLowerCase() === "webp" ? "webp" : "jpg";
+                        const outFile = path.join(reviewDir, `rv_${safeMsgId}_${idx}.${ext}`);
+                        fs.writeFileSync(outFile, Buffer.from(dataMatch[2], "base64"));
+                        return { ...f, data_url: outFile };
+                      } catch {
+                        return { ...f, data_url: "" };
+                      }
+                    }
+                    return {
+                      ...f,
+                      data_url: rawUrl.length > 2048 ? "" : rawUrl,
+                    };
+                  })
                 : [],
             };
           }

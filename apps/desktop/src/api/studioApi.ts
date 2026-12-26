@@ -613,10 +613,10 @@ export async function saveProjectWorkspaceState(
   projectDir: string,
   patch: { messages?: AgentMessage[]; memory?: string }
 ): Promise<void> {
-  const sanitized = patch.messages ? sanitizeMessagesForStorage(patch.messages) : undefined;
+  const localSanitized = patch.messages ? sanitizeMessagesForStorage(patch.messages) : undefined;
   try {
-    if (sanitized !== undefined) {
-      localStorage.setItem(projectStorageKey("chat", projectDir), JSON.stringify(sanitized));
+    if (localSanitized !== undefined) {
+      localStorage.setItem(projectStorageKey("chat", projectDir), JSON.stringify(localSanitized));
     }
     if (patch.memory !== undefined) {
       localStorage.setItem(projectStorageKey("memory", projectDir), patch.memory);
@@ -625,10 +625,33 @@ export async function saveProjectWorkspaceState(
     // ignore localStorage quota errors
   }
 
+  // Send recent visual_review frames intact so the server saves them as lightweight .jpg files on disk!
+  const serverMessages = patch.messages
+    ? patch.messages.slice(-100).map((m, idx, arr) => {
+        const keepReviewThumbs = idx >= arr.length - 12;
+        return {
+          ...m,
+          attachments: m.attachments?.map((att) =>
+            att.dataUrl && att.dataUrl.length > 2048 ? { ...att, dataUrl: undefined } : att
+          ),
+          visual_review: m.visual_review
+            ? {
+                ...m.visual_review,
+                sampled_frames: (m.visual_review.sampled_frames ?? []).map((f) => ({
+                  ...f,
+                  data_url:
+                    !keepReviewThumbs && f.data_url && f.data_url.length > 2048 ? "" : f.data_url,
+                })),
+              }
+            : undefined,
+        };
+      })
+    : undefined;
+
   try {
     await postJson("/api/project/state", {
       projectDir,
-      ...(sanitized !== undefined ? { messages: sanitized } : {}),
+      ...(serverMessages !== undefined ? { messages: serverMessages } : {}),
       ...(patch.memory !== undefined ? { memory: patch.memory } : {}),
     });
   } catch {

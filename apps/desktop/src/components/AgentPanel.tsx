@@ -1424,24 +1424,70 @@ export const AgentPanel = memo(function AgentPanel({
                   </div>
 
                   {/* Actual Rendered Composited Frames the AI Watched (click any frame to scrub!) */}
-                  {m.visual_review.sampled_frames.length > 0 && (
-                    <div className="vr-frame-strip">
-                      {m.visual_review.sampled_frames.map((fr, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="vr-frame-thumb"
-                          onClick={() => onSeekToTime?.(fr.timestamp_sec)}
-                          title={`Jump playhead to ${fr.timestamp_sec.toFixed(1)}s (${fr.label})`}
-                        >
-                          <img src={fr.data_url} alt={fr.label} />
-                          <span className="vr-frame-cap">
+                  {m.visual_review.sampled_frames.length > 0 && (() => {
+                    const resolveFrameSrc = (raw?: string) => {
+                      const s = (raw || "").trim();
+                      if (!s) return "";
+                      if (s.startsWith("data:") || s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/")) {
+                        return s;
+                      }
+                      return mediaUrl(s);
+                    };
+                    const hasAnyThumb = m.visual_review!.sampled_frames.some((fr) => Boolean(resolveFrameSrc(fr.data_url)));
+                    return hasAnyThumb ? (
+                      <div className="vr-frame-strip">
+                        {m.visual_review!.sampled_frames.map((fr, idx) => {
+                          const src = resolveFrameSrc(fr.data_url);
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              className="vr-frame-thumb"
+                              onClick={() => onSeekToTime?.(fr.timestamp_sec)}
+                              title={`Jump playhead to ${fr.timestamp_sec.toFixed(1)}s (${fr.label})`}
+                            >
+                              {src ? (
+                                <img src={src} alt={fr.label} />
+                              ) : (
+                                <div
+                                  style={{
+                                    width: "100%",
+                                    height: "100%",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    color: "var(--text-3)",
+                                    background: "rgba(255,255,255,0.03)",
+                                  }}
+                                >
+                                  <Play size={14} />
+                                </div>
+                              )}
+                              <span className="vr-frame-cap">
+                                {fr.timestamp_sec.toFixed(1)}s · {fr.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 8 }}>
+                        {m.visual_review!.sampled_frames.map((fr, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            style={{ fontSize: 10.5, padding: "3px 7px" }}
+                            onClick={() => onSeekToTime?.(fr.timestamp_sec)}
+                            title={`Jump playhead to ${fr.timestamp_sec.toFixed(1)}s (${fr.label})`}
+                          >
+                            <Play size={10} />
                             {fr.timestamp_sec.toFixed(1)}s · {fr.label}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
 
                   {/* 5-Axis Cinema Craft Subscores */}
                   <div className="vr-axes-grid">
