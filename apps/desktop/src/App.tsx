@@ -123,7 +123,7 @@ import {
 } from "./api/studioApi";
 import { AgentPanel } from "./components/AgentPanel";
 import { ConnectorsModal } from "./components/ConnectorsModal";
-import { MediaBin } from "./components/MediaBin";
+import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
 import {
   ExportModal,
   OpenFolderModal,
@@ -612,6 +612,7 @@ export default function App() {
     viewportWidth >= 1160 ? "wide" : viewportWidth >= 760 ? "medium" : "compact";
 
   const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [pendingMediaUploads, setPendingMediaUploads] = useState<PendingMediaUpload[]>([]);
   const [projectMemory, setProjectMemory] = useState<string>("");
   const [projectMemoryPath, setProjectMemoryPath] = useState<string>("");
   const projectMemoryRef = useRef<string>("");
@@ -1616,59 +1617,177 @@ export default function App() {
           r.readAsText(file);
         });
 
-      for (const f of files) {
-        const isImg =
-          f.type.startsWith("image/") ||
-          /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name);
-        const isMedia =
-          f.type.startsWith("video/") ||
-          f.type.startsWith("audio/") ||
-          /\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(f.name);
-        const kind: ChatAttachment["kind"] = isImg
-          ? "image"
-          : isMedia
-          ? "media"
-          : "document";
-
-        const dataUrl = await readAsDataUrl(f);
-        const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
-        let textContent: string | undefined;
-        if (kind === "document" && !/\.pdf$/i.test(f.name)) {
-          textContent = (await readAsText(f)).slice(0, 8000);
+      const classifyPendingKind = (file: File): PendingMediaUpload["kind"] => {
+        if (file.type.startsWith("audio/") || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(file.name)) {
+          return "audio";
         }
+        if (file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name)) {
+          return "photo";
+        }
+        if (file.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm)$/i.test(file.name)) {
+          return "video";
+        }
+        return "data";
+      };
 
-        let assetId: string | undefined;
-        if (curProj?.project_dir && base64) {
+      const captureVideoQuickThumb = (file: File): Promise<string | undefined> =>
+        new Promise((resolve) => {
+          let settled = false;
+          let objUrl = "";
+          const done = (val?: string) => {
+            if (settled) return;
+            settled = true;
+            if (objUrl) URL.revokeObjectURL(objUrl);
+            resolve(val);
+          };
+          const timer = window.setTimeout(() => done(undefined), 1500);
           try {
-            const uploaded = await uploadProjectFile({
-              projectDir: curProj.project_dir,
-              filename: f.name,
-              mimeType: f.type || "application/octet-stream",
-              base64,
-            });
-            if (uploaded.project) {
-              projectRef.current = uploaded.project;
-              setProject(uploaded.project);
-            }
-            assetId = uploaded.asset?.id;
-            if (!textContent && uploaded.textExcerpt) {
-              textContent = uploaded.textExcerpt;
-            }
+            objUrl = URL.createObjectURL(file);
+            const video = document.createElement("video");
+            video.muted = true;
+            video.playsInline = true;
+            video.preload = "auto";
+            video.src = objUrl;
+            video.load();
+            const grab = () => {
+              try {
+                const vw = video.videoWidth || 320;
+                const vh = video.videoHeight || 180;
+                const tw = 240;
+                const th = Math.max(90, Math.round((tw * vh) / Math.max(1, vw)));
+                const c = document.createElement("canvas");
+                c.width = tw;
+                c.height = th;
+                const ctx = c.getContext("2d");
+                if (ctx) {
+                  ctx.drawImage(video, 0, 0, tw, th);
+                  const url = c.toDataURL("image/jpeg", 0.72);
+                  window.clearTimeout(timer);
+                  done(url);
+                  return;
+                }
+              } catch {
+                // fall through
+              }
+              window.clearTimeout(timer);
+              done(undefined);
+            };
+            video.onloadedmetadata = () => {
+              const target =
+                Number.isFinite(video.duration) && video.duration > 0.3
+                  ? Math.min(0.25, video.duration * 0.1)
+                  : 0;
+              if (target > 0) {
+                video.currentTime = target;
+              } else if (video.readyState >= 2) {
+                grab();
+              }
+            };
+            video.onseeked = grab;
+            video.onloadeddata = () => {
+              if (video.currentTime === 0) grab();
+            };
+            video.onerror = () => {
+              window.clearTimeout(timer);
+              done(undefined);
+            };
           } catch {
-            // Still attach locally to chat even if upload fails
+            window.clearTimeout(timer);
+            done(undefined);
           }
-        }
-
-        results.push({
-          id: `att-${Date.now()}-${Math.random()}`,
-          name: f.name,
-          mimeType: f.type || "application/octet-stream",
-          kind,
-          sizeBytes: f.size,
-          dataUrl: isImg ? dataUrl : undefined,
-          textContent,
-          assetId,
         });
+
+      const batch = files.map((file, idx) => {
+        const pendingKind = classifyPendingKind(file);
+        const instantUrl =
+          pendingKind === "photo" && !/\.(heic|heif)$/i.test(file.name)
+            ? URL.createObjectURL(file)
+            : undefined;
+        return {
+          file,
+          pending: {
+            id: `up-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            filename: file.name,
+            kind: pendingKind,
+            previewUrl: instantUrl,
+          } as PendingMediaUpload,
+          revokeUrl: instantUrl,
+        };
+      });
+
+      setPendingMediaUploads((prev) => [...prev, ...batch.map((b) => b.pending)]);
+
+      // Non-blocking quick first-frame thumbnails for video files so each gray card shows its real frame immediately
+      for (const item of batch) {
+        if (item.pending.kind === "video") {
+          void captureVideoQuickThumb(item.file).then((thumbDataUrl) => {
+            if (!thumbDataUrl) return;
+            setPendingMediaUploads((prev) =>
+              prev.map((p) => (p.id === item.pending.id ? { ...p, previewUrl: thumbDataUrl } : p))
+            );
+          });
+        }
+      }
+
+      for (const item of batch) {
+        const f = item.file;
+        try {
+          const isImg =
+            f.type.startsWith("image/") ||
+            /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name);
+          const isMedia =
+            f.type.startsWith("video/") ||
+            f.type.startsWith("audio/") ||
+            /\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(f.name);
+          const kind: ChatAttachment["kind"] = isImg
+            ? "image"
+            : isMedia
+            ? "media"
+            : "document";
+
+          const dataUrl = await readAsDataUrl(f);
+          const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+          let textContent: string | undefined;
+          if (kind === "document" && !/\.pdf$/i.test(f.name)) {
+            textContent = (await readAsText(f)).slice(0, 8000);
+          }
+
+          let assetId: string | undefined;
+          if (curProj?.project_dir && base64) {
+            try {
+              const uploaded = await uploadProjectFile({
+                projectDir: curProj.project_dir,
+                filename: f.name,
+                mimeType: f.type || "application/octet-stream",
+                base64,
+              });
+              if (uploaded.project) {
+                projectRef.current = uploaded.project;
+                setProject(uploaded.project);
+              }
+              assetId = uploaded.asset?.id;
+              if (!textContent && uploaded.textExcerpt) {
+                textContent = uploaded.textExcerpt;
+              }
+            } catch {
+              // Still attach locally to chat even if upload fails
+            }
+          }
+
+          results.push({
+            id: `att-${Date.now()}-${Math.random()}`,
+            name: f.name,
+            mimeType: f.type || "application/octet-stream",
+            kind,
+            sizeBytes: f.size,
+            dataUrl: isImg ? dataUrl : undefined,
+            textContent,
+            assetId,
+          });
+        } finally {
+          setPendingMediaUploads((prev) => prev.filter((p) => p.id !== item.pending.id));
+          if (item.revokeUrl) URL.revokeObjectURL(item.revokeUrl);
+        }
       }
       return results;
     },
@@ -3169,7 +3288,23 @@ export default function App() {
 
   handleNativeDropRef.current = async (paths, zone) => {
     if (!paths.length) return;
-    flashToast(`Importing ${paths.length} ${paths.length === 1 ? "file" : "files"}...`);
+    const nativePending: PendingMediaUpload[] = paths.map((p, idx) => {
+      const fname = p.split(/[\\/]/).pop() || p;
+      const kind: PendingMediaUpload["kind"] = /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(fname)
+        ? "audio"
+        : /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(fname)
+        ? "photo"
+        : /\.(mp4|mov|m4v|mkv|webm)$/i.test(fname)
+        ? "video"
+        : "data";
+      return {
+        id: `nat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        filename: fname,
+        kind,
+      };
+    });
+    const nativePendingIds = new Set(nativePending.map((p) => p.id));
+    setPendingMediaUploads((prev) => [...prev, ...nativePending]);
     try {
       const curProj = await ensureProjectReady();
       if (!curProj?.project_dir) {
@@ -3213,6 +3348,8 @@ export default function App() {
       }
     } catch (err) {
       flashToast(err instanceof Error ? err.message : "Failed to import dropped files");
+    } finally {
+      setPendingMediaUploads((prev) => prev.filter((p) => !nativePendingIds.has(p.id)));
     }
   };
 
@@ -4094,6 +4231,7 @@ export default function App() {
   const mediaBinEl = (
     <MediaBin
       assets={projectAssets}
+      pendingUploads={pendingMediaUploads}
       onAddAssetToTimeline={stableAddAssetToTimeline}
       onAddAssetAsPip={stableAddAssetAsPip}
       onAddAudioUrl={stableAddAudioUrl}

@@ -22,8 +22,16 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl, searchOnlineResources } from "../api/studioApi";
 
+export interface PendingMediaUpload {
+  id: string;
+  filename: string;
+  kind: "video" | "photo" | "audio" | "data";
+  previewUrl?: string;
+}
+
 interface MediaBinProps {
   assets: MediaAsset[];
+  pendingUploads?: PendingMediaUpload[];
   onAddAssetToTimeline: (asset: MediaAsset) => void;
   onAddAssetAsPip?: (asset: MediaAsset) => void;
   onAddAudioUrl: (url: string) => Promise<void>;
@@ -54,6 +62,7 @@ function looksLikeMediaUrl(raw: string): boolean {
 
 export const MediaBin = memo(function MediaBin({
   assets,
+  pendingUploads = [],
   onAddAssetToTimeline,
   onAddAssetAsPip,
   onAddAudioUrl,
@@ -86,8 +95,8 @@ export const MediaBin = memo(function MediaBin({
   const [importingId, setImportingId] = useState<string | null>(null);
   const [webError, setWebError] = useState<string | null>(null);
 
-  const [uploading, setUploading] = useState(false);
   const [osDragActive, setOsDragActive] = useState(false);
+  const prevPendingCountRef = useRef(0);
   const [playingPreviewId, setPlayingPreviewId] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -173,14 +182,39 @@ export const MediaBin = memo(function MediaBin({
     );
   };
 
+  const pendingVisual = useMemo(
+    () => pendingUploads.filter((p) => p.kind === "video" || p.kind === "photo"),
+    [pendingUploads]
+  );
+  const pendingAudio = useMemo(
+    () => pendingUploads.filter((p) => p.kind === "audio"),
+    [pendingUploads]
+  );
+  const pendingData = useMemo(
+    () => pendingUploads.filter((p) => p.kind === "data"),
+    [pendingUploads]
+  );
+
+  useEffect(() => {
+    if (pendingUploads.length > prevPendingCountRef.current) {
+      setWebImportOpen(false);
+      const allAudio = pendingUploads.every((p) => p.kind === "audio");
+      setTab(allAudio ? "audio" : "video");
+    }
+    prevPendingCountRef.current = pendingUploads.length;
+  }, [pendingUploads]);
+
   const counts = useMemo(() => {
-    const visual = assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
-    const audio = assets.filter((a) => a.kind === "audio").length;
+    const visual =
+      assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length +
+      pendingVisual.length +
+      pendingData.length;
+    const audio = assets.filter((a) => a.kind === "audio").length + pendingAudio.length;
     const culled = assets.filter(
       (a) => a.kind !== "audio" && a.kind !== "data" && a.signals.culled
     ).length;
     return { visual, audio, culled };
-  }, [assets]);
+  }, [assets, pendingVisual.length, pendingData.length, pendingAudio.length]);
 
   const matchesFilter = (a: MediaAsset, q: string) => {
     if (!q) return true;
@@ -343,18 +377,48 @@ export const MediaBin = memo(function MediaBin({
 
   const handleUpload = async (files: File[]) => {
     if (!onUploadFiles || files.length === 0) return;
-    setUploading(true);
-    try {
-      await onUploadFiles(files);
-      const allAudio = files.every(
-        (f) => f.type.startsWith("audio/") || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(f.name)
-      );
-      setWebImportOpen(false);
-      setTab(allAudio ? "audio" : "video");
-    } finally {
-      setUploading(false);
-    }
+    const allAudio = files.every(
+      (f) => f.type.startsWith("audio/") || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(f.name)
+    );
+    setWebImportOpen(false);
+    setTab(allAudio ? "audio" : "video");
+    await onUploadFiles(files);
   };
+
+  const renderPendingVisualCard = (p: PendingMediaUpload) => (
+    <div
+      key={p.id}
+      className="media-card pending-upload"
+      data-testid={`media-card-pending-${p.id}`}
+      title={`Loading ${p.filename}…`}
+    >
+      <div className="media-thumb-wrap">
+        {p.previewUrl ? (
+          <img
+            src={p.previewUrl}
+            alt={p.filename}
+            draggable={false}
+            className="media-pending-thumb"
+          />
+        ) : (
+          <div className="media-pending-placeholder" />
+        )}
+        <div className="media-pending-veil">
+          <Loader2 size={15} className="spin-live" />
+          <span>Loading…</span>
+        </div>
+        <span className="media-badge">
+          {p.kind === "photo" ? "Photo" : "Video"}
+        </span>
+      </div>
+      <div className="media-meta">
+        <div className="media-title" title={p.filename}>
+          {p.filename}
+        </div>
+        <div className="media-caption">Adding to project…</div>
+      </div>
+    </div>
+  );
 
   const renderMediaCard = (a: MediaAsset) => (
     <div
@@ -548,13 +612,12 @@ export const MediaBin = memo(function MediaBin({
             className="btn btn-ghost btn-sm"
             style={{ padding: "3px 8px", fontSize: 11, whiteSpace: "nowrap" }}
             onClick={() => setAddMenuOpen((v) => !v)}
-            disabled={uploading}
             title="Upload local files or import from URL / stock"
             aria-expanded={addMenuOpen}
             data-testid="mediabin-add-btn"
           >
-            {uploading ? <Loader2 size={11} className="spin-live" /> : <Plus size={12} />}
-            {uploading ? "Adding..." : "Add"}
+            <Plus size={12} />
+            Add
           </button>
 
           {addMenuOpen && (
@@ -887,7 +950,7 @@ export const MediaBin = memo(function MediaBin({
               className={tabDir !== "none" ? `ui-tab-panel ui-tab-panel--${tabDir}` : undefined}
             >
             {tab === "audio" ? (
-              filteredAudio.length === 0 ? (
+              filteredAudio.length === 0 && pendingAudio.length === 0 ? (
                 <div className="empty-state" style={{ padding: "24px 14px" }}>
                   <Music size={17} color="var(--text-3)" />
                   <div style={{ fontSize: 12 }}>
@@ -898,6 +961,29 @@ export const MediaBin = memo(function MediaBin({
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {pendingAudio.map((p) => (
+                    <div
+                      key={p.id}
+                      className="artifact-card pending-upload"
+                      data-testid={`media-card-pending-${p.id}`}
+                      style={{
+                        marginBottom: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Loader2 size={13} className="spin-live" color="var(--text-3)" />
+                        <span className="media-title" style={{ flex: 1 }}>
+                          {p.filename}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-3)" }}>
+                        Adding audio…
+                      </div>
+                    </div>
+                  ))}
                   {filteredAudio.map((a) => (
                     <div
                       key={a.id}
@@ -967,7 +1053,11 @@ export const MediaBin = memo(function MediaBin({
                   ))}
                 </div>
               )
-            ) : filteredVisual.length === 0 && filteredData.length === 0 && (!showCulled || filteredCulled.length === 0) ? (
+            ) : filteredVisual.length === 0 &&
+              pendingVisual.length === 0 &&
+              filteredData.length === 0 &&
+              pendingData.length === 0 &&
+              (!showCulled || filteredCulled.length === 0) ? (
               <div className="empty-state" style={{ padding: "24px 14px" }}>
                 <Film size={17} color="var(--text-3)" />
                 <div style={{ fontSize: 12 }}>
@@ -988,14 +1078,29 @@ export const MediaBin = memo(function MediaBin({
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {filteredVisual.length > 0 && (
+                {(filteredVisual.length > 0 || pendingVisual.length > 0) && (
                   <div className="media-grid">
+                    {pendingVisual.map(renderPendingVisualCard)}
                     {filteredVisual.map(renderMediaCard)}
                   </div>
                 )}
 
-                {filteredData.length > 0 && (
+                {(filteredData.length > 0 || pendingData.length > 0) && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {pendingData.map((p) => (
+                      <div
+                        key={p.id}
+                        className="artifact-card pending-upload"
+                        data-testid={`media-card-pending-${p.id}`}
+                        style={{ marginBottom: 0, display: "flex", alignItems: "center", gap: 6 }}
+                      >
+                        <Loader2 size={13} className="spin-live" color="var(--text-3)" />
+                        <span className="media-title" style={{ flex: 1 }}>
+                          {p.filename}
+                        </span>
+                        <span style={{ fontSize: 10, color: "var(--text-3)" }}>Loading…</span>
+                      </div>
+                    ))}
                     {filteredData.map((a) => (
                       <div
                         key={a.id}

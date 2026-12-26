@@ -894,6 +894,60 @@ input[type="range"]::-webkit-slider-thumb:hover {
   opacity: 0.55;
 }
 
+.media-card.pending-upload,
+.artifact-card.pending-upload {
+  opacity: 0.72;
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.02);
+  pointer-events: none;
+}
+
+.media-pending-thumb {
+  filter: grayscale(1) brightness(0.55) contrast(0.9);
+}
+
+.media-pending-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.22);
+  background: linear-gradient(
+    110deg,
+    rgba(255, 255, 255, 0.03) 25%,
+    rgba(255, 255, 255, 0.08) 45%,
+    rgba(255, 255, 255, 0.03) 65%
+  );
+  background-size: 220% 100%;
+  animation: pendingMediaShimmer 1.4s ease-in-out infinite;
+}
+
+.media-pending-veil {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(9, 10, 14, 0.48);
+  color: rgba(244, 244, 245, 0.88);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+@keyframes pendingMediaShimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
 .media-thumb-wrap {
   position: relative;
   width: 100%;
