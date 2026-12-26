@@ -615,7 +615,7 @@ const server = http.createServer(async (req, res) => {
             const st = Math.max(0, Number(ov.timeline_start) || 0);
             const en = st + Math.max(0.35, Number(ov.duration) || 3);
             if (isStaticPng) {
-              ffArgs.push("-i", movPath);
+              ffArgs.push("-loop", "1", "-t", (en + 0.15).toFixed(3), "-i", movPath);
             } else {
               ffArgs.push("-itsoffset", st.toFixed(3), "-i", movPath);
             }

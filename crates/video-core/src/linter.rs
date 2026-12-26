@@ -87,18 +87,24 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
                 clip_id: Some(clip.id.clone()),
                 auto_fixable: true,
             });
-        } else if asset.kind == MediaKind::Photo && clip.duration > 6.5 {
-            issues.push(LintIssue {
-                code: "CLIP_TOO_LONG".to_string(),
-                severity: LintSeverity::Warning,
-                message: format!(
-                    "Still photo '{}' lingers for {:.1}s without a cut.",
-                    asset.filename, clip.duration
-                ),
-                time: Some(clip.timeline_start),
-                clip_id: Some(clip.id.clone()),
-                auto_fixable: true,
+        } else if asset.kind == MediaKind::Photo && clip.duration > 9.5 {
+            let has_cover_overlay = timeline.overlays.iter().any(|ov| {
+                ov.timeline_start < clip.timeline_start + clip.duration
+                    && ov.timeline_start + ov.duration > clip.timeline_start
             });
+            if !has_cover_overlay {
+                issues.push(LintIssue {
+                    code: "CLIP_TOO_LONG".to_string(),
+                    severity: LintSeverity::Warning,
+                    message: format!(
+                        "Still photo '{}' lingers for {:.1}s without a cut or graphic.",
+                        asset.filename, clip.duration
+                    ),
+                    time: Some(clip.timeline_start),
+                    clip_id: Some(clip.id.clone()),
+                    auto_fixable: false,
+                });
+            }
         }
 
         if idx > 0 {
@@ -340,6 +346,11 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         },
     ];
 
+    let has_voiceover = timeline.audio_clips.iter().any(|ac| ac.track == 1);
+    let has_timed_graphics = timeline.overlays.iter().any(|ov| {
+        matches!(ov.kind, crate::schema::OverlayKind::CustomCanvas)
+    });
+
     let mut cursor = 0.0f64;
     for (order, &idx) in v1_indices.iter().enumerate() {
         let clip = &mut timeline.video_clips[idx];
@@ -355,13 +366,13 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         if clip.duration < 0.7 {
             clip.duration = 1.2;
             fixes += 1;
-        } else if is_photo && clip.duration > 6.5 {
-            clip.duration = 4.5;
+        } else if is_photo && clip.duration > 9.5 && !has_voiceover && !has_timed_graphics {
+            clip.duration = 5.0;
             fixes += 1;
         }
 
-        // Beat-snap end point dynamically using tempo-aware tolerance
-        if !beats.is_empty() && order + 1 < v1_indices.len() {
+        // Beat-snap end point dynamically only for music-driven cuts (never shift narrated/graphic-timed cuts!)
+        if !beats.is_empty() && !has_voiceover && !has_timed_graphics && order + 1 < v1_indices.len() {
             let desired_end = cursor + clip.duration;
             if let Some(snapped) = nearest_beat(&beats, desired_end, snap_tol) {
                 let new_dur = snapped - cursor;
@@ -383,6 +394,10 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
 
     let total_dur = timeline.total_duration();
     for au in &mut timeline.audio_clips {
+        // Never truncate or slap slow music fades onto A1 voiceover/dialogue tracks!
+        if au.track == 1 {
+            continue;
+        }
         if au.duration > total_dur + 0.1 || au.duration <= 0.0 {
             au.duration = round2(total_dur);
             fixes += 1;

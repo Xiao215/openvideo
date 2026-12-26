@@ -350,7 +350,7 @@ export async function synthesizeVoiceoverTrack({
       });
       lastEngine = synth.engine;
 
-      // Apply warm broadcast vocal EQ & normalize cleanly to 48kHz stereo WAV
+      // Trim dead leading/trailing TTS silence BEFORE probing duration so voiceover cues & subtitles lock tightly!
       await execFileAsync(
         "ffmpeg",
         [
@@ -360,7 +360,7 @@ export async function synthesizeVoiceoverTrack({
           "-i",
           synth.srcPath,
           "-af",
-          "highpass=f=85,equalizer=f=210:t=q:w=1.2:g=2.2,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-18dB:ratio=2.8:attack=6:release=60,alimiter=limit=0.92",
+          "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB,areverse,highpass=f=85,equalizer=f=210:t=q:w=1.2:g=2.2,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-18dB:ratio=2.8:attack=6:release=60,alimiter=limit=0.92",
           "-ar",
           "48000",
           "-ac",

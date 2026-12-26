@@ -6,6 +6,7 @@ import {
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
+  syncTimelineAndSubtitlesToVoiceover,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
@@ -1167,5 +1168,93 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     const descBlock = buildCreditsTextBlock(miniTl, [sourcedPhoto]);
     expect(descBlock).toContain("New York Stock Exchange");
     expect(descBlock).toContain("CC-BY 4.0");
+  });
+
+  it("syncs subtitle overlays and timeline length tightly to measured voiceover cues", () => {
+    const tl: Timeline = {
+      id: "tl-vo",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [
+        {
+          id: "c1",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 0,
+          duration: 5,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.08, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0,
+          label: "Intro",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [
+        {
+          id: "bgm",
+          asset_id: "a01",
+          track: 2,
+          timeline_start: 0,
+          duration: 5,
+          source_in: 0,
+          volume: 0.5,
+          fade_in: 1,
+          fade_out: 1.5,
+          duck_under_speech: true,
+        },
+      ],
+      overlays: [
+        {
+          id: "o_title",
+          kind: "custom_canvas",
+          timeline_start: 0,
+          duration: 4,
+          text: "Title",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.chapterCard('01','Title','',t,dur);",
+        },
+        {
+          id: "s1",
+          kind: "custom_canvas",
+          timeline_start: 0.2,
+          duration: 2.0,
+          text: "Guessed 1",
+          x: 0.5,
+          y: 0.9,
+          font_size: 36,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.subtitleBar('Guessed 1',null,{style:'clean'});",
+        },
+      ],
+      markers: [],
+    };
+    const synced = syncTimelineAndSubtitlesToVoiceover(
+      tl,
+      [
+        { text: "木卫三，太阳系最大的卫星。", start_sec: 0.15, end_sec: 3.45 },
+        { text: "直径超过水星。", start_sec: 3.65, end_sec: 6.4 },
+      ],
+      6.4
+    );
+    const subs = synced.overlays.filter((o) => o.render_code?.includes("fx.subtitleBar"));
+    expect(subs.length).toBe(2);
+    expect(subs[0]?.timeline_start).toBeCloseTo(0.15, 2);
+    expect(subs[0]?.duration).toBeCloseTo(3.3, 2);
+    expect(subs[0]?.render_code).toContain("style:'clean'");
+    expect(subs[1]?.timeline_start).toBeCloseTo(3.65, 2);
+    expect(subs[1]?.duration).toBeCloseTo(2.75, 2);
+    expect(synced.video_clips[0]!.duration).toBeGreaterThanOrEqual(6.7);
+    expect(synced.audio_clips[0]!.duration).toBeGreaterThanOrEqual(6.7);
   });
 });

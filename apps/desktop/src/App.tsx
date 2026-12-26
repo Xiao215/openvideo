@@ -56,6 +56,7 @@ import {
   splitClipAtTime,
   subscribeObservedModel,
   swapClipAlternative,
+  syncTimelineAndSubtitlesToVoiceover,
   tightenSpeechTimeline,
   timelineDuration,
   wantsResourcePicker,
@@ -2217,6 +2218,9 @@ export default function App() {
           } else {
             let finalRes = res;
             let workingProj: Project = workingProjInit;
+            let lockedVoClip: AudioClip | null = null;
+            let lockedVoCues: Array<{ text: string; start_sec: number; end_sec: number; duration_sec?: number }> = [];
+            let lockedVoTotalSec = 0;
             // Auto-synthesize spoken Voiceover (TTS) onto track A1 + auto-duck A2 music whenever the Director includes voiceover segments!
             if (
               res.voiceover &&
@@ -2263,14 +2267,22 @@ export default function App() {
                     duration: ttsOut.total_duration_sec,
                     source_in: 0,
                     volume: 1.0,
-                    fade_in: 0.08,
-                    fade_out: 0.2,
+                    fade_in: 0.05,
+                    fade_out: 0.15,
                     duck_under_speech: false,
                   };
-                  const nextProposed: Timeline = {
+                  lockedVoClip = voClip;
+                  lockedVoCues = ttsOut.cues ?? [];
+                  lockedVoTotalSec = ttsOut.total_duration_sec;
+                  const withVo: Timeline = {
                     ...finalRes.proposed,
                     audio_clips: [voClip, ...existingNonVo],
                   };
+                  const nextProposed = syncTimelineAndSubtitlesToVoiceover(
+                    withVo,
+                    lockedVoCues,
+                    lockedVoTotalSec
+                  );
                   finalRes = {
                     ...finalRes,
                     proposed: nextProposed,
@@ -2378,15 +2390,35 @@ export default function App() {
                         }
                       );
                       if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
-                      const candidateProj: Project = { ...workingProj, pending_diff: refined.diff };
+                      // Keep synthesized A1 voiceover & measured subtitle cues locked across visual refinement passes!
+                      let syncedRefined = refined;
+                      if (lockedVoClip && lockedVoCues.length > 0) {
+                        const nonVoAudio = refined.proposed.audio_clips.filter((a) => a.track !== 1);
+                        const relockedTl = syncTimelineAndSubtitlesToVoiceover(
+                          { ...refined.proposed, audio_clips: [lockedVoClip, ...nonVoAudio] },
+                          lockedVoCues,
+                          lockedVoTotalSec
+                        );
+                        syncedRefined = {
+                          ...refined,
+                          proposed: relockedTl,
+                          diff: computeTimelineDiff(
+                            `diff-ref-${refPass}-${Date.now()}`,
+                            prompt,
+                            curBaseTl!,
+                            relockedTl
+                          ),
+                        };
+                      }
+                      const candidateProj: Project = { ...workingProj, pending_diff: syncedRefined.diff };
                       await persistProject(candidateProj, false);
 
                       setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
-                      const afterTlNext = materializeDiff(curBaseTl!, refined.diff, true);
+                      const afterTlNext = materializeDiff(curBaseTl!, syncedRefined.diff, true);
                       const momentsNext = pickInspectionTimestamps(
                         afterTlNext,
                         candidateProj,
-                        refined.diff
+                        syncedRefined.diff
                       );
                       const capNext = await previewCanvasRef.current.captureCompositedStrip(
                         afterTlNext,
@@ -2422,7 +2454,7 @@ export default function App() {
                       }
 
                       // Promote improved candidate as new best cut
-                      bestRes = refined;
+                      bestRes = syncedRefined;
                       bestProj = candidateProj;
                       bestReview = revNext;
                       bestScore = revNext.overall_score;

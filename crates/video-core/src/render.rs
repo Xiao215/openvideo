@@ -388,13 +388,13 @@ pub fn render_timeline_to_mp4(
             None
         } else if mixed_labels.len() == 1 {
             filter_parts.push(format!(
-                "{}loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
+                "{}loudnorm=I=-14:TP=-1.5:LRA=11,apad=whole_dur={total_dur:.3}[aout]",
                 mixed_labels[0]
             ));
             Some("[aout]")
         } else {
             filter_parts.push(format!(
-                "{}amix=inputs={}:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
+                "{}amix=inputs={}:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,apad=whole_dur={total_dur:.3}[aout]",
                 mixed_labels.join(""),
                 mixed_labels.len()
             ));
@@ -427,7 +427,8 @@ pub fn render_timeline_to_mp4(
             &fps.to_string(),
             "-movflags",
             "+faststart",
-            "-shortest",
+            "-t",
+            &format!("{total_dur:.3}"),
         ]);
     } else {
         cmd.args([
@@ -443,7 +444,8 @@ pub fn render_timeline_to_mp4(
             &fps.to_string(),
             "-movflags",
             "+faststart",
-            "-shortest",
+            "-t",
+            &format!("{total_dur:.3}"),
         ]);
     }
     cmd.arg(&opts.out_path);

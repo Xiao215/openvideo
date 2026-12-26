@@ -1407,3 +1407,111 @@ export function buildCreditsTextBlock(tl: Timeline, assets: MediaAsset[]): strin
   }
   return lines.join("\n");
 }
+
+export interface MeasuredVoiceoverCue {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec?: number;
+}
+
+function isSubtitleLikeOverlay(ov: OverlayClip): boolean {
+  if (ov.kind === "subtitle") return true;
+  if (ov.kind === "custom_canvas" && typeof ov.render_code === "string") {
+    const code = ov.render_code.trim();
+    return (
+      /fx\.subtitleBar\s*\(/.test(code) &&
+      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout)\s*\(/.test(
+        code
+      )
+    );
+  }
+  return false;
+}
+
+/**
+ * Synchronizes Director-authored subtitle overlays, V1 clip coverage, and A2 BGM duration
+ * to the EXACT measured timestamps returned by TTS voiceover synthesis (`cues`).
+ * Guarantees spoken voiceover, on-screen subtitles, and Transcript panel match to the millisecond.
+ */
+export function syncTimelineAndSubtitlesToVoiceover(
+  tl: Timeline,
+  cues: MeasuredVoiceoverCue[],
+  totalVoiceoverSec: number
+): Timeline {
+  const validCues = cues.filter(
+    (c) => c && c.text.trim().length > 0 && Number.isFinite(c.start_sec) && Number.isFinite(c.end_sec) && c.end_sec > c.start_sec
+  );
+  if (validCues.length === 0) return tl;
+
+  const existingSubs = tl.overlays.filter(isSubtitleLikeOverlay);
+  const nonSubOverlays = tl.overlays.filter((ov) => !isSubtitleLikeOverlay(ov));
+
+  // Detect preferred subtitle style from Director's guessed subtitles (default: clean unboxed)
+  let preferredStyle: "clean" | "capsule" | "bilingual" | "broadcast" = "clean";
+  for (const sub of existingSubs) {
+    const code = sub.render_code || "";
+    const m = code.match(/style\s*:\s*['"](clean|capsule|bilingual|broadcast)['"]/);
+    if (m?.[1]) {
+      preferredStyle = m[1] as typeof preferredStyle;
+      break;
+    }
+  }
+
+  // Rebuild subtitle overlays locked 1-to-1 to exact measured TTS cues (only when Director emitted subtitles)
+  let syncedOverlays = tl.overlays;
+  if (existingSubs.length > 0) {
+    const alignedSubs: OverlayClip[] = validCues.map((cue, idx) => {
+      const start = round2(Math.max(0, cue.start_sec));
+      const dur = round2(Math.max(0.45, cue.end_sec - cue.start_sec));
+      const cleanText = cue.text.trim();
+      const escaped = JSON.stringify(cleanText);
+      const template = existingSubs[idx] ?? existingSubs[0]!;
+      return {
+        ...template,
+        id: template.id && idx < existingSubs.length ? template.id : `sub_vo_${idx + 1}`,
+        kind: "custom_canvas",
+        timeline_start: start,
+        duration: dur,
+        text: cleanText.slice(0, 72),
+        render_code: `fx.subtitleBar(${escaped},null,{style:'${preferredStyle}'});`,
+      };
+    });
+    syncedOverlays = [...nonSubOverlays, ...alignedSubs];
+  }
+
+  // Ensure V1 clips & A2 BGM cover the full spoken voiceover so the final sentence is never cut off!
+  const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, timelineDuration(tl)));
+  let nextVideoClips = tl.video_clips;
+  const v1 = tl.video_clips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  if (v1.length > 0) {
+    const lastV1 = v1[v1.length - 1]!;
+    const v1End = lastV1.timeline_start + lastV1.duration;
+    if (v1End < targetMinDur - 0.05) {
+      const extra = round2(targetMinDur - v1End);
+      nextVideoClips = tl.video_clips.map((c) =>
+        c.id === lastV1.id ? { ...c, duration: round2(c.duration + extra) } : c
+      );
+    }
+  }
+
+  const nextAudioClips = tl.audio_clips.map((ac) => {
+    if (ac.track === 2 && ac.timeline_start + ac.duration < targetMinDur - 0.05) {
+      return {
+        ...ac,
+        duration: round2(Math.max(ac.duration, targetMinDur - ac.timeline_start)),
+        duck_under_speech: true,
+      };
+    }
+    return ac;
+  });
+
+  return {
+    ...tl,
+    video_clips: nextVideoClips,
+    audio_clips: nextAudioClips,
+    overlays: syncedOverlays,
+  };
+}
