@@ -515,10 +515,10 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       if (rt.label && drawPts.length >= 2) {
         const mid = drawPts[Math.floor(drawPts.length * 0.55)]!;
         ctx.save();
-        ctx.font = `800 ${Math.round(14 * s)}px ${CJK_SANS}`;
-        const tw = ctx.measureText(rt.label).width + 16 * s;
-        const th = 24 * s;
-        rrect(ctx, mid[0] - tw / 2, mid[1] - th / 2, tw, th, 6 * s);
+        ctx.font = `800 ${Math.round(18 * s)}px ${CJK_SANS}`;
+        const tw = ctx.measureText(rt.label).width + 22 * s;
+        const th = 30 * s;
+        rrect(ctx, mid[0] - tw / 2, mid[1] - th / 2, tw, th, 7 * s);
         ctx.fillStyle = rCol;
         ctx.fill();
         ctx.fillStyle = "#ffffff";
@@ -580,18 +580,24 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         ctx.stroke();
       }
 
-      // Crisp pill label clamped safely inside map bounds
-      if (mk.label) {
-        ctx.font = `700 ${Math.round(14 * s)}px ${CJK_SANS}`;
-        const tw = ctx.measureText(mk.label).width + 16 * s;
-        const th = 24 * s;
+      // Crisp pill label clamped safely inside map bounds (broadcast-legible 20px at 1080p)
+      if (mk.label && mk.label.trim()) {
+        ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
+        const tw = ctx.measureText(mk.label).width + 24 * s;
+        const th = 34 * s;
         const bx = clamp(mx - tw / 2, x + 10 * s, x + cw - tw - 10 * s);
-        const by = clamp(my - th - 12 * s, y + 34 * s, y + ch - th - 10 * s);
-        rrect(ctx, bx, by, tw, th, 6 * s);
-        ctx.fillStyle = style === "dark" ? "rgba(11,15,24,0.9)" : "rgba(255,253,246,0.92)";
+        const by = clamp(my - th - 14 * s, y + 36 * s, y + ch - th - 10 * s);
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.28)";
+        ctx.shadowBlur = 10 * s;
+        ctx.shadowOffsetY = 3 * s;
+        rrect(ctx, bx, by, tw, th, 8 * s);
+        ctx.fillStyle = style === "dark" ? "rgba(11,15,24,0.92)" : "rgba(255,253,246,0.95)";
         ctx.fill();
-        ctx.strokeStyle = style === "dark" ? "rgba(255,255,255,0.16)" : "rgba(40,32,20,0.2)";
-        ctx.lineWidth = 1;
+        ctx.restore();
+        rrect(ctx, bx, by, tw, th, 8 * s);
+        ctx.strokeStyle = style === "dark" ? "rgba(255,255,255,0.2)" : "rgba(40,32,20,0.24)";
+        ctx.lineWidth = 1.2 * s;
         ctx.stroke();
         ctx.fillStyle = style === "dark" ? "#f8fafc" : "#1c1917";
         ctx.textAlign = "center";
@@ -1035,15 +1041,26 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillText(primary, w / 2, secondary ? cy + 10 * s : cy, w * 0.88);
     } else if (style === "capsule") {
       ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
-      const tw = ctx.measureText(primary).width + 44 * s;
-      const th = 50 * s;
-      rrect(ctx, w / 2 - tw / 2, cy - th / 2, tw, th, 10 * s);
-      ctx.fillStyle = "rgba(12, 13, 18, 0.86)";
+      const maxTextW = w * 0.86;
+      const measuredW = Math.min(maxTextW, ctx.measureText(primary).width);
+      const tw = measuredW + 48 * s;
+      const th = 54 * s;
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.45)";
+      ctx.shadowBlur = 16 * s;
+      ctx.shadowOffsetY = 4 * s;
+      rrect(ctx, w / 2 - tw / 2, cy - th / 2, tw, th, 14 * s);
+      ctx.fillStyle = "rgba(12, 14, 20, 0.84)";
       ctx.fill();
+      ctx.restore();
+      rrect(ctx, w / 2 - tw / 2, cy - th / 2, tw, th, 14 * s);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+      ctx.lineWidth = 1.2 * s;
+      ctx.stroke();
       ctx.fillStyle = "#f8fafc";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(primary, w / 2, cy);
+      ctx.fillText(primary, w / 2, cy, maxTextW);
     } else if (style === "bilingual") {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -1327,8 +1344,8 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
     if (opts.subtitle) {
       ctx.font = `400 ${Math.round(24 * s)}px ${CJK_SANS}`;
-      ctx.fillStyle = "rgba(208, 216, 232, 0.78)";
-      ctx.fillText(opts.subtitle, textX, midY + 96 * s + slideY, textMaxW);
+      ctx.fillStyle = "rgba(208, 216, 232, 0.82)";
+      ctx.fillText(opts.subtitle, textX, midY + (eyebrow ? 120 : 98) * s + slideY, textMaxW);
     }
     ctx.restore();
 

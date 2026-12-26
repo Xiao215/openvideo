@@ -1308,8 +1308,8 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
 
     // Header badge
     if (opts.title || opts.routeTag) {
-      ctx.font = `700 ${Math.round(14 * s)}px ${MONO_FONT}`;
-      ctx.fillStyle = isPaper ? "#332b20" : "#cbd5e1";
+      ctx.font = `700 ${Math.round(18 * s)}px ${MONO_FONT}`;
+      ctx.fillStyle = isPaper ? "#332b20" : "#e2e8f0";
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
       ctx.fillText((opts.title || opts.routeTag || "").toUpperCase(), x + 22 * s, y + 18 * s);
@@ -1398,28 +1398,36 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       ctx.lineWidth = 2.5 * s;
       ctx.stroke();
 
-      // Pill badge above pin
-      ctx.font = `700 ${Math.round(14 * s)}px ${CJK_SANS}`;
-      const tw = ctx.measureText(pt.label).width + 20 * s;
-      const th = 26 * s;
-      const bx = clamp(pt.px - tw / 2, x + 12 * s, x + cw - tw - 12 * s);
-      const by = clamp(pt.py - th - 14 * s, y + 40 * s, y + ch - th - 12 * s);
-      drawRoundedRectPath(ctx, bx, by, tw, th, 8 * s);
-      ctx.fillStyle = reached
-        ? isPaper
-          ? "#1e1b18"
-          : "rgba(15, 23, 42, 0.92)"
-        : isPaper
-        ? "rgba(255,255,255,0.65)"
-        : "rgba(15, 23, 42, 0.55)";
-      ctx.fill();
-      ctx.strokeStyle = reached ? ac : "rgba(255,255,255,0.14)";
-      ctx.lineWidth = 1.2 * s;
-      ctx.stroke();
-      ctx.fillStyle = reached ? "#ffffff" : isPaper ? "#574d3d" : "#94a3b8";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(pt.label, bx + tw / 2, by + th / 2);
+      // Pill badge above pin (only when non-empty, broadcast-legible 20px at 1080p)
+      if (pt.label && pt.label.trim()) {
+        ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
+        const tw = ctx.measureText(pt.label).width + 26 * s;
+        const th = 34 * s;
+        const bx = clamp(pt.px - tw / 2, x + 12 * s, x + cw - tw - 12 * s);
+        const by = clamp(pt.py - th - 16 * s, y + 46 * s, y + ch - th - 12 * s);
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.35)";
+        ctx.shadowBlur = 10 * s;
+        ctx.shadowOffsetY = 3 * s;
+        drawRoundedRectPath(ctx, bx, by, tw, th, 9 * s);
+        ctx.fillStyle = reached
+          ? isPaper
+            ? "#1e1b18"
+            : "rgba(15, 23, 42, 0.94)"
+          : isPaper
+          ? "rgba(255,255,255,0.72)"
+          : "rgba(15, 23, 42, 0.62)";
+        ctx.fill();
+        ctx.restore();
+        drawRoundedRectPath(ctx, bx, by, tw, th, 9 * s);
+        ctx.strokeStyle = reached ? ac : "rgba(255,255,255,0.18)";
+        ctx.lineWidth = 1.4 * s;
+        ctx.stroke();
+        ctx.fillStyle = reached ? "#ffffff" : isPaper ? "#574d3d" : "#94a3b8";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(pt.label, bx + tw / 2, by + th / 2);
+      }
       ctx.restore();
     });
 

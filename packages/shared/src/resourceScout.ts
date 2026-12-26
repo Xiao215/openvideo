@@ -287,7 +287,7 @@ export async function selectBestResourceCandidate(
   const scoreFallback = (c: ResourceCandidate): number => {
     let sc = 50;
     if (/pexels|pixabay|nasa/i.test(c.source)) sc += 20;
-    else if (/openverse|wikimedia/i.test(c.source)) sc += 15;
+    else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 15;
     if (c.kind === "photo" && c.width && c.height) {
       const isLand = c.width >= c.height;
       if ((task.orientation === "landscape") === isLand) sc += 14;
@@ -320,7 +320,7 @@ export async function selectBestResourceCandidate(
           role: "system",
           content: `You are OpenVideo's Resource Scout Ranker. Pick the SINGLE best candidate index for the editing role.
 Prefer:
-- Exact subject & mood match to the role/query (e.g., for astronomy/documentary, prefer real NASA/ESA/Wikimedia photography or footage over generic CGI "Free Stock Videos" / sunrise backgrounds)
+- Exact subject & mood match to the role/query (e.g., for astronomy/history/geography/portraits, strongly prefer real NASA/Wikipedia/Wikimedia photography over unrelated Flickr tags or generic stock backgrounds; NEVER pick a church/building when a person's portrait is requested)
 - Royalty-free / CC / Wikimedia / NASA / Pexels / Pixabay over YouTube re-uploads when quality matches
 - Landscape resolution for 16:9 (or portrait for 9:16), clean duration (avoid 1-hour mixes, promo videos, or unrelated clickbait)
 Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
@@ -359,6 +359,7 @@ export interface SourcedQualityCheck {
   passed: boolean;
   hasWatermark: boolean;
   hasHeavyBars: boolean;
+  matchesBrief: boolean;
   qualityScore: number;
   reason: string;
 }
@@ -381,6 +382,7 @@ export async function inspectSourcedAssetQuality(
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      matchesBrief: true,
       qualityScore: 7,
       reason: "No preview frame available.",
     };
@@ -428,6 +430,7 @@ Return ONLY valid JSON:
       passed,
       hasWatermark,
       hasHeavyBars,
+      matchesBrief,
       qualityScore,
       reason: String(
         raw.reason ||
@@ -445,6 +448,7 @@ Return ONLY valid JSON:
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      matchesBrief: true,
       qualityScore: 7,
       reason: "QC skipped (vision call unavailable).",
     };

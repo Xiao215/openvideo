@@ -207,20 +207,26 @@ async function searchWikimediaImages(query, limit = 6) {
 }
 
 /**
- * Zero-API-key Wikipedia lead/landmark photos via prefixsearch + search pageimages.
+ * Zero-API-key Wikipedia lead/landmark/historical portrait photos via search + prefixsearch pageimages.
  * Immune to Commons CirrusSearch load errors and Openverse 10/day anonymous throttling!
  */
 async function searchWikipediaPageImages(query, limit = 5) {
+  const wantsSymbol = /\b(flag|seal|logo|coat of arms|emblem|map)\b/i.test(String(query || ""));
   const mapPages = (pages) =>
     Object.values(pages || {})
+      .sort((a, b) => (Number(a?.index) || 999) - (Number(b?.index) || 999))
       .map((p) => {
         const thumb = p?.thumbnail;
         const orig = p?.original;
         const url = thumb?.source || orig?.source;
-        if (!url || /\.svg(\?|$)/i.test(url)) return null;
+        if (!url || /\.(svg|gif|webp|tif|tiff)(?:\?|$)/i.test(url)) return null;
+        if (!wantsSymbol && /(Flag_of_|Coat_of_arms|Seal_of_|_logo\.|_seal\.|Locator_map|Map_of_)/i.test(url)) {
+          return null;
+        }
         const w = Number(thumb?.width || orig?.width) || 0;
         const h = Number(thumb?.height || orig?.height) || 0;
-        if (w < 640 || h < 380) return null;
+        // Accept both landscape landmarks (>=640x380) and authentic archival portraits (>=480x480)
+        if (!((w >= 640 && h >= 380) || (w >= 480 && h >= 480))) return null;
         return {
           id: `wp_${p.pageid || Math.random().toString(36).slice(2, 8)}`,
           kind: "photo",
@@ -239,28 +245,47 @@ async function searchWikipediaPageImages(query, limit = 5) {
       .filter(Boolean);
 
   try {
-    // Try both full query and first 2-3 core words via prefixsearch (never rate-limited like CirrusSearch)
-    const shortQ = String(query || "")
-      .replace(/\b(autumn|winter|summer|spring|street|aesthetic|cinematic|view|photo|scenery|high resolution|hd|4k)\b/gi, " ")
+    // Strip generic photo/stock adjectives so entity names like "Philibert Tsiranana" or
+    // "Madagascar central highlands rice terraces" hit exact Wikipedia articles!
+    const cleanEntity = String(query || "")
+      .replace(
+        /\b(portrait|archival|archive|historical|history|vintage|old|photo|photograph|picture|image|black and white|b&w|monochrome|president|leader|autumn|winter|summer|spring|street|skyline|landscape|aerial|drone|scenery|view|footage|stock|real|high resolution|hd|4k|cinematic|aesthetic)\b/gi,
+        " "
+      )
       .replace(/\s+/g, " ")
-      .trim()
-      .split(" ")
-      .slice(0, 3)
-      .join(" ");
-    const queries = Array.from(new Set([query, shortQ].filter((s) => s && s.length >= 2)));
+      .trim();
+    const shortQ = cleanEntity.split(" ").slice(0, 4).join(" ");
+    const queries = Array.from(new Set([cleanEntity, shortQ, query].filter((s) => s && s.length >= 2))).slice(0, 2);
+
     const lists = await Promise.all(
-      queries.map(async (q) => {
-        try {
-          const u =
-            "https://en.wikipedia.org/w/api.php?action=query&generator=prefixsearch&gpssearch=" +
-            encodeURIComponent(q) +
-            `&gpslimit=${Math.min(8, limit + 3)}&prop=pageimages&piprop=original|thumbnail&pithumbsize=1600&format=json`;
-          const data = await fetchJsonWithTimeout(u, {}, 6500);
-          return mapPages(data?.query?.pages);
-        } catch {
-          return [];
-        }
-      })
+      queries.flatMap((q) => [
+        // Full-text Wikipedia search (handles multi-word entities, historical figures & landscapes)
+        (async () => {
+          try {
+            const u =
+              "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=" +
+              encodeURIComponent(q) +
+              `&gsrlimit=${Math.min(8, limit + 4)}&prop=pageimages&piprop=original|thumbnail&pithumbsize=1600&format=json`;
+            const data = await fetchJsonWithTimeout(u, {}, 6500);
+            return mapPages(data?.query?.pages);
+          } catch {
+            return [];
+          }
+        })(),
+        // Prefix search for exact landmark/person title matches
+        (async () => {
+          try {
+            const u =
+              "https://en.wikipedia.org/w/api.php?action=query&generator=prefixsearch&gpssearch=" +
+              encodeURIComponent(q) +
+              `&gpslimit=${Math.min(6, limit + 2)}&prop=pageimages&piprop=original|thumbnail&pithumbsize=1600&format=json`;
+            const data = await fetchJsonWithTimeout(u, {}, 6500);
+            return mapPages(data?.query?.pages);
+          } catch {
+            return [];
+          }
+        })(),
+      ])
     );
     const out = [];
     const seen = new Set();
@@ -287,7 +312,13 @@ async function searchFlickrPublicPhotos(query, limit = 6) {
       .toLowerCase()
       .replace(/[^a-z0-9\s-]/g, " ")
       .split(/\s+/)
-      .filter((w) => w.length >= 2 && !/^(the|and|for|with|photo|image|high|resolution|hd|4k|real|stock|footage|aesthetic|cinematic)$/.test(w))
+      .filter(
+        (w) =>
+          w.length >= 2 &&
+          !/^(the|and|for|with|photo|image|high|resolution|hd|4k|real|stock|footage|aesthetic|cinematic|portrait|archival|historical|vintage|monochrome)$/.test(
+            w
+          )
+      )
       .slice(0, 3);
     if (rawTags.length === 0) return [];
     const fetchTags = async (tagsArr) => {
@@ -301,8 +332,9 @@ async function searchFlickrPublicPhotos(query, limit = 6) {
     if (items.length < 2 && rawTags.length > 2) {
       items = [...items, ...(await fetchTags(rawTags.slice(0, 2)))];
     }
-    if (items.length < 2 && rawTags.length > 1) {
-      items = [...items, ...(await fetchTags([rawTags[0]]))];
+    // Never fall back to a single tag when the user gave a multi-word subject (e.g. "philibert tsiranana" -> "philibert" returns French abbeys!)
+    if (items.length === 0 && rawTags.length === 1) {
+      items = await fetchTags([rawTags[0]]);
     }
     const out = [];
     const seen = new Set();

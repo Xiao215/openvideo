@@ -179,7 +179,18 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
                 auto_fixable: false,
             });
         }
-        if au.fade_out < 0.3 {
+        let is_voiceover = au.track == 1
+            || asset_map
+                .get(au.asset_id.as_str())
+                .map(|a| {
+                    a.signals
+                        .tags
+                        .iter()
+                        .any(|t| t == "voiceover" || t == "tts")
+                })
+                .unwrap_or(false);
+        let min_fade_out = if is_voiceover { 0.04 } else { 0.3 };
+        if au.fade_out < min_fade_out {
             issues.push(LintIssue {
                 code: "ABRUPT_AUDIO_END".to_string(),
                 severity: LintSeverity::Warning,

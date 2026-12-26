@@ -2030,9 +2030,10 @@ export default function App() {
                             controller.signal
                           );
 
-                          if (!qc.passed && ci < tryOrder.length - 1) {
+                          const hardFail = qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
+                          if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
                             addThinkingReasoning(
-                              `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : ""}${qc.reason}) — trying next clean take.`
+                              `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : !qc.matchesBrief ? "off-topic mismatch: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to avoid polluting Media Bin."}`
                             );
                             rejectedIds.add(cand.id);
                             try {
@@ -2464,7 +2465,9 @@ export default function App() {
                       latestRev = revNext;
                       latestSheet = capNext.contactSheetDataUrl;
 
-                      if (bestScore >= Math.max(88, reviewThreshold)) break;
+                      if (bestScore >= Math.max(84, reviewThreshold)) break;
+                    // Skip slow Pass 3 when Pass 2 already reached solid craft (>=72) or barely moved (<5 pts)
+                    if (refPass === 2 && (bestScore >= 72 || bestScore - rev1.overall_score < 5)) break;
                     } catch (passErr) {
                       console.warn(`[Visual Self-Review] Pass ${refPass} skipped (keeping best ${bestScore}/100):`, passErr);
                       finalRes = bestRes;
