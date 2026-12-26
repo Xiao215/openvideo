@@ -1,22 +1,34 @@
 import { describe, expect, it } from "vitest";
 import {
+  alignScriptToSpeechSegments,
   applySpatialPinZoom,
   auditCustomCanvasCode,
+  autoColorMatchTimeline,
+  autoMatchBRollCutaways,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
+  buildTimelineTranscript,
   buildTravelGlobeConfigFromCsv,
   commitDiffToProject,
   computeTimelineDiff,
   createTimelineBranch,
+  deleteTranscriptRange,
+  detectMusicDrops,
   duplicateClipInTimeline,
   extractFirstJsonObject,
+  findHighlightMoments,
+  forkHighlightBranch,
+  generateWordCaptions,
   materializeDiff,
   normalizeBaseUrl,
   pickInspectionTimestamps,
+  polishPacingWithDropsAndJLCuts,
   recommendSkill,
+  removeFillerWordsFromTimeline,
   repackV1Timeline,
   setHunkStatus,
+  smartAutoReframeTimeline,
   snapTimelineToBeats,
   splitClipAtTime,
   swapClipAlternative,
@@ -674,5 +686,93 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     };
     const phantomDiff = computeTimelineDiff("d-noop", "No real change", base, phantomEdited);
     expect(phantomDiff.hunks.length).toBe(0);
+  });
+
+  it("supports text-based transcript editing, filler removal & word-level auto-captions", () => {
+    const proj = makeProject();
+    const words = alignScriptToSpeechSegments(
+      "Welcome um to Toronto harbor sunset views",
+      [{ start: 0, end: 6 }],
+      6
+    );
+    expect(words.length).toBe(7);
+    expect(words.find((w) => w.word === "um")?.filler).toBe(true);
+
+    proj.assets[0]!.kind = "video";
+    proj.assets[0]!.duration_sec = 6;
+    proj.assets[0]!.has_audio = true;
+    proj.assets[0]!.signals.transcript = "Welcome um to Toronto harbor sunset views";
+    proj.assets[0]!.signals.transcript_words = words;
+
+    const baseTl = buildDeterministicCut(proj, buildDeterministicStoryPlan(proj, "Test")).proposed;
+    baseTl.video_clips[0]!.asset_id = "p01";
+    baseTl.video_clips[0]!.source_in = 0;
+    baseTl.video_clips[0]!.duration = 6;
+
+    const segs = buildTimelineTranscript(baseTl, proj.assets);
+    expect(segs.length).toBeGreaterThan(0);
+    expect(segs[0]!.words.length).toBe(7);
+
+    // Generate word-synced animated karaoke captions
+    const capRes = generateWordCaptions(baseTl, proj.assets, "pop");
+    expect(capRes.count).toBeGreaterThan(0);
+    expect(capRes.timeline.overlays.some((o) => o.id.startsWith("cap_") && o.render_code?.includes("styleMode"))).toBe(true);
+
+    // One-click filler removal slices out "um" cleanly
+    const fillerRes = removeFillerWordsFromTimeline(baseTl, proj.assets);
+    expect(fillerRes.removedCount).toBeGreaterThanOrEqual(1);
+    expect(fillerRes.removedSec).toBeGreaterThan(0.1);
+
+    // Direct Descript-style transcript range deletion shrinks V1 cleanly
+    const cutTl = deleteTranscriptRange(baseTl, proj.assets, 1.0, 2.2);
+    expect(cutTl.video_clips.reduce((s, c) => s + c.duration, 0)).toBeLessThan(
+      baseTl.video_clips.reduce((s, c) => s + c.duration, 0) - 0.8
+    );
+  });
+
+  it("supports Smart Auto-Reframe, Auto Color Match, Semantic B-Roll, Highlight Finder & Drop/J-Cut pacing", () => {
+    const proj = makeProject();
+    proj.assets[0]!.signals.brightness = 0.28;
+    proj.assets[0]!.signals.visual_caption = "Sunset red autumn trees along harborfront";
+    proj.assets[1]!.signals.brightness = 0.65;
+    proj.assets[1]!.signals.visual_caption = "Kayaks lined up near lake pier";
+    proj.assets[2]!.signals.brightness = 0.5;
+    proj.assets[2]!.signals.visual_caption = "City skyline lights at night";
+    const audioAsset = proj.assets.find((a) => a.kind === "audio")!;
+    audioAsset.duration_sec = 18;
+    audioAsset.signals.energy_curve = [0.2, 0.22, 0.24, 0.21, 0.25, 0.78, 0.82, 0.4, 0.35, 0.3, 0.28, 0.85];
+
+    const tl = buildDeterministicCut(proj, buildDeterministicStoryPlan(proj, "Harbor trip")).proposed;
+    proj.branches.main = tl;
+
+    // 1. Smart Auto-Reframe centers subject focal point & adapts 9:16 safe zones
+    const reframed = smartAutoReframeTimeline(tl, proj.assets, 1080, 1920, {
+      p01: { x: 0.72, y: 0.34 },
+    });
+    expect(reframed.width).toBe(1080);
+    expect(reframed.height).toBe(1920);
+    const p01Clip = reframed.video_clips.find((c) => c.asset_id === "p01")!;
+    expect(p01Clip.motion.start_x).toBeGreaterThan(0.65);
+
+    // 2. Auto Color Match adjusts dark/bright clips toward balanced hero
+    const matched = autoColorMatchTimeline(tl, proj.assets);
+    expect(matched.matchedCount).toBeGreaterThan(0);
+
+    // 3. Semantic B-Roll auto-matcher layers non-overlapping V2 cutaways
+    const broll = autoMatchBRollCutaways(tl, proj.assets, { layout: "full", maxCutaways: 3 });
+    expect(broll.addedCount).toBeGreaterThan(0);
+    expect(broll.timeline.video_clips.some((c) => c.track === 2)).toBe(true);
+
+    // 4. Long-to-Short Highlight Finder + 9:16 Fork
+    const highlights = findHighlightMoments(tl, proj.assets, 2, 6);
+    expect(highlights.length).toBeGreaterThan(0);
+    const forked = forkHighlightBranch(proj, highlights[0]!, true);
+    expect(forked.branches[forked.active_branch]!.height).toBe(1920);
+
+    // 5. Musical drop detection & pacing polish
+    const drops = detectMusicDrops(audioAsset);
+    expect(drops.length).toBeGreaterThan(0);
+    const paced = polishPacingWithDropsAndJLCuts(tl, proj.assets);
+    expect(paced.timeline.markers.some((m) => m.kind === "drop")).toBe(true);
   });
 });

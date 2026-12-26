@@ -3564,3 +3564,207 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .graphic-swatch-dot.active {
   box-shadow: 0 0 0 2px rgba(244, 244, 246, 0.85);
 }
+
+/* ============================================================================
+ * Text-Based Transcript Editor, Highlight Cards & Musical Drop Markers
+ * ============================================================================ */
+.transcript-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 8px 12px;
+  gap: 8px;
+}
+
+.transcript-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.transcript-script-box {
+  background: var(--bg-2);
+  border: 1px solid var(--border-hi);
+  border-radius: 8px;
+  padding: 8px;
+  flex-shrink: 0;
+}
+
+.transcript-script-box textarea {
+  width: 100%;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-1);
+  padding: 6px 8px;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.transcript-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 4px;
+  padding: 16px;
+}
+
+.transcript-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+
+.transcript-segment {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.transcript-seg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.transcript-time-btn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--accent);
+  background: rgba(108, 140, 255, 0.12);
+  border: 1px solid rgba(108, 140, 255, 0.25);
+  border-radius: 4px;
+  padding: 1px 5px;
+  cursor: pointer;
+}
+
+.transcript-seg-label {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.transcript-words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 4px;
+  line-height: 1.5;
+}
+
+.transcript-word {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 12.5px;
+  color: var(--text-1);
+  cursor: pointer;
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+
+.transcript-word:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.transcript-word.active {
+  background: rgba(108, 140, 255, 0.28);
+  border-color: rgba(108, 140, 255, 0.6);
+  color: #ffffff;
+}
+
+.transcript-word.selected {
+  background: rgba(255, 92, 114, 0.22);
+  border-color: rgba(255, 92, 114, 0.6);
+}
+
+.transcript-word.filler {
+  color: var(--amber);
+  text-decoration: underline wavy rgba(245, 182, 66, 0.65);
+  text-underline-offset: 2px;
+}
+
+.highlight-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.highlight-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border-hi);
+  border-radius: 8px;
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.highlight-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.highlight-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.highlight-card-score {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--green);
+  background: rgba(48, 209, 136, 0.14);
+  border: 1px solid rgba(48, 209, 136, 0.3);
+  border-radius: 99px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+
+.highlight-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-wrap: wrap;
+}
+
+.highlight-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.ruler-drop-marker {
+  position: absolute;
+  bottom: 2px;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  background: var(--amber);
+  transform: rotate(45deg);
+  border-radius: 1px;
+  pointer-events: none;
+  box-shadow: 0 0 6px rgba(245, 182, 66, 0.65);
+}

@@ -23,6 +23,7 @@ import {
 import { renderCustomCanvasOverlayMov } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 import { synthesizeVoiceoverTrack } from "./ttsSynth.mjs";
+import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
 import { getMapSnapshotPng } from "./mapSnapshot.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1290,8 +1291,11 @@ const server = http.createServer(async (req, res) => {
           beats: [],
           bpm: null,
           energy_curve: [],
-          speech_segments: tts.cues.map((c) => [c.start_sec, c.end_sec]),
+          speech_segments: tts.cues.map((c) => ({ start: c.start_sec, end: c.end_sec })),
           transcript: tts.cues.map((c) => c.text).join(" "),
+          transcript_words: tts.cues.flatMap((c) =>
+            alignWordsToWindows(c.text, [{ start: c.start_sec, end: c.end_sec }], c.duration_sec)
+          ),
           visual_caption: `AI Voiceover (${tts.cues.length} cues, ${tts.totalDurationSec.toFixed(1)}s)`,
           tags: ["audio", "voiceover", "tts"],
         },
@@ -1304,6 +1308,58 @@ const server = http.createServer(async (req, res) => {
         project: proj,
         total_duration_sec: tts.totalDurationSec,
         cues: tts.cues,
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/transcribe") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const assetId = String(body.assetId || "");
+      const pfile = path.join(projectDir, "project.json");
+      if (!projectDir || !fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Project not found" });
+      }
+      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const asset = (proj.assets || []).find((a) => a.id === assetId);
+      if (!asset) {
+        return sendJson(res, 404, { error: `Asset ${assetId} not found` });
+      }
+      const mediaPath =
+        asset.path && fs.existsSync(asset.path)
+          ? asset.path
+          : asset.proxy_path && fs.existsSync(asset.proxy_path)
+          ? asset.proxy_path
+          : null;
+      if (!mediaPath) {
+        return sendJson(res, 404, { error: "Asset audio source not found on disk" });
+      }
+      const resT = await transcribeMediaAsset({
+        mediaPath,
+        durationSec: asset.duration_sec || 5,
+        existingSpeechSegments: asset.signals?.speech_segments || [],
+        scriptText: body.scriptText,
+        openaiBaseUrl: body.openaiBaseUrl,
+        openaiApiKey: body.openaiApiKey,
+      });
+      if (resT.text && resT.words.length > 0) {
+        asset.signals = {
+          ...(asset.signals || {}),
+          speech_segments: resT.speechSegments,
+          transcript: resT.text,
+          transcript_words: resT.words,
+        };
+        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+      } else if (resT.speechSegments?.length > 0) {
+        asset.signals = {
+          ...(asset.signals || {}),
+          speech_segments: resT.speechSegments,
+        };
+        fs.writeFileSync(pfile, JSON.stringify(proj, null, 2));
+      }
+      return sendJson(res, 200, {
+        ...resT,
+        asset,
+        project: proj,
       });
     }
 

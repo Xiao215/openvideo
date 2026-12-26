@@ -65,6 +65,58 @@ export interface TimeRange {
   end: number;
 }
 
+export interface TranscriptWord {
+  word: string;
+  start: number;
+  end: number;
+  filler?: boolean;
+}
+
+export interface FocalPoint {
+  /** Normalized 0..1 horizontal subject center (0.5 = centered) */
+  x: number;
+  /** Normalized 0..1 vertical subject center (0.38 = upper-third portrait) */
+  y: number;
+}
+
+export type CaptionStyle = "clean" | "pop" | "cinema" | "bilingual";
+
+export interface HighlightCandidate {
+  id: string;
+  title: string;
+  reason: string;
+  score: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  hook_text?: string;
+}
+
+export interface TimelineTranscriptWord {
+  id: string;
+  word: string;
+  timeline_start: number;
+  timeline_end: number;
+  source_start: number;
+  source_end: number;
+  clip_id?: string;
+  asset_id: string;
+  track: "v1" | "a1" | "overlay";
+  filler: boolean;
+}
+
+export interface TimelineTranscriptSegment {
+  id: string;
+  clip_id?: string;
+  asset_id: string;
+  track: "v1" | "a1" | "overlay";
+  label: string;
+  timeline_start: number;
+  timeline_end: number;
+  text: string;
+  words: TimelineTranscriptWord[];
+}
+
 export interface AssetSignals {
   sharpness: number;
   brightness: number;
@@ -81,6 +133,8 @@ export interface AssetSignals {
   energy_curve: number[];
   speech_segments: TimeRange[];
   transcript?: string | null;
+  transcript_words?: TranscriptWord[];
+  focal_point?: FocalPoint | null;
   visual_caption?: string | null;
   tags: string[];
 }
@@ -150,6 +204,8 @@ export interface VideoClip {
   rgb_glitch?: number;
   light_leak?: boolean;
   zoom_punch?: boolean;
+  /** Optional J-cut audio lead in seconds (0..1.0) so dialogue leads slightly into the cut */
+  j_cut_sec?: number;
 }
 
 export interface AudioClip {
@@ -418,4 +474,5 @@ export interface AgentMessage {
   visual_review?: VisualReviewReport;
   review_history?: VisualReviewPassSummary[];
   review_prompt?: string;
+  highlights?: HighlightCandidate[];
 }

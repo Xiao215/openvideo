@@ -1,0 +1,1402 @@
+import {
+  assetById,
+  createTimelineBranch,
+  repackV1Timeline,
+  timelineDuration,
+} from "./diffUtils";
+import { chatCompletionText, extractFirstJsonObject } from "./openaiClient";
+import type {
+  CaptionStyle,
+  FocalPoint,
+  HighlightCandidate,
+  MediaAsset,
+  OpenAiConfig,
+  OverlayClip,
+  Project,
+  TimeRange,
+  Timeline,
+  TimelineMarker,
+  TimelineTranscriptSegment,
+  TimelineTranscriptWord,
+  TranscriptWord,
+  VideoClip,
+} from "./types";
+
+const FILLER_SET = new Set([
+  "um",
+  "umm",
+  "uh",
+  "uhh",
+  "er",
+  "erm",
+  "ah",
+  "ahh",
+  "hmm",
+  "hm",
+  "basically",
+  "literally",
+  "嗯",
+  "呃",
+  "啊",
+  "那个",
+]);
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export function isFillerWord(raw: string): boolean {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/^[^a-z0-9\u4e00-\u9fff]+|[^a-z0-9\u4e00-\u9fff]+$/gi, "");
+  return FILLER_SET.has(cleaned);
+}
+
+/**
+ * Tokenize English/CJK text into spoken word tokens while preserving punctuation attached to words.
+ */
+function tokenizeSpokenWords(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
+  if (hasCjk && !/\s+/.test(trimmed)) {
+    // Group Chinese characters into natural 2-3 char rhythmic chunks
+    const chars = Array.from(trimmed);
+    const out: string[] = [];
+    let buf = "";
+    for (const ch of chars) {
+      buf += ch;
+      if (/[，。！？、；：,.!?;:]/.test(ch) || buf.length >= 2) {
+        out.push(buf);
+        buf = "";
+      }
+    }
+    if (buf) out.push(buf);
+    return out;
+  }
+  return trimmed.split(/\s+/).filter(Boolean);
+}
+
+/**
+ * Distributes spoken words accurately across detected speech segments (or full clip duration)
+ * proportionally by syllable/character weight.
+ */
+export function alignScriptToSpeechSegments(
+  text: string,
+  speechSegments: TimeRange[],
+  durationSec: number,
+  baseOffset = 0
+): TranscriptWord[] {
+  const tokens = tokenizeSpokenWords(text);
+  if (tokens.length === 0) return [];
+
+  const windows: TimeRange[] =
+    speechSegments.length > 0
+      ? speechSegments
+          .filter((s) => s.end > s.start + 0.04)
+          .sort((a, b) => a.start - b.start)
+      : [{ start: baseOffset, end: baseOffset + Math.max(0.6, durationSec) }];
+
+  const totalSpeech = windows.reduce((sum, w) => sum + Math.max(0.05, w.end - w.start), 0);
+  const weights = tokens.map((w) => Math.max(1.5, w.replace(/[^a-z0-9\u4e00-\u9fff]/gi, "").length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+  const mapSpeechPosToTime = (pos: number): number => {
+    let acc = 0;
+    for (const w of windows) {
+      const len = Math.max(0.05, w.end - w.start);
+      if (pos <= acc + len) {
+        return w.start + (pos - acc);
+      }
+      acc += len;
+    }
+    return windows[windows.length - 1]!.end;
+  };
+
+  let accWeight = 0;
+  return tokens.map((word, idx) => {
+    const startPos = (accWeight / totalWeight) * totalSpeech;
+    accWeight += weights[idx]!;
+    const endPos = (accWeight / totalWeight) * totalSpeech;
+    const start = round2(mapSpeechPosToTime(startPos));
+    const end = round2(Math.max(start + 0.08, mapSpeechPosToTime(endPos)));
+    return {
+      word,
+      start,
+      end,
+      filler: isFillerWord(word),
+    };
+  });
+}
+
+// ============================================================================
+// 1. TEXT-BASED VIDEO EDITING (TRANSCRIPT ENGINE)
+// ============================================================================
+
+/**
+ * Projects all spoken words from A1 voiceover & V1 video clips onto exact timeline coordinates.
+ * Falls back cleanly to existing caption/subtitle overlays if no audio transcript is present yet.
+ */
+export function buildTimelineTranscript(
+  tl: Timeline,
+  assets: MediaAsset[]
+): TimelineTranscriptSegment[] {
+  const segments: TimelineTranscriptSegment[] = [];
+
+  // 1. Voiceover A1 track (track === 1)
+  const voClips = tl.audio_clips
+    .filter((a) => a.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+
+  for (const au of voClips) {
+    const asset = assetById(assets, au.asset_id);
+    if (!asset) continue;
+    const words =
+      asset.signals.transcript_words && asset.signals.transcript_words.length > 0
+        ? asset.signals.transcript_words
+        : asset.signals.transcript
+        ? alignScriptToSpeechSegments(
+            asset.signals.transcript,
+            asset.signals.speech_segments,
+            asset.duration_sec
+          )
+        : [];
+    if (words.length === 0) continue;
+
+    const mapped: TimelineTranscriptWord[] = [];
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!;
+      if (w.end <= au.source_in || w.start >= au.source_in + au.duration) continue;
+      const tStart = round2(au.timeline_start + Math.max(0, w.start - au.source_in));
+      const tEnd = round2(
+        au.timeline_start + Math.min(au.duration, Math.max(w.start - au.source_in + 0.08, w.end - au.source_in))
+      );
+      mapped.push({
+        id: `${au.id}-w${i}`,
+        word: w.word,
+        timeline_start: tStart,
+        timeline_end: tEnd,
+        source_start: w.start,
+        source_end: w.end,
+        clip_id: au.id,
+        asset_id: asset.id,
+        track: "a1",
+        filler: w.filler ?? isFillerWord(w.word),
+      });
+    }
+    if (mapped.length > 0) {
+      // Group into natural ~10-word sentences for clean reading
+      let chunk: TimelineTranscriptWord[] = [];
+      let segIdx = 0;
+      const flush = () => {
+        if (chunk.length === 0) return;
+        segments.push({
+          id: `${au.id}-seg-${segIdx++}`,
+          clip_id: au.id,
+          asset_id: asset.id,
+          track: "a1",
+          label: `Voiceover · ${asset.filename}`,
+          timeline_start: chunk[0]!.timeline_start,
+          timeline_end: chunk[chunk.length - 1]!.timeline_end,
+          text: chunk.map((c) => c.word).join(" "),
+          words: chunk,
+        });
+        chunk = [];
+      };
+      for (const mw of mapped) {
+        if (chunk.length > 0 && mw.timeline_start - chunk[chunk.length - 1]!.timeline_end > 0.75) {
+          flush();
+        }
+        chunk.push(mw);
+        if (/[.!?。！？]$/.test(mw.word) || chunk.length >= 14) {
+          flush();
+        }
+      }
+      flush();
+    }
+  }
+
+  // 2. V1 video clips with transcripts
+  const v1 = tl.video_clips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+
+  for (const clip of v1) {
+    const asset = assetById(assets, clip.asset_id);
+    if (!asset) continue;
+    const words =
+      asset.signals.transcript_words && asset.signals.transcript_words.length > 0
+        ? asset.signals.transcript_words
+        : asset.signals.transcript
+        ? alignScriptToSpeechSegments(
+            asset.signals.transcript,
+            asset.signals.speech_segments,
+            asset.duration_sec
+          )
+        : [];
+    if (words.length === 0) continue;
+
+    const speed = clip.speed || 1;
+    const winStart = clip.source_in;
+    const winEnd = clip.source_in + clip.duration * speed;
+    const mapped: TimelineTranscriptWord[] = [];
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!;
+      if (w.end <= winStart + 0.02 || w.start >= winEnd - 0.02) continue;
+      const clampedStart = Math.max(winStart, w.start);
+      const clampedEnd = Math.min(winEnd, Math.max(clampedStart + 0.08, w.end));
+      const tStart = round2(clip.timeline_start + (clampedStart - winStart) / speed);
+      const tEnd = round2(clip.timeline_start + (clampedEnd - winStart) / speed);
+      mapped.push({
+        id: `${clip.id}-w${i}`,
+        word: w.word,
+        timeline_start: tStart,
+        timeline_end: tEnd,
+        source_start: clampedStart,
+        source_end: clampedEnd,
+        clip_id: clip.id,
+        asset_id: asset.id,
+        track: "v1",
+        filler: w.filler ?? isFillerWord(w.word),
+      });
+    }
+    if (mapped.length > 0) {
+      segments.push({
+        id: `${clip.id}-seg`,
+        clip_id: clip.id,
+        asset_id: asset.id,
+        track: "v1",
+        label: clip.label || asset.filename,
+        timeline_start: mapped[0]!.timeline_start,
+        timeline_end: mapped[mapped.length - 1]!.timeline_end,
+        text: mapped.map((w) => w.word).join(" "),
+        words: mapped,
+      });
+    }
+  }
+
+  segments.sort((a, b) => a.timeline_start - b.timeline_start);
+  return segments;
+}
+
+/**
+ * Descript-style text-based video cut: deletes `[cutStart, cutEnd]` from V1 clips
+ * (splitting any clip straddling the cut and advancing `source_in` accurately)
+ * and shifts subsequent clips seamlessly.
+ */
+export function deleteTranscriptRange(
+  tl: Timeline,
+  assets: MediaAsset[],
+  cutStart: number,
+  cutEnd: number
+): Timeline {
+  const start = Math.max(0, cutStart);
+  const end = Math.max(start, cutEnd);
+  if (end - start < 0.06) return tl;
+
+  const v1 = tl.video_clips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const other = tl.video_clips.filter((c) => c.track !== 1);
+
+  const nextV1: VideoClip[] = [];
+  let seq = tl.video_clips.length + 1;
+
+  for (const clip of v1) {
+    const cStart = clip.timeline_start;
+    const cEnd = clip.timeline_start + clip.duration;
+    // No overlap
+    if (cEnd <= start + 0.02 || cStart >= end - 0.02) {
+      nextV1.push(clip);
+      continue;
+    }
+    // Completely inside cut -> remove clip
+    if (cStart >= start - 0.02 && cEnd <= end + 0.02) {
+      continue;
+    }
+
+    const asset = assetById(assets, clip.asset_id);
+    const isVideo = asset?.kind === "video";
+    const speed = clip.speed || 1;
+
+    // Left kept piece
+    if (start > cStart + 0.12) {
+      const leftDur = round2(start - cStart);
+      nextV1.push({
+        ...clip,
+        duration: leftDur,
+      });
+    }
+    // Right kept piece
+    if (cEnd > end + 0.12) {
+      const offsetIntoClip = end - cStart;
+      const rightDur = round2(cEnd - end);
+      const nextSourceIn = isVideo
+        ? round2(clip.source_in + offsetIntoClip * speed)
+        : clip.source_in;
+      nextV1.push({
+        ...clip,
+        id: start > cStart + 0.12 ? `c${String(seq++).padStart(2, "0")}_t` : clip.id,
+        duration: rightDur,
+        source_in: nextSourceIn,
+        transition_in: "cut",
+        transition_sec: 0,
+      });
+    }
+  }
+
+  // Also ripple/trim any A1 voiceover clips overlapping the deleted range
+  const nextAudio = tl.audio_clips.flatMap((au) => {
+    if (au.track !== 1) return [au];
+    const aStart = au.timeline_start;
+    const aEnd = au.timeline_start + au.duration;
+    if (aEnd <= start + 0.02) return [au];
+    if (aStart >= end - 0.02) {
+      return [{ ...au, timeline_start: round2(Math.max(0, au.timeline_start - (end - start))) }];
+    }
+    const out = [];
+    if (start > aStart + 0.08) {
+      out.push({ ...au, duration: round2(start - aStart) });
+    }
+    if (aEnd > end + 0.08) {
+      const cutDelta = end - aStart;
+      out.push({
+        ...au,
+        id: `${au.id}_r${seq++}`,
+        timeline_start: round2(start),
+        duration: round2(aEnd - end),
+        source_in: round2(au.source_in + cutDelta),
+      });
+    }
+    return out;
+  });
+
+  // Shift overlays after the cut
+  const removedLen = end - start;
+  const nextOverlays = tl.overlays
+    .map((ov) => {
+      const oEnd = ov.timeline_start + ov.duration;
+      if (oEnd <= start) return ov;
+      if (ov.timeline_start >= end) {
+        return { ...ov, timeline_start: round2(Math.max(0, ov.timeline_start - removedLen)) };
+      }
+      if (ov.timeline_start >= start && oEnd <= end) return null;
+      const trimmedDur = round2(Math.max(0.4, ov.duration - removedLen));
+      return { ...ov, duration: trimmedDur };
+    })
+    .filter((o): o is OverlayClip => o !== null);
+
+  return repackV1Timeline(
+    {
+      ...tl,
+      video_clips: [...nextV1, ...other],
+      audio_clips: nextAudio,
+      overlays: nextOverlays,
+    },
+    true
+  );
+}
+
+/**
+ * One-click removes all detected filler words ("um", "uh", etc.) from the timeline.
+ */
+export function removeFillerWordsFromTimeline(
+  tl: Timeline,
+  assets: MediaAsset[]
+): { timeline: Timeline; removedCount: number; removedSec: number } {
+  const segments = buildTimelineTranscript(tl, assets);
+  const fillerRanges = segments
+    .flatMap((s) => s.words)
+    .filter((w) => w.filler && w.timeline_end - w.timeline_start >= 0.08)
+    .map((w) => ({
+      start: Math.max(0, round2(w.timeline_start - 0.02)),
+      end: round2(w.timeline_end + 0.02),
+    }))
+    .sort((a, b) => b.start - a.start); // Reverse chronological so earlier timestamps stay valid
+
+  if (fillerRanges.length === 0) {
+    return { timeline: tl, removedCount: 0, removedSec: 0 };
+  }
+
+  let current = tl;
+  let removedSec = 0;
+  for (const r of fillerRanges) {
+    current = deleteTranscriptRange(current, assets, r.start, r.end);
+    removedSec += r.end - r.start;
+  }
+  return {
+    timeline: current,
+    removedCount: fillerRanges.length,
+    removedSec: round2(removedSec),
+  };
+}
+
+// ============================================================================
+// 2. WORD-LEVEL ANIMATED AUTO-CAPTIONS (KARAOKE / POP / CINEMA / BILINGUAL)
+// ============================================================================
+
+function buildWordCaptionCanvasCode(
+  phraseWords: Array<{ word: string; relStart: number; relEnd: number }>,
+  style: CaptionStyle,
+  isVertical: boolean
+): string {
+  const wordsJson = JSON.stringify(phraseWords);
+  const yNorm = isVertical ? 0.74 : 0.85;
+  const fontScale = isVertical ? 0.056 : 0.044;
+
+  return `
+const words = ${wordsJson};
+const styleMode = ${JSON.stringify(style)};
+const fadeIn = Math.min(1, t / 0.14);
+const fadeOut = Math.min(1, Math.max(0, (dur - t) / 0.14));
+const alpha = Math.min(fadeIn, fadeOut);
+if (alpha <= 0.01) return;
+
+ctx.save();
+ctx.globalAlpha = alpha;
+const basePx = Math.round(Math.min(w, h) * ${fontScale});
+const weight = styleMode === "pop" ? 800 : styleMode === "cinema" ? 600 : 700;
+const fontFace = styleMode === "cinema"
+  ? weight + " " + basePx + "px 'SF Pro Display', 'Inter', system-ui, sans-serif"
+  : weight + " " + basePx + "px 'SF Pro Rounded', 'Inter', system-ui, sans-serif";
+ctx.font = fontFace;
+ctx.textBaseline = "middle";
+
+const spaceW = ctx.measureText(" ").width * 1.45;
+const measured = words.map((item) => ({
+  ...item,
+  width: ctx.measureText(item.word).width,
+}));
+const totalW = measured.reduce((s, item) => s + item.width, 0) + Math.max(0, measured.length - 1) * spaceW;
+const centerY = h * ${yNorm};
+const slideY = (1 - Math.min(1, t / 0.18)) * 10;
+const y = centerY + slideY;
+
+// Pick exactly one active word so adjacent highlight pills never overlap
+let activeIdx = measured.findIndex((item) => t >= item.relStart && t < item.relEnd);
+if (activeIdx < 0) {
+  for (let i = measured.length - 1; i >= 0; i--) {
+    if (t >= measured[i].relStart) {
+      activeIdx = i;
+      break;
+    }
+  }
+}
+
+// Backdrop pill / cinema bar
+const padX = Math.round(basePx * 0.6);
+const padY = Math.round(basePx * 0.36);
+const boxW = Math.min(w * 0.9, totalW + padX * 2);
+const boxH = basePx + padY * 2;
+const boxX = (w - boxW) * 0.5;
+const boxY = y - boxH * 0.5;
+
+if (styleMode === "cinema") {
+  ctx.fillStyle = "rgba(8, 10, 14, 0.78)";
+  ctx.beginPath();
+  ctx.roundRect(boxX, boxY, boxW, boxH, 8);
+  ctx.fill();
+} else if (styleMode === "clean" || styleMode === "bilingual") {
+  ctx.fillStyle = "rgba(10, 12, 18, 0.72)";
+  ctx.beginPath();
+  ctx.roundRect(boxX, boxY, boxW, boxH, 14);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+let curX = (w - totalW) * 0.5;
+for (let i = 0; i < measured.length; i++) {
+  const item = measured[i];
+  const isActive = i === activeIdx;
+  const isPast = activeIdx >= 0 && i < activeIdx;
+  const wordCenterX = curX + item.width * 0.5;
+
+  if (isActive && styleMode === "pop") {
+    const prog = Math.min(1, Math.max(0, (t - item.relStart) / 0.12));
+    const scale = 1 + 0.1 * Math.sin(prog * Math.PI * 0.5);
+    ctx.save();
+    ctx.translate(wordCenterX, y);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = "#f5b642";
+    ctx.beginPath();
+    ctx.roundRect(-item.width * 0.5 - 8, -basePx * 0.6, item.width + 16, basePx * 1.2, 9);
+    ctx.fill();
+    ctx.fillStyle = "#0a0c10";
+    ctx.textAlign = "center";
+    ctx.fillText(item.word, 0, 1);
+    ctx.restore();
+  } else {
+    ctx.save();
+    ctx.textAlign = "left";
+    if (styleMode === "pop") {
+      ctx.lineWidth = Math.max(4, Math.round(basePx * 0.14));
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
+      ctx.lineJoin = "round";
+      ctx.strokeText(item.word, curX, y);
+      ctx.fillStyle = isPast ? "#ffffff" : "rgba(255, 255, 255, 0.92)";
+      ctx.fillText(item.word, curX, y);
+    } else if (isActive) {
+      ctx.fillStyle = styleMode === "cinema" ? "#f5b642" : "#6c8cff";
+      ctx.beginPath();
+      ctx.roundRect(curX - 6, y - basePx * 0.58, item.width + 12, basePx * 1.16, 7);
+      ctx.fill();
+      ctx.fillStyle = styleMode === "cinema" ? "#0b0d12" : "#ffffff";
+      ctx.fillText(item.word, curX, y);
+    } else {
+      ctx.fillStyle = isPast ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.74)";
+      ctx.fillText(item.word, curX, y);
+    }
+    ctx.restore();
+  }
+  curX += item.width + spaceW;
+}
+ctx.restore();
+`.trim();
+}
+
+/**
+ * Generates crisp, word-timed animated caption overlays from the timeline's transcript.
+ * Replaces previous auto-generated `cap_` overlays non-destructively so users can restyle anytime.
+ */
+export function generateWordCaptions(
+  tl: Timeline,
+  assets: MediaAsset[],
+  style: CaptionStyle = "pop"
+): { timeline: Timeline; count: number } {
+  const segments = buildTimelineTranscript(tl, assets);
+  const allWords = segments.flatMap((s) => s.words).sort((a, b) => a.timeline_start - b.timeline_start);
+
+  if (allWords.length === 0) {
+    return { timeline: tl, count: 0 };
+  }
+
+  const isVertical = tl.height > tl.width;
+  const maxWordsPerCue = isVertical ? 3 : 5;
+  const groups: TimelineTranscriptWord[][] = [];
+  let buf: TimelineTranscriptWord[] = [];
+
+  for (const w of allWords) {
+    const gap = buf.length > 0 ? w.timeline_start - buf[buf.length - 1]!.timeline_end : 0;
+    const totalChars = buf.reduce((s, x) => s + x.word.length, 0) + w.word.length;
+    if (
+      buf.length >= maxWordsPerCue ||
+      gap > 0.65 ||
+      totalChars > (isVertical ? 22 : 34)
+    ) {
+      if (buf.length > 0) groups.push(buf);
+      buf = [w];
+    } else {
+      buf.push(w);
+    }
+    if (/[.!?。！？]$/.test(w.word) && buf.length >= 2) {
+      groups.push(buf);
+      buf = [];
+    }
+  }
+  if (buf.length > 0) groups.push(buf);
+
+  const captionOverlays: OverlayClip[] = groups.map((grp, idx) => {
+    const start = grp[0]!.timeline_start;
+    const rawEnd = grp[grp.length - 1]!.timeline_end;
+    const nextStart = groups[idx + 1]?.[0]?.timeline_start ?? rawEnd + 0.5;
+    const end = Math.min(nextStart - 0.03, Math.max(start + 0.45, rawEnd + 0.14));
+    const dur = round2(Math.max(0.35, end - start));
+    const phraseWords = grp.map((w) => ({
+      word: w.word,
+      relStart: round2(Math.max(0, w.timeline_start - start)),
+      relEnd: round2(Math.max(0.08, w.timeline_end - start)),
+    }));
+    const fullText = grp.map((w) => w.word).join(" ");
+
+    return {
+      id: `cap_${String(idx + 1).padStart(2, "0")}`,
+      kind: "custom_canvas",
+      timeline_start: round2(start),
+      duration: dur,
+      text: fullText,
+      subtext: `caption:${style}`,
+      x: 0.5,
+      y: isVertical ? 0.74 : 0.85,
+      font_size: isVertical ? 48 : 38,
+      color: "#FFFFFF",
+      bg_color: "rgba(10,12,18,0.72)",
+      accent_color: style === "pop" ? "#f5b642" : "#6c8cff",
+      animation: "pop",
+      render_code: buildWordCaptionCanvasCode(phraseWords, style, isVertical),
+    };
+  });
+
+  // Remove any previously auto-generated captions (`cap_` id prefix or `caption:` subtext)
+  const keptOverlays = tl.overlays.filter(
+    (o) => !o.id.startsWith("cap_") && !(o.subtext || "").startsWith("caption:")
+  );
+
+  return {
+    timeline: {
+      ...tl,
+      overlays: [...keptOverlays, ...captionOverlays],
+    },
+    count: captionOverlays.length,
+  };
+}
+
+// ============================================================================
+// 3. SMART AUTO-REFRAME (SUBJECT-AWARE 16:9 <-> 9:16 / 1:1)
+// ============================================================================
+
+/**
+ * Vision-powered focal point batch detector (finds primary face/subject center `0..1` per asset).
+ */
+export async function detectFocalPointsBatch(
+  config: OpenAiConfig,
+  items: Array<{ asset: MediaAsset; thumbBase64: string }>
+): Promise<Record<string, FocalPoint>> {
+  const results: Record<string, FocalPoint> = {};
+  const batchSize = 4;
+  for (let i = 0; i < items.length; i += batchSize) {
+    const slice = items.slice(i, i + batchSize);
+    await Promise.all(
+      slice.map(async ({ asset, thumbBase64 }) => {
+        try {
+          const content = await chatCompletionText(
+            config,
+            [
+              {
+                role: "system",
+                content:
+                  'Locate the main visual subject (person/face/hero object) in this frame. Return STRICT JSON ONLY: {"x":0.5,"y":0.4} where x and y are 0.1..0.9 normalized coordinates.',
+              },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: `Locate primary subject center for ${asset.filename}.` },
+                  {
+                    type: "image_url",
+                    image_url: { url: `data:image/jpeg;base64,${thumbBase64}` },
+                  },
+                ],
+              },
+            ],
+            { modelOverride: config.visionModel || config.model, maxTokens: 80 }
+          );
+          const jsonStr = extractFirstJsonObject(content);
+          const parsed = jsonStr ? (JSON.parse(jsonStr) as { x?: number; y?: number }) : {};
+          results[asset.id] = {
+            x: clamp(Number(parsed.x ?? 0.5), 0.15, 0.85),
+            y: clamp(Number(parsed.y ?? 0.42), 0.15, 0.82),
+          };
+        } catch {
+          // Graceful deterministic fallback (upper-third portrait framing)
+          results[asset.id] = { x: 0.5, y: 0.42 };
+        }
+      })
+    );
+  }
+  return results;
+}
+
+/**
+ * Subject-aware Auto-Reframe: adapts clip pan/crop motion, V2 PiP coordinates, and overlay safe zones
+ * cleanly when converting between 16:9, 9:16, and 1:1 aspect ratios.
+ */
+export function smartAutoReframeTimeline(
+  tl: Timeline,
+  assets: MediaAsset[],
+  targetWidth: number,
+  targetHeight: number,
+  focalOverrides?: Record<string, FocalPoint>
+): Timeline {
+  const isVertical = targetHeight > targetWidth;
+  const isSquare = Math.abs(targetWidth - targetHeight) < 40;
+
+  const reframedClips: VideoClip[] = tl.video_clips.map((clip) => {
+    const asset = assetById(assets, clip.asset_id);
+    const focal: FocalPoint =
+      focalOverrides?.[clip.asset_id] ??
+      asset?.signals.focal_point ?? {
+        x: 0.5,
+        y: asset?.signals.tags?.some((t) => /person|portrait|face|woman|man|selfie/i.test(t))
+          ? 0.38
+          : 0.48,
+      };
+
+    if (clip.track === 2 && clip.layout === "pip") {
+      return {
+        ...clip,
+        motion: {
+          ...clip.motion,
+          start_scale: isVertical ? 0.36 : 0.32,
+          end_scale: isVertical ? 0.36 : 0.32,
+          start_x: isVertical ? 0.5 : 0.78,
+          end_x: isVertical ? 0.5 : 0.78,
+          start_y: isVertical ? 0.24 : 0.24,
+          end_y: isVertical ? 0.24 : 0.24,
+        },
+      };
+    }
+
+    // Center crop pan smoothly around the subject focal point with gentle cinematic drift
+    const driftX = isVertical ? 0.035 : 0.02;
+    const driftY = isVertical ? 0.015 : 0.025;
+    const sx = round2(clamp(focal.x - driftX * 0.5, 0.18, 0.82));
+    const ex = round2(clamp(focal.x + driftX * 0.5, 0.18, 0.82));
+    const sy = round2(clamp(focal.y - driftY * 0.5, 0.18, 0.8));
+    const ey = round2(clamp(focal.y + driftY * 0.5, 0.18, 0.8));
+
+    return {
+      ...clip,
+      motion: {
+        ...clip.motion,
+        start_scale: Math.max(1.0, clip.motion.start_scale || 1.0),
+        end_scale: clamp(clip.motion.end_scale || 1.08, 1.04, 1.16),
+        start_x: sx,
+        end_x: ex,
+        start_y: sy,
+        end_y: ey,
+      },
+    };
+  });
+
+  // Adapt overlays into vertical/square safe zones (avoid top 13% status bar & bottom 22% social UI)
+  const reframedOverlays: OverlayClip[] = tl.overlays.map((ov) => {
+    const safeY = isVertical
+      ? clamp(ov.y, 0.16, 0.74)
+      : isSquare
+      ? clamp(ov.y, 0.12, 0.84)
+      : clamp(ov.y, 0.08, 0.88);
+    const safeX = isVertical ? clamp(ov.x, 0.14, 0.86) : ov.x;
+    const nextFont = isVertical
+      ? Math.round(clamp((ov.font_size || 42) * 0.88, 24, 58))
+      : ov.font_size;
+    return {
+      ...ov,
+      x: round2(safeX),
+      y: round2(safeY),
+      font_size: nextFont,
+    };
+  });
+
+  return {
+    ...tl,
+    width: targetWidth,
+    height: targetHeight,
+    letterbox: isVertical ? false : tl.letterbox,
+    video_clips: reframedClips,
+    overlays: reframedOverlays,
+  };
+}
+
+// ============================================================================
+// 4. AUTO COLOR MATCH ACROSS CLIPS (HISTOGRAM / SIGNAL NORMALIZATION)
+// ============================================================================
+
+/**
+ * Matches exposure (brightness), contrast, and saturation across all V1/V2 clips
+ * to a hero reference clip (or the median high-quality clip) using measured per-asset photometry.
+ */
+export function autoColorMatchTimeline(
+  tl: Timeline,
+  assets: MediaAsset[],
+  referenceClipId?: string | null
+): { timeline: Timeline; referenceLabel: string; matchedCount: number } {
+  const visualClips = tl.video_clips.filter((c) => {
+    const a = assetById(assets, c.asset_id);
+    return a && (a.kind === "photo" || a.kind === "video");
+  });
+  if (visualClips.length < 2) {
+    return { timeline: tl, referenceLabel: "", matchedCount: 0 };
+  }
+
+  let refClip = referenceClipId
+    ? visualClips.find((c) => c.id === referenceClipId)
+    : undefined;
+
+  if (!refClip) {
+    // Pick the highest-quality clip with well-balanced exposure (brightness closest to 0.48)
+    refClip = [...visualClips].sort((a, b) => {
+      const aa = assetById(assets, a.asset_id)!;
+      const bb = assetById(assets, b.asset_id)!;
+      const scoreA = aa.signals.quality_score - Math.abs(aa.signals.brightness - 0.48) * 60;
+      const scoreB = bb.signals.quality_score - Math.abs(bb.signals.brightness - 0.48) * 60;
+      return scoreB - scoreA;
+    })[0]!;
+  }
+
+  const refAsset = assetById(assets, refClip.asset_id)!;
+  const targetB = clamp(refAsset.signals.brightness || 0.48, 0.25, 0.72);
+  const targetC = clamp(refAsset.signals.contrast || 0.45, 0.22, 0.75);
+  const targetS = clamp(refAsset.signals.saturation || 0.42, 0.18, 0.75);
+
+  let matchedCount = 0;
+  const nextClips = tl.video_clips.map((clip) => {
+    if (clip.id === refClip!.id) {
+      return {
+        ...clip,
+        color: { brightness: 0, contrast: 1, saturation: 1 },
+      };
+    }
+    const asset = assetById(assets, clip.asset_id);
+    if (!asset || (asset.kind !== "photo" && asset.kind !== "video")) return clip;
+
+    // Gentle damped correction (65% strength) so night scenes stay atmospheric while matching cohesion
+    const bDelta = clamp((targetB - (asset.signals.brightness || 0.48)) * 0.55, -0.16, 0.16);
+    const cRatio = clamp(
+      1 + ((targetC - (asset.signals.contrast || 0.45)) / Math.max(0.25, targetC)) * 0.35,
+      0.86,
+      1.22
+    );
+    const sRatio = clamp(
+      1 + ((targetS - (asset.signals.saturation || 0.42)) / Math.max(0.22, targetS)) * 0.4,
+      0.82,
+      1.24
+    );
+
+    const nextColor = {
+      brightness: round2(bDelta),
+      contrast: round2(cRatio),
+      saturation: round2(sRatio),
+    };
+    if (
+      Math.abs(nextColor.brightness - (clip.color?.brightness ?? 0)) > 0.015 ||
+      Math.abs(nextColor.contrast - (clip.color?.contrast ?? 1)) > 0.02 ||
+      Math.abs(nextColor.saturation - (clip.color?.saturation ?? 1)) > 0.02
+    ) {
+      matchedCount += 1;
+    }
+    return { ...clip, color: nextColor };
+  });
+
+  return {
+    timeline: { ...tl, video_clips: nextClips },
+    referenceLabel: refClip.label || refAsset.filename,
+    matchedCount,
+  };
+}
+
+// ============================================================================
+// 5. SEMANTIC B-ROLL AUTO-MATCHER (NARRATION -> V2 CUTAWAYS)
+// ============================================================================
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "over", "then",
+  "when", "just", "very", "have", "been", "were", "they", "them", "your", "our",
+  "about", "around", "here", "there", "some", "more", "most", "like", "what",
+]);
+
+function extractKeywords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+}
+
+/**
+ * Semantically matches spoken transcript segments (or Story Plan beats / V1 narration)
+ * against Media Bin visual assets and places timed, non-overlapping V2 cutaways.
+ */
+export function autoMatchBRollCutaways(
+  tl: Timeline,
+  assets: MediaAsset[],
+  options?: { layout?: "full" | "pip"; maxCutaways?: number }
+): { timeline: Timeline; addedCount: number; matches: Array<{ time: number; assetName: string; cue: string }> } {
+  const layout = options?.layout ?? "full";
+  const maxCutaways = options?.maxCutaways ?? 6;
+  const totalDur = timelineDuration(tl);
+  if (totalDur < 2) return { timeline: tl, addedCount: 0, matches: [] };
+
+  // Build candidate B-roll pool (kept visual assets; prioritize ones not already overused on V1)
+  const v1UseCounts = new Map<string, number>();
+  for (const c of tl.video_clips.filter((x) => x.track === 1)) {
+    v1UseCounts.set(c.asset_id, (v1UseCounts.get(c.asset_id) ?? 0) + 1);
+  }
+  const pool = assets.filter(
+    (a) => (a.kind === "photo" || a.kind === "video") && !a.signals.culled
+  );
+  if (pool.length === 0) return { timeline: tl, addedCount: 0, matches: [] };
+
+  // Source cue windows: transcript segments first, fallback to overlays / evenly spaced V1 beats
+  const transcriptSegs = buildTimelineTranscript(tl, assets);
+  let cueWindows: Array<{ start: number; end: number; text: string }> = transcriptSegs.map((s) => ({
+    start: s.timeline_start,
+    end: s.timeline_end,
+    text: s.text,
+  }));
+
+  if (cueWindows.length === 0) {
+    // Use overlay text cues or V1 clip labels spaced across timeline
+    const textOverlays = tl.overlays
+      .filter((o) => o.text.trim().length > 2)
+      .sort((a, b) => a.timeline_start - b.timeline_start);
+    if (textOverlays.length > 0) {
+      cueWindows = textOverlays.map((o) => ({
+        start: o.timeline_start,
+        end: Math.min(totalDur, o.timeline_start + Math.max(2.2, o.duration)),
+        text: `${o.text} ${o.subtext || ""}`,
+      }));
+    } else {
+      const v1 = tl.video_clips
+        .filter((c) => c.track === 1)
+        .sort((a, b) => a.timeline_start - b.timeline_start);
+      cueWindows = v1
+        .filter((_, idx) => idx % 2 === 1)
+        .map((c) => ({
+          start: c.timeline_start + 0.3,
+          end: Math.min(totalDur, c.timeline_start + Math.min(3.2, c.duration)),
+          text: c.label || assetById(assets, c.asset_id)?.signals.visual_caption || "",
+        }));
+    }
+  }
+
+  const existingV2 = tl.video_clips.filter((c) => c.track === 2);
+  const usedBRoll = new Set<string>(existingV2.map((c) => c.asset_id));
+  const addedClips: VideoClip[] = [];
+  const matches: Array<{ time: number; assetName: string; cue: string }> = [];
+  let lastPlacedEnd = -2;
+
+  for (const cue of cueWindows) {
+    if (addedClips.length >= maxCutaways) break;
+    const start = round2(Math.max(0.8, cue.start));
+    if (start < lastPlacedEnd + 1.4) continue;
+    const dur = round2(clamp(cue.end - cue.start, 2.0, 3.6));
+    if (start + dur > totalDur - 0.3) continue;
+
+    // Avoid colliding with existing V2 clips
+    if (existingV2.some((v) => start < v.timeline_start + v.duration + 0.5 && start + dur > v.timeline_start - 0.5)) {
+      continue;
+    }
+
+    // Active V1 asset at this timestamp (avoid showing identical shot as cutaway)
+    const activeV1 = tl.video_clips.find(
+      (c) => c.track === 1 && start >= c.timeline_start && start < c.timeline_start + c.duration
+    );
+
+    const cueTokens = extractKeywords(cue.text);
+    let bestAsset: MediaAsset | null = null;
+    let bestScore = -Infinity;
+
+    for (const a of pool) {
+      if (usedBRoll.has(a.id)) continue;
+      if (activeV1 && activeV1.asset_id === a.id && pool.length > 1) continue;
+
+      const hay = `${a.filename} ${a.signals.visual_caption ?? ""} ${a.signals.tags.join(" ")}`.toLowerCase();
+      let overlap = 0;
+      for (const tok of cueTokens) {
+        if (hay.includes(tok)) overlap += 3;
+        else if (tok.length >= 4 && hay.includes(tok.slice(0, 4))) overlap += 1.2;
+      }
+      const unusedBonus = (v1UseCounts.get(a.id) ?? 0) === 0 ? 2.5 : 0;
+      const qualityBonus = (a.signals.quality_score || 50) / 40;
+      const score = overlap + unusedBonus + qualityBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestAsset = a;
+      }
+    }
+
+    if (!bestAsset) continue;
+    usedBRoll.add(bestAsset.id);
+    const clipId = `v2_broll_${addedClips.length + 1}_${Date.now().toString(36).slice(-3)}`;
+    addedClips.push({
+      id: clipId,
+      asset_id: bestAsset.id,
+      track: 2,
+      timeline_start: start,
+      duration: bestAsset.kind === "video" ? Math.min(dur, Math.max(1.5, bestAsset.duration_sec)) : dur,
+      source_in: 0,
+      motion:
+        layout === "pip"
+          ? { start_scale: 0.34, end_scale: 0.34, start_x: 0.78, start_y: 0.24, end_x: 0.78, end_y: 0.24, easing: "ease_in_out" }
+          : { start_scale: 1.0, end_scale: 1.08, start_x: 0.5, start_y: 0.48, end_x: 0.5, end_y: 0.48, easing: "ease_in_out" },
+      transition_in: "crossfade",
+      transition_sec: 0.3,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: 0,
+      label: `B-Roll: ${bestAsset.filename}`,
+      alternatives: [],
+      layout,
+    });
+    matches.push({
+      time: start,
+      assetName: bestAsset.filename,
+      cue: cue.text.slice(0, 48),
+    });
+    lastPlacedEnd = start + dur;
+  }
+
+  return {
+    timeline: {
+      ...tl,
+      video_clips: [...tl.video_clips, ...addedClips],
+    },
+    addedCount: addedClips.length,
+    matches,
+  };
+}
+
+// ============================================================================
+// 6. LONG-TO-SHORT HIGHLIGHT FINDER (VIRAL / BEST-MOMENTS EXTRACTOR)
+// ============================================================================
+
+const HOOK_WORDS = /\b(secret|best|why|how|never|always|first|finally|amazing|mistake|trick|watch|look|crazy|actually|turn|night|golden)\b/i;
+
+/**
+ * Scans a timeline (or long video) and returns the top 2-3 high-impact highlight windows
+ * ranked by speech hook density, audio energy peaks, and visual quality & variety.
+ */
+export function findHighlightMoments(
+  tl: Timeline,
+  assets: MediaAsset[],
+  targetCount = 3,
+  targetDurationSec = 15
+): HighlightCandidate[] {
+  const total = timelineDuration(tl);
+  if (total < 3) return [];
+
+  const winDur = Math.min(targetDurationSec, Math.max(6, round2(total * 0.45)));
+  const step = Math.max(2, Math.round(winDur * 0.25));
+  const v1 = tl.video_clips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const transcriptSegs = buildTimelineTranscript(tl, assets);
+  const primaryAudio = tl.audio_clips.find((a) => a.track === 2) ?? tl.audio_clips[0];
+  const audioAsset = primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined;
+  const energyCurve = audioAsset?.signals.energy_curve ?? [];
+
+  const rawWindows: HighlightCandidate[] = [];
+
+  for (let start = 0; start <= Math.max(0, total - winDur + 0.5); start += step) {
+    // Snap window start to nearest V1 cut boundary if close
+    const nearestCut = v1.find((c) => Math.abs(c.timeline_start - start) <= 1.2);
+    const snappedStart = round2(nearestCut ? nearestCut.timeline_start : start);
+    const snappedEnd = round2(Math.min(total, snappedStart + winDur));
+    if (snappedEnd - snappedStart < 4) continue;
+
+    // 1. Visual quality & scene diversity score
+    const overlappingClips = v1.filter(
+      (c) => c.timeline_start < snappedEnd && c.timeline_start + c.duration > snappedStart
+    );
+    const scenes = new Set<number>();
+    let qualSum = 0;
+    for (const c of overlappingClips) {
+      const a = assetById(assets, c.asset_id);
+      if (a) {
+        scenes.add(a.signals.scene_group);
+        qualSum += a.signals.quality_score || 60;
+      }
+    }
+    const avgQual = overlappingClips.length > 0 ? qualSum / overlappingClips.length : 60;
+    const diversityBonus = Math.min(18, scenes.size * 5);
+
+    // 2. Audio energy peak score
+    let energyScore = 10;
+    if (energyCurve.length > 4 && audioAsset && audioAsset.duration_sec > 0) {
+      const idx0 = Math.floor((snappedStart / audioAsset.duration_sec) * energyCurve.length);
+      const idx1 = Math.min(
+        energyCurve.length,
+        Math.ceil((snappedEnd / audioAsset.duration_sec) * energyCurve.length)
+      );
+      let maxE = 0;
+      let sumE = 0;
+      let n = 0;
+      for (let i = Math.max(0, idx0); i < idx1; i++) {
+        const e = energyCurve[i] ?? 0;
+        if (e > maxE) maxE = e;
+        sumE += e;
+        n++;
+      }
+      const avgE = n > 0 ? sumE / n : 0.4;
+      energyScore = clamp(Math.round((maxE * 0.6 + avgE * 0.4) * 28), 4, 26);
+    }
+
+    // 3. Speech / hook strength score
+    const segsInWin = transcriptSegs.filter(
+      (s) => s.timeline_start >= snappedStart - 0.3 && s.timeline_start < snappedEnd
+    );
+    const combinedText = segsInWin.map((s) => s.text).join(" ").trim();
+    const hookBonus = HOOK_WORDS.test(combinedText) ? 14 : combinedText.length > 15 ? 8 : 0;
+
+    // 4. Overlay / graphic richness bonus
+    const ovCount = tl.overlays.filter(
+      (o) => o.timeline_start >= snappedStart && o.timeline_start < snappedEnd
+    ).length;
+    const ovBonus = Math.min(10, ovCount * 3);
+
+    const score = clamp(Math.round(avgQual * 0.45 + diversityBonus + energyScore + hookBonus + ovBonus), 52, 99);
+    const firstClip = overlappingClips[0];
+    const lastClip = overlappingClips[overlappingClips.length - 1];
+    const title = combinedText
+      ? combinedText.split(/\s+/).slice(0, 6).join(" ")
+      : firstClip?.label && lastClip?.label && firstClip.id !== lastClip.id
+      ? `${firstClip.label} → ${lastClip.label}`
+      : `Highlight ${snappedStart.toFixed(0)}s–${snappedEnd.toFixed(0)}s`;
+
+    const reasons: string[] = [];
+    if (energyScore >= 18) reasons.push("music energy peak");
+    if (scenes.size >= 3) reasons.push(`${scenes.size} distinct scenes`);
+    if (hookBonus >= 14) reasons.push("strong spoken hook");
+    if (avgQual >= 78) reasons.push("top visual sharpness");
+    if (reasons.length === 0) reasons.push("balanced pacing & framing");
+
+    rawWindows.push({
+      id: `hl-${Math.round(snappedStart * 10)}`,
+      title: title.slice(0, 52),
+      reason: reasons.join(" · "),
+      score,
+      start_sec: snappedStart,
+      end_sec: snappedEnd,
+      duration_sec: round2(snappedEnd - snappedStart),
+      hook_text: combinedText ? combinedText.slice(0, 90) : undefined,
+    });
+  }
+
+  // Non-maximum suppression: pick top non-overlapping candidates
+  rawWindows.sort((a, b) => b.score - a.score);
+  const picked: HighlightCandidate[] = [];
+  for (const cand of rawWindows) {
+    if (picked.length >= targetCount) break;
+    const overlaps = picked.some(
+      (p) => Math.min(p.end_sec, cand.end_sec) - Math.max(p.start_sec, cand.start_sec) > cand.duration_sec * 0.35
+    );
+    if (!overlaps) picked.push(cand);
+  }
+  return picked.sort((a, b) => a.start_sec - b.start_sec);
+}
+
+/**
+ * Forks a ready-to-post highlight branch trimmed cleanly to `[candidate.start_sec, candidate.end_sec]`
+ * and optionally Auto-Reframed to 9:16 vertical!
+ */
+export function forkHighlightBranch(
+  project: Project,
+  candidate: HighlightCandidate,
+  vertical9x16 = true,
+  focalOverrides?: Record<string, FocalPoint>
+): Project {
+  const baseBranchName = `highlight-${Math.round(candidate.start_sec)}s${vertical9x16 ? "-9x16" : ""}`;
+  let branchName = baseBranchName;
+  let n = 2;
+  while (project.branches[branchName]) {
+    branchName = `${baseBranchName}-${n++}`;
+  }
+
+  const branched = createTimelineBranch(
+    project,
+    branchName,
+    vertical9x16 ? { width: 1080, height: 1920 } : undefined
+  );
+  const tl = branched.branches[branchName]!;
+  const { start_sec: s, end_sec: e } = candidate;
+
+  const trimmedV1: VideoClip[] = [];
+  for (const c of tl.video_clips.filter((x) => x.track === 1).sort((a, b) => a.timeline_start - b.timeline_start)) {
+    const cEnd = c.timeline_start + c.duration;
+    if (cEnd <= s + 0.05 || c.timeline_start >= e - 0.05) continue;
+    const overlapStart = Math.max(s, c.timeline_start);
+    const overlapEnd = Math.min(e, cEnd);
+    const dur = round2(overlapEnd - overlapStart);
+    if (dur < 0.4) continue;
+    const asset = assetById(project.assets, c.asset_id);
+    const deltaIn = overlapStart - c.timeline_start;
+    trimmedV1.push({
+      ...c,
+      timeline_start: round2(overlapStart - s),
+      duration: dur,
+      source_in: asset?.kind === "video" ? round2(c.source_in + deltaIn * (c.speed || 1)) : c.source_in,
+    });
+  }
+
+  const trimmedV2 = tl.video_clips
+    .filter((x) => x.track !== 1 && x.timeline_start + x.duration > s && x.timeline_start < e)
+    .map((c) => ({
+      ...c,
+      timeline_start: round2(Math.max(0, c.timeline_start - s)),
+      duration: round2(Math.min(e, c.timeline_start + c.duration) - Math.max(s, c.timeline_start)),
+    }));
+
+  const trimmedOverlays = tl.overlays
+    .filter((o) => o.timeline_start + o.duration > s && o.timeline_start < e)
+    .map((o) => ({
+      ...o,
+      timeline_start: round2(Math.max(0, o.timeline_start - s)),
+      duration: round2(Math.min(e, o.timeline_start + o.duration) - Math.max(s, o.timeline_start)),
+    }));
+
+  const trimmedAudio = tl.audio_clips.map((a) => ({
+    ...a,
+    timeline_start: 0,
+    source_in: round2(a.source_in + s),
+    duration: round2(e - s),
+    fade_in: Math.min(0.6, a.fade_in),
+    fade_out: Math.min(1.2, a.fade_out),
+  }));
+
+  let sliced = repackV1Timeline(
+    {
+      ...tl,
+      video_clips: [...trimmedV1, ...trimmedV2],
+      overlays: trimmedOverlays,
+      audio_clips: trimmedAudio,
+    },
+    true
+  );
+
+  if (vertical9x16) {
+    sliced = smartAutoReframeTimeline(sliced, project.assets, 1080, 1920, focalOverrides);
+  }
+
+  return {
+    ...branched,
+    branches: {
+      ...branched.branches,
+      [branchName]: sliced,
+    },
+    active_branch: branchName,
+  };
+}
+
+// ============================================================================
+// 7. MUSIC-DROP DETECTION & PRO J/L-CUT PACING UPGRADE
+// ============================================================================
+
+/**
+ * Detects real musical energy drops / chorus hits from the soundtrack's energy curve + beat grid.
+ */
+export function detectMusicDrops(audioAsset: MediaAsset | undefined): number[] {
+  if (!audioAsset || audioAsset.kind !== "audio") return [];
+  const curve = audioAsset.signals.energy_curve ?? [];
+  const beats = audioAsset.signals.beats ?? [];
+  const dur = audioAsset.duration_sec;
+  if (curve.length < 10 || dur <= 0) return [];
+
+  const drops: number[] = [];
+  const secPerBin = dur / curve.length;
+
+  for (let i = 4; i < curve.length - 1; i++) {
+    const prevAvg = (curve[i - 4]! + curve[i - 3]! + curve[i - 2]! + curve[i - 1]!) / 4;
+    const cur = curve[i]!;
+    if (cur > 0.42 && cur >= prevAvg * 1.32) {
+      let t = i * secPerBin;
+      // Snap drop cleanly to nearest detected musical beat within ±0.35s
+      if (beats.length > 0) {
+        let best = t;
+        let bestD = 0.35;
+        for (const b of beats) {
+          const d = Math.abs(b - t);
+          if (d < bestD) {
+            bestD = d;
+            best = b;
+          }
+        }
+        t = best;
+      }
+      if (drops.length === 0 || t - drops[drops.length - 1]! >= 3.5) {
+        drops.push(round2(t));
+      }
+    }
+  }
+  return drops;
+}
+
+/**
+ * Upgrades pacing with:
+ * 1) Snapping major scene transitions onto musical energy drops / chorus hits (+ marking drops),
+ * 2) Adding natural 0.35s J-cut audio leads (`j_cut_sec`) on dialogue/speech video cuts.
+ */
+export function polishPacingWithDropsAndJLCuts(
+  tl: Timeline,
+  assets: MediaAsset[]
+): { timeline: Timeline; dropsAligned: number; jCutsApplied: number } {
+  const primaryAudio = tl.audio_clips.find((a) => a.track === 2) ?? tl.audio_clips[0];
+  const audioAsset = primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined;
+  const drops = detectMusicDrops(audioAsset);
+
+  const v1 = tl.video_clips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const other = tl.video_clips.filter((c) => c.track !== 1);
+
+  let dropsAligned = 0;
+  let jCutsApplied = 0;
+  let cursor = 0;
+
+  const polishedV1: VideoClip[] = v1.map((clip, idx) => {
+    const start = round2(cursor);
+    let dur = Math.max(0.6, clip.duration);
+    let jCut = clip.j_cut_sec ?? 0;
+
+    // 1. Align cut boundary to musical energy drop if within ±0.65s
+    if (idx + 1 < v1.length && drops.length > 0) {
+      const desiredEnd = start + dur;
+      let nearestDrop: number | null = null;
+      let bestDist = 0.65;
+      for (const drop of drops) {
+        const d = Math.abs(drop - desiredEnd);
+        if (d < bestDist) {
+          bestDist = d;
+          nearestDrop = drop;
+        }
+      }
+      if (nearestDrop !== null) {
+        const candDur = nearestDrop - start;
+        if (candDur >= 1.1) {
+          dur = round2(candDur);
+          dropsAligned += 1;
+        }
+      }
+    }
+
+    // 2. Add subtle 0.35s J-cut audio lead on dialogue video clips (after clip 0)
+    const asset = assetById(assets, clip.asset_id);
+    if (
+      idx > 0 &&
+      asset?.kind === "video" &&
+      asset.has_audio &&
+      clip.volume > 0.1 &&
+      (asset.signals.speech_segments.length > 0 || Boolean(asset.signals.transcript))
+    ) {
+      jCut = 0.35;
+      jCutsApplied += 1;
+    }
+
+    cursor = start + dur;
+    return {
+      ...clip,
+      timeline_start: start,
+      duration: dur,
+      ...(jCut > 0 ? { j_cut_sec: jCut } : {}),
+    };
+  });
+
+  // Update drop markers cleanly
+  const keptMarkers = (tl.markers ?? []).filter((m) => m.kind !== "drop");
+  const dropMarkers: TimelineMarker[] = drops
+    .filter((d) => d <= cursor)
+    .slice(0, 8)
+    .map((d, i) => ({
+      id: `drop-${i + 1}`,
+      time: d,
+      label: `Drop ${i + 1}`,
+      kind: "drop",
+    }));
+
+  return {
+    timeline: repackV1Timeline(
+      {
+        ...tl,
+        video_clips: [...polishedV1, ...other],
+        markers: [...keptMarkers, ...dropMarkers],
+      },
+      true
+    ),
+    dropsAligned,
+    jCutsApplied,
+  };
+}

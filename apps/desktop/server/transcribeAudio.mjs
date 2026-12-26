@@ -1,0 +1,243 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const FILLER_SET = new Set([
+  "um",
+  "umm",
+  "uh",
+  "uhh",
+  "er",
+  "erm",
+  "ah",
+  "ahh",
+  "hmm",
+  "hm",
+  "basically",
+  "literally",
+  "嗯",
+  "呃",
+  "啊",
+  "那个",
+]);
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function isFiller(word) {
+  const clean = String(word || "")
+    .toLowerCase()
+    .replace(/^[^a-z0-9\u4e00-\u9fff]+|[^a-z0-9\u4e00-\u9fff]+$/gi, "");
+  return FILLER_SET.has(clean);
+}
+
+export function alignWordsToWindows(text, windows, fallbackDurationSec = 4) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return [];
+  const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
+  let tokens = [];
+  if (hasCjk && !/\s+/.test(trimmed)) {
+    let buf = "";
+    for (const ch of Array.from(trimmed)) {
+      buf += ch;
+      if (/[，。！？、；：,.!?;:]/.test(ch) || buf.length >= 2) {
+        tokens.push(buf);
+        buf = "";
+      }
+    }
+    if (buf) tokens.push(buf);
+  } else {
+    tokens = trimmed.split(/\s+/).filter(Boolean);
+  }
+  if (tokens.length === 0) return [];
+
+  const validWins =
+    Array.isArray(windows) && windows.length > 0
+      ? windows
+          .filter((w) => Number(w.end) > Number(w.start) + 0.04)
+          .sort((a, b) => a.start - b.start)
+      : [{ start: 0, end: Math.max(0.6, Number(fallbackDurationSec) || 4) }];
+
+  const totalSpeech = validWins.reduce((s, w) => s + Math.max(0.05, w.end - w.start), 0);
+  const weights = tokens.map((w) => Math.max(1.5, w.replace(/[^a-z0-9\u4e00-\u9fff]/gi, "").length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+  const mapPos = (pos) => {
+    let acc = 0;
+    for (const w of validWins) {
+      const len = Math.max(0.05, w.end - w.start);
+      if (pos <= acc + len) return w.start + (pos - acc);
+      acc += len;
+    }
+    return validWins[validWins.length - 1].end;
+  };
+
+  let accW = 0;
+  return tokens.map((word, idx) => {
+    const p0 = (accW / totalWeight) * totalSpeech;
+    accW += weights[idx];
+    const p1 = (accW / totalWeight) * totalSpeech;
+    const start = round2(mapPos(p0));
+    const end = round2(Math.max(start + 0.08, mapPos(p1)));
+    return {
+      word,
+      start,
+      end,
+      filler: isFiller(word),
+    };
+  });
+}
+
+async function detectSpeechSegmentsFfmpeg(mediaPath, durationSec) {
+  try {
+    const { stderr } = await execFileAsync(
+      "ffmpeg",
+      [
+        "-i",
+        mediaPath,
+        "-af",
+        "silencedetect=noise=-34dB:d=0.35",
+        "-f",
+        "null",
+        "-",
+      ],
+      { timeout: 25000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const silences = [];
+    let curStart = null;
+    for (const line of String(stderr || "").split("\n")) {
+      const mStart = line.match(/silence_start:\s*([0-9.]+)/);
+      if (mStart) curStart = Number(mStart[1]);
+      const mEnd = line.match(/silence_end:\s*([0-9.]+)/);
+      if (mEnd && curStart !== null) {
+        silences.push({ start: curStart, end: Number(mEnd[1]) });
+        curStart = null;
+      }
+    }
+    if (curStart !== null) {
+      silences.push({ start: curStart, end: durationSec });
+    }
+    const speech = [];
+    let cursor = 0;
+    for (const s of silences) {
+      if (s.start > cursor + 0.12) {
+        speech.push({ start: round2(cursor), end: round2(s.start) });
+      }
+      cursor = Math.max(cursor, s.end);
+    }
+    if (durationSec > cursor + 0.12) {
+      speech.push({ start: round2(cursor), end: round2(durationSec) });
+    }
+    return speech;
+  } catch {
+    return durationSec > 0 ? [{ start: 0, end: round2(durationSec) }] : [];
+  }
+}
+
+async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
+  if (!openaiBaseUrl || !openaiApiKey) return null;
+  if (/127\.0\.0\.1:8787|localhost:8787/i.test(openaiBaseUrl)) return null;
+  try {
+    const base = openaiBaseUrl.replace(/\/+$/, "");
+    const url = base.endsWith("/v1")
+      ? `${base}/audio/transcriptions`
+      : `${base}/v1/audio/transcriptions`;
+    const fileBuf = fs.readFileSync(audioMp3Path);
+    const form = new FormData();
+    form.append("file", new Blob([fileBuf], { type: "audio/mpeg" }), "clip.mp3");
+    form.append("model", "whisper-1");
+    form.append("response_format", "verbose_json");
+    form.append("timestamp_granularities[]", "word");
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${openaiApiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const text = String(json.text || "").trim();
+    const words = Array.isArray(json.words)
+      ? json.words
+          .map((w) => ({
+            word: String(w.word || "").trim(),
+            start: round2(Number(w.start) || 0),
+            end: round2(Math.max(Number(w.start) + 0.08, Number(w.end) || 0)),
+            filler: isFiller(w.word),
+          }))
+          .filter((w) => w.word.length > 0)
+      : [];
+    return { text, words, engine: "openai-whisper" };
+  } catch {
+    return null;
+  }
+}
+
+export async function transcribeMediaAsset({
+  mediaPath,
+  durationSec,
+  existingSpeechSegments = [],
+  scriptText,
+  openaiBaseUrl,
+  openaiApiKey,
+}) {
+  const speechSegments =
+    Array.isArray(existingSpeechSegments) && existingSpeechSegments.length > 0
+      ? existingSpeechSegments
+      : await detectSpeechSegmentsFfmpeg(mediaPath, durationSec || 5);
+
+  if (scriptText && String(scriptText).trim()) {
+    const cleanText = String(scriptText).trim();
+    const words = alignWordsToWindows(cleanText, speechSegments, durationSec || 5);
+    return {
+      ok: true,
+      engine: "aligned-script",
+      text: cleanText,
+      words,
+      speechSegments,
+    };
+  }
+
+  // Extract compact 16kHz mono MP3 for Whisper API if configured
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-stt-"));
+  const mp3Path = path.join(tmpDir, "speech.mp3");
+  try {
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-i", mediaPath, "-vn", "-ar", "16000", "-ac", "1", "-b:a", "48k", mp3Path],
+      { timeout: 30000 }
+    );
+    const whisperRes = await tryOpenAiWhisper(mp3Path, { openaiBaseUrl, openaiApiKey });
+    if (whisperRes && whisperRes.text) {
+      const words =
+        whisperRes.words.length > 0
+          ? whisperRes.words
+          : alignWordsToWindows(whisperRes.text, speechSegments, durationSec || 5);
+      return {
+        ok: true,
+        engine: whisperRes.engine,
+        text: whisperRes.text,
+        words,
+        speechSegments,
+      };
+    }
+  } catch {
+    // Fall through cleanly
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return {
+    ok: true,
+    needsScript: true,
+    engine: "speech-segments",
+    text: "",
+    words: [],
+    speechSegments,
+  };
+}

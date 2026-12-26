@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Command,
   Copy,
+  FileText,
   FlipHorizontal,
   Layers,
   LayoutGrid,
@@ -36,6 +37,7 @@ import {
   assetById,
   timelineDuration,
   type AudioClip,
+  type CaptionStyle,
   type ClipLayout,
   type ColorLook,
   type DiffHunk,
@@ -56,6 +58,7 @@ import { FxLivePreviewCanvas } from "./FxLivePreviewCanvas";
 import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
+import { TranscriptView } from "./TranscriptView";
 
 function fxCategoryIcon(category: FxCategory) {
   switch (category) {
@@ -115,6 +118,13 @@ interface TimelinePanelProps {
   onToggleSoundFx: () => void;
   onToggleVoiceEnhance: () => void;
   onTightenSpeech: () => void;
+  onColorMatchClips?: () => void;
+  onDeleteTranscriptRange?: (startSec: number, endSec: number) => void;
+  onRemoveFillers?: () => void;
+  onGenerateCaptions?: (style: CaptionStyle) => void;
+  onAutoMatchBRoll?: () => void;
+  onTranscribeSpeech?: (scriptText?: string) => Promise<void>;
+  onSynthesizeScript?: (scriptText: string) => Promise<void>;
   onResolveHunk: (hunkId: string, status: "accepted" | "rejected") => void;
   onAcceptAllDiff: () => void;
   onRejectAllDiff: () => void;
@@ -173,6 +183,13 @@ export function TimelinePanel({
   onToggleSoundFx,
   onToggleVoiceEnhance,
   onTightenSpeech,
+  onColorMatchClips,
+  onDeleteTranscriptRange,
+  onRemoveFillers,
+  onGenerateCaptions,
+  onAutoMatchBRoll,
+  onTranscribeSpeech,
+  onSynthesizeScript,
   onResolveHunk,
   onAcceptAllDiff,
   onRejectAllDiff,
@@ -185,7 +202,7 @@ export function TimelinePanel({
   onDropAssetOnTrack,
   onDropOsFilesOnTrack,
 }: TimelinePanelProps) {
-  const [viewMode, setViewMode] = useState<"tracks" | "beats">("tracks");
+  const [viewMode, setViewMode] = useState<"tracks" | "beats" | "transcript">("tracks");
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("cutgraph.pxPerSec"));
@@ -966,6 +983,14 @@ export function TimelinePanel({
               <LayoutGrid size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
               Cards
             </button>
+            <button
+              className={`pill-btn ${viewMode === "transcript" ? "active" : ""}`}
+              onClick={() => setViewMode("transcript")}
+              data-testid="timeline-tab-transcript"
+            >
+              <FileText size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
+              Transcript
+            </button>
           </div>
 
           <button
@@ -1178,6 +1203,24 @@ export function TimelinePanel({
                         testId="toggle-voice-eq-btn"
                       />
                     </div>
+                    {onColorMatchClips && v1.length >= 2 && (
+                      <>
+                        <div className="popover-divider" />
+                        <button
+                          type="button"
+                          className="popover-action-btn"
+                          onClick={() => {
+                            onColorMatchClips();
+                            setStyleMenuOpen(false);
+                          }}
+                          title="Match exposure, contrast & saturation across clips"
+                          data-testid="color-match-btn"
+                        >
+                          <Palette size={12} />
+                          <span>Color Match Clips</span>
+                        </button>
+                      </>
+                    )}
                     {hasSpeechVideo && (
                       <>
                         <div className="popover-divider" />
@@ -1937,6 +1980,22 @@ export function TimelinePanel({
               );
             })}
           </div>
+        ) : viewMode === "transcript" ? (
+          <TranscriptView
+            timeline={timeline}
+            assets={assets}
+            currentTime={currentTime}
+            onSeek={onSeek}
+            onDeleteRange={(s, e) => onDeleteTranscriptRange?.(s, e)}
+            onRemoveFillers={() => onRemoveFillers?.()}
+            onGenerateCaptions={(style) => onGenerateCaptions?.(style)}
+            onAutoMatchBRoll={() => onAutoMatchBRoll?.()}
+            onTranscribeSpeech={async (scriptText) => {
+              await onTranscribeSpeech?.(scriptText);
+            }}
+            onSynthesizeScript={onSynthesizeScript}
+            busy={busyAgent}
+          />
         ) : (
           <div
             style={{ minWidth: "100%", width: laneWidth + 72, position: "relative" }}
@@ -2024,6 +2083,16 @@ export function TimelinePanel({
                     );
                   });
                 })()}
+                {(timeline?.markers ?? [])
+                  .filter((m) => m.kind === "drop")
+                  .map((m) => (
+                    <div
+                      key={m.id}
+                      className="ruler-drop-marker"
+                      style={{ left: m.time * pxPerSec }}
+                      title={`Music Drop (${m.time.toFixed(1)}s)`}
+                    />
+                  ))}
               </div>
             </div>
 

@@ -28,6 +28,21 @@ pub struct TimeRange {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptWord {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub filler: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocalPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoKeyframe {
     pub time: f64,
     pub thumb_path: String,
@@ -58,6 +73,10 @@ pub struct AssetSignals {
     #[serde(default)]
     pub transcript: Option<String>,
     #[serde(default)]
+    pub transcript_words: Vec<TranscriptWord>,
+    #[serde(default)]
+    pub focal_point: Option<FocalPoint>,
+    #[serde(default)]
     pub visual_caption: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -81,6 +100,8 @@ impl Default for AssetSignals {
             energy_curve: Vec::new(),
             speech_segments: Vec::new(),
             transcript: None,
+            transcript_words: Vec::new(),
+            focal_point: None,
             visual_caption: None,
             tags: Vec::new(),
         }

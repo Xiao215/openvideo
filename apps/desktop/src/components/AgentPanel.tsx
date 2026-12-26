@@ -2,12 +2,14 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
+  Captions,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   Cpu,
+  Crop,
   Download,
   Eraser,
   Eye,
@@ -24,11 +26,14 @@ import {
   MapPin,
   Mic,
   Minimize2,
+  Palette,
   Paperclip,
+  Play,
   Plug,
   Plus,
   RotateCcw,
   ScanEye,
+  Scissors,
   Sparkles,
   Square,
   Trash2,
@@ -42,9 +47,11 @@ import {
   BUILTIN_SKILLS,
   type AgentMessage,
   type AutonomyMode,
+  type CaptionStyle,
   type ChatAttachment,
   type ConnectorConfig,
   type DuelCard,
+  type HighlightCandidate,
   type MediaAsset,
   type SkillId,
   type StoryPlan,
@@ -103,6 +110,12 @@ interface AgentPanelProps {
   onUndo: () => void;
   canUndo: boolean;
   onCreateBranch: (name?: string) => void;
+  onGenerateCaptions?: (style?: CaptionStyle) => void;
+  onSmartReframe?: () => void;
+  onAutoMatchBRoll?: () => void;
+  onFindHighlights?: () => void;
+  onColorMatchClips?: () => void;
+  onForkHighlight?: (cand: HighlightCandidate) => void;
   onCompactChat: () => void;
   onClearChat: () => void;
   connectors: ConnectorConfig[];
@@ -137,6 +150,16 @@ function slashIcon(command: string) {
       return <Eye size={13} />;
     case "/voiceover":
       return <Mic size={13} />;
+    case "/captions":
+      return <Captions size={13} />;
+    case "/reframe":
+      return <Crop size={13} />;
+    case "/broll":
+      return <Film size={13} />;
+    case "/highlights":
+      return <Scissors size={13} />;
+    case "/colormatch":
+      return <Palette size={13} />;
     case "/stinger":
       return <Wand2 size={13} />;
     case "/map":
@@ -188,6 +211,12 @@ export const AgentPanel = memo(function AgentPanel({
   onUndo,
   canUndo,
   onCreateBranch,
+  onGenerateCaptions,
+  onSmartReframe,
+  onAutoMatchBRoll,
+  onFindHighlights,
+  onColorMatchClips,
+  onForkHighlight,
   onCompactChat,
   onClearChat,
   connectors,
@@ -426,6 +455,25 @@ export const AgentPanel = memo(function AgentPanel({
       case "/branch":
         onCreateBranch(args.trim() || undefined);
         return true;
+      case "/captions": {
+        const s = args.trim().toLowerCase();
+        const style: CaptionStyle =
+          s === "clean" || s === "cinema" || s === "bilingual" ? s : "pop";
+        onGenerateCaptions?.(style);
+        return true;
+      }
+      case "/reframe":
+        onSmartReframe?.();
+        return true;
+      case "/broll":
+        onAutoMatchBRoll?.();
+        return true;
+      case "/highlights":
+        onFindHighlights?.();
+        return true;
+      case "/colormatch":
+        onColorMatchClips?.();
+        return true;
       case "/compact":
         onCompactChat();
         return true;
@@ -459,9 +507,9 @@ export const AgentPanel = memo(function AgentPanel({
       runSlashCommand(item.command, "", curAtts);
       return;
     }
-    if (item.command === "/branch") {
+    if (item.command === "/branch" || item.command === "/captions") {
       setPrompt("");
-      runSlashCommand("/branch", "", []);
+      runSlashCommand(item.command, "", []);
       return;
     }
     const nextVal = `${item.command} `;
@@ -1152,6 +1200,52 @@ export const AgentPanel = memo(function AgentPanel({
                       <Wand2 size={12} /> Auto-Refine Visual Issues
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* Long-to-Short Highlight Candidates */}
+              {m.highlights && m.highlights.length > 0 && (
+                <div className="highlight-cards" data-testid="highlight-cards-list">
+                  {m.highlights.map((hl) => (
+                    <div key={hl.id} className="highlight-card">
+                      <div className="highlight-card-head">
+                        <span className="highlight-card-title">{hl.title}</span>
+                        <span className="highlight-card-score">{hl.score}</span>
+                      </div>
+                      <div className="highlight-card-meta">
+                        <span>
+                          {hl.start_sec.toFixed(1)}s–{hl.end_sec.toFixed(1)}s ({hl.duration_sec.toFixed(1)}s)
+                        </span>
+                        <span>· {hl.reason}</span>
+                      </div>
+                      <div className="highlight-card-actions">
+                        {onSeekToTime && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onSeekToTime(hl.start_sec)}
+                          >
+                            <Play size={10} /> Preview
+                          </button>
+                        )}
+                        {onForkHighlight && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{
+                              borderColor: "rgba(108, 140, 255, 0.45)",
+                              background: "rgba(108, 140, 255, 0.15)",
+                              color: "#dbe5ff",
+                            }}
+                            onClick={() => onForkHighlight(hl)}
+                            data-testid={`fork-highlight-${hl.id}`}
+                          >
+                            <Crop size={10} /> Fork 9:16 Short
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

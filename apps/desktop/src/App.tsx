@@ -3,6 +3,8 @@ import {
   applyInlineRangeEdit,
   applySpatialPinZoom,
   assembleTimelineFromPlan,
+  autoColorMatchTimeline,
+  autoMatchBRollCutaways,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
@@ -13,14 +15,22 @@ import {
   createTimelineBranch,
   critiqueRenderedFrames,
   critiqueTimelineWithVlm,
+  deleteTranscriptRange,
+  detectFocalPointsBatch,
   duplicateClipInTimeline,
+  findHighlightMoments,
+  forkHighlightBranch,
   generateStoryPlan,
+  generateWordCaptions,
   listOpenAiModels,
   materializeDiff,
   pickInspectionTimestamps,
+  polishPacingWithDropsAndJLCuts,
+  removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveAllHunks,
   setHunkStatus,
+  smartAutoReframeTimeline,
   splitClipAtTime,
   swapClipAlternative,
   tightenSpeechTimeline,
@@ -28,10 +38,13 @@ import {
   type AgentMessage,
   type AudioClip,
   type AutonomyMode,
+  type CaptionStyle,
   type ChatAttachment,
   type ColorLook,
   type ConnectorConfig,
   type DuelCard,
+  type FocalPoint,
+  type HighlightCandidate,
   type MediaAsset,
   type OpenAiConfig,
   type OverlayClip,
@@ -60,6 +73,7 @@ import {
   renderMp4,
   saveProject,
   synthesizeVoiceover,
+  transcribeAsset,
   uploadProjectFile,
   type ProjectSummary,
 } from "./api/studioApi";
@@ -249,7 +263,13 @@ export default function App() {
       steps?: string[],
       extra?: Pick<
         AgentMessage,
-        "clarify" | "proposal" | "attachments" | "visual_review" | "review_history" | "review_prompt"
+        | "clarify"
+        | "proposal"
+        | "attachments"
+        | "visual_review"
+        | "review_history"
+        | "review_prompt"
+        | "highlights"
       >
     ) => {
       setMessages((prev) => [
@@ -2080,14 +2100,269 @@ export default function App() {
     setCurrentTime(0);
     void persistProject({ ...cur, active_branch: b }, false);
   });
-  const stableCreateVerticalBranch = useStableCallback(() => {
+  const stableCreateVerticalBranch = useStableCallback(async () => {
     const cur = projectRef.current;
     if (!cur) return;
-    const branched = createTimelineBranch(cur, "shorts-9x16", {
-      width: 1080,
-      height: 1920,
+    const baseTl = cur.branches[cur.active_branch];
+    if (!baseTl) return;
+
+    let focalMap: Record<string, FocalPoint> = {};
+    if (aiConnected) {
+      const usedAssetIds = Array.from(new Set(baseTl.video_clips.map((c) => c.asset_id)));
+      const missing = usedAssetIds
+        .map((id) => cur.assets.find((a) => a.id === id))
+        .filter((a): a is MediaAsset => Boolean(a && a.thumb_path && !a.signals.focal_point))
+        .slice(0, 12);
+      if (missing.length > 0) {
+        setBusy(true);
+        setBusyLabel("Smart Auto-Reframe: detecting subject focal points...");
+        try {
+          const items = await Promise.all(
+            missing.map(async (asset) => ({
+              asset,
+              thumbBase64: await readThumbBase64(asset.thumb_path),
+            }))
+          );
+          focalMap = await detectFocalPointsBatch(aiConfig, items);
+        } catch {
+          // Graceful deterministic fallback
+        } finally {
+          setBusy(false);
+          setBusyLabel("");
+        }
+      }
+    }
+
+    const latest = projectRef.current ?? cur;
+    const assetsWithFocals =
+      Object.keys(focalMap).length > 0
+        ? latest.assets.map((a) =>
+            focalMap[a.id]
+              ? { ...a, signals: { ...a.signals, focal_point: focalMap[a.id] } }
+              : a
+          )
+        : latest.assets;
+    const branchName = latest.branches["shorts-9x16"]
+      ? `shorts-9x16-${Object.keys(latest.branches).length + 1}`
+      : "shorts-9x16";
+    const branched = createTimelineBranch(
+      { ...latest, assets: assetsWithFocals },
+      branchName,
+      { width: 1080, height: 1920 }
+    );
+    const reframed = smartAutoReframeTimeline(
+      branched.branches[branchName]!,
+      assetsWithFocals,
+      1080,
+      1920,
+      focalMap
+    );
+    await persistProject({
+      ...branched,
+      branches: { ...branched.branches, [branchName]: reframed },
+      active_branch: branchName,
     });
-    void persistProject(branched);
+    setCurrentTime(0);
+    flashToast(`Auto-Reframed 9:16 branch "${branchName}"`);
+    pushMsg(
+      "assistant",
+      `Created Smart Auto-Reframed 9:16 branch "${branchName}" with subject-centered framing and vertical safe zones.`
+    );
+  });
+
+  const stableColorMatchClips = useStableCallback(() => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const res = autoColorMatchTimeline(tl, cur.assets, selectedClipId);
+    if (res.matchedCount === 0) {
+      flashToast("Clips already balanced");
+      return;
+    }
+    void persistProject({
+      ...cur,
+      branches: { ...cur.branches, [cur.active_branch]: res.timeline },
+    });
+    flashToast(`Matched ${res.matchedCount} clips to "${res.referenceLabel}" (⌘Z to undo)`);
+  });
+
+  const stableDeleteTranscriptRange = useStableCallback((startSec: number, endSec: number) => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const nextTl = deleteTranscriptRange(tl, cur.assets, startSec, endSec);
+    void persistProject({
+      ...cur,
+      branches: { ...cur.branches, [cur.active_branch]: nextTl },
+    });
+    flashToast(`Cut ${(endSec - startSec).toFixed(1)}s from transcript (⌘Z to undo)`);
+  });
+
+  const stableRemoveFillers = useStableCallback(() => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const res = removeFillerWordsFromTimeline(tl, cur.assets);
+    if (res.removedCount === 0) {
+      flashToast("No filler words detected");
+      return;
+    }
+    void persistProject({
+      ...cur,
+      branches: { ...cur.branches, [cur.active_branch]: res.timeline },
+    });
+    flashToast(`Cut ${res.removedCount} filler words (−${res.removedSec.toFixed(1)}s)`);
+  });
+
+  const stableGenerateCaptions = useStableCallback((style: CaptionStyle = "pop") => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const res = generateWordCaptions(tl, cur.assets, style);
+    if (res.count === 0) {
+      flashToast("Transcribe speech or add narration in the Transcript tab first");
+      return;
+    }
+    void persistProject({
+      ...cur,
+      branches: { ...cur.branches, [cur.active_branch]: res.timeline },
+    });
+    flashToast(`Generated ${res.count} animated word captions (${style})`);
+  });
+
+  const stableAutoMatchBRoll = useStableCallback(() => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const res = autoMatchBRollCutaways(tl, cur.assets, { layout: "full", maxCutaways: 6 });
+    if (res.addedCount === 0) {
+      flashToast("No extra B-roll matches available");
+      return;
+    }
+    const diff = computeTimelineDiff(
+      `diff-broll-${Date.now()}`,
+      "Semantic B-roll cutaways",
+      tl,
+      res.timeline
+    );
+    setDiffPreviewMode("after");
+    void persistProject({ ...cur, pending_diff: diff });
+    pushMsg(
+      "assistant",
+      `Matched ${res.addedCount} B-roll cutaways on V2 (${res.matches
+        .slice(0, 3)
+        .map((m) => `${m.time.toFixed(1)}s → ${m.assetName}`)
+        .join(", ")}). Preview Before/After or click Apply All.`
+    );
+  });
+
+  const stableFindHighlights = useStableCallback(() => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const cands = findHighlightMoments(tl, cur.assets, 3, 15);
+    if (cands.length === 0) {
+      flashToast("Add clips to find highlight moments");
+      return;
+    }
+    pushMsg(
+      "assistant",
+      `Found ${cands.length} highlight moments ranked by energy, hook & visual sharpness:`,
+      undefined,
+      { highlights: cands }
+    );
+  });
+
+  const stableForkHighlight = useStableCallback((cand: HighlightCandidate) => {
+    const cur = projectRef.current;
+    if (!cur) return;
+    const forked = forkHighlightBranch(cur, cand, true);
+    void persistProject(forked);
+    setCurrentTime(0);
+    flashToast(`Forked 9:16 highlight "${forked.active_branch}"`);
+  });
+
+  const stableTranscribeSpeech = useStableCallback(async (scriptText?: string) => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const voClip = tl.audio_clips.find((a) => a.track === 1);
+    const spokenV1 = tl.video_clips.find((c) => {
+      const a = cur.assets.find((x) => x.id === c.asset_id);
+      return a?.kind === "video" && a.has_audio;
+    });
+    const targetAssetId = voClip?.asset_id ?? spokenV1?.asset_id;
+    if (!targetAssetId) {
+      flashToast("No spoken audio clip on timeline — click Add Narration");
+      return;
+    }
+    try {
+      const out = await transcribeAsset({
+        projectDir: cur.project_dir,
+        assetId: targetAssetId,
+        scriptText,
+        openaiBaseUrl: aiConfig.baseUrl,
+        openaiApiKey: aiConfig.apiKey,
+      });
+      if (out.project) {
+        setProject(out.project);
+      }
+      if (out.needsScript) {
+        flashToast("Audio speech detected — click Sync Script to align words or add an OpenAI key for Whisper");
+      } else {
+        flashToast(`Synced ${out.words.length} timed words (${out.engine})`);
+      }
+    } catch (e) {
+      flashToast(`Transcribe failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  });
+
+  const stableSynthesizeScript = useStableCallback(async (scriptText: string) => {
+    const cur = projectRef.current;
+    const tl = cur ? cur.branches[cur.active_branch] : null;
+    if (!cur || !tl) return;
+    const sentences = scriptText
+      .split(/(?<=[.!?。！？])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const ttsOut = await synthesizeVoiceover({
+      projectDir: cur.project_dir,
+      segments: sentences.map((text, idx) => ({ text, start_sec: idx === 0 ? 0.2 : 0 })),
+      voice: "auto",
+      speed: 1.0,
+      openaiBaseUrl: aiConfig.baseUrl,
+      openaiApiKey: aiConfig.apiKey,
+    });
+    if (ttsOut.ok && ttsOut.asset) {
+      const voClip: AudioClip = {
+        id: `au_vo_${Date.now().toString(36).slice(-4)}`,
+        asset_id: ttsOut.asset.id,
+        track: 1,
+        timeline_start: 0,
+        duration: ttsOut.total_duration_sec,
+        source_in: 0,
+        volume: 1.0,
+        fade_in: 0.08,
+        fade_out: 0.2,
+        duck_under_speech: false,
+      };
+      const otherAudio = tl.audio_clips
+        .filter((a) => a.track !== 1)
+        .map((a) => ({ ...a, duck_under_speech: true }));
+      const updatedProj: Project = {
+        ...cur,
+        assets: ttsOut.project.assets,
+        branches: {
+          ...cur.branches,
+          [cur.active_branch]: {
+            ...tl,
+            audio_clips: [voClip, ...otherAudio],
+          },
+        },
+      };
+      await persistProject(updatedProj);
+      flashToast(`Generated voiceover + ${ttsOut.asset.signals.transcript_words?.length ?? 0} timed words`);
+    }
   });
 
   const projectAssets = project?.assets ?? EMPTY_ASSETS;
@@ -2224,6 +2499,12 @@ export default function App() {
       onUndo={handleUndo}
       canUndo={undoStack.length > 0}
       onCreateBranch={stableCreateBranch}
+      onGenerateCaptions={stableGenerateCaptions}
+      onSmartReframe={stableCreateVerticalBranch}
+      onAutoMatchBRoll={stableAutoMatchBRoll}
+      onFindHighlights={stableFindHighlights}
+      onColorMatchClips={stableColorMatchClips}
+      onForkHighlight={stableForkHighlight}
       onCompactChat={stableCompactChat}
       onClearChat={stableClearChat}
       connectors={connectors}
@@ -2650,14 +2931,37 @@ export default function App() {
           `Removed ${res.removedSec.toFixed(1)}s of silence across ${res.cutsCreated} cuts and enabled Studio Voice EQ (${diff.hunks.length} changes ready).`
         );
       }}
+      onColorMatchClips={stableColorMatchClips}
+      onDeleteTranscriptRange={stableDeleteTranscriptRange}
+      onRemoveFillers={stableRemoveFillers}
+      onGenerateCaptions={stableGenerateCaptions}
+      onAutoMatchBRoll={stableAutoMatchBRoll}
+      onTranscribeSpeech={stableTranscribeSpeech}
+      onSynthesizeScript={stableSynthesizeScript}
       onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
       onAcceptAllDiff={() => void handleAcceptAllDiff()}
       onRejectAllDiff={() => void handleRejectAllDiff()}
       onAutoFixLint={() => {
         if (!project) return;
         void lintAndFixProject(project.project_dir, true).then(({ project: p, report }) => {
-          void persistProject(p, true);
-          flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
+          const tl = p.branches[p.active_branch];
+          if (tl) {
+            const paced = polishPacingWithDropsAndJLCuts(tl, p.assets);
+            const nextProj: Project = {
+              ...p,
+              branches: { ...p.branches, [p.active_branch]: paced.timeline },
+            };
+            void persistProject(nextProj, true);
+            const extras: string[] = [];
+            if (paced.dropsAligned > 0) extras.push(`${paced.dropsAligned} drop-synced`);
+            if (paced.jCutsApplied > 0) extras.push(`${paced.jCutsApplied} J-cuts`);
+            flashToast(
+              `Auto-Polish: ${report.score}/100${extras.length ? ` · ${extras.join(", ")}` : ""} (⌘Z to undo)`
+            );
+          } else {
+            void persistProject(p, true);
+            flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
+          }
         });
       }}
       cmdKOpen={cmdKOpen}

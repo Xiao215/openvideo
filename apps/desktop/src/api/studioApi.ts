@@ -299,6 +299,24 @@ export async function synthesizeVoiceover(params: {
   return postJson("/api/audio/tts", params);
 }
 
+export async function transcribeAsset(params: {
+  projectDir: string;
+  assetId: string;
+  scriptText?: string;
+  openaiBaseUrl?: string;
+  openaiApiKey?: string;
+}): Promise<{
+  ok: boolean;
+  needsScript?: boolean;
+  engine: string;
+  text: string;
+  words: Array<{ word: string; start: number; end: number; filler?: boolean }>;
+  asset: MediaAsset;
+  project: Project;
+}> {
+  return postJson("/api/audio/transcribe", params);
+}
+
 export function mapSnapshotUrl(
   lat: number,
   lon: number,

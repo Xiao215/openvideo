@@ -83,7 +83,7 @@ export const TopBar = memo(function TopBar({
             }))}
             onChange={onSwitchProject}
             footerAction={{
-              label: "+ Index Local Folder...",
+              label: "+ Open Local Folder...",
               onClick: onOpenFolder,
             }}
             minMenuWidth={220}
@@ -119,7 +119,7 @@ export const TopBar = memo(function TopBar({
             footerAction={
               !project.branches["shorts-9x16"]
                 ? {
-                    label: "+ New 9:16 Vertical Short",
+                    label: "+ Auto-Reframe 9:16 Vertical",
                     onClick: onCreateVerticalBranch,
                   }
                 : undefined
