@@ -1631,9 +1631,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
   ) => {
     if (!items.length) return;
     const p = clamp(progress, 0, 1);
-    const inEnv = easeOut(clamp(p / 0.14, 0, 1));
-    const outEnv = easeOut(clamp((1 - p) / 0.1, 0, 1));
-    const masterAlpha = inEnv * outEnv;
+    const masterAlpha = easeOut(clamp(p / 0.14, 0, 1));
     if (masterAlpha <= 0.01) return;
 
     const dim = opts.backdropDim ?? 0.74;
@@ -1850,9 +1848,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
   const processFlow: NarrativePrimitives["processFlow"] = (steps, progress, opts = {}) => {
     if (!steps.length) return;
     const p = clamp(progress, 0, 1);
-    const inEnv = easeOut(clamp(p / 0.12, 0, 1));
-    const outEnv = easeOut(clamp((1 - p) / 0.1, 0, 1));
-    const masterAlpha = inEnv * outEnv;
+    const masterAlpha = easeOut(clamp(p / 0.12, 0, 1));
     if (masterAlpha <= 0.01) return;
 
     const ac = opts.accentColor || "#d4af68";

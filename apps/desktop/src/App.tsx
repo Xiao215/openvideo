@@ -2279,10 +2279,14 @@ export default function App() {
                     ...finalRes.proposed,
                     audio_clips: [voClip, ...existingNonVo],
                   };
+                  const plannedVoStarts = res.voiceover.segments.map((seg) =>
+                    Number.isFinite(Number(seg.start_sec)) ? Number(seg.start_sec) : 0
+                  );
                   const nextProposed = syncTimelineAndSubtitlesToVoiceover(
                     withVo,
                     lockedVoCues,
-                    lockedVoTotalSec
+                    lockedVoTotalSec,
+                    plannedVoStarts
                   );
                   finalRes = {
                     ...finalRes,

@@ -1478,15 +1478,84 @@ function stripInlineSubtitleBarCalls(code: string): string {
   return out;
 }
 
+function buildVoiceoverTimeWarp(
+  plannedStarts: number[],
+  measuredCues: MeasuredVoiceoverCue[],
+  oldVisualEnd: number,
+  targetMinDur: number
+): ((t: number) => number) | null {
+  const n = Math.min(plannedStarts.length, measuredCues.length);
+  if (n === 0 || oldVisualEnd <= 0.2) return null;
+
+  // Check if there is meaningful timing drift (> 0.25s) between planned cues and real TTS
+  let maxDrift = Math.abs(targetMinDur - oldVisualEnd);
+  for (let i = 0; i < n; i++) {
+    maxDrift = Math.max(maxDrift, Math.abs(measuredCues[i]!.start_sec - plannedStarts[i]!));
+  }
+  if (maxDrift < 0.25) return null;
+
+  const anchors: Array<[number, number]> = [[0, 0]];
+  const pushAnchor = (pT: number, aT: number) => {
+    const prev = anchors[anchors.length - 1]!;
+    if (pT > prev[0] + 0.02 && aT >= prev[1]) {
+      anchors.push([pT, aT]);
+    }
+  };
+
+  for (let i = 0; i < n; i++) {
+    const pStart = Math.max(0, Number(plannedStarts[i]) || 0);
+    const aStart = Math.max(0, measuredCues[i]!.start_sec);
+    const aEnd = Math.max(aStart + 0.2, measuredCues[i]!.end_sec);
+
+    if (pStart > 0.05) {
+      pushAnchor(pStart, aStart);
+    }
+
+    if (i < n - 1) {
+      const nextPStart = Math.max(pStart + 0.2, Number(plannedStarts[i + 1]) || pStart + 2);
+      const nextAStart = Math.max(aEnd, measuredCues[i + 1]!.start_sec);
+      // Map the planned boundary just before the next cue (e.g. scene cut at 8.0s before cue at 8.2s)
+      // straight to the clean silence midpoint between actual cue i and actual cue i+1!
+      const pGap = nextPStart - pStart;
+      const pBoundary = nextPStart - Math.min(0.25, pGap * 0.1);
+      const aBoundary = (aEnd + nextAStart) * 0.5;
+      pushAnchor(pBoundary, aBoundary);
+    }
+  }
+
+  pushAnchor(Math.max(oldVisualEnd, anchors[anchors.length - 1]![0] + 0.1), targetMinDur);
+
+  return (t: number): number => {
+    if (t <= 0) return 0;
+    const last = anchors[anchors.length - 1]!;
+    if (t >= last[0]) {
+      return round2(last[1] + (t - last[0]));
+    }
+    for (let i = 1; i < anchors.length; i++) {
+      const [p0, a0] = anchors[i - 1]!;
+      const [p1, a1] = anchors[i]!;
+      if (t <= p1) {
+        const span = Math.max(0.001, p1 - p0);
+        const frac = (t - p0) / span;
+        return round2(a0 + (a1 - a0) * frac);
+      }
+    }
+    return round2(t);
+  };
+}
+
 /**
- * Synchronizes Director-authored subtitle overlays, V1 clip coverage, closing scene overlays,
+ * Synchronizes Director-authored scene overlays, V1 cuts, subtitle overlays, markers,
  * and A2 BGM duration to the EXACT measured timestamps returned by TTS voiceover synthesis (`cues`).
- * Guarantees spoken voiceover, on-screen subtitles, and Transcript panel match to the millisecond.
+ * When `plannedStarts` (from the Director's pre-TTS `voiceover.segments`) is provided, applies a
+ * monotonic piecewise time-warp so every slide/chart/map/cut transitions right in the breath
+ * between narrated sections — NEVER jumping early while the narrator is still finishing the previous section!
  */
 export function syncTimelineAndSubtitlesToVoiceover(
   tl: Timeline,
   cues: MeasuredVoiceoverCue[],
-  totalVoiceoverSec: number
+  totalVoiceoverSec: number,
+  plannedStarts?: number[]
 ): Timeline {
   const validCues = cues.filter(
     (c) => c && c.text.trim().length > 0 && Number.isFinite(c.start_sec) && Number.isFinite(c.end_sec) && c.end_sec > c.start_sec
@@ -1527,21 +1596,48 @@ export function syncTimelineAndSubtitlesToVoiceover(
   // Ensure V1 clips, closing scene overlays & A2 BGM cover the full spoken voiceover!
   const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, oldVisualEnd));
 
-  // If the voiceover extends past the planned visual end, extend ALL closing non-subtitle
-  // overlays (closing map/chart/diagram + full-timeline credits/scrim) so nothing snaps off early!
-  let extendedNonSubOverlays = nonSubOverlays;
-  if (targetMinDur > oldVisualEnd + 0.05 && nonSubOverlays.length > 0) {
-    extendedNonSubOverlays = nonSubOverlays.map((ov) => {
+  // Build piecewise time-warp if Director's pre-TTS plannedStarts were supplied
+  const warp =
+    Array.isArray(plannedStarts) && plannedStarts.length > 0
+      ? buildVoiceoverTimeWarp(plannedStarts, validCues, oldVisualEnd, targetMinDur)
+      : null;
+
+  let syncedNonSubOverlays: OverlayClip[];
+  if (warp) {
+    syncedNonSubOverlays = nonSubOverlays.map((ov) => {
+      const origStart = ov.timeline_start;
+      const origEnd = ov.timeline_start + ov.duration;
+      const isBriefStinger =
+        ov.duration <= 1.0 || /fx\.stinger\s*\(/.test(ov.render_code ?? "");
+      const newStart = warp(origStart);
+      if (isBriefStinger) {
+        return { ...ov, timeline_start: newStart };
+      }
+      const newEnd =
+        origEnd >= oldVisualEnd - 1.5
+          ? Math.max(warp(origEnd), targetMinDur)
+          : warp(origEnd);
+      return {
+        ...ov,
+        timeline_start: newStart,
+        duration: round2(Math.max(0.5, newEnd - newStart)),
+      };
+    });
+  } else if (targetMinDur > oldVisualEnd + 0.05 && nonSubOverlays.length > 0) {
+    // Pass 2/3 refinement lock (already warped on Pass 1): extend closing overlays if needed
+    syncedNonSubOverlays = nonSubOverlays.map((ov) => {
       const ovEnd = ov.timeline_start + ov.duration;
       if (ovEnd >= oldVisualEnd - 1.5) {
         return { ...ov, duration: round2(Math.max(ov.duration, targetMinDur - ov.timeline_start)) };
       }
       return ov;
     });
+  } else {
+    syncedNonSubOverlays = nonSubOverlays;
   }
 
   // Rebuild subtitle overlays locked 1-to-1 to exact measured TTS cues
-  let syncedOverlays = extendedNonSubOverlays;
+  let syncedOverlays = syncedNonSubOverlays;
   if (existingSubs.length > 0 || inlineSubHosts.length > 0) {
     const templateBase: OverlayClip = existingSubs[0] ?? {
       id: "sub_vo_1",
@@ -1573,21 +1669,43 @@ export function syncTimelineAndSubtitlesToVoiceover(
         render_code: `fx.subtitleBar(${escaped},null,{style:'${preferredStyle}'});`,
       };
     });
-    syncedOverlays = [...extendedNonSubOverlays, ...alignedSubs];
+    syncedOverlays = [...syncedNonSubOverlays, ...alignedSubs];
   }
 
+  // Warp V1 clips contiguously (preserving zero gaps) or extend last V1 clip to targetMinDur
   let nextVideoClips = tl.video_clips;
   const v1 = tl.video_clips
     .filter((c) => c.track === 1)
     .sort((a, b) => a.timeline_start - b.timeline_start);
   if (v1.length > 0) {
-    const lastV1 = v1[v1.length - 1]!;
-    const v1End = lastV1.timeline_start + lastV1.duration;
-    if (v1End < targetMinDur - 0.05) {
-      const extra = round2(targetMinDur - v1End);
-      nextVideoClips = tl.video_clips.map((c) =>
-        c.id === lastV1.id ? { ...c, duration: round2(c.duration + extra) } : c
-      );
+    if (warp) {
+      const warpedV1ById = new Map<string, { timeline_start: number; duration: number }>();
+      let cursor = 0;
+      for (let i = 0; i < v1.length; i++) {
+        const clip = v1[i]!;
+        const isLast = i === v1.length - 1;
+        const targetEnd = isLast
+          ? Math.max(warp(clip.timeline_start + clip.duration), targetMinDur)
+          : Math.max(cursor + 0.5, warp(clip.timeline_start + clip.duration));
+        warpedV1ById.set(clip.id, {
+          timeline_start: round2(cursor),
+          duration: round2(Math.max(0.5, targetEnd - cursor)),
+        });
+        cursor = targetEnd;
+      }
+      nextVideoClips = tl.video_clips.map((c) => {
+        const wv = warpedV1ById.get(c.id);
+        return wv ? { ...c, ...wv } : c;
+      });
+    } else {
+      const lastV1 = v1[v1.length - 1]!;
+      const v1End = lastV1.timeline_start + lastV1.duration;
+      if (v1End < targetMinDur - 0.05) {
+        const extra = round2(targetMinDur - v1End);
+        nextVideoClips = tl.video_clips.map((c) =>
+          c.id === lastV1.id ? { ...c, duration: round2(c.duration + extra) } : c
+        );
+      }
     }
   }
 
@@ -1602,10 +1720,15 @@ export function syncTimelineAndSubtitlesToVoiceover(
     return ac;
   });
 
+  const nextMarkers = warp
+    ? (tl.markers ?? []).map((mk) => ({ ...mk, time: warp(mk.time) }))
+    : tl.markers;
+
   return {
     ...tl,
     video_clips: nextVideoClips,
     audio_clips: nextAudioClips,
     overlays: syncedOverlays,
+    markers: nextMarkers,
   };
 }

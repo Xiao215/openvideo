@@ -1348,4 +1348,99 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(subs[1]!.timeline_start).toBeCloseTo(4.7, 2);
     expect(subs[1]!.duration).toBeCloseTo(4.9, 2);
   });
+
+  it("piecewise time-warps scene overlays & V1 cuts to real TTS cues so pages never jump early", () => {
+    const mkClip = (id: string, asset_id: string, start: number, dur: number) => ({
+      id,
+      asset_id,
+      track: 1,
+      timeline_start: start,
+      duration: dur,
+      source_in: 0,
+      motion: { start_scale: 1, end_scale: 1.08, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" as const },
+      transition_in: "cut" as const,
+      transition_sec: 0,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: 0,
+      label: id,
+      alternatives: [],
+    });
+    const mkOv = (id: string, text: string, start: number, dur: number, render_code: string) => ({
+      id,
+      kind: "custom_canvas" as const,
+      timeline_start: start,
+      duration: dur,
+      text,
+      x: 0.5,
+      y: 0.5,
+      font_size: 46,
+      color: "#fff",
+      bg_color: "transparent",
+      render_code,
+    });
+
+    // Director planned 4 x 8s scenes (0..32s), with 2 planned VO cues per scene
+    const tl: Timeline = {
+      id: "tl-debt",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      color_look: "cool_cinema",
+      video_clips: [
+        mkClip("c1", "v01", 0, 8),
+        mkClip("c2", "v02", 8, 8),
+        mkClip("c3", "v01", 16, 8),
+        mkClip("c4", "v02", 24, 8),
+      ],
+      audio_clips: [],
+      overlays: [
+        mkOv("o1", "Yield Chart", 0, 8, "fx.dataChart(0,0,w,h,{kind:'line',items:[],progress:p});"),
+        mkOv("o2", "Debt/GDP Bars", 8, 8, "fx.comparisonBars([],0,0,w,h,p);"),
+        mkOv("o3", "Three Paths", 16, 8, "fx.bentoGrid(0,0,w,h,[],p);"),
+        mkOv("o4", "Flow & Quote", 24, 8, "fx.flowDiagram([],0,0,w,h,p);"),
+        mkOv("s1", "Cue 1", 0.3, 3.5, "fx.subtitleBar('Cue 1',null,{style:'clean'});"),
+      ],
+      markers: [],
+    };
+    const plannedStarts = [0.3, 4.0, 8.2, 12.0, 16.2, 20.0, 24.2, 28.0];
+    const measuredCues = [
+      { text: "Yields surge to 20yr high", start_sec: 0.3, end_sec: 6.4 },
+      { text: "Borrowing costs climb", start_sec: 6.6, end_sec: 10.4 },
+      { text: "Japan 255%, Italy 137%", start_sec: 10.6, end_sec: 16.9 },
+      { text: "US 124%, France 112%, UK 101%", start_sec: 17.1, end_sec: 23.2 },
+      { text: "Path 1: Austerity", start_sec: 23.4, end_sec: 28.8 },
+      { text: "Path 2 & 3: Growth or inflation", start_sec: 29.0, end_sec: 36.0 },
+      { text: "Stimulus loop", start_sec: 36.2, end_sec: 41.0 },
+      { text: "Growth is the only way out", start_sec: 41.2, end_sec: 44.5 },
+    ];
+
+    const synced = syncTimelineAndSubtitlesToVoiceover(tl, measuredCues, 44.5, plannedStarts);
+    const o1 = synced.overlays.find((o) => o.id === "o1")!;
+    const o2 = synced.overlays.find((o) => o.id === "o2")!;
+    const o3 = synced.overlays.find((o) => o.id === "o3")!;
+    const o4 = synced.overlays.find((o) => o.id === "o4")!;
+
+    // At t=18.4s (when Cue 4 "US 124%..." is speaking), o2 (Debt/GDP) MUST still be active and o3 MUST NOT have started!
+    expect(o2.timeline_start).toBeGreaterThanOrEqual(10.3);
+    expect(o2.timeline_start).toBeLessThanOrEqual(10.7);
+    expect(o2.timeline_start + o2.duration).toBeGreaterThanOrEqual(23.1);
+    expect(o3.timeline_start).toBeGreaterThanOrEqual(23.1);
+    expect(o3.timeline_start).toBeLessThanOrEqual(23.5);
+    expect(o4.timeline_start).toBeGreaterThanOrEqual(35.9);
+    expect(o4.timeline_start + o4.duration).toBeGreaterThanOrEqual(44.8);
+    expect(o1.timeline_start + o1.duration).toBeGreaterThanOrEqual(10.3);
+
+    // Visual Critic inspection timestamps MUST sample all 4 hero scenes, NEVER subtitle bars!
+    const moments = pickInspectionTimestamps(synced);
+    expect(moments.length).toBe(4);
+    expect(moments[0]!.label).toContain("Yield Chart");
+    expect(moments[1]!.label).toContain("Debt/GDP Bars");
+    expect(moments[2]!.label).toContain("Three Paths");
+    expect(moments[3]!.label).toContain("Flow & Quote");
+
+    // Static sync audit finds 0 mid-sentence jumps on the synced timeline!
+    expect(auditCustomCanvasCode(synced)).toEqual([]);
+  });
 });

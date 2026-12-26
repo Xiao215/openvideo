@@ -42,33 +42,58 @@ export function pickInspectionTimestamps(
     .filter((o) => o.kind === "custom_canvas")
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
-  // If the timeline has multiple custom_canvas overlays, prioritize hero graphic scenes over brief (<1.3s) flash stingers!
+  // If the timeline has multiple custom_canvas overlays, prioritize distinct HERO graphic scenes
+  // evenly across the FULL timeline (NEVER waste inspection slots on subtitle bars, credits, or scrims!).
   if (customOverlays.length >= 2) {
+    const isSubtitleOnly = (o: Timeline["overlays"][number]) =>
+      /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
+      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+        o.render_code ?? ""
+      );
+    const isCreditOrScrim = (o: Timeline["overlays"][number]) =>
+      (/fx\.sourceCredit\s*\(/.test(o.render_code ?? "") &&
+        !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+          o.render_code ?? ""
+        )) ||
+      /^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`);
     const isStinger = (o: Timeline["overlays"][number]) =>
       o.duration < 1.3 || /fx\.stinger\s*\(/.test(o.render_code ?? "") || /burn|stinger|wipe|flash/i.test(o.text ?? "");
     const isFullAmbient = (o: Timeline["overlays"][number]) =>
       o.duration >= total * 0.8 &&
-      !/fx\.(paperBg|auroraBg|mapRoute|dataChart|bentoGrid|browserWindow|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow)\s*\(/.test(
+      !/fx\.(paperBg|auroraBg|mapRoute|tacticalMap|dataChart|bentoGrid|browserWindow|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow|flowDiagram)\s*\(/.test(
         o.render_code ?? ""
       );
 
-    const heroCards = customOverlays.filter((o) => !isStinger(o) && !isFullAmbient(o));
-    const ambientOvs = customOverlays.filter((o) => !isStinger(o) && isFullAmbient(o));
+    const heroCards = customOverlays.filter(
+      (o) => !isSubtitleOnly(o) && !isCreditOrScrim(o) && !isStinger(o) && !isFullAmbient(o)
+    );
+    const ambientOvs = customOverlays.filter(
+      (o) => !isSubtitleOnly(o) && !isCreditOrScrim(o) && !isStinger(o) && isFullAmbient(o)
+    );
     const stingerOvs = customOverlays.filter((o) => isStinger(o));
 
+    // Spread 4 inspection slots evenly across ALL hero scenes (e.g. Scene 1, 2, 3, 4 across the full video!)
     const prioritized: Array<{ ov: Timeline["overlays"][number]; frac: number }> = [];
-    for (const ov of heroCards.slice(0, 3)) {
-      prioritized.push({ ov, frac: 0.6 });
+    if (heroCards.length <= 4) {
+      for (const ov of heroCards) {
+        prioritized.push({ ov, frac: 0.58 });
+      }
+    } else {
+      const pickedIndices = new Set<number>([
+        0,
+        Math.floor((heroCards.length - 1) / 3),
+        Math.floor(((heroCards.length - 1) * 2) / 3),
+        heroCards.length - 1,
+      ]);
+      for (const idx of Array.from(pickedIndices).sort((a, b) => a - b)) {
+        prioritized.push({ ov: heroCards[idx]!, frac: 0.58 });
+      }
     }
     if (prioritized.length < 4 && stingerOvs.length > 0) {
       prioritized.push({ ov: stingerOvs[0]!, frac: 0.5 });
     }
     if (prioritized.length < 4 && ambientOvs.length > 0) {
       prioritized.push({ ov: ambientOvs[0]!, frac: 0.25 });
-    }
-    for (const ov of [...heroCards.slice(3), ...stingerOvs.slice(1)]) {
-      if (prioritized.length >= 4) break;
-      prioritized.push({ ov, frac: isStinger(ov) ? 0.5 : 0.62 });
     }
     prioritized.sort((a, b) => a.ov.timeline_start - b.ov.timeline_start);
 
@@ -241,6 +266,44 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
       });
     }
   }
+
+  // 6. Scene-vs-Caption Boundary Sync Check: flag graphic scene switches that jump mid-sentence!
+  const subOverlays = timeline.overlays.filter(
+    (o) =>
+      o.kind === "subtitle" ||
+      (o.kind === "custom_canvas" &&
+        /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
+        !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|bentoGrid|flowDiagram)\s*\(/.test(
+          o.render_code ?? ""
+        ))
+  );
+  if (subOverlays.length >= 2) {
+    const sceneCards = timeline.overlays.filter(
+      (o) =>
+        o.kind === "custom_canvas" &&
+        o.duration >= 2.5 &&
+        o.timeline_start >= 1.5 &&
+        !/fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
+        !/fx\.sourceCredit\s*\(/.test(o.render_code ?? "")
+    );
+    for (const sc of sceneCards) {
+      const splitSub = subOverlays.find(
+        (sub) =>
+          sc.timeline_start > sub.timeline_start + 0.8 &&
+          sc.timeline_start < sub.timeline_start + sub.duration - 0.8
+      );
+      if (splitSub) {
+        issues.push({
+          severity: "high",
+          timestamp_sec: Math.round(sc.timeline_start * 100) / 100,
+          axis: "motion_flow",
+          observation: `Scene "${sc.text || sc.id}" jumps on screen at ${sc.timeline_start.toFixed(1)}s right in the middle of spoken caption "${splitSub.text.slice(0, 26)}" (${splitSub.timeline_start.toFixed(1)}s..${(splitSub.timeline_start + splitSub.duration).toFixed(1)}s).`,
+          fix_directive: `Align "${sc.id}" timeline_start (and previous scene end) to a clean sentence boundary (${(splitSub.timeline_start + splitSub.duration).toFixed(1)}s or ${splitSub.timeline_start.toFixed(1)}s) so graphics stay synced with narration.`,
+        });
+      }
+    }
+  }
+
   return issues;
 }
 
@@ -284,8 +347,21 @@ export async function critiqueRenderedFrames(
     model: cfg.model || cfg.visionModel || "sonnet",
   };
 
+  const activeSubtitleAt = (ts: number): string => {
+    const sub = timeline.overlays.find(
+      (o) =>
+        (o.kind === "subtitle" || /fx\.subtitleBar\s*\(/.test(o.render_code ?? "")) &&
+        ts >= o.timeline_start &&
+        ts <= o.timeline_start + o.duration
+    );
+    return sub?.text ? ` | Active Caption: "${sub.text.slice(0, 44)}"` : "";
+  };
+
   const frameLegend = frames
-    .map((f, i) => `Panel #${i + 1}: "${f.label}" at t=${f.timestamp_sec.toFixed(1)}s`)
+    .map(
+      (f, i) =>
+        `Panel #${i + 1}: "${f.label}" at t=${f.timestamp_sec.toFixed(1)}s${activeSubtitleAt(f.timestamp_sec)}`
+    )
     .join(" | ");
 
   const overlaySummary = timeline.overlays
@@ -324,6 +400,7 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 3. Texture / Map Pixelation, Cheap Gradients, or Unnecessary Opaque Backdrops: blurry low-res terrain, dated glossy cylinder gradients, awkward hand-coded cards/charts/splits when built-in fx.* helpers exist, OR opaque fx.paperBg/fx.auroraBg completely covering real user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74).
 4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
 5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
+6. Caption / Narration vs. On-Screen Graphic Desync (CRITICAL): Compare the visible subtitle text (and Active Caption in the panel legend) against the chart/map/slide shown in that exact panel! If the caption is still talking about the PREVIOUS section (e.g. citing GDP percentages while the slide already jumped to "Three Solutions") OR talking about the NEXT section before the graphic appears -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & motion_flow (<55), verdict "refine", and specify the exact overlay timeline_start/duration adjustment needed to lock graphics to the matching caption cues!
 
 Score 5 axes (0-100):
 - "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), contrast, editorial hierarchy, legibility, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual effects/creatures/equalizers without text, score typography >= 88 and do NOT demand unwanted text!)
