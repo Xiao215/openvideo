@@ -1230,7 +1230,12 @@ export function TimelinePanel({
               >
                 <Check size={11} /> Accept
               </button>
-              <button className="btn btn-red btn-sm" onClick={onRejectAllDiff}>
+              <button
+                className="btn btn-red btn-sm"
+                onClick={onRejectAllDiff}
+                aria-label="Discard proposed edits"
+                title="Discard proposed edits"
+              >
                 <X size={11} />
               </button>
             </div>
@@ -1361,23 +1366,7 @@ export function TimelinePanel({
                     )}
                     {onColorMatchClips && v1.length >= 2 && (
                       <>
-                        {onLutPresetChange && (
-                      <div className="toggle-row" style={{ marginTop: 4 }}>
-                        <span>Film LUT</span>
-                        <StudioSelect
-                          ariaLabel="Global Film LUT"
-                          align="right"
-                          minMenuWidth={150}
-                          value={timeline.lut_preset ?? "none"}
-                          options={Object.values(LUT_PRESETS).map((l) => ({
-                            value: l.id,
-                            label: l.label,
-                          }))}
-                          onChange={(v) => onLutPresetChange(v as LutPreset)}
-                        />
-                      </div>
-                    )}
-                    <div className="popover-divider" />
+                        <div className="popover-divider" />
                         <button
                           type="button"
                           className="popover-action-btn"
@@ -1395,23 +1384,7 @@ export function TimelinePanel({
                     )}
                     {hasSpeechVideo && (
                       <>
-                        {onLutPresetChange && (
-                      <div className="toggle-row" style={{ marginTop: 4 }}>
-                        <span>Film LUT</span>
-                        <StudioSelect
-                          ariaLabel="Global Film LUT"
-                          align="right"
-                          minMenuWidth={150}
-                          value={timeline.lut_preset ?? "none"}
-                          options={Object.values(LUT_PRESETS).map((l) => ({
-                            value: l.id,
-                            label: l.label,
-                          }))}
-                          onChange={(v) => onLutPresetChange(v as LutPreset)}
-                        />
-                      </div>
-                    )}
-                    <div className="popover-divider" />
+                        <div className="popover-divider" />
                         <button
                           type="button"
                           className="popover-action-btn"
@@ -1433,7 +1406,12 @@ export function TimelinePanel({
               <button
                 className="btn btn-sm"
                 onClick={onAutoFixLint}
-                title="Snap cuts to beats & musical drops, add J-cuts & check pacing (⌘Z to undo)"
+                disabled={pendingHunks.length > 0}
+                title={
+                  pendingHunks.length > 0
+                    ? "Apply or discard pending changes before running Auto-Polish"
+                    : "Snap cuts to beats & musical drops, add J-cuts & check pacing (⌘Z to undo)"
+                }
                 data-testid="autofix-btn"
               >
                 <ShieldCheck
@@ -1712,7 +1690,7 @@ export function TimelinePanel({
               <Palette size={11} /> Color
             </button>
             {clipColorOpen && (
-              <div className="clip-more-popover" style={{ minWidth: 230 }} data-testid="clip-color-popover">
+              <div className="clip-more-popover" style={{ width: 256 }} data-testid="clip-color-popover">
                 <div className="toggle-row">
                   <span>Film LUT</span>
                   <StudioSelect
@@ -1757,7 +1735,7 @@ export function TimelinePanel({
                             color: { ...selectedClip.color, [field]: Number(e.target.value) },
                           })
                         }
-                        style={{ flex: 1, accentColor: "var(--accent)" }}
+                        style={{ flex: 1, minWidth: 0, width: "100%", accentColor: "var(--accent)" }}
                       />
                       <span style={{ fontSize: 10, minWidth: 32, textAlign: "right", color: "var(--text-2)" }}>
                         {val.toFixed(2)}

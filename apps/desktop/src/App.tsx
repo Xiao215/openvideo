@@ -16,7 +16,6 @@ import {
   captionVideoKeyframes,
   DEFAULT_APP_SETTINGS,
   duckingMultiplierForStrength,
-  shouldUseStoryPlanFlow,
   commitDiffToProject,
   compactSessionMemory,
   compileMotionTemplateToCode,
@@ -34,7 +33,6 @@ import {
   formatAssetAttribution,
   formatSessionMemoryForPrompt,
   generateSourceCreditOverlays,
-  generateStoryPlan,
   generateWordCaptions,
   getActiveConversationHistory,
   inspectSourcedAssetQuality,
@@ -2125,54 +2123,7 @@ export default function App() {
 
       try {
         const workingProjInit = curProj;
-
-        if (shouldUseStoryPlanFlow(prompt, workingProjInit, skill)) {
-          setBusyLabel("Pass 1: Drafting Story Plan...");
-          const plan = aiConnected
-            ? await generateStoryPlan(
-                aiConfig,
-                workingProjInit,
-                prompt,
-                skill,
-                controller.signal,
-                styleRules
-              )
-            : buildDeterministicStoryPlan(workingProjInit, prompt, skill);
-
-          let next: Project = { ...workingProjInit, story_plan: plan };
-          if (effectiveAutonomy === "autopilot") {
-            setBusyLabel("Pass 2 (Autopilot): Assembling & beat-snapping cut...");
-            const res = aiConnected
-              ? await assembleTimelineFromPlan(
-                  aiConfig,
-                  next,
-                  plan,
-                  prompt,
-                  controller.signal,
-                  effectiveSettingsRef.current.effectiveStyleRules
-                )
-              : buildDeterministicCut(next, plan);
-            next = commitDiffToProject({
-              ...next,
-              pending_diff: resolveAllHunks(res.diff, "accepted"),
-              duel_cards: res.duelCards,
-            });
-            await persistProject(next);
-            const linted = await lintAndFixProject(next.project_dir, true);
-            setProject(linted.project);
-            pushMsg(
-              "assistant",
-              `Assembled "${plan.title}" (${linted.report.score}/100 polish score) — ready to play or export!`,
-              plan.beats.map((b) => `${b.title}: ${b.goal}`)
-            );
-          } else {
-            await persistProject(next);
-            pushMsg(
-              "assistant",
-              `Drafted Story Plan "${plan.title}" (${plan.beats.length} beats). Adjust any beats above, then click Assemble Cut.`
-            );
-          }
-        } else {
+        {
           const effectiveAttachments: ChatAttachment[] = attachments ? [...attachments] : [];
           const sourcedResources: SourcedResourceSummary[] = [];
           const sourcingPolicy = effectiveSettingsRef.current.director.onlineSourcing;
@@ -2497,33 +2448,119 @@ export default function App() {
                           searchRes.candidates,
                           controller.signal
                         );
-                        const cand = picked?.best ?? searchRes.candidates[0]!;
-                        const imp = await importOnlineResource({
-                          projectDir: latestProj.project_dir,
-                          url: cand.downloadUrl,
-                          kind: cand.kind,
-                          title: cand.title,
-                          source: cand.source,
-                          creator: cand.creator,
-                          license: cand.license,
-                          pageUrl: cand.pageUrl,
-                          startSec: cand.clipStartSec,
-                          endSec: cand.clipEndSec,
-                        });
-                        latestProj = imp.project;
+                        const tryOrder = picked
+                          ? [picked.best, ...picked.alternates.slice(0, 2)]
+                          : searchRes.candidates.slice(0, 3);
+                        let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
+                        let chosenCand = tryOrder[0]!;
+                        let qcReason = picked?.reason ?? "Best match for role";
+                        const rejectedIds = new Set<string>();
+
+                        for (let ci = 0; ci < tryOrder.length; ci++) {
+                          const cand = tryOrder[ci]!;
+                          if (controller.signal.aborted) break;
+                          stepThinking(`Scouting: downloading "${cand.title.slice(0, 30)}"...`);
+                          try {
+                            const attempt = await importOnlineResource({
+                              projectDir: latestProj.project_dir,
+                              url: cand.downloadUrl,
+                              kind: cand.kind,
+                              title: cand.title,
+                              source: cand.source,
+                              creator: cand.creator,
+                              license: cand.license,
+                              pageUrl: cand.pageUrl,
+                              startSec: cand.clipStartSec,
+                              endSec: cand.clipEndSec,
+                            });
+
+                            // VLM Watermark & Quality Gatekeeper (rejects VideoHive/Shutterstock/off-topic clips before keeping!)
+                            if (
+                              aiConnected &&
+                              (attempt.asset.kind === "video" || attempt.asset.kind === "photo")
+                            ) {
+                              stepThinking(
+                                `Checking "${cand.title.slice(0, 26)}" for watermarks & quality...`
+                              );
+                              const framePaths =
+                                attempt.asset.kind === "video" &&
+                                (attempt.asset.keyframes?.length ?? 0) > 0
+                                  ? [
+                                      attempt.asset.keyframes![0]!.thumb_path,
+                                      attempt.asset.keyframes![
+                                        Math.min(2, attempt.asset.keyframes!.length - 1)
+                                      ]!.thumb_path,
+                                    ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
+                                  : attempt.asset.thumb_path
+                                  ? [attempt.asset.thumb_path]
+                                  : [];
+                              const b64Frames = (
+                                await Promise.all(
+                                  framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
+                                )
+                              ).filter(Boolean);
+
+                              const qc = await inspectSourcedAssetQuality(
+                                aiConfig,
+                                attempt.asset,
+                                b64Frames,
+                                t.role,
+                                controller.signal
+                              );
+                              const hardFail =
+                                qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
+                              if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
+                                addThinkingReasoning(
+                                  `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
+                                );
+                                rejectedIds.add(cand.id);
+                                try {
+                                  const cleaned = await removeProjectAsset({
+                                    projectDir: latestProj.project_dir,
+                                    assetId: attempt.asset.id,
+                                  });
+                                  latestProj = cleaned.project;
+                                } catch {
+                                  // non-fatal cleanup
+                                }
+                                continue;
+                              }
+                              qcReason = qc.passed
+                                ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
+                                : qc.reason;
+                            }
+
+                            importedResult = attempt;
+                            chosenCand = cand;
+                            break;
+                          } catch {
+                            // Try next alternate candidate
+                          }
+                        }
+
+                        if (!importedResult?.asset) {
+                          notes.push(`No clean watermark-free candidate passed QC for "${t.query}".`);
+                          continue;
+                        }
+                        latestProj = importedResult.project;
+                        await persistProject(latestProj, false);
+                        const remainingAlts = searchRes.candidates
+                          .filter((c) => c.id !== chosenCand.id && !rejectedIds.has(c.id))
+                          .slice(0, 3);
                         imported.push({
-                          assetId: imp.asset.id,
-                          kind: cand.kind,
+                          assetId: importedResult.asset.id,
+                          kind: chosenCand.kind,
                           role: t.role,
-                          title: cand.title,
-                          source: cand.source,
-                          license: cand.license,
-                          reason: picked?.reason,
-                          thumbnailUrl: cand.thumbnailUrl,
-                          durationSec: imp.asset.duration_sec,
+                          title: chosenCand.title,
+                          source: chosenCand.source,
+                          license: chosenCand.license,
+                          reason: qcReason,
+                          thumbnailUrl: chosenCand.thumbnailUrl,
+                          durationSec: importedResult.asset.duration_sec,
+                          alternates: remainingAlts,
                         });
                         notes.push(
-                          `Imported ${imp.asset.id} (${imp.asset.kind}, ${imp.asset.duration_sec.toFixed(1)}s) for "${t.role}".`
+                          `Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s) for "${t.role}".`
                         );
                       } catch (err) {
                         notes.push(

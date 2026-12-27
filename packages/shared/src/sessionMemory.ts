@@ -291,7 +291,14 @@ export async function compactSessionMemory(
   if (toFold.length === 0) return sanitizeSessionMemory(existing);
 
   const transcript = toFold
-    .map((m, i) => `[${i + 1}] ${m.role.toUpperCase()}: ${serializeTurnForBudget(m).slice(0, 900)}`)
+    .map((m, i) => {
+      const full = serializeTurnForBudget(m);
+      const bounded =
+        full.length <= 2400
+          ? full
+          : `${full.slice(0, 1100)}\n…[middle truncated]…\n${full.slice(-1300)}`;
+      return `[${i + 1}] ${m.role.toUpperCase()}: ${bounded}`;
+    })
     .join("\n\n");
 
   const tlLine = timeline

@@ -40,7 +40,9 @@ export function MediaPreviewModal({
   const footerText =
     subtitle ||
     (asset.attribution
-      ? `Source: ${asset.attribution.creator ? `${asset.attribution.creator} · ` : ""}${asset.attribution.source}${asset.attribution.license ? ` (${asset.attribution.license})` : ""}`
+      ? `Source: ${[asset.attribution.creator, asset.attribution.source, asset.attribution.license]
+          .filter(Boolean)
+          .join(" · ")}`
       : asset.signals.visual_caption || "");
 
   return createPortal(
