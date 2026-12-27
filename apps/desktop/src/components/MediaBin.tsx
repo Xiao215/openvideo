@@ -6,6 +6,7 @@ import {
   Download,
   Film,
   Globe,
+  GripVertical,
   Image as ImageIcon,
   Loader2,
   Mic,
@@ -101,6 +102,8 @@ export const MediaBin = memo(function MediaBin({
   const prevPendingCountRef = useRef(0);
   const [playingPreviewId, setPlayingPreviewId] = useState<string | null>(null);
   const [audioPlayProgress, setAudioPlayProgress] = useState<{ id: string; cur: number; dur: number } | null>(null);
+  const [scrubbingAudioId, setScrubbingAudioId] = useState<string | null>(null);
+  const [scrubHover, setScrubHover] = useState<{ id: string; frac: number } | null>(null);
   const [previewAsset, setPreviewAsset] = useState<MediaAsset | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -166,7 +169,12 @@ export const MediaBin = memo(function MediaBin({
     audio.onerror = () => stopAudioPreview();
     previewAudioRef.current = audio;
     setPlayingPreviewId(asset.id);
-    setAudioPlayProgress({ id: asset.id, cur: 0, dur: asset.duration_sec || 1 });
+    const estDur = asset.duration_sec || 1;
+    setAudioPlayProgress({
+      id: asset.id,
+      cur: seekFrac !== undefined ? Math.max(0, Math.min(estDur, seekFrac * estDur)) : 0,
+      dur: estDur,
+    });
     void audio.play().catch(() => stopAudioPreview());
   };
 
@@ -1011,23 +1019,33 @@ export const MediaBin = memo(function MediaBin({
                   ))}
                   {filteredAudio.map((a) => {
                     const isPlayingThis = playingPreviewId === a.id;
+                    const isScrubbingThis = scrubbingAudioId === a.id;
                     const prog = isPlayingThis && audioPlayProgress?.id === a.id ? audioPlayProgress : null;
                     const pct = prog && prog.dur > 0 ? Math.min(100, (prog.cur / prog.dur) * 100) : 0;
+                    const hoverFrac = scrubHover?.id === a.id ? scrubHover.frac : null;
                     const isVoiceover = /^a_vo_|voiceover/i.test(`${a.id} ${a.filename}`);
                     const fmtSec = (s: number) => {
                       const m = Math.floor(s / 60);
                       const rem = Math.floor(s % 60);
-                      return m > 0 ? `${m}:${String(rem).padStart(2, "0")}` : `${Math.round(s)}s`;
+                      return m > 0 ? `${m}:${String(rem).padStart(2, "0")}` : `0:${String(rem).padStart(2, "0")}`;
+                    };
+                    const fracFromPointer = (el: HTMLElement, clientX: number) => {
+                      const rect = el.getBoundingClientRect();
+                      return Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
                     };
                     return (
                       <div
                         key={a.id}
-                        className={`media-card audio-media-card ${isPlayingThis ? "playing" : ""}`}
-                        draggable
-                        title={`${a.filename} — click to preview · drag onto A2/A1 track or chat`}
+                        className={`media-card audio-media-card ${isPlayingThis ? "playing" : ""} ${isScrubbingThis ? "scrubbing" : ""}`}
+                        draggable={!isScrubbingThis}
+                        title={`${a.filename} — drag scrub bar to seek · drag card onto A1/A2 timeline`}
                         data-testid={`media-card-${a.id}`}
                         onClick={() => toggleLocalAudioPreview(a)}
                         onDragStart={(e) => {
+                          if (isScrubbingThis) {
+                            e.preventDefault();
+                            return;
+                          }
                           e.dataTransfer.setData(
                             "application/x-cutgraph-asset",
                             JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
@@ -1043,18 +1061,8 @@ export const MediaBin = memo(function MediaBin({
                             new CustomEvent("cutgraph:bin-drag", { detail: null })
                           );
                         }}
-                        style={{ cursor: "grab" }}
                       >
-                        <div
-                          className={`media-thumb-wrap audio-card-stage ${isVoiceover ? "voice" : ""}`}
-                          onClick={(e) => {
-                            if (!isPlayingThis) return;
-                            e.stopPropagation();
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                            toggleLocalAudioPreview(a, frac);
-                          }}
-                        >
+                        <div className={`media-thumb-wrap audio-card-stage ${isVoiceover ? "voice" : ""}`}>
                           <AudioWaveformCanvas
                             audioUrl={mediaUrl(a.path)}
                             widthPx={156}
@@ -1065,11 +1073,27 @@ export const MediaBin = memo(function MediaBin({
                             variant={isVoiceover ? "speech" : "music"}
                             fallbackEnergy={a.signals.energy_curve}
                           />
+
+                          {/* Vertical playhead needle + faint hover seek guide across the waveform */}
+                          {(isPlayingThis || isScrubbingThis) && (
+                            <div
+                              className={`audio-card-playhead ${isVoiceover ? "voice" : ""}`}
+                              style={{ left: `${pct}%` }}
+                            />
+                          )}
+                          {hoverFrac !== null && (
+                            <div
+                              className="audio-card-hover-line"
+                              style={{ left: `${hoverFrac * 100}%` }}
+                            />
+                          )}
+
                           <button
                             type="button"
-                            className={`audio-card-play-btn ${isPlayingThis ? "playing" : ""}`}
+                            className={`audio-card-play-btn ${isPlayingThis ? "playing" : ""} ${isVoiceover ? "voice" : ""}`}
                             aria-label={isPlayingThis ? `Pause ${a.filename}` : `Preview ${a.filename}`}
                             data-testid={`audio-preview-btn-${a.id}`}
+                            draggable={false}
                             onClick={(e) => {
                               e.stopPropagation();
                               toggleLocalAudioPreview(a);
@@ -1086,21 +1110,92 @@ export const MediaBin = memo(function MediaBin({
                             {isVoiceover ? "VO" : a.id}
                           </span>
                           <span className="media-badge-right" style={{ color: isVoiceover ? "#7dd3fc" : "#6ee7b7" }}>
-                            {prog ? fmtSec(prog.cur) : fmtSec(a.duration_sec)}
+                            {hoverFrac !== null
+                              ? fmtSec(hoverFrac * (prog?.dur || a.duration_sec || 0))
+                              : prog
+                              ? `${fmtSec(prog.cur)} / ${fmtSec(prog.dur)}`
+                              : fmtSec(a.duration_sec)}
                           </span>
-                          {isPlayingThis && (
-                            <div className="audio-card-progress">
-                              <div className="audio-card-progress-fill" style={{ width: `${pct}%` }} />
+
+                          {/* Dedicated draggable scrub bar (isolated from card drag-to-timeline!) */}
+                          <div
+                            className={`audio-card-scrubber ${isVoiceover ? "voice" : ""} ${isPlayingThis || isScrubbingThis ? "active" : ""}`}
+                            role="slider"
+                            aria-label={`Scrub ${a.filename}`}
+                            aria-valuemin={0}
+                            aria-valuemax={Math.round(prog?.dur || a.duration_sec || 0)}
+                            aria-valuenow={Math.round(prog?.cur || 0)}
+                            title="Click or drag along bar to scrub audio"
+                            draggable={false}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              setScrubbingAudioId(a.id);
+                              const frac = fracFromPointer(e.currentTarget, e.clientX);
+                              setScrubHover({ id: a.id, frac });
+                              toggleLocalAudioPreview(a, frac);
+                            }}
+                            onPointerMove={(e) => {
+                              const frac = fracFromPointer(e.currentTarget, e.clientX);
+                              setScrubHover({ id: a.id, frac });
+                              if (scrubbingAudioId === a.id) {
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a, frac);
+                              }
+                            }}
+                            onPointerUp={(e) => {
+                              if (scrubbingAudioId === a.id) {
+                                e.stopPropagation();
+                                try {
+                                  e.currentTarget.releasePointerCapture(e.pointerId);
+                                } catch {
+                                  // ignore
+                                }
+                                setScrubbingAudioId(null);
+                              }
+                            }}
+                            onPointerCancel={() => {
+                              if (scrubbingAudioId === a.id) setScrubbingAudioId(null);
+                            }}
+                            onPointerLeave={() => {
+                              if (scrubbingAudioId !== a.id) {
+                                setScrubHover((prev) => (prev?.id === a.id ? null : prev));
+                              }
+                            }}
+                          >
+                            <div className="audio-card-scrubber-track">
+                              <div
+                                className="audio-card-scrubber-fill"
+                                style={{ width: `${pct}%` }}
+                              />
+                              <span
+                                className="audio-card-scrubber-thumb"
+                                style={{ left: `${pct}%` }}
+                              />
                             </div>
-                          )}
+                          </div>
                         </div>
-                        <div className="media-meta">
-                          <div className="media-title" title={a.filename}>
-                            {a.filename}
+                        <div className="media-meta audio-card-meta">
+                          <div className="audio-card-title-row">
+                            <GripVertical
+                              size={11}
+                              className="audio-card-grip"
+                              aria-hidden="true"
+                            />
+                            <div className="media-title" title={`${a.filename} — drag to timeline`}>
+                              {a.filename}
+                            </div>
                           </div>
                           <div className="media-caption">
                             {a.signals.bpm ? `${Math.round(a.signals.bpm)} BPM` : fmtSec(a.duration_sec)}
                             {a.attribution ? ` · ${a.attribution.source}` : ""}
+                            <span className="audio-drag-hint"> · Drag to timeline</span>
                           </div>
                         </div>
                       </div>
