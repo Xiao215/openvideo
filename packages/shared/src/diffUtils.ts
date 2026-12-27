@@ -843,3 +843,52 @@ export function tightenSpeechTimeline(
     cutsCreated,
   };
 }
+
+/**
+ * Detach embedded audio from a video clip onto the independent A1 track (iMovie / FCPX ⌥⌘B):
+ * mutes the original VideoClip (volume = 0) and creates a synced AudioClip referencing the same source range.
+ */
+export function detachAudioFromClip(
+  tl: Timeline,
+  clipId: string,
+  assets: MediaAsset[]
+): { timeline: Timeline; audioClip: AudioClip } | null {
+  const clip = tl.video_clips.find((c) => c.id === clipId);
+  if (!clip) return null;
+  const asset = assetById(assets, clip.asset_id);
+  if (!asset || asset.kind !== "video" || !asset.has_audio) return null;
+
+  const existingIds = new Set(tl.audio_clips.map((a) => a.id));
+  let seq = 1;
+  let audioId = `au-det-${clip.id}`;
+  while (existingIds.has(audioId)) {
+    seq += 1;
+    audioId = `au-det-${clip.id}-${seq}`;
+  }
+
+  const audioClip: AudioClip = {
+    id: audioId,
+    asset_id: clip.asset_id,
+    track: 1,
+    timeline_start: Math.round(clip.timeline_start * 100) / 100,
+    duration: Math.round(clip.duration * 100) / 100,
+    source_in: Math.round(clip.source_in * 100) / 100,
+    volume: clip.volume > 0.01 ? clip.volume : 1.0,
+    fade_in: 0.05,
+    fade_out: 0.05,
+    duck_under_speech: false,
+  };
+
+  const nextVideoClips = tl.video_clips.map((c) =>
+    c.id === clip.id ? { ...c, volume: 0 } : c
+  );
+
+  return {
+    timeline: {
+      ...tl,
+      video_clips: nextVideoClips,
+      audio_clips: [...tl.audio_clips, audioClip],
+    },
+    audioClip,
+  };
+}

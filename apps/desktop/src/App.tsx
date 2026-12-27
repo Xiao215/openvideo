@@ -26,6 +26,7 @@ import {
   critiqueRenderedFrames,
   critiqueTimelineWithVlm,
   deleteTranscriptRange,
+  detachAudioFromClip,
   detectFocalPointsBatch,
   duplicateClipInTimeline,
   findHighlightMoments,
@@ -893,6 +894,42 @@ export default function App() {
     return true;
   }, [project, activeBaseTimeline, persistProject]);
 
+  const handleDetachAudio = useCallback(
+    (explicitClipId?: string): boolean => {
+      const curProj = projectRef.current;
+      const baseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+      if (!curProj || !baseTl) return false;
+
+      let targetId = explicitClipId ?? selectedClipId;
+      if (!targetId) {
+        const t = currentTimeRef.current;
+        const underPlayhead = baseTl.video_clips.find(
+          (c) => t >= c.timeline_start && t <= c.timeline_start + c.duration
+        );
+        targetId = underPlayhead?.id ?? null;
+      }
+      if (!targetId) {
+        flashToast("Select a video clip with audio to detach (⌥⌘B)");
+        return false;
+      }
+      const res = detachAudioFromClip(baseTl, targetId, curProj.assets);
+      if (!res) {
+        flashToast("Selected clip has no embedded audio track to detach");
+        return false;
+      }
+      void persistProject({
+        ...curProj,
+        branches: { ...curProj.branches, [curProj.active_branch]: res.timeline },
+      });
+      const a = curProj.assets.find((x) => x.id === res.audioClip.asset_id);
+      flashToast(
+        `Detached audio from ${a?.filename ?? res.audioClip.asset_id} to A1 (⌥⌘B · ⌘Z to undo)`
+      );
+      return true;
+    },
+    [selectedClipId, persistProject, flashToast]
+  );
+
   // Pro NLE Global Keyboard Shortcuts (iMovie / FCPX / Premiere / CapCut muscle memory)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1027,8 +1064,15 @@ export default function App() {
 
       if (isInput) return;
 
+      // Option+Cmd+B / Alt+Ctrl+B: Detach Audio from selected video clip (iMovie / FCPX shortcut!)
+      if (mod && e.altKey && (e.code === "KeyB" || key === "b")) {
+        e.preventDefault();
+        handleDetachAudio();
+        return;
+      }
+
       // Cmd/Ctrl+B or S: Blade / Split clip at playhead
-      if ((mod && key === "b") || (!mod && key === "s")) {
+      if ((mod && !e.altKey && (e.code === "KeyB" || key === "b")) || (!mod && !e.altKey && key === "s")) {
         e.preventDefault();
         const didSplit = handleSplitAtPlayhead();
         flashToast(
@@ -4656,6 +4700,7 @@ export default function App() {
         );
       }}
       onSplitAtPlayhead={handleSplitAtPlayhead}
+      onDetachAudio={(clipId) => handleDetachAudio(clipId)}
       onMoveClip={(clipId, dir) =>
         void updateActiveTimeline((tl) => {
           const v1 = tl.video_clips

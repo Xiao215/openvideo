@@ -18,6 +18,7 @@ import {
   computeTimelineDiff,
   createTimelineBranch,
   deleteTranscriptRange,
+  detachAudioFromClip,
   detectMusicDrops,
   duplicateClipInTimeline,
   extractFirstJsonObject,
@@ -1463,5 +1464,74 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     const driftIssues = auditCustomCanvasCode(unsynced);
     expect(driftIssues.some((iss) => iss.severity === "critical" && /drift|ahead of voiceover/i.test(iss.observation))).toBe(true);
     expect(buildSceneCaptionAlignmentSummary(unsynced)).toContain("TIMELINE TAIL DRIFT");
+  });
+
+  it("detaches audio from a video clip onto A1 while muting the source video clip (⌥⌘B)", () => {
+    const proj = makeProject();
+    const vidWithAudio: MediaAsset = {
+      ...makeAsset("v01", 1, 90),
+      kind: "video",
+      duration_sec: 12,
+      has_audio: true,
+    };
+    const silentVid: MediaAsset = {
+      ...makeAsset("v02", 2, 88),
+      kind: "video",
+      duration_sec: 8,
+      has_audio: false,
+    };
+    const assets = [...proj.assets, vidWithAudio, silentVid];
+    const tl: Timeline = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c01",
+          asset_id: "v01",
+          track: 1,
+          timeline_start: 1.5,
+          duration: 4.5,
+          source_in: 2.0,
+          motion: { start_scale: 1, end_scale: 1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0.85,
+          label: "Interview",
+          alternatives: [],
+        },
+        {
+          id: "c02",
+          asset_id: "v02",
+          track: 1,
+          timeline_start: 6.0,
+          duration: 3.0,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 1,
+          label: "Silent B-roll",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [],
+    };
+
+    // Silent video refuses detach cleanly
+    expect(detachAudioFromClip(tl, "c02", assets)).toBeNull();
+
+    const detached = detachAudioFromClip(tl, "c01", assets);
+    expect(detached).not.toBeNull();
+    expect(detached!.timeline.video_clips.find((c) => c.id === "c01")!.volume).toBe(0);
+    expect(detached!.audioClip.track).toBe(1);
+    expect(detached!.audioClip.asset_id).toBe("v01");
+    expect(detached!.audioClip.timeline_start).toBe(1.5);
+    expect(detached!.audioClip.duration).toBe(4.5);
+    expect(detached!.audioClip.source_in).toBe(2.0);
+    expect(detached!.audioClip.volume).toBe(0.85);
+    expect(detached!.timeline.audio_clips.length).toBe(1);
   });
 });

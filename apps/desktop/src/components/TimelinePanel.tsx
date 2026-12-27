@@ -25,6 +25,7 @@ import {
   Square,
   Trash2,
   Type,
+  Unlink,
   Volume2,
   VolumeX,
   X,
@@ -101,6 +102,7 @@ interface TimelinePanelProps {
   onDeleteAudio: (audioId: string) => void;
   onDeleteClip: (clipId: string) => void;
   onSplitAtPlayhead: () => void;
+  onDetachAudio?: (clipId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onAddGraphic: (atTime: number) => void;
   onRecordVoiceover?: (blob: Blob, startSec: number, durationSec: number) => Promise<void>;
@@ -171,6 +173,7 @@ export function TimelinePanel({
   onDeleteAudio,
   onDeleteClip,
   onSplitAtPlayhead,
+  onDetachAudio,
   onAddGraphic,
   onRecordVoiceover,
   onDuplicateOverlay,
@@ -715,19 +718,20 @@ export function TimelinePanel({
     [pendingHunks]
   );
 
-  const voiceAudio = useMemo(
-    () => timeline?.audio_clips.find((a) => a.track === 1),
+  const a1AudioClips = useMemo(
+    () =>
+      (timeline?.audio_clips ?? [])
+        .filter((a) => a.track === 1)
+        .sort((a, b) => a.timeline_start - b.timeline_start),
     [timeline]
   );
-  const voiceAsset = useMemo(
-    () => (voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined),
-    [assets, voiceAudio]
-  );
+  const [liveA1Move, setLiveA1Move] = useState<{ id: string; start: number } | null>(null);
+  const a1DragRef = useRef<{ clip: AudioClip; startX: number; baseStart: number } | null>(null);
   const primaryAudio = useMemo(
     () =>
       timeline?.audio_clips.find((a) => a.track !== 1) ??
-      (voiceAudio ? undefined : timeline?.audio_clips[0]),
-    [timeline, voiceAudio]
+      (a1AudioClips.length > 0 ? undefined : timeline?.audio_clips[0]),
+    [timeline, a1AudioClips.length]
   );
   const audioAsset = useMemo(
     () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
@@ -1509,6 +1513,19 @@ export function TimelinePanel({
           >
             <Scissors size={11} /> Split
           </button>
+          {onDetachAudio &&
+            assetById(assets, selectedClip.asset_id)?.kind === "video" &&
+            assetById(assets, selectedClip.asset_id)?.has_audio && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onDetachAudio(selectedClip.id)}
+                title="Detach embedded audio to A1 track (⌥⌘B)"
+                data-testid="detach-audio-btn"
+              >
+                <Unlink size={11} /> Detach Audio
+              </button>
+            )}
 
           {/* Clean upward "More" popover for secondary tweaks (Exposure, Flip, Rev, Freeze, Slip In, Duplicate) */}
           <div ref={clipMoreRef} style={{ position: "relative" }}>
@@ -2996,9 +3013,11 @@ export function TimelinePanel({
               </div>
             </div>
 
-            {voiceAudio && voiceAsset && (
+            {a1AudioClips.length > 0 && (
               <div className="track-row" style={{ height: 42 }}>
-                <div className="track-label track-accent-a1" style={{ color: "#38bdf8" }}>A1 VO</div>
+                <div className="track-label track-accent-a1" style={{ color: "#38bdf8" }}>
+                  A1 VO
+                </div>
                 <div
                   className="track-lane"
                   style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -3007,57 +3026,115 @@ export function TimelinePanel({
                   onPointerMove={handleEmptyLanePointerMove}
                   onPointerUp={handleEmptyLanePointerUp}
                 >
-                  <div
-                    className="clip-block"
-                    style={{
-                      left: voiceAudio.timeline_start * pxPerSec,
-                      width: Math.max(48, voiceAudio.duration * pxPerSec),
-                      top: 2,
-                      bottom: 2,
-                      background: "linear-gradient(180deg, rgba(56, 189, 248, 0.2), rgba(14, 116, 144, 0.14))",
-                      borderColor: "rgba(56, 189, 248, 0.45)",
-                      padding: 0,
-                      overflow: "hidden",
-                    }}
-                    title={`Voiceover: ${voiceAsset.filename} (${voiceAudio.duration.toFixed(1)}s) · Right-click to remove`}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onDeleteAudio?.(voiceAudio.id);
-                    }}
-                  >
-                    <AudioWaveformCanvas
-                      audioUrl={mediaUrl(voiceAsset.path)}
-                      widthPx={Math.max(48, voiceAudio.duration * pxPerSec)}
-                      heightPx={36}
-                      sourceIn={voiceAudio.source_in}
-                      duration={voiceAudio.duration}
-                      volume={voiceAudio.volume}
-                      variant="speech"
-                    />
-                    <span
-                      style={{
-                        position: "absolute",
-                        left: 6,
-                        bottom: 3,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 10,
-                        fontWeight: 600,
-                        color: "#e0f2fe",
-                        background: "rgba(7, 13, 24, 0.78)",
-                        padding: "2px 6px",
-                        borderRadius: 4,
-                        pointerEvents: "none",
-                      }}
-                    >
-                      <Mic size={10} strokeWidth={2.2} style={{ color: "#38bdf8", flexShrink: 0 }} />
-                      <span>
-                        {voiceAsset.filename} · {voiceAudio.duration.toFixed(1)}s
-                      </span>
-                    </span>
-                  </div>
+                  {a1AudioClips.map((a1Clip) => {
+                    const a1Asset = assetById(assets, a1Clip.asset_id);
+                    if (!a1Asset) return null;
+                    const isDetachedVideo = a1Asset.kind === "video";
+                    const effStart =
+                      liveA1Move && liveA1Move.id === a1Clip.id
+                        ? liveA1Move.start
+                        : a1Clip.timeline_start;
+                    return (
+                      <div
+                        key={a1Clip.id}
+                        className="clip-block"
+                        data-testid={`a1-audio-clip-${a1Clip.id}`}
+                        style={{
+                          left: effStart * pxPerSec,
+                          width: Math.max(48, a1Clip.duration * pxPerSec),
+                          top: 2,
+                          bottom: 2,
+                          background: isDetachedVideo
+                            ? "linear-gradient(180deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.16))"
+                            : "linear-gradient(180deg, rgba(56, 189, 248, 0.2), rgba(14, 116, 144, 0.14))",
+                          borderColor: isDetachedVideo
+                            ? "rgba(52, 211, 153, 0.48)"
+                            : "rgba(56, 189, 248, 0.45)",
+                          padding: 0,
+                          overflow: "hidden",
+                          cursor: "grab",
+                        }}
+                        title={`${isDetachedVideo ? "Detached Audio" : "Voiceover"}: ${a1Asset.filename} (${a1Clip.duration.toFixed(1)}s) · Drag to slip · Right-click for options`}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          a1DragRef.current = {
+                            clip: a1Clip,
+                            startX: e.clientX,
+                            baseStart: a1Clip.timeline_start,
+                          };
+                          setLiveA1Move({ id: a1Clip.id, start: a1Clip.timeline_start });
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        }}
+                        onPointerMove={(e) => {
+                          const st = a1DragRef.current;
+                          if (!st || st.clip.id !== a1Clip.id) return;
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          const rawStart = Math.max(0, st.baseStart + deltaSec);
+                          const snap = snapTime(rawStart, st.baseStart);
+                          setSnapGuideTime(snap.snapped ? snap.time : null);
+                          setLiveA1Move({ id: a1Clip.id, start: Math.max(0, snap.time) });
+                        }}
+                        onPointerUp={(e) => {
+                          const st = a1DragRef.current;
+                          if (!st || st.clip.id !== a1Clip.id) return;
+                          a1DragRef.current = null;
+                          setSnapGuideTime(null);
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          setLiveA1Move(null);
+                          if (Math.abs(deltaSec) > 0.05) {
+                            const rawStart = Math.max(0, st.baseStart + deltaSec);
+                            const snap = snapTime(rawStart, st.baseStart);
+                            onUpdateAudio({
+                              ...a1Clip,
+                              timeline_start: Math.max(0, Math.round(snap.time * 100) / 100),
+                            });
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCtxMenu({ kind: "audio", audio: a1Clip, x: e.clientX, y: e.clientY });
+                        }}
+                      >
+                        <AudioWaveformCanvas
+                          audioUrl={mediaUrl(a1Asset.path)}
+                          widthPx={Math.max(48, a1Clip.duration * pxPerSec)}
+                          heightPx={36}
+                          sourceIn={a1Clip.source_in}
+                          duration={a1Clip.duration}
+                          volume={a1Clip.volume}
+                          variant="speech"
+                        />
+                        <span
+                          style={{
+                            position: "absolute",
+                            left: 6,
+                            bottom: 3,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: isDetachedVideo ? "#d1fae5" : "#e0f2fe",
+                            background: "rgba(7, 13, 24, 0.78)",
+                            padding: "2px 6px",
+                            borderRadius: 4,
+                            pointerEvents: "none",
+                          }}
+                        >
+                          {isDetachedVideo ? (
+                            <Volume2 size={10} strokeWidth={2.2} style={{ color: "#34d399", flexShrink: 0 }} />
+                          ) : (
+                            <Mic size={10} strokeWidth={2.2} style={{ color: "#38bdf8", flexShrink: 0 }} />
+                          )}
+                          <span>
+                            {a1Asset.filename} · {a1Clip.duration.toFixed(1)}s
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -3558,6 +3635,22 @@ export function TimelinePanel({
                 <span>Duplicate Clip</span>
                 <kbd>⌘D</kbd>
               </button>
+              {onDetachAudio &&
+                assetById(assets, ctxMenu.clip.asset_id)?.kind === "video" &&
+                assetById(assets, ctxMenu.clip.asset_id)?.has_audio && (
+                  <button
+                    type="button"
+                    className="clip-context-item"
+                    onClick={() => {
+                      onDetachAudio(ctxMenu.clip.id);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <Unlink size={12} />
+                    <span>Detach Audio</span>
+                    <kbd>⌥⌘B</kbd>
+                  </button>
+                )}
               <button
                 type="button"
                 className="clip-context-item"

@@ -226,11 +226,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   >(null);
 
   const totalDur = timeline ? Math.max(timelineDuration(timeline), 0.1) : 0;
-  const voiceAudio = timeline?.audio_clips.find((a) => a.track === 1) ?? null;
+  const a1AudioClips = (timeline?.audio_clips ?? [])
+    .filter((a) => a.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const voiceAudio =
+    a1AudioClips.find(
+      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+    ) ??
+    a1AudioClips[0] ??
+    null;
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
   const primaryAudio =
     timeline?.audio_clips.find((a) => a.track !== 1) ??
-    (voiceAudio ? null : timeline?.audio_clips[0] ?? null);
+    (a1AudioClips.length > 0 ? null : timeline?.audio_clips[0] ?? null);
   const primaryAudioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
     : undefined;

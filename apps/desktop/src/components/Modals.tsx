@@ -728,6 +728,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       title: "Timeline & Direct Editing",
       rows: [
         ["⌘B / S", "Blade — Split clip cleanly at playhead"],
+        ["⌥⌘B", "Detach Audio from selected video clip to A1"],
         ["⌘D", "Duplicate selected clip or FX graphic"],
         ["[ / ]  ·  Edge Drag", "Trim selected clip left/right edges (±0.2s)"],
         ["Delete / ⌫", "Remove selected clip, FX graphic, or soundtrack"],
