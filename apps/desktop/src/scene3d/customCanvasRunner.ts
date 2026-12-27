@@ -1,4 +1,8 @@
-import type { OverlayClip } from "@video-editor/shared";
+import {
+  compileMotionTemplateToCode,
+  isMotionTemplateId,
+  type OverlayClip,
+} from "@video-editor/shared";
 import {
   createMotionEffectsPrimitives,
   type MotionEffectsPrimitives,
@@ -166,6 +170,22 @@ export interface EditorialMotionToolkit
     cy: number,
     size: number,
     color?: string
+  ) => void;
+  /** Phase 3 Ai/Ae Trim-Path vector SVG draw-on animation (0..100 viewBox paths) */
+  svgDrawOn: (
+    paths: string[],
+    cx: number,
+    cy: number,
+    size: number,
+    progress: number,
+    opts?: {
+      label?: string;
+      sublabel?: string;
+      strokeColor?: string;
+      strokeWidth?: number;
+      fillResolve?: boolean;
+      backdropDim?: number;
+    }
   ) => void;
   /**
    * Studio-grade word-timed caption renderer (Clean frosted glass, Pop kinetic highlight, Cinema film subtitle).
@@ -1528,6 +1548,92 @@ function createToolkit(
     ctx.restore();
   };
 
+  const svgDrawOn: EditorialMotionToolkit["svgDrawOn"] = (
+    paths,
+    cx,
+    cy,
+    size,
+    progress,
+    opts
+  ) => {
+    const p = clamp(progress, 0, 1);
+    const strokeColor = opts?.strokeColor || accent || "#6ea8fe";
+    const strokeW = Math.max(1, Number(opts?.strokeWidth ?? 4));
+    const fillResolve = opts?.fillResolve !== false;
+    const dim = clamp(Number(opts?.backdropDim ?? 0.45), 0, 0.92);
+
+    ctx.save();
+    if (dim > 0.01) {
+      const dimAlpha = dim * easeOut(Math.min(1, p * 4)) * easeOut(Math.min(1, (1 - p) * 5 + 0.15));
+      ctx.fillStyle = `rgba(8, 10, 16, ${dimAlpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    const drawP = easeInOut(Math.min(1, p / 0.65));
+    const fillP = fillResolve ? easeOut(Math.max(0, (p - 0.55) / 0.3)) : 0;
+    const scalePop = 0.92 + 0.08 * easeBack(Math.min(1, p / 0.45));
+    const drawSize = Math.max(40, size) * scalePop;
+    const unitScale = drawSize / 100;
+
+    ctx.save();
+    ctx.translate(cx - drawSize / 2, cy - drawSize / 2);
+    ctx.scale(unitScale, unitScale);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    const safePaths = Array.isArray(paths) && paths.length > 0 ? paths : ["M 50 8 A 42 42 0 1 1 49.9 8 Z"];
+    const dashTotal = 420;
+    for (let i = 0; i < safePaths.length; i++) {
+      const dStr = String(safePaths[i] || "");
+      if (!dStr) continue;
+      const p2d = typeof Path2D !== "undefined" ? new Path2D(dStr) : null;
+      if (!p2d) continue;
+      const stagger = clamp((drawP * safePaths.length - i * 0.35) / Math.max(0.65, safePaths.length - i * 0.35), 0, 1);
+      if (fillP > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = fillP * 0.22;
+        ctx.fillStyle = strokeColor;
+        ctx.fill(p2d);
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = strokeW / Math.max(0.4, unitScale * 0.35);
+      ctx.setLineDash([dashTotal * stagger, dashTotal]);
+      ctx.shadowColor = strokeColor;
+      ctx.shadowBlur = 12;
+      ctx.stroke(p2d);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Optional clean editorial label lockup below the vector mark
+    const label = (opts?.label || "").trim();
+    const sublabel = (opts?.sublabel || "").trim();
+    if (label) {
+      const textP = easeOut(Math.max(0, (p - 0.32) / 0.32));
+      ctx.save();
+      ctx.globalAlpha = textP;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      const titleY = cy + drawSize * 0.62 + (1 - textP) * 16 * s;
+      ctx.font = `700 ${Math.round(48 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.shadowColor = "rgba(0,0,0,0.45)";
+      ctx.shadowBlur = 14 * s;
+      ctx.fillText(label, cx, titleY);
+      if (sublabel) {
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = "transparent";
+        ctx.font = `600 ${Math.round(22 * s)}px ${MONO_FONT}`;
+        ctx.fillStyle = strokeColor;
+        ctx.fillText(sublabel.toUpperCase(), cx, titleY + 58 * s);
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  };
+
   const motionPrimitives = createMotionEffectsPrimitives({
     ctx,
     w,
@@ -1579,6 +1685,7 @@ function createToolkit(
     dataChart,
     chapterRail,
     drawEmblem,
+    svgDrawOn,
     wordCaption,
     ...motionPrimitives,
     ...narrativePrimitives,
@@ -1644,7 +1751,11 @@ export function runCustomCanvasOverlay(
   localTime: number,
   assetImages?: Map<string, HTMLImageElement>
 ): boolean {
-  const code = ov.render_code;
+  const code =
+    ov.render_code ||
+    (ov.template_id && isMotionTemplateId(ov.template_id)
+      ? compileMotionTemplateToCode(ov.template_id, ov.template_props)
+      : null);
   if (!code) return false;
   const fn = compileRenderCode(code);
   if (!fn) return false;

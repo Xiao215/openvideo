@@ -1,0 +1,203 @@
+import { describe, expect, it } from "vitest";
+import { executeDirectorTool, type DirectorToolContext } from "./agentTools";
+import { auditCustomCanvasCode } from "./critic";
+import { computeTimelineDiff, materializeDiff } from "./diffUtils";
+import { buildSpeedRampSpec, evaluateSpeedRampSourceOffset } from "./keyframes";
+import {
+  compileMotionTemplateToCode,
+  MOTION_TEMPLATES,
+} from "./motionTemplates";
+import type { MotionTemplateId, Project, Timeline } from "./types";
+
+function makePhase3Project(): Project {
+  const tl: Timeline = {
+    id: "tl-main",
+    name: "main",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    video_clips: [
+      {
+        id: "c01",
+        asset_id: "v01",
+        track: 1,
+        timeline_start: 0,
+        duration: 6,
+        source_in: 0,
+        motion: { start_scale: 1, end_scale: 1.04, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+        transition_in: "cut",
+        transition_sec: 0,
+        color: { brightness: 0, contrast: 1, saturation: 1 },
+        speed: 1,
+        volume: 1,
+        label: "Handheld Walk",
+        alternatives: [],
+      },
+    ],
+    audio_clips: [],
+    overlays: [],
+    markers: [],
+  };
+  return {
+    version: 1,
+    name: "Phase 3 Test",
+    root_dir: "/tmp",
+    project_dir: "/tmp/p3.vproj",
+    assets: [
+      {
+        id: "v01",
+        path: "/tmp/walk.mp4",
+        filename: "walk.mp4",
+        kind: "video",
+        width: 1920,
+        height: 1080,
+        duration_sec: 15,
+        fps: 30,
+        has_audio: true,
+        proxy_path: "/tmp/walk.mp4",
+        thumb_path: "/tmp/walk.jpg",
+        signals: {
+          sharpness: 78,
+          brightness: 0.5,
+          contrast: 0.5,
+          saturation: 0.5,
+          quality_score: 84,
+          orientation: "landscape",
+          scene_group: 1,
+          culled: false,
+          dominant_hex: "#334455",
+          beats: [],
+          energy_curve: [],
+          speech_segments: [],
+          tags: [],
+        },
+      },
+    ],
+    branches: { main: tl },
+    active_branch: "main",
+    duel_cards: [],
+  };
+}
+
+describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilization", () => {
+  it("compiles all 11 typed Motion Templates cleanly with ZERO static Canvas2D audit defects", () => {
+    const tl: Timeline = {
+      id: "tl-audit",
+      name: "audit",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [],
+      audio_clips: [],
+      overlays: [],
+      markers: [],
+    };
+    const allIds = Object.keys(MOTION_TEMPLATES) as MotionTemplateId[];
+    expect(allIds.length).toBe(11);
+
+    allIds.forEach((tid, idx) => {
+      const code = compileMotionTemplateToCode(tid, MOTION_TEMPLATES[tid].defaultProps);
+      expect(code.length).toBeGreaterThan(15);
+      expect(code).toContain("fx.");
+      if (tid === "map_route") {
+        expect(code).toContain("geo: { lat:");
+      }
+      if (tid === "svg_draw_on") {
+        expect(code).toContain("fx.svgDrawOn(");
+      }
+      tl.overlays.push({
+        id: `tpl_${idx}`,
+        kind: "custom_canvas",
+        timeline_start: idx * 5,
+        duration: 4,
+        text: MOTION_TEMPLATES[tid].label,
+        x: 0.5,
+        y: 0.5,
+        font_size: 46,
+        color: "#FFFFFF",
+        bg_color: "rgba(10,12,18,0.58)",
+        render_code: code,
+        template_id: tid,
+        template_props: MOTION_TEMPLATES[tid].defaultProps,
+      });
+    });
+
+    const auditIssues = auditCustomCanvasCode(tl);
+    expect(auditIssues).toEqual([]);
+  });
+
+  it("integrates speed ramps monotonically and supports Beat-Drop & Hero Slow-Mo presets", () => {
+    const ramp = buildSpeedRampSpec("beat_drop", 4.0)!;
+    expect(ramp.points.length).toBe(3);
+    const t0 = evaluateSpeedRampSourceOffset(ramp, 0, 1);
+    const t1 = evaluateSpeedRampSourceOffset(ramp, 1.0, 1);
+    const t2 = evaluateSpeedRampSourceOffset(ramp, 2.5, 1);
+    const t4 = evaluateSpeedRampSourceOffset(ramp, 4.0, 1);
+    expect(t0).toBe(0);
+    expect(t1).toBeGreaterThan(1.3); // fast opening ramp (>1x)
+    expect(t2 - t1).toBeLessThan(1.2); // slow-mo middle section (<1x)
+    expect(t4).toBeGreaterThan(t2);
+  });
+
+  it("executes Phase 3 AI tools (add_or_update_motion_template, apply_speed_ramp, stabilize) with diff roundtrip", async () => {
+    const proj = makePhase3Project();
+    const baseTl = proj.branches.main!;
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(baseTl)),
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    // 1. Add chapter_card MOGRT template
+    const rTpl = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      template_id: "chapter_card",
+      timeline_start: 0.5,
+      duration: 3.5,
+      props: { num: "01", title: "KYOTO DAWN", eyebrow: "ACT ONE" },
+    });
+    expect(rTpl.ok).toBe(true);
+    const tplId = String(rTpl.data.id);
+
+    // 2. Surgically update one prop on the template
+    const rUpd = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      id: tplId,
+      template_id: "chapter_card",
+      props: { accentColor: "#34d399" },
+    });
+    expect(rUpd.ok).toBe(true);
+    const ov = ctx.timeline.overlays.find((o) => o.id === tplId)!;
+    expect(ov.template_props?.title).toBe("KYOTO DAWN");
+    expect(ov.template_props?.accentColor).toBe("#34d399");
+    expect(ov.render_code).toContain("#34d399");
+
+    // 3. Add SVG Trim-Path logo reveal template
+    const rSvg = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      template_id: "svg_draw_on",
+      timeline_start: 4.0,
+      duration: 2.0,
+      props: { label: "OPENVIDEO", strokeColor: "#fbbf24" },
+    });
+    expect(rSvg.ok).toBe(true);
+
+    // 4. Apply Beat-Drop Speed Ramp + Stabilize on c01
+    const rRamp = await executeDirectorTool(ctx, "apply_speed_ramp", {
+      clip_id: "c01",
+      preset: "beat_drop",
+    });
+    expect(rRamp.ok).toBe(true);
+    const rStab = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "update", id: "c01", stabilize: true }],
+    });
+    expect(rStab.ok).toBe(true);
+
+    const diff = computeTimelineDiff("d-p3", "Phase 3 test", baseTl, ctx.timeline);
+    const mat = materializeDiff(baseTl, diff, true);
+    expect(mat.video_clips[0]!.speed_ramp?.preset).toBe("beat_drop");
+    expect(mat.video_clips[0]!.stabilize).toBe(true);
+    expect(mat.overlays.length).toBe(2);
+    expect(mat.overlays.some((o) => o.template_id === "svg_draw_on")).toBe(true);
+  });
+});

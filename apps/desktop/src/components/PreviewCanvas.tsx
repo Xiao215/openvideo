@@ -12,9 +12,16 @@ import {
 } from "lucide-react";
 import {
   assetById,
+  colorGradeToCssFilter,
+  evaluateKeyframeTrack,
+  evaluateSpeedRampSourceOffset,
   findActiveClipAt,
+  findActiveOverlayClipsAt,
   findActiveOverlaysAt,
+  LUT_PRESETS,
   timelineDuration,
+  type BlendMode,
+  type ChromaKeySpec,
   type InspectionMoment,
   type MediaAsset,
   type RenderedFrameSample,
@@ -166,6 +173,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const clipSnapshotCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const pendingSeekRef = useRef<Map<string, number>>(new Map());
   const cropCacheRef = useRef<Map<string, BakedCropBox | null>>(new Map());
+  const chromaScratchRef = useRef<HTMLCanvasElement | null>(null);
+  const adjScratchRef = useRef<HTMLCanvasElement | null>(null);
   const overlayHitsRef = useRef<OverlayHitBox[]>([]);
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{ id: string; x: number; y: number } | null>(null);
@@ -472,7 +481,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
     const speechActive = v1HasLiveSpeech || computeVoiceActive(t);
     const duckFactor = speechActive && primaryAudio.duck_under_speech ? duckMultiplier : 1.0;
-    return Math.min(1, Math.max(0, primaryAudio.volume * masterVol * duckFactor * env));
+    const baseGain = evaluateKeyframeTrack(primaryAudio.volume_keyframes, rel, primaryAudio.volume);
+    return Math.min(1, Math.max(0, baseGain * masterVol * duckFactor * env));
   };
 
   useEffect(() => {
@@ -605,8 +615,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     ctx.fillStyle = "#07090e";
     ctx.fillRect(0, 0, cw, ch);
 
-    const clip = findActiveClipAt(timeline, currentTime, 1);
-    const lookFilter =
+    const clip = timeline.track_states?.V1?.muted ? null : findActiveClipAt(timeline, currentTime, 1);
+    const baseLookFilter =
       timeline.color_look === "warm_golden"
         ? "sepia(0.16) saturate(1.12) contrast(1.05)"
         : timeline.color_look === "cool_cinema"
@@ -615,7 +625,77 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         ? "contrast(1.1) saturate(1.14)"
         : timeline.color_look === "noir_bw"
         ? "grayscale(1) contrast(1.2)"
-        : "none";
+        : "";
+    const globalLutMeta =
+      timeline.lut_preset && timeline.lut_preset !== "none"
+        ? LUT_PRESETS[timeline.lut_preset]
+        : undefined;
+    const lookFilter =
+      [baseLookFilter, globalLutMeta?.cssFilter ?? ""].filter(Boolean).join(" ") || "none";
+
+    const mapBlendMode = (mode?: BlendMode): GlobalCompositeOperation => {
+      switch (mode) {
+        case "screen":
+          return "screen";
+        case "multiply":
+          return "multiply";
+        case "overlay":
+          return "overlay";
+        case "lighten":
+          return "lighten";
+        default:
+          return "source-over";
+      }
+    };
+
+    const applyChromaKeyOffscreen = (
+      source: CanvasImageSource,
+      sw: number,
+      sh: number,
+      ck: ChromaKeySpec
+    ): HTMLCanvasElement | CanvasImageSource => {
+      const targetW = Math.min(480, Math.max(64, Math.round(sw)));
+      const targetH = Math.max(64, Math.round((targetW * sh) / Math.max(1, sw)));
+      let scratch = chromaScratchRef.current;
+      if (!scratch) {
+        scratch = document.createElement("canvas");
+        chromaScratchRef.current = scratch;
+      }
+      if (scratch.width !== targetW || scratch.height !== targetH) {
+        scratch.width = targetW;
+        scratch.height = targetH;
+      }
+      const sctx = scratch.getContext("2d", { willReadFrequently: true });
+      if (!sctx) return source;
+      sctx.clearRect(0, 0, targetW, targetH);
+      sctx.drawImage(source, 0, 0, targetW, targetH);
+      const hex = (ck.color_hex || "#00b140").replace("#", "");
+      const kr = parseInt(hex.slice(0, 2), 16) || 0;
+      const kg = parseInt(hex.slice(2, 4), 16) || 177;
+      const kb = parseInt(hex.slice(4, 6), 16) || 64;
+      const simDist = Math.max(0.02, ck.similarity || 0.22) * 442;
+      const blendDist = Math.max(0.01, ck.blend || 0.08) * 442;
+      try {
+        const imgData = sctx.getImageData(0, 0, targetW, targetH);
+        const d = imgData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const dr = d[i]! - kr;
+          const dg = d[i + 1]! - kg;
+          const db = d[i + 2]! - kb;
+          const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+          if (dist < simDist) {
+            d[i + 3] = 0;
+          } else if (dist < simDist + blendDist) {
+            const frac = (dist - simDist) / blendDist;
+            d[i + 3] = Math.round(d[i + 3]! * frac);
+          }
+        }
+        sctx.putImageData(imgData, 0, 0);
+        return scratch;
+      } catch {
+        return source;
+      }
+    };
 
     // Helper: draw any VideoClip frame with Ken Burns, orientation/pillarbox blurred backdrop, and per-clip color grade!
     const drawClipVisual = (
@@ -636,11 +716,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           if (allowLiveVideoControl && allowLive && vid.readyState >= 1) {
             const localElapsed = Math.max(0, atTime - targetClip.timeline_start);
             const speed = targetClip.speed || 1;
+            const rampedOffset = evaluateSpeedRampSourceOffset(
+              targetClip.speed_ramp,
+              localElapsed,
+              speed
+            );
             const targetT = targetClip.freeze_frame
               ? targetClip.source_in
               : targetClip.reverse
               ? Math.max(0, targetClip.source_in + (targetClip.duration - localElapsed) * speed)
-              : targetClip.source_in + localElapsed * speed;
+              : targetClip.source_in + rampedOffset;
+            const liveInstSpeed = targetClip.speed_ramp?.points?.length
+              ? Math.max(0.25, Math.min(4.0, evaluateKeyframeTrack(targetClip.speed_ramp.points, localElapsed, speed)))
+              : speed;
             // Frame-accurate (~1 frame) seek when paused/scrubbing; gentle tolerance during smooth playback
             const seekTol = !isPlaying
               ? 0.03
@@ -652,11 +740,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               if (!vid.paused) vid.pause();
               vid.muted = true;
             } else if (isPlaying && vid.paused) {
-              vid.playbackRate = speed;
+              vid.playbackRate = liveInstSpeed;
               vid.muted = muted || targetClip.volume <= 0.05;
               vid.volume = Math.min(1, Math.max(0, targetClip.volume * masterVol));
               void vid.play().catch(() => {});
             } else if (isPlaying) {
+              if (Math.abs(vid.playbackRate - liveInstSpeed) > 0.08) {
+                vid.playbackRate = liveInstSpeed;
+              }
               vid.muted = muted || targetClip.volume <= 0.05;
               vid.volume = Math.min(1, Math.max(0, targetClip.volume * masterVol));
             } else if (!isPlaying && !vid.paused) {
@@ -762,9 +853,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
 
       if (drawSource && natW > 0 && natH > 0) {
-        const srcX = bakedCrop ? bakedCrop.sx : 0;
-        const srcW = bakedCrop ? bakedCrop.sw : natW;
-        const srcH = natH;
+        const cropL = Math.min(0.45, Math.max(0, targetClip.crop?.left ?? 0));
+        const cropR = Math.min(0.45, Math.max(0, targetClip.crop?.right ?? 0));
+        const cropT = Math.min(0.45, Math.max(0, targetClip.crop?.top ?? 0));
+        const cropB = Math.min(0.45, Math.max(0, targetClip.crop?.bottom ?? 0));
+        const baseSrcX = bakedCrop ? bakedCrop.sx : 0;
+        const baseSrcW = bakedCrop ? bakedCrop.sw : natW;
+        const srcX = baseSrcX + baseSrcW * cropL;
+        const srcY = natH * cropT;
+        const srcW = Math.max(8, baseSrcW * (1 - cropL - cropR));
+        const srcH = Math.max(8, natH * (1 - cropT - cropB));
 
         const rawProgress = Math.min(
           1,
@@ -789,31 +887,37 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         const shakeDx = shakeAmp > 0 ? shakeAmp * Math.sin(44 * localT) * Math.exp(-2.6 * localT) : 0;
         const shakeDy = shakeAmp > 0 ? shakeAmp * 0.8 * Math.cos(39 * localT) * Math.exp(-2.6 * localT) : 0;
 
-        const scale =
-          (targetClip.motion.start_scale +
-            (targetClip.motion.end_scale - targetClip.motion.start_scale) * p +
-            punchBoost) *
-          shakeHeadroom;
-        const fx =
+        const baseScale =
+          targetClip.motion.start_scale +
+          (targetClip.motion.end_scale - targetClip.motion.start_scale) * p;
+        const kfScale = evaluateKeyframeTrack(targetClip.keyframes?.scale, localT, baseScale);
+        const scale = (kfScale + punchBoost) * shakeHeadroom;
+        const baseFx =
           targetClip.motion.start_x + (targetClip.motion.end_x - targetClip.motion.start_x) * p;
-        const fy =
+        const baseFy =
           targetClip.motion.start_y + (targetClip.motion.end_y - targetClip.motion.start_y) * p;
+        const fx = evaluateKeyframeTrack(targetClip.keyframes?.x, localT, baseFx);
+        const fy = evaluateKeyframeTrack(targetClip.keyframes?.y, localT, baseFy);
+        const rotDeg = evaluateKeyframeTrack(
+          targetClip.keyframes?.rotation_deg,
+          localT,
+          targetClip.rotation_deg ?? 0
+        );
+        const effOpacity = Math.max(
+          0,
+          Math.min(1, evaluateKeyframeTrack(targetClip.keyframes?.opacity, localT, targetClip.opacity ?? 1))
+        );
+        const effBlurVal = evaluateKeyframeTrack(
+          targetClip.keyframes?.blur,
+          localT,
+          targetClip.blur ?? 0
+        );
 
-        const clipBright = 1 + (targetClip.color?.brightness ?? 0);
-        const clipContrast = targetClip.color?.contrast ?? 1;
-        const clipSat = targetClip.color?.saturation ?? 1;
-        const hasClipEq =
-          Math.abs(clipBright - 1) > 0.015 ||
-          Math.abs(clipContrast - 1) > 0.015 ||
-          Math.abs(clipSat - 1) > 0.015;
-        const blurPx = (targetClip.blur ?? 0) > 0.02 ? Math.round((targetClip.blur ?? 0) * 14) : 0;
+        const clipGradeCss = colorGradeToCssFilter(targetClip.color, targetClip.color?.lut_preset);
+        const blurPx = effBlurVal > 0.02 ? Math.round(effBlurVal * 14) : 0;
         const filterParts: string[] = [];
         if (lookFilter !== "none") filterParts.push(lookFilter);
-        if (hasClipEq) {
-          filterParts.push(
-            `brightness(${clipBright.toFixed(2)}) contrast(${clipContrast.toFixed(2)}) saturate(${clipSat.toFixed(2)})`
-          );
-        }
+        if (clipGradeCss) filterParts.push(clipGradeCss);
         if (blurPx > 0) filterParts.push(`blur(${blurPx}px)`);
         const combinedFilter = filterParts.length > 0 ? filterParts.join(" ") : "none";
 
@@ -825,8 +929,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           (canvasRatio < 0.9 && imgRatio > 1.1);
 
         ctx.save();
+        ctx.globalAlpha *= effOpacity;
         if (shakeDx !== 0 || shakeDy !== 0) {
           ctx.translate(shakeDx, shakeDy);
+        }
+        if (Math.abs(rotDeg) > 0.1) {
+          ctx.translate(cw / 2, ch / 2);
+          ctx.rotate((rotDeg * Math.PI) / 180);
+          ctx.translate(-cw / 2, -ch / 2);
         }
         if (targetClip.flip_h) {
           ctx.translate(cw, 0);
@@ -840,7 +950,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.drawImage(
             drawSource,
             srcX,
-            0,
+            srcY,
             srcW,
             srcH,
             (cw - bgW) / 2,
@@ -862,7 +972,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const drawH = boxH * scale;
           const dx = boxX - (drawW - boxW) * fx;
           const dy = boxY - (drawH - boxH) * fy;
-          ctx.drawImage(drawSource, srcX, 0, srcW, srcH, dx, dy, drawW, drawH);
+          ctx.drawImage(drawSource, srcX, srcY, srcW, srcH, dx, dy, drawW, drawH);
         } else {
           ctx.filter = combinedFilter;
           const coverScale = Math.max(cw / srcW, ch / srcH) * scale;
@@ -870,7 +980,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const drawH = srcH * coverScale;
           const dx = -(drawW - cw) * fx;
           const dy = -(drawH - ch) * fy;
-          ctx.drawImage(drawSource, srcX, 0, srcW, srcH, dx, dy, drawW, drawH);
+          ctx.drawImage(drawSource, srcX, srcY, srcW, srcH, dx, dy, drawW, drawH);
         }
         // Per-clip RGB Chromatic Glitch Split (matches FFmpeg rgbashift)
         if ((targetClip.rgb_glitch ?? 0) > 0.02) {
@@ -881,11 +991,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const dx = -(dw - cw) * fx;
           const dy = -(dh - ch) * fy;
           ctx.globalCompositeOperation = "screen";
-          ctx.globalAlpha = 0.28;
+          ctx.globalAlpha = 0.28 * effOpacity;
           ctx.filter = "sepia(1) hue-rotate(-50deg) saturate(4)";
-          ctx.drawImage(drawSource, srcX, 0, srcW, srcH, dx - shift, dy, dw, dh);
+          ctx.drawImage(drawSource, srcX, srcY, srcW, srcH, dx - shift, dy, dw, dh);
           ctx.filter = "sepia(1) hue-rotate(155deg) saturate(4)";
-          ctx.drawImage(drawSource, srcX, 0, srcW, srcH, dx + shift, dy, dw, dh);
+          ctx.drawImage(drawSource, srcX, srcY, srcW, srcH, dx + shift, dy, dw, dh);
           ctx.globalCompositeOperation = "source-over";
           ctx.globalAlpha = 1;
         }
@@ -1019,9 +1129,61 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
     // Empty timeline state is rendered by the interactive React onboarding overlay below!
 
-    // Optional V2 B-Roll / Picture-in-Picture Overlay (100% WYSIWYG parity with Rust render.rs!)
-    const v2Clip = findActiveClipAt(timeline, currentTime, 2);
-    if (v2Clip) {
+    // Optional V2..Vn B-Roll / PiP / Split-Screen / Chroma Key / Masked / Blended Layers + Adjustment Layers!
+    const activeUpperClips = findActiveOverlayClipsAt(timeline, currentTime);
+    let pipHitFound = false;
+    for (const v2Clip of activeUpperClips) {
+      const localT = Math.max(0, currentTime - v2Clip.timeline_start);
+      const effOp = Math.max(
+        0,
+        Math.min(1, evaluateKeyframeTrack(v2Clip.keyframes?.opacity, localT, v2Clip.opacity ?? 1))
+      );
+
+      // Adjustment Layer: applies color grade / LUT / blur / light leak over everything drawn below!
+      if (v2Clip.is_adjustment_layer) {
+        const adjCss = colorGradeToCssFilter(v2Clip.color, v2Clip.color?.lut_preset);
+        const adjBlurVal = evaluateKeyframeTrack(v2Clip.keyframes?.blur, localT, v2Clip.blur ?? 0);
+        const adjBlurPx = adjBlurVal > 0.02 ? Math.round(adjBlurVal * 14) : 0;
+        const adjFilter = [adjCss, adjBlurPx > 0 ? `blur(${adjBlurPx}px)` : ""]
+          .filter(Boolean)
+          .join(" ");
+        if (adjFilter) {
+          let scratch = adjScratchRef.current;
+          if (!scratch) {
+            scratch = document.createElement("canvas");
+            adjScratchRef.current = scratch;
+          }
+          if (scratch.width !== cw || scratch.height !== ch) {
+            scratch.width = cw;
+            scratch.height = ch;
+          }
+          const sctx = scratch.getContext("2d");
+          if (sctx) {
+            sctx.clearRect(0, 0, cw, ch);
+            sctx.drawImage(canvas, 0, 0);
+            ctx.save();
+            ctx.globalAlpha = effOp;
+            ctx.filter = adjFilter;
+            ctx.drawImage(scratch, 0, 0);
+            ctx.restore();
+          }
+        }
+        if (v2Clip.light_leak) {
+          const sweepX = cw * (0.15 + 0.7 * Math.min(1, localT / Math.max(1.2, v2Clip.duration)));
+          const leakGrad = ctx.createRadialGradient(sweepX, ch * 0.22, 10, sweepX, ch * 0.22, cw * 0.55);
+          leakGrad.addColorStop(0, "rgba(255, 168, 72, 0.34)");
+          leakGrad.addColorStop(0.5, "rgba(255, 110, 56, 0.14)");
+          leakGrad.addColorStop(1, "rgba(255, 80, 40, 0)");
+          ctx.save();
+          ctx.globalCompositeOperation = "screen";
+          ctx.globalAlpha = effOp;
+          ctx.fillStyle = leakGrad;
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.restore();
+        }
+        continue;
+      }
+
       const v2Asset = assetById(assets, v2Clip.asset_id);
       let v2Source: CanvasImageSource | null = null;
       let v2W = 0;
@@ -1034,7 +1196,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const v1Src = v1Asset?.kind === "video" ? mediaUrl(v1Asset.proxy_path || v1Asset.path) : "";
           if (allowLive && vSrc !== v1Src && vid.readyState >= 1) {
             const v2Target =
-              v2Clip.source_in + Math.max(0, currentTime - v2Clip.timeline_start) * (v2Clip.speed || 1);
+              v2Clip.source_in + localT * (v2Clip.speed || 1);
             scheduleVideoSeek(vSrc, vid, v2Target, isPlaying ? 0.28 : 0.04);
           }
           if (vid.readyState >= 2 && vid.videoWidth > 0 && !vid.seeking) {
@@ -1064,18 +1226,58 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         }
       }
       if (v2Source && v2W > 0 && v2H > 0) {
+        if (v2Clip.chroma_key?.enabled) {
+          v2Source = applyChromaKeyOffscreen(v2Source, v2W, v2H, v2Clip.chroma_key);
+          if (v2Source instanceof HTMLCanvasElement) {
+            v2W = v2Source.width;
+            v2H = v2Source.height;
+          }
+        }
+        const v2RotDeg = evaluateKeyframeTrack(
+          v2Clip.keyframes?.rotation_deg,
+          localT,
+          v2Clip.rotation_deg ?? 0
+        );
+        const v2GradeCss = colorGradeToCssFilter(v2Clip.color, v2Clip.color?.lut_preset);
+        const v2BlurVal = evaluateKeyframeTrack(v2Clip.keyframes?.blur, localT, v2Clip.blur ?? 0);
+        const v2Filter =
+          [lookFilter !== "none" ? lookFilter : "", v2GradeCss, v2BlurVal > 0.02 ? `blur(${Math.round(v2BlurVal * 14)}px)` : ""]
+            .filter(Boolean)
+            .join(" ") || "none";
         const layout = v2Clip.layout ?? "full";
+        const maskShape = v2Clip.mask?.shape ?? "none";
+
+        const applyMaskPath = (x: number, y: number, rw: number, rh: number, defaultRadius = 0) => {
+          ctx.beginPath();
+          if (maskShape === "circle") {
+            const rad = Math.min(rw, rh) / 2;
+            ctx.arc(x + rw / 2, y + rh / 2, rad, 0, Math.PI * 2);
+          } else if (maskShape === "rounded_rect") {
+            ctx.roundRect(x, y, rw, rh, v2Clip.mask?.radius ?? 28);
+          } else if (defaultRadius > 0) {
+            ctx.roundRect(x, y, rw, rh, defaultRadius);
+          } else {
+            ctx.rect(x, y, rw, rh);
+          }
+        };
+
         const drawCoverInto = (x: number, y: number, rw: number, rh: number) => {
           ctx.save();
-          ctx.beginPath();
-          ctx.rect(x, y, rw, rh);
+          ctx.globalAlpha = effOp;
+          ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
+          if (Math.abs(v2RotDeg) > 0.1) {
+            ctx.translate(x + rw / 2, y + rh / 2);
+            ctx.rotate((v2RotDeg * Math.PI) / 180);
+            ctx.translate(-(x + rw / 2), -(y + rh / 2));
+          }
+          applyMaskPath(x, y, rw, rh, 0);
           ctx.clip();
           if (v2Clip.flip_h) {
             ctx.translate(x + rw, y);
             ctx.scale(-1, 1);
             ctx.translate(-x, -y);
           }
-          ctx.filter = lookFilter;
+          ctx.filter = v2Filter;
           const sc = Math.max(rw / v2W, rh / v2H);
           const dw = v2W * sc;
           const dh = v2H * sc;
@@ -1094,15 +1296,22 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.fillStyle = "rgba(255,255,255,0.65)";
           ctx.fillRect(0, halfH - 1, cw, 3);
         } else {
-          const isPip = layout === "pip" || (v2Clip.motion.end_scale ?? 1) <= 0.65;
+          const effScale = evaluateKeyframeTrack(
+            v2Clip.keyframes?.scale,
+            localT,
+            v2Clip.motion.end_scale || 1
+          );
+          const isPip = layout === "pip" || effScale <= 0.65;
           if (isPip) {
-            const s = Math.min(0.55, Math.max(0.22, v2Clip.motion.end_scale || 0.34));
+            const s = Math.min(0.55, Math.max(0.18, effScale || 0.34));
             const pipW = Math.round(cw * s);
-            const pipH = Math.round(pipW * (v2H / v2W));
+            const pipH = maskShape === "circle" ? pipW : Math.round(pipW * (v2H / v2W));
+            const kfX = evaluateKeyframeTrack(v2Clip.keyframes?.x, localT, v2Clip.motion.end_x);
+            const kfY = evaluateKeyframeTrack(v2Clip.keyframes?.y, localT, v2Clip.motion.end_y);
             const effPipX =
-              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.x : v2Clip.motion.end_x;
+              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.x : kfX;
             const effPipY =
-              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.y : v2Clip.motion.end_y;
+              livePipPos && livePipPos.id === v2Clip.id ? livePipPos.y : kfY;
             const pipX = Math.max(
               12,
               Math.min(cw - pipW - 12, Math.round(effPipX * cw - pipW / 2))
@@ -1112,6 +1321,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               Math.min(ch - pipH - 12, Math.round(effPipY * ch - pipH / 2))
             );
             if (!captureMode) {
+              pipHitFound = true;
               pipHitRef.current = {
                 id: v2Clip.id,
                 x0: pipX / cw,
@@ -1121,25 +1331,44 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               };
             }
             ctx.save();
+            ctx.globalAlpha = effOp;
+            ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
+            if (Math.abs(v2RotDeg) > 0.1) {
+              ctx.translate(pipX + pipW / 2, pipY + pipH / 2);
+              ctx.rotate((v2RotDeg * Math.PI) / 180);
+              ctx.translate(-(pipX + pipW / 2), -(pipY + pipH / 2));
+            }
             ctx.shadowColor = "rgba(0,0,0,0.55)";
             ctx.shadowBlur = 18;
-            ctx.beginPath();
-            ctx.roundRect(pipX, pipY, pipW, pipH, 10);
+            applyMaskPath(pipX, pipY, pipW, pipH, 10);
             ctx.clip();
-            ctx.drawImage(v2Source, pipX, pipY, pipW, pipH);
+            ctx.filter = v2Filter;
+            const sc = Math.max(pipW / v2W, pipH / v2H);
+            const dw = v2W * sc;
+            const dh = v2H * sc;
+            ctx.drawImage(v2Source, pipX + (pipW - dw) / 2, pipY + (pipH - dh) / 2, dw, dh);
             ctx.restore();
-            ctx.save();
-            ctx.strokeStyle = "rgba(255,255,255,0.32)";
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.roundRect(pipX, pipY, pipW, pipH, 10);
-            ctx.stroke();
-            ctx.restore();
+            if (!v2Clip.chroma_key?.enabled) {
+              ctx.save();
+              ctx.globalAlpha = effOp;
+              ctx.strokeStyle = "rgba(255,255,255,0.32)";
+              ctx.lineWidth = 2;
+              applyMaskPath(pipX, pipY, pipW, pipH, 10);
+              ctx.stroke();
+              ctx.restore();
+            }
           } else {
             drawCoverInto(0, 0, cw, ch);
           }
         }
       }
+    }
+
+    if (globalLutMeta?.tintOverlay) {
+      ctx.save();
+      ctx.fillStyle = globalLutMeta.tintOverlay;
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.restore();
     }
 
     // Subtle Film Vignette (matches Rust finishing filter)
@@ -1192,7 +1421,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
     // Render active programmatic animated overlays (100% matching graphics.rs!)
     // Z-order: full-frame custom_canvas scenes (0) -> transparent graphics/VFX (1) -> transition stingers (2)
-    if (!captureMode && !v2Clip) pipHitRef.current = null;
+    if (!captureMode && !pipHitFound) pipHitRef.current = null;
     const overlayZRank = (ov: { kind: string; render_code?: string | null }) => {
       if (ov.kind === "stinger_wipe") return 4;
       if (ov.kind === "subtitle") return 3;

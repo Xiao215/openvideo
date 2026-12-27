@@ -1687,6 +1687,8 @@ mod tests {
             box_width: None,
             box_height: None,
             render_code: None,
+            template_id: None,
+            template_props: None,
         };
         let asset = render_animated_overlay_mov(&ov, 1280, 720, 15, &title_mov).unwrap();
         assert!(fs::metadata(&asset.path).unwrap().len() > 2000);
@@ -1714,6 +1716,8 @@ mod tests {
             box_width: None,
             box_height: None,
             render_code: None,
+            template_id: None,
+            template_props: None,
         };
         let intro = render_animated_overlay_mov(&intro_ov, 1280, 720, 12, &intro_mov).unwrap();
         assert!(fs::metadata(&intro.path).unwrap().len() > 2000);

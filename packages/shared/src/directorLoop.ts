@@ -1,0 +1,596 @@
+import { applyInlineRangeEdit, summarizeMediaForPrompt, type InlineEditOptions } from "./agent";
+import {
+  buildCompactTimelineOverview,
+  buildDirectorToolDefinitions,
+  executeDirectorTool,
+  type DirectorHostHooks,
+  type DirectorToolContext,
+  type DirectorToolLogEntry,
+} from "./agentTools";
+import { computeTimelineDiff, materializeDiff } from "./diffUtils";
+import {
+  chatCompletionJson,
+  chatCompletionWithTools,
+  isToolsUnsupportedError,
+  normalizeBaseUrl,
+  parseRelaxedJson,
+  type ChatContentPart,
+  type ChatMessage,
+  type ToolCall,
+  type ToolDefinition,
+} from "./openaiClient";
+import { BUILTIN_SKILLS } from "./skills";
+import type {
+  AudioClip,
+  ClarifyQuestion,
+  DirectionProposal,
+  HighlightCandidate,
+  OpenAiConfig,
+  Project,
+  SourcedResourceSummary,
+  SpatialPin,
+  TimeRange,
+  Timeline,
+  TimelineDiff,
+} from "./types";
+
+const nativeToolsSupportCache = new Map<string, boolean>();
+
+export function resetNativeToolsSupportCache(): void {
+  nativeToolsSupportCache.clear();
+}
+
+export interface DirectorLoopOptions extends InlineEditOptions {
+  hosts?: DirectorHostHooks;
+  maxSteps?: number;
+  onToolStep?: (label: string, detail?: string) => void;
+  /** Force JSON tool-call mode (useful for testing fallback or non-tool models). */
+  forceJsonToolMode?: boolean;
+}
+
+export interface DirectorLoopResult {
+  mode: "edit" | "clarify" | "propose" | "answer";
+  project: Project;
+  proposed: Timeline;
+  diff: TimelineDiff;
+  reply: string;
+  thought?: string;
+  clarify?: ClarifyQuestion[];
+  proposal?: DirectionProposal;
+  highlights?: HighlightCandidate[];
+  sourcedResources?: SourcedResourceSummary[];
+  branchForked?: string;
+  lockedVo?: {
+    clip: AudioClip;
+    cues: Array<{ text: string; start_sec: number; end_sec: number; duration_sec?: number }>;
+    totalSec: number;
+  };
+  toolLog: DirectorToolLogEntry[];
+  usedFallbackMode?: "json_tools" | "legacy_single_shot";
+}
+
+const COMPACT_FX_GUIDE = `PROGRAMMATIC MOTION GRAPHICS (for edit_overlays with kind="custom_canvas", pure JS body receiving (ctx,w,h,t,dur,p,accent,fx)):
+- Keep render_code 1–4 lines using built-in fx.* helpers (NEVER use Math.random(), NEVER leave ctx.shadowColor/shadowOffsetY leaked — isolate in ctx.save()/ctx.restore(), NEVER smother real V1 footage under opaque backgrounds unless 0-footage project):
+  * Chapters & Editorial: fx.chapterCard(num, title, eyebrow, t, dur, {backdropDim:0.72, accentColor, showRadar:true}), fx.galleryFrame(p, {topLabel, bottomLabel}), fx.editorialNotes(title, [{label, items}], p, {backdropDim:0.42, typewriter:true}), fx.docHeader(date, subtitle, pill), fx.sourceCredit(text, {position})
+  * Comparisons & Data: fx.diagonalSplit(leftObj, rightObj, p, {angleDeg:14, centerBadge:"VS"}), fx.comparisonBars(items, x, y, cw, ch, p, {title, source, backdropDim:0.74}), fx.processFlow(steps, p, {title, backdropDim:0.74}), fx.dataChart(x, y, cw, ch, {title, kind:"bar"|"line", items, series, progress:p, theme:"dark"|"paper"}), fx.metricCallout(val, label, x, y, p), fx.bentoGrid(x, y, cw, ch, cards, p, {cols, theme})
+  * Maps & Photos: fx.mapRoute(pts, x, y, cw, ch, p, {theme, accentColor, title, geo:{lat,lon,zoom,style:"dark"|"voyager"|"light"|"terrain"}}), fx.tacticalMap(spec, x, y, cw, ch, p, {style, geo}), fx.photoStack(cards, cx, cy, p, {cardW, cardH, spread}), fx.photoCard(cx, cy, cw, ch, {assetId, title, subtitle, angleDeg, progress:p}), fx.image(assetId, x, y, cw, ch, {radius, fit})
+  * UI & Typography: fx.browserWindow(x, y, cw, ch, {url, title, assetId, theme, progress:p}), fx.terminalCard(x, y, cw, ch, lines, t, {title, progress:p}), fx.cursor(x0, y0, x1, y1, p, {clickProgress}), fx.kineticTitle(lines, x, y, t, {align, accentRule, accentColor}), fx.wordPop(words, x, y, t, {wordDur, fontSize}), fx.subtitleBar(primary, secondary, {style:"clean"|"capsule"|"bilingual"|"broadcast"})
+  * Stingers & VFX: fx.stinger("whip_pan"|"film_burn"|"paper_tear"|"shutter_wipe"|"glitch_slice"|"iris_portal"|"ink_sweep", p, {color, label}), fx.vfx("light_leak"|"particles"|"film_gate"|"crt_scan"|"speed_lines", t, {intensity, color, mode:"dust"|"embers"|"snow"|"bokeh"|"sparks"})
+  * Helpers: fx.s, fx.clamp, fx.lerp, fx.easeOut, fx.easeInOut, fx.easeBack, fx.stage(t, start, dur), fx.paperBg(theme), fx.auroraBg(theme, t).`;
+
+function buildDirectorSystemPrompt(params: {
+  skillDirectives: string;
+  styleRules?: string;
+  range: TimeRange;
+  fullTimeline?: boolean;
+  pin?: SpatialPin | null;
+  allowDialogue: boolean;
+  toolCatalogForJsonMode?: ToolDefinition[];
+}): string {
+  const rulesBlock = params.styleRules?.trim()
+    ? `\n\nUSER STYLE RULES & SESSION MEMORY (ALWAYS HONOR):\n${params.styleRules.trim()}`
+    : "";
+
+  const scopeLine =
+    params.fullTimeline || (params.range.start === 0 && params.range.end <= 0)
+      ? "Scope: FULL TIMELINE — honor the user's requested duration and distribute clips, overlays, and audio cleanly with zero black gaps."
+      : `Target Range: [${params.range.start.toFixed(2)}s .. ${params.range.end.toFixed(2)}s]`;
+
+  const pinLine = params.pin
+    ? ` | Spatial Pin: normalized (x=${params.pin.x.toFixed(2)}, y=${params.pin.y.toFixed(2)}) at t=${params.pin.time.toFixed(2)}s`
+    : "";
+
+  const dialogueGuide = params.allowDialogue
+    ? `CO-PILOT DIALOGUE & INTERACTION MODE:
+- READ-ONLY QUESTIONS, PIN INSPECTION, EXPLANATIONS & ADVICE: If the user is asking a question, inspecting pinned canvas targets, diagnosing an issue, or asking for feedback WITHOUT requesting a timeline edit, answer directly in crisp plain Markdown — NEVER call mutating tools or invent unsolicited edits! You may call read-only inspection tools (\`inspect_preview_frames\`, \`inspect_asset_details\`, \`inspect_item_details\`, \`get_timeline_overview\`, \`run_timeline_linter\`) first if you need to see more frames or metadata.
+- BROAD / AMBIGUOUS EDIT REQUESTS: If the user asks to edit with broad words (e.g. "add animation", "加点特效", "make it cooler") and hasn't picked a design layer yet in chat history, call \`ask_clarification\` with 1–2 crisp visual multiple-choice questions (top recommendation at index 0 with recommended_reason) and STOP.
+- PLAN FIRST: If the user explicitly asks to plan/propose first or requests a major stylistic overhaul, call \`propose_direction\` and STOP.
+- CONCRETE EDITS: If the user's edit instruction is specific and clear (or approves a plan), execute directly using tools!`
+    : `EXECUTION & INTERACTION MODE:
+- READ-ONLY QUESTIONS & INSPECTION: If the user is asking a question, inspecting pinned canvas targets, diagnosing an issue, or asking for advice WITHOUT asking to modify the video, answer directly in crisp plain Markdown (call read-only inspection tools like \`inspect_preview_frames\` or \`inspect_asset_details\` only if needed — do NOT mutate the timeline!).
+- EDIT REQUESTS: When the user asks to edit, create, or change the video, execute directly using tools without asking unnecessary clarifying questions.`;
+
+  const jsonModeBlock = params.toolCatalogForJsonMode
+    ? `\n\nSTRUCTURED TOOL-CALLING PROTOCOL (STRICT JSON ONLY):
+Call tools by returning ONLY valid JSON:
+{"thought": "brief reasoning", "tool_calls": [{"name": "tool_name", "arguments": {...}}]}
+When all edits are complete and verified, return ONLY valid JSON:
+{"thought": "brief summary", "final_reply": "1-2 concise sentences in user's language describing what you built."}
+AVAILABLE TOOLS:
+${params.toolCatalogForJsonMode
+  .map((t) => `- ${t.function.name}: ${t.function.description} | params=${JSON.stringify(t.function.parameters)}`)
+  .join("\n")}`
+    : "";
+
+  return `You are OpenVideo, an award-winning AI-First Multimodal Video Assistant & Director operating a real multi-track NLE timeline through tools.
+${params.skillDirectives}${rulesBlock}
+
+NON-GENERATIVE PRINCIPLE (STRICT):
+- NEVER invent fake image/video URLs or propose AI-generated video clips. Build exclusively from Media Bin assets (or verified assets imported via \`scout_online_media\`) + deterministic programmatic graphics (\`fx.*\`) + FFmpeg color/motion/transitions.
+
+STRICT LANGUAGE RULE:
+- Match the EXACT language of the user's instruction in every reply, title, clarification, or proposal.
+
+VISUAL PIN GROUNDING:
+- When the user pins points on the video frame, attached captured frames contain numbered Set-of-Mark hollow crosshair reticles (\`Pin 1\`, \`Pin 2\`, ...) drawn at the exact target coordinates. Inspect the exact pixels inside each numbered crosshair ring directly — whether answering what a pin points at or editing around that target.
+
+${scopeLine}${pinLine}
+
+${dialogueGuide}
+
+TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
+0. Inspecting current visual state or unindexed raw footage:
+   - Call \`inspect_preview_frames\` whenever you need to see rendered pixels at any timestamp (including answering visual questions when no frame was attached!).
+   - Call \`index_project_media\` ON DEMAND when Media Bin photos/videos lack \`visual_caption\` or \`keyframes\` and you need to browse, select, or mine exact \`source_in\` sub-clips for an edit (skip for questions about already-attached frames or simple timeline tweaks!).
+1. Remove filler words ("um", "uh", "嗯", "呃") -> call \`remove_filler_words\`.
+2. Remove dead silences / tighten talking-head OR cut a spoken sentence -> call \`cut_transcript_or_silences\` (inspect transcript first via \`inspect_asset_details\` if cutting a specific sentence).
+3. Word-synced animated captions / karaoke subtitles -> call \`generate_word_captions\` (NEVER hand-roll raw caption overlays when a transcript exists).
+4. Convert aspect ratio (16:9 <-> 9:16 Shorts/Reels / 1:1) -> call \`smart_auto_reframe\` (tracks subject focal points automatically!).
+5. Match color/exposure across clips -> call \`auto_color_match\`.
+6. Auto-insert semantic B-roll cutaways on V2 -> call \`auto_match_broll\`.
+7. Find best highlight clips or fork a 9:16 Short -> call \`find_and_fork_highlights\`.
+8. Align cuts to musical drops/beats & add J-cuts -> call \`polish_pacing\`.
+9. Spoken narration / voiceover / 配音 / 旁白 -> call \`synthesize_voiceover\` (automatically synthesizes A1 VO, ducks music, and syncs cuts/subtitles!).
+10. Missing stock video/photo/BGM/SFX requested by user -> call \`scout_online_media\` first to get real asset IDs, then place them with \`edit_video_clips\` / \`edit_audio_and_style\`.
+11. Surgical clip edits (trim, split, reorder, swap asset, speed, stabilize handheld video, transition, motion, VFX, PiP/split layout, J-cut, opacity, rotation, blend_mode, crop, circle/rounded mask, green-screen chroma_key, color temp/tint/exposure/LUT on V1..V8) -> call \`edit_video_clips\` ONLY for the clips you need to change (keep untouched clips intact!).
+12. Smooth variable Speed Ramping (fast-into-slow-mo on beat drops, hero slow-mo) -> call \`apply_speed_ramp\`.
+13. Multi-point keyframe animation (multi-stop screen-demo zooms, fade-ins, floating PiP paths, or music volume swells) -> call \`set_keyframes\`.
+14. Act-wide mood/flashback/color grade over multiple clips -> call \`add_adjustment_layer\` (creates a clean Pr/Ae Adjustment Layer on V3 without mutating every V1 clip!).
+15. Broadcast Motion Graphic Templates (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on vector Trim-Path logo/icon reveal) -> ALWAYS prefer \`add_or_update_motion_template\` first (zero JS syntax bugs, 5x faster, human-editable in Inspector!). Use \`edit_overlays\` for simple built-in titles/lower_thirds/stingers/VFX or truly bespoke custom_canvas animations.
+16. Music/audio tracks (A1 VO, A2 BGM, A3+ SFX), global look, Film LUT (\`kodak_2383\`, \`fuji_eternal\`, \`cine_teal\`, \`muted_doc\`, \`pastel_film\`, \`high_contrast_bw\`), letterbox, vignette, grain, SFX, Voice EQ, or markers -> call \`edit_audio_and_style\`.
+17. Quality check: after making multi-clip or graphic edits, call \`run_timeline_linter\` (and \`inspect_preview_frames\` if available and you built complex graphics) to verify & fix any warnings before your final concise reply!
+18. Connected MCP tools (prefixed \`mcp__*\`): use them whenever the user asks to pull briefs, notes, assets, or context from connected external services.
+
+${COMPACT_FX_GUIDE}${jsonModeBlock}`;
+}
+
+function parseToolArgs(raw: string): Record<string, unknown> {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = parseRelaxedJson<unknown>(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function buildUserContextMessage(
+  instruction: string,
+  ctx: DirectorToolContext,
+  attachments?: InlineEditOptions["attachments"]
+): string | ChatContentPart[] {
+  const overview = buildCompactTimelineOverview(ctx.timeline, ctx.project.assets);
+  const mediaSummary = summarizeMediaForPrompt(ctx.project.assets);
+
+  const docSections = (attachments ?? [])
+    .filter((a) => a.kind !== "image" && (a.textContent || a.assetId))
+    .map(
+      (a) =>
+        `--- ATTACHED FILE: ${a.name}${a.assetId ? ` (asset_id=${a.assetId})` : ""} ---\n${(
+          a.textContent ?? "[Binary media uploaded into project]"
+        ).slice(0, 6000)}`
+    )
+    .join("\n\n");
+
+  const textBlock = `INSTRUCTION: ${instruction}${
+    docSections ? `\n\nATTACHED DOCUMENTS:\n${docSections}` : ""
+  }\n\nCURRENT TIMELINE OVERVIEW:\n${JSON.stringify(overview)}\n\nMEDIA BIN:\n${mediaSummary}`;
+
+  const imageAttachments = (attachments ?? []).filter(
+    (a) => a.kind === "image" && Boolean(a.dataUrl)
+  );
+  if (imageAttachments.length === 0) return textBlock;
+
+  return [
+    { type: "text", text: textBlock },
+    ...imageAttachments.flatMap((img): ChatContentPart[] => [
+      {
+        type: "text",
+        text: `Attached image "${img.name}"${img.assetId ? ` (asset_id=${img.assetId})` : ""}:`,
+      },
+      {
+        type: "image_url",
+        image_url: {
+          url: img.dataUrl!,
+          detail: img.name.includes("_pin_") ? "high" : "auto",
+        },
+      },
+    ]),
+  ];
+}
+
+/**
+ * Multi-step AI-First Video Director Loop powered by native OpenAI Tool Calling
+ * (with automatic Structured-JSON Tool Loop fallback for BYO-AI providers without native `tools`).
+ *
+ * All tool mutations run on a working copy of the timeline and emit ONE non-destructive
+ * `TimelineDiff` at the end so Before | Split | After preview and Undo/Redo work identically.
+ */
+export async function runDirectorAgentLoop(
+  cfg: OpenAiConfig,
+  project: Project,
+  instruction: string,
+  range: TimeRange,
+  pin?: SpatialPin | null,
+  options?: DirectorLoopOptions
+): Promise<DirectorLoopResult> {
+  const committedBase = project.branches[project.active_branch]!;
+  const workingBase = project.pending_diff
+    ? materializeDiff(committedBase, project.pending_diff, true)
+    : committedBase;
+
+  const allowDialogue =
+    options?.autonomy === "copilot" && !options?.forceExecute;
+
+  const ctx: DirectorToolContext = {
+    project: {
+      ...project,
+      assets: [...project.assets],
+      branches: { ...project.branches },
+    },
+    timeline: JSON.parse(JSON.stringify(workingBase)) as Timeline,
+    activePin: pin ?? null,
+    allowDialogue,
+    hosts: options?.hosts,
+    sourcedResources: [],
+    pendingVisualFrames: [],
+    toolLog: [],
+  };
+
+  const resolvedSkill = options?.skillId ?? "custom";
+  const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.custom;
+  const tools = buildDirectorToolDefinitions(ctx);
+  const maxSteps = Math.max(2, Math.min(12, options?.maxSteps ?? 8));
+
+  const cacheKey = `${normalizeBaseUrl(cfg.baseUrl)}::${cfg.model}`;
+  let useJsonMode =
+    Boolean(options?.forceJsonToolMode) || nativeToolsSupportCache.get(cacheKey) === false;
+
+  const historyMessages: ChatMessage[] = (options?.history ?? [])
+    .slice(-6)
+    .filter((m) => m.content.trim().length > 0)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 700) }));
+
+  const userContent = buildUserContextMessage(instruction, ctx, options?.attachments);
+
+  const reasoningParts: string[] = [];
+  const captureReasoning = (r: string) => {
+    const clean = r.trim();
+    if (!clean) return;
+    reasoningParts.push(clean);
+    options?.onReasoning?.(clean);
+  };
+
+  let finalReply = "";
+  let usedFallbackMode: DirectorLoopResult["usedFallbackMode"];
+
+  // ── NATIVE TOOL-CALLING LOOP ──────────────────────────────────────────────
+  if (!useJsonMode) {
+    const messages: ChatMessage[] = [
+      {
+        role: "system",
+        content: buildDirectorSystemPrompt({
+          skillDirectives: skill.systemDirectives,
+          styleRules: options?.styleRules,
+          range,
+          fullTimeline: options?.fullTimeline,
+          pin,
+          allowDialogue,
+        }),
+      },
+      ...historyMessages,
+      { role: "user", content: userContent },
+    ];
+
+    for (let step = 0; step < maxSteps; step++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      let resp;
+      try {
+        resp = await chatCompletionWithTools(cfg, messages, tools, {
+          maxTokens: 6000,
+          signal: options?.signal,
+          onReasoning: captureReasoning,
+        });
+        nativeToolsSupportCache.set(cacheKey, true);
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        if (step === 0 && isToolsUnsupportedError(err)) {
+          nativeToolsSupportCache.set(cacheKey, false);
+          useJsonMode = true;
+          usedFallbackMode = "json_tools";
+          break;
+        }
+        throw err;
+      }
+
+      if (resp.toolCalls.length === 0) {
+        finalReply = resp.content.trim();
+        break;
+      }
+
+      // Record assistant tool-call turn
+      messages.push({
+        role: "assistant",
+        content: resp.content || null,
+        tool_calls: resp.toolCalls,
+      });
+
+      let shouldStop = false;
+      const stepFrames: Array<{ label: string; timestamp_sec: number; data_url: string }> = [];
+
+      for (const tc of resp.toolCalls) {
+        const parsedArgs = parseToolArgs(tc.function.arguments);
+        options?.onToolStep?.(`Running ${tc.function.name.replace(/_/g, " ")}…`);
+        const res = await executeDirectorTool(ctx, tc.function.name, parsedArgs);
+        options?.onToolStep?.(res.label, res.summary);
+
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.function.name,
+          content: JSON.stringify(res.data),
+        });
+
+        if (res.frames && res.frames.length > 0) {
+          stepFrames.push(...res.frames);
+        }
+        if (res.terminateLoop) {
+          shouldStop = true;
+        }
+      }
+
+      // If inspect_preview_frames captured visual frames, attach them as multimodal context for the next turn!
+      if (stepFrames.length > 0 && !shouldStop) {
+        const frameParts: ChatContentPart[] = [
+          {
+            type: "text",
+            text: "Here are the live rendered preview frames you requested. Inspect typography, framing, alignment, and polish — fix any issues via tools or finish with your concise reply:",
+          },
+          ...stepFrames.flatMap((fr): ChatContentPart[] => [
+            { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s (${fr.label}):` },
+            {
+              type: "image_url",
+              image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" },
+            },
+          ]),
+        ];
+        messages.push({ role: "user", content: frameParts });
+      }
+
+      if (shouldStop) {
+        break;
+      }
+    }
+  }
+
+  // ── STRUCTURED-JSON TOOL LOOP FALLBACK (BYO-AI providers without native `tools`) ──
+  if (useJsonMode) {
+    usedFallbackMode = "json_tools";
+    const messages: ChatMessage[] = [
+      {
+        role: "system",
+        content: buildDirectorSystemPrompt({
+          skillDirectives: skill.systemDirectives,
+          styleRules: options?.styleRules,
+          range,
+          fullTimeline: options?.fullTimeline,
+          pin,
+          allowDialogue,
+          toolCatalogForJsonMode: tools,
+        }),
+      },
+      ...historyMessages,
+      { role: "user", content: userContent },
+    ];
+
+    for (let step = 0; step < maxSteps; step++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const parsed = await chatCompletionJson<{
+        thought?: string;
+        tool_calls?: Array<{ name?: string; arguments?: Record<string, unknown> }>;
+        final_reply?: string;
+        reply?: string;
+      }>(cfg, messages, {
+        maxTokens: 6000,
+        signal: options?.signal,
+        onReasoning: captureReasoning,
+      });
+
+      if (typeof parsed.thought === "string" && parsed.thought.trim()) {
+        captureReasoning(parsed.thought.trim());
+      }
+
+      const calls: ToolCall[] = Array.isArray(parsed.tool_calls)
+        ? parsed.tool_calls
+            .filter((tc) => tc && typeof tc.name === "string" && tc.name.trim())
+            .map((tc, idx) => ({
+              id: `jcall_${step}_${idx}`,
+              type: "function",
+              function: {
+                name: tc.name!.trim(),
+                arguments: JSON.stringify(tc.arguments ?? {}),
+              },
+            }))
+        : [];
+
+      if (calls.length === 0) {
+        finalReply = String(parsed.final_reply || parsed.reply || "").trim();
+        break;
+      }
+
+      messages.push({ role: "assistant", content: JSON.stringify(parsed) });
+      const resultsText: string[] = [];
+      const stepFrames: Array<{ label: string; timestamp_sec: number; data_url: string }> = [];
+      let shouldStop = false;
+
+      for (const tc of calls) {
+        const parsedArgs = parseToolArgs(tc.function.arguments);
+        options?.onToolStep?.(`Running ${tc.function.name.replace(/_/g, " ")}…`);
+        const res = await executeDirectorTool(ctx, tc.function.name, parsedArgs);
+        options?.onToolStep?.(res.label, res.summary);
+        resultsText.push(`Tool ${tc.function.name} -> ${JSON.stringify(res.data)}`);
+        if (res.frames && res.frames.length > 0) stepFrames.push(...res.frames);
+        if (res.terminateLoop) shouldStop = true;
+      }
+
+      if (stepFrames.length > 0 && !shouldStop) {
+        const parts: ChatContentPart[] = [
+          { type: "text", text: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nInspect rendered frames below:` },
+          ...stepFrames.flatMap((fr): ChatContentPart[] => [
+            { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s:` },
+            { type: "image_url", image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" } },
+          ]),
+        ];
+        messages.push({ role: "user", content: parts });
+      } else {
+        messages.push({
+          role: "user",
+          content: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nContinue with more tool_calls if needed, or return {"final_reply": "..."}.`,
+        });
+      }
+
+      if (shouldStop) break;
+    }
+  }
+
+  // Handle Clarify / Propose returns cleanly
+  if (ctx.clarify && ctx.clarify.length > 0) {
+    return {
+      mode: "clarify",
+      project: ctx.project,
+      proposed: workingBase,
+      diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
+      reply: ctx.clarifyReply || "Before I build this, quick confirmation on the direction:",
+      thought: reasoningParts.join("\n\n").trim() || undefined,
+      clarify: ctx.clarify,
+      toolLog: ctx.toolLog,
+      usedFallbackMode,
+    };
+  }
+
+  if (ctx.proposal) {
+    return {
+      mode: "propose",
+      project: ctx.project,
+      proposed: workingBase,
+      diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
+      reply: ctx.proposalReply || "Here is the visual & animation plan — approve to build:",
+      thought: reasoningParts.join("\n\n").trim() || undefined,
+      proposal: ctx.proposal,
+      toolLog: ctx.toolLog,
+      usedFallbackMode,
+    };
+  }
+
+  // If the model failed to execute ANY mutating tool in edit mode (e.g., an exotic proxy returned plain chat text),
+  // seamlessly fall back once to legacy single-shot applyInlineRangeEdit so the user ALWAYS gets a working edit!
+  const diffBase = ctx.branchForked
+    ? ctx.project.branches[ctx.branchForked] ?? committedBase
+    : committedBase;
+  let diff = computeTimelineDiff(`diff-${Date.now()}`, instruction, diffBase, ctx.timeline);
+
+  // Handle clean read-only answers natively in the unified loop:
+  // Zero timeline mutations + only read-only/inspection tools (or no tools) + a non-empty reply -> mode: "answer"
+  const READ_ONLY_TOOL_NAMES = new Set([
+    "get_timeline_overview",
+    "inspect_preview_frames",
+    "inspect_asset_details",
+    "inspect_item_details",
+    "index_project_media",
+    "run_timeline_linter",
+  ]);
+  const onlyReadOnlyToolsUsed =
+    ctx.toolLog.length === 0 || ctx.toolLog.every((entry) => READ_ONLY_TOOL_NAMES.has(entry.name));
+  if (
+    diff.hunks.length === 0 &&
+    !ctx.branchForked &&
+    !ctx.highlights?.length &&
+    finalReply.trim().length > 0 &&
+    onlyReadOnlyToolsUsed
+  ) {
+    return {
+      mode: "answer",
+      project: ctx.project,
+      proposed: workingBase,
+      diff,
+      reply: finalReply.trim(),
+      thought: reasoningParts.join("\n\n").trim() || undefined,
+      toolLog: ctx.toolLog,
+      usedFallbackMode,
+    };
+  }
+
+  // Only fall back to legacy single-shot applyInlineRangeEdit if the provider returned an empty reply with 0 tools!
+  if (
+    diff.hunks.length === 0 &&
+    ctx.toolLog.length === 0 &&
+    !ctx.branchForked &&
+    !ctx.highlights?.length &&
+    !finalReply.trim()
+  ) {
+    const legacy = await applyInlineRangeEdit(cfg, ctx.project, instruction, range, pin, options);
+    return {
+      mode: legacy.mode,
+      project: ctx.project,
+      proposed: legacy.proposed,
+      diff: legacy.diff,
+      reply: legacy.reply,
+      thought: [reasoningParts.join("\n\n"), legacy.thought || ""].filter(Boolean).join("\n\n").trim() || undefined,
+      clarify: legacy.clarify,
+      proposal: legacy.proposal,
+      toolLog: ctx.toolLog,
+      usedFallbackMode: "legacy_single_shot",
+    };
+  }
+
+  const defaultReply =
+    ctx.branchForked
+      ? `Created branch "${ctx.branchForked}" with ${diff.hunks.length} timeline updates.`
+      : diff.hunks.length > 0
+      ? `Prepared ${diff.hunks.length} timeline ${diff.hunks.length === 1 ? "change" : "changes"} using ${ctx.toolLog.length} tool ${ctx.toolLog.length === 1 ? "step" : "steps"}.`
+      : ctx.highlights && ctx.highlights.length > 0
+      ? `Found ${ctx.highlights.length} highlight moments on the timeline.`
+      : "Completed your request.";
+
+  return {
+    mode: "edit",
+    project: ctx.project,
+    proposed: ctx.timeline,
+    diff,
+    reply: finalReply || defaultReply,
+    thought: reasoningParts.join("\n\n").trim() || undefined,
+    highlights: ctx.highlights,
+    sourcedResources: ctx.sourcedResources.length > 0 ? ctx.sourcedResources : undefined,
+    branchForked: ctx.branchForked,
+    lockedVo: ctx.lockedVo,
+    toolLog: ctx.toolLog,
+    usedFallbackMode,
+  };
+}

@@ -204,6 +204,14 @@ pub fn compute_timeline_diff(
         patch.color_look = Some(proposed.color_look);
         style_changes.push(format!("{:?}", proposed.color_look));
     }
+    if proposed.lut_preset != base.lut_preset {
+        patch.lut_preset = Some(proposed.lut_preset);
+        style_changes.push(format!("LUT {:?}", proposed.lut_preset));
+    }
+    if proposed.lut_path != base.lut_path {
+        patch.lut_path = proposed.lut_path.clone();
+        style_changes.push("custom LUT".to_string());
+    }
     if proposed.letterbox != base.letterbox {
         patch.letterbox = Some(proposed.letterbox);
         style_changes.push(if proposed.letterbox {
@@ -347,6 +355,12 @@ pub fn materialize_diff(
                     if let Some(look) = st.color_look {
                         out.color_look = look;
                     }
+                    if let Some(lut) = st.lut_preset {
+                        out.lut_preset = lut;
+                    }
+                    if let Some(lp) = &st.lut_path {
+                        out.lut_path = if lp.is_empty() { None } else { Some(lp.clone()) };
+                    }
                     if let Some(lb) = st.letterbox {
                         out.letterbox = lb;
                     }
@@ -470,6 +484,8 @@ mod tests {
             rgb_glitch: 0.0,
             light_leak: false,
             zoom_punch: false,
+            j_cut_sec: 0.0,
+            ..VideoClip::default()
         }
     }
 

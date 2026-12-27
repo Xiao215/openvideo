@@ -9,3 +9,7 @@ export * from "./critic";
 export * from "./studioFeatures";
 export * from "./resourceScout";
 export * from "./sessionMemory";
+export * from "./agentTools";
+export * from "./directorLoop";
+export * from "./keyframes";
+export * from "./motionTemplates";

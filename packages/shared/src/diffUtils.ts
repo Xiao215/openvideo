@@ -64,7 +64,14 @@ export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): st
   if (
     !approxEq(oldClip.color?.brightness, nextClip.color?.brightness, 0.015) ||
     !approxEq(oldClip.color?.contrast, nextClip.color?.contrast, 0.015) ||
-    !approxEq(oldClip.color?.saturation, nextClip.color?.saturation, 0.015)
+    !approxEq(oldClip.color?.saturation, nextClip.color?.saturation, 0.015) ||
+    !approxEq(oldClip.color?.temperature, nextClip.color?.temperature, 0.015) ||
+    !approxEq(oldClip.color?.tint, nextClip.color?.tint, 0.015) ||
+    !approxEq(oldClip.color?.exposure, nextClip.color?.exposure, 0.015) ||
+    !approxEq(oldClip.color?.highlights, nextClip.color?.highlights, 0.015) ||
+    !approxEq(oldClip.color?.shadows, nextClip.color?.shadows, 0.015) ||
+    (oldClip.color?.lut_preset ?? "none") !== (nextClip.color?.lut_preset ?? "none") ||
+    (oldClip.color?.lut_path ?? "") !== (nextClip.color?.lut_path ?? "")
   ) {
     changes.push("color grade");
   }
@@ -101,6 +108,39 @@ export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): st
   if ((oldClip.layout || "full") !== (nextClip.layout || "full") || oldClip.track !== nextClip.track) {
     changes.push(`layout: ${nextClip.layout || "full"}`);
   }
+  if (!approxEq(oldClip.j_cut_sec, nextClip.j_cut_sec, 0.02)) {
+    changes.push((nextClip.j_cut_sec ?? 0) > 0.02 ? `J-cut ${nextClip.j_cut_sec!.toFixed(2)}s` : "no J-cut");
+  }
+  if (!approxEq(oldClip.opacity ?? 1, nextClip.opacity ?? 1, 0.02)) {
+    changes.push(`opacity ${Math.round((nextClip.opacity ?? 1) * 100)}%`);
+  }
+  if (!approxEq(oldClip.rotation_deg ?? 0, nextClip.rotation_deg ?? 0, 0.5)) {
+    changes.push(`rotate ${Math.round(nextClip.rotation_deg ?? 0)}°`);
+  }
+  if ((oldClip.blend_mode ?? "normal") !== (nextClip.blend_mode ?? "normal")) {
+    changes.push(`blend: ${nextClip.blend_mode ?? "normal"}`);
+  }
+  if (JSON.stringify(oldClip.crop ?? null) !== JSON.stringify(nextClip.crop ?? null)) {
+    changes.push("crop");
+  }
+  if (JSON.stringify(oldClip.mask ?? null) !== JSON.stringify(nextClip.mask ?? null)) {
+    changes.push(`mask: ${nextClip.mask?.shape ?? "none"}`);
+  }
+  if (JSON.stringify(oldClip.chroma_key ?? null) !== JSON.stringify(nextClip.chroma_key ?? null)) {
+    changes.push(nextClip.chroma_key?.enabled ? "+chroma key" : "-chroma key");
+  }
+  if (JSON.stringify(oldClip.keyframes ?? null) !== JSON.stringify(nextClip.keyframes ?? null)) {
+    changes.push("keyframes");
+  }
+  if (Boolean(oldClip.is_adjustment_layer) !== Boolean(nextClip.is_adjustment_layer)) {
+    changes.push(nextClip.is_adjustment_layer ? "adjustment layer" : "standard clip");
+  }
+  if (JSON.stringify(oldClip.speed_ramp ?? null) !== JSON.stringify(nextClip.speed_ramp ?? null)) {
+    changes.push(nextClip.speed_ramp ? `speed ramp (${nextClip.speed_ramp.preset ?? "custom"})` : "flat speed");
+  }
+  if (Boolean(oldClip.stabilize) !== Boolean(nextClip.stabilize)) {
+    changes.push(nextClip.stabilize ? "+stabilize" : "-stabilize");
+  }
   if (changes.length === 0 && !approxEq(oldClip.timeline_start, nextClip.timeline_start, 0.04)) {
     changes.push(`shift to ${nextClip.timeline_start.toFixed(1)}s`);
   }
@@ -127,7 +167,9 @@ function overlaysEqual(a: OverlayClip, b: OverlayClip): boolean {
     (a.accent_color || "") === (b.accent_color || "") &&
     approxEq(a.box_width ?? 0, b.box_width ?? 0, 0.005) &&
     approxEq(a.box_height ?? 0, b.box_height ?? 0, 0.005) &&
-    (a.render_code || "") === (b.render_code || "")
+    (a.render_code || "") === (b.render_code || "") &&
+    (a.template_id || "") === (b.template_id || "") &&
+    JSON.stringify(a.template_props ?? null) === JSON.stringify(b.template_props ?? null)
   );
 }
 
@@ -283,6 +325,8 @@ export function computeTimelineDiff(
     base.width !== proposed.width ||
     base.height !== proposed.height ||
     (base.color_look ?? "natural") !== (proposed.color_look ?? "natural") ||
+    (base.lut_preset ?? "none") !== (proposed.lut_preset ?? "none") ||
+    (base.lut_path ?? "") !== (proposed.lut_path ?? "") ||
     Boolean(base.letterbox) !== Boolean(proposed.letterbox) ||
     Boolean(base.vignette) !== Boolean(proposed.vignette) ||
     Math.abs((base.film_grain ?? 0) - (proposed.film_grain ?? 0)) > 0.02 ||
@@ -297,6 +341,12 @@ export function computeTimelineDiff(
     }
     if ((base.color_look ?? "natural") !== (proposed.color_look ?? "natural")) {
       notes.push(`Look: ${proposed.color_look}`);
+    }
+    if ((base.lut_preset ?? "none") !== (proposed.lut_preset ?? "none")) {
+      notes.push(`LUT: ${proposed.lut_preset}`);
+    }
+    if ((base.lut_path ?? "") !== (proposed.lut_path ?? "")) {
+      notes.push(proposed.lut_path ? "Custom .cube LUT" : "Clear .cube LUT");
     }
     if (Boolean(base.letterbox) !== Boolean(proposed.letterbox)) {
       notes.push(`2.39:1=${proposed.letterbox ? "on" : "off"}`);
@@ -325,6 +375,8 @@ export function computeTimelineDiff(
         width: proposed.width,
         height: proposed.height,
         color_look: proposed.color_look,
+        lut_preset: proposed.lut_preset,
+        lut_path: proposed.lut_path,
         letterbox: proposed.letterbox,
         vignette: proposed.vignette,
         film_grain: proposed.film_grain,
@@ -598,6 +650,22 @@ export function findActiveClipAt(
         time < c.timeline_start + c.duration
     ) ?? null
   );
+}
+
+/**
+ * Returns ALL active upper-track video clips (V2, V3, ...) at `time`, sorted in ascending
+ * track order so multi-track stacks and adjustment layers composite cleanly.
+ */
+export function findActiveOverlayClipsAt(tl: Timeline, time: number): VideoClip[] {
+  return tl.video_clips
+    .filter(
+      (c) =>
+        c.track >= 2 &&
+        !tl.track_states?.[`V${c.track}`]?.muted &&
+        time >= c.timeline_start &&
+        time < c.timeline_start + c.duration
+    )
+    .sort((a, b) => a.track - b.track || a.timeline_start - b.timeline_start);
 }
 
 export function findActiveOverlaysAt(tl: Timeline, time: number): OverlayClip[] {

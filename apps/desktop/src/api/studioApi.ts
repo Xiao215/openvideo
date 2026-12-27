@@ -390,6 +390,15 @@ export async function testMcpConnection(params: {
   return postJson("/api/mcp/test", params);
 }
 
+export async function callMcpToolApi(params: {
+  mcpUrl: string;
+  toolName: string;
+  args?: Record<string, unknown>;
+  authToken?: string;
+}): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  return postJson("/api/mcp/call", params);
+}
+
 export async function importFromConnector(params: {
   kind: "gdrive" | "gmail";
   query: string;
@@ -720,12 +729,16 @@ export async function previewVoiceoverTts(params: {
 
 export interface UpdaterStatusPayload {
   currentVersion: string;
+  buildCommit?: string;
   nativeUpdaterConfigured: boolean;
   platform: string;
   arch: string;
 }
 
-export async function getUpdaterStatus(fallbackVersion: string): Promise<UpdaterStatusPayload> {
+export async function getUpdaterStatus(
+  fallbackVersion: string,
+  fallbackCommit = "dev"
+): Promise<UpdaterStatusPayload> {
   if (isTauri()) {
     try {
       return await invoke<UpdaterStatusPayload>("get_updater_status");
@@ -744,6 +757,7 @@ export async function getUpdaterStatus(fallbackVersion: string): Promise<Updater
   const arch = /arm64|aarch64/i.test(ua) ? "aarch64" : "x86_64";
   return {
     currentVersion: fallbackVersion,
+    buildCommit: fallbackCommit,
     nativeUpdaterConfigured: false,
     platform,
     arch,

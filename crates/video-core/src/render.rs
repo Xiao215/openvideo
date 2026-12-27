@@ -2,7 +2,8 @@ use crate::graphics::{
     render_animated_overlay_mov, render_chapter_progress_mov, AnimatedGraphicAsset,
 };
 use crate::schema::{
-    ClipLayout, ColorLook, MediaAsset, MediaKind, OverlayKind, Timeline, TransitionKind, VideoClip,
+    BlendMode, ClipLayout, ColorGrade, ColorLook, EasingKind, KeyframePoint, LutPreset, MaskShape,
+    MediaAsset, MediaKind, OverlayKind, SpeedRampSpec, Timeline, TransitionKind, VideoClip,
 };
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
@@ -120,14 +121,34 @@ pub fn render_timeline_to_mp4(
         }
     }
 
-    // Optional V2 B-roll / Picture-in-Picture / True Split-Screen clips
-    let v2_clips: Vec<&VideoClip> = timeline
+    // Optional V2..Vn B-Roll / PiP / Split-Screen / Composited Layers + Adjustment Layers (ascending track order!)
+    let mut upper_clips: Vec<&VideoClip> = timeline
         .video_clips
         .iter()
-        .filter(|c| c.track == 2)
+        .filter(|c| {
+            c.track >= 2
+                && !timeline
+                    .track_states
+                    .get(&format!("V{}", c.track))
+                    .map(|s| s.muted)
+                    .unwrap_or(false)
+        })
         .collect();
-    let mut v2_rendered: Vec<(PathBuf, &VideoClip)> = Vec::new();
-    for (idx, clip) in v2_clips.iter().enumerate() {
+    upper_clips.sort_by(|a, b| {
+        a.track
+            .cmp(&b.track)
+            .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
+    });
+    enum UpperEntry<'a> {
+        Media(PathBuf, &'a VideoClip),
+        Adjustment(&'a VideoClip),
+    }
+    let mut upper_rendered: Vec<UpperEntry<'_>> = Vec::new();
+    for (idx, clip) in upper_clips.iter().enumerate() {
+        if clip.is_adjustment_layer {
+            upper_rendered.push(UpperEntry::Adjustment(clip));
+            continue;
+        }
         if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
             let (cw, ch) = match clip.layout {
                 ClipLayout::SplitLeft | ClipLayout::SplitRight => ((w / 2) & !1, h),
@@ -145,9 +166,9 @@ pub fn render_timeline_to_mp4(
                     }
                 }
             };
-            let v2_path = opts.work_dir.join(format!("v2_{idx:02}_{}.mp4", clip.id));
-            if render_single_segment(clip, asset, cw, ch, fps, 0.0, &v2_path).is_ok() {
-                v2_rendered.push((v2_path, *clip));
+            let v_path = opts.work_dir.join(format!("v{}_{idx:02}_{}.mp4", clip.track, clip.id));
+            if render_single_segment(clip, asset, cw, ch, fps, 0.0, &v_path).is_ok() {
+                upper_rendered.push(UpperEntry::Media(v_path, clip));
             }
         }
     }
@@ -157,16 +178,27 @@ pub fn render_timeline_to_mp4(
 
     let mut next_input_idx = 1usize;
 
-    let mut v2_inputs: Vec<(usize, &VideoClip)> = Vec::new();
-    for (v2_path, clip) in &v2_rendered {
-        cmd.args([
-            "-itsoffset",
-            &format!("{:.3}", clip.timeline_start.max(0.0)),
-            "-i",
-        ])
-        .arg(v2_path);
-        v2_inputs.push((next_input_idx, *clip));
-        next_input_idx += 1;
+    enum UpperInput<'a> {
+        Media(usize, &'a VideoClip),
+        Adjustment(&'a VideoClip),
+    }
+    let mut upper_inputs: Vec<UpperInput<'_>> = Vec::new();
+    for entry in &upper_rendered {
+        match entry {
+            UpperEntry::Media(v_path, clip) => {
+                cmd.args([
+                    "-itsoffset",
+                    &format!("{:.3}", clip.timeline_start.max(0.0)),
+                    "-i",
+                ])
+                .arg(v_path);
+                upper_inputs.push(UpperInput::Media(next_input_idx, clip));
+                next_input_idx += 1;
+            }
+            UpperEntry::Adjustment(clip) => {
+                upper_inputs.push(UpperInput::Adjustment(clip));
+            }
+        }
     }
 
     let mut graphic_inputs: Vec<(usize, &AnimatedGraphicAsset, f64, f64)> = Vec::new();
@@ -177,15 +209,18 @@ pub fn render_timeline_to_mp4(
         next_input_idx += 1;
     }
 
-    // Collect speech/dialogue audio from V1 video clips with volume > 0
-    let mut dialogue_inputs: Vec<(usize, &VideoClip)> = Vec::new();
+    // Collect speech/dialogue audio from V1 video clips with volume > 0 (supporting true J-cut audio pre-lap!)
+    let mut dialogue_inputs: Vec<(usize, &VideoClip, f64)> = Vec::new();
     for clip in &v1 {
         if clip.volume > 0.02 {
             if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
                 if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
-                    cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
+                    let speed = clip.speed.clamp(0.25, 4.0);
+                    let j_lead = effective_j_cut_lead(clip, speed);
+                    let seek_in = (clip.source_in - j_lead * speed).max(0.0);
+                    cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
                         .arg(&asset.path);
-                    dialogue_inputs.push((next_input_idx, *clip));
+                    dialogue_inputs.push((next_input_idx, *clip, j_lead));
                     next_input_idx += 1;
                 }
             }
@@ -194,6 +229,14 @@ pub fn render_timeline_to_mp4(
 
     let mut valid_audio: Vec<(usize, &crate::schema::AudioClip)> = Vec::new();
     for au in &timeline.audio_clips {
+        let track_muted = timeline
+            .track_states
+            .get(&format!("A{}", au.track))
+            .map(|s| s.muted)
+            .unwrap_or(false);
+        if track_muted {
+            continue;
+        }
         if let Some(asset) = asset_map.get(au.asset_id.as_str()) {
             if Path::new(&asset.path).exists() {
                 cmd.args(["-ss", &format!("{:.3}", au.source_in), "-i"])
@@ -207,70 +250,174 @@ pub fn render_timeline_to_mp4(
     let mut filter_parts: Vec<String> = Vec::new();
     let mut current_v = "[0:v]".to_string();
 
-    // Composite V2 B-Roll / Picture-in-Picture / Split-Screen tracks first (before global color look & cinema bars!)
-    for (i, (in_idx, clip)) in v2_inputs.iter().enumerate() {
-        let st = clip.timeline_start.max(0.0);
-        let en = (st + clip.duration).min(total_dur);
-        let is_pip = clip.layout == ClipLayout::Pip
-            || (clip.layout == ClipLayout::Full && clip.motion.end_scale <= 0.65);
-        let (pos, divider_box) = match clip.layout {
-            ClipLayout::SplitLeft => (
-                "x=0:y=0".to_string(),
-                Some(format!(
-                    ",drawbox=x={}:y=0:w=3:h=ih:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
-                    w / 2 - 1
-                )),
-            ),
-            ClipLayout::SplitRight => (
-                format!("x={}:y=0", w / 2),
-                Some(format!(
-                    ",drawbox=x={}:y=0:w=3:h=ih:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
-                    w / 2 - 1
-                )),
-            ),
-            ClipLayout::SplitTop => (
-                "x=0:y=0".to_string(),
-                Some(format!(
-                    ",drawbox=x=0:y={}:w=iw:h=3:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
-                    h / 2 - 1
-                )),
-            ),
-            ClipLayout::SplitBottom => (
-                format!("x=0:y={}", h / 2),
-                Some(format!(
-                    ",drawbox=x=0:y={}:w=iw:h=3:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
-                    h / 2 - 1
-                )),
-            ),
-            _ if is_pip => {
-                let s = clip.motion.end_scale.clamp(0.22, 0.55);
-                let px = ((clip.motion.end_x.clamp(0.15, 0.85) * w as f64) as i32
-                    - ((w as f64 * s * 0.5) as i32))
-                    .clamp(16, (w as i32 - (w as f64 * s) as i32 - 16).max(16));
-                let py = ((clip.motion.end_y.clamp(0.15, 0.85) * h as f64) as i32
-                    - ((h as f64 * s * 0.5) as i32))
-                    .clamp(16, (h as i32 - (h as f64 * s) as i32 - 16).max(16));
-                (format!("x={px}:y={py}"), None)
+    // Composite V2..Vn tracks & Adjustment Layers in ascending track order (before global finishing!)
+    for (i, entry) in upper_inputs.iter().enumerate() {
+        match entry {
+            UpperInput::Adjustment(clip) => {
+                let st = clip.timeline_start.max(0.0);
+                let en = (st + clip.duration).min(total_dur);
+                let mut adj_parts: Vec<String> = Vec::new();
+                if let Some(cg) = build_color_grade_filter(&clip.color) {
+                    adj_parts.push(cg);
+                }
+                if clip.blur > 0.02 {
+                    let sigma = (clip.blur.clamp(0.0, 1.0) * 18.0).max(1.0);
+                    adj_parts.push(format!("gblur=sigma={sigma:.1}"));
+                }
+                if clip.light_leak {
+                    adj_parts.push("colorbalance=rh=0.14:gh=0.06:bh=-0.08:rm=0.06:bm=-0.04".to_string());
+                }
+                if !adj_parts.is_empty() && en > st + 0.05 {
+                    let op = clip.opacity.clamp(0.05, 1.0);
+                    let adj_vf = adj_parts.join(",");
+                    let out_v = format!("[vadj_{i}]");
+                    if op < 0.99 {
+                        filter_parts.push(format!(
+                            "{current_v}split=2[adjb_{i}][adjf_{i}];[adjf_{i}]{adj_vf},format=rgba,colorchannelmixer=aa={op:.3}[adjg_{i}];[adjb_{i}][adjg_{i}]overlay=0:0:enable='between(t,{st:.3},{en:.3})'{out_v}"
+                        ));
+                    } else {
+                        filter_parts.push(format!(
+                            "{current_v}split=2[adjb_{i}][adjf_{i}];[adjf_{i}]{adj_vf}[adjg_{i}];[adjb_{i}][adjg_{i}]overlay=0:0:enable='between(t,{st:.3},{en:.3})'{out_v}"
+                        ));
+                    }
+                    current_v = out_v;
+                }
             }
-            _ => ("x=0:y=0".to_string(), None),
-        };
-        let out_v = format!("[vv2_{i}]");
-        let extra = divider_box.unwrap_or_default();
-        filter_parts.push(format!(
-            "{current_v}[{in_idx}:v]overlay={pos}:enable='between(t,{st:.3},{en:.3})':eof_action=pass{extra}{out_v}"
-        ));
-        current_v = out_v;
+            UpperInput::Media(in_idx, clip) => {
+                let st = clip.timeline_start.max(0.0);
+                let en = (st + clip.duration).min(total_dur);
+                let is_pip = clip.layout == ClipLayout::Pip
+                    || (clip.layout == ClipLayout::Full && clip.motion.end_scale <= 0.65);
+                let (pos, divider_box) = match clip.layout {
+                    ClipLayout::SplitLeft => (
+                        "x=0:y=0".to_string(),
+                        Some(format!(
+                            ",drawbox=x={}:y=0:w=3:h=ih:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
+                            w / 2 - 1
+                        )),
+                    ),
+                    ClipLayout::SplitRight => (
+                        format!("x={}:y=0", w / 2),
+                        Some(format!(
+                            ",drawbox=x={}:y=0:w=3:h=ih:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
+                            w / 2 - 1
+                        )),
+                    ),
+                    ClipLayout::SplitTop => (
+                        "x=0:y=0".to_string(),
+                        Some(format!(
+                            ",drawbox=x=0:y={}:w=iw:h=3:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
+                            h / 2 - 1
+                        )),
+                    ),
+                    ClipLayout::SplitBottom => (
+                        format!("x=0:y={}", h / 2),
+                        Some(format!(
+                            ",drawbox=x=0:y={}:w=iw:h=3:color=white@0.65:t=fill:enable='between(t,{st:.3},{en:.3})'",
+                            h / 2 - 1
+                        )),
+                    ),
+                    _ if is_pip => {
+                        let s = clip.motion.end_scale.clamp(0.22, 0.55);
+                        let px = ((clip.motion.end_x.clamp(0.15, 0.85) * w as f64) as i32
+                            - ((w as f64 * s * 0.5) as i32))
+                            .clamp(16, (w as i32 - (w as f64 * s) as i32 - 16).max(16));
+                        let py = ((clip.motion.end_y.clamp(0.15, 0.85) * h as f64) as i32
+                            - ((h as f64 * s * 0.5) as i32))
+                            .clamp(16, (h as i32 - (h as f64 * s) as i32 - 16).max(16));
+                        (format!("x={px}:y={py}"), None)
+                    }
+                    _ => ("x=0:y=0".to_string(), None),
+                };
+
+                // Optional per-layer compositing filters (Chroma Key, Mask, Rotation, Opacity)
+                let mut prep_parts: Vec<String> = Vec::new();
+                if let Some(ck) = &clip.chroma_key {
+                    if ck.enabled {
+                        let hex = ck.color_hex.trim().trim_start_matches('#');
+                        let safe_hex = if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            hex
+                        } else {
+                            "00b140"
+                        };
+                        let sim = ck.similarity.clamp(0.01, 0.65);
+                        let bld = ck.blend.clamp(0.0, 0.45);
+                        prep_parts.push(format!("chromakey=0x{safe_hex}:{sim:.3}:{bld:.3}"));
+                    }
+                }
+                if let Some(mask) = &clip.mask {
+                    match mask.shape {
+                        MaskShape::Circle => {
+                            prep_parts.push(
+                                "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-W/2,Y-H/2),min(W,H)/2),alpha(X,Y),0)'"
+                                    .to_string(),
+                            );
+                        }
+                        MaskShape::RoundedRect => {
+                            let rad = mask.radius.unwrap_or(28.0).clamp(4.0, 160.0);
+                            prep_parts.push(format!(
+                                "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(gt(max(0,abs(X-W/2)-(W/2-{rad:.1}))*max(0,abs(X-W/2)-(W/2-{rad:.1}))+max(0,abs(Y-H/2)-(H/2-{rad:.1}))*max(0,abs(Y-H/2)-(H/2-{rad:.1})),{r2:.1}),0,alpha(X,Y))'",
+                                r2 = rad * rad
+                            ));
+                        }
+                        MaskShape::SplitFeather => {
+                            prep_parts.push(
+                                "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip(1-(X/W-0.5)*4,0,1)'"
+                                    .to_string(),
+                            );
+                        }
+                        MaskShape::None => {}
+                    }
+                }
+                if clip.rotation_deg.abs() > 0.1 {
+                    let rad = clip.rotation_deg.to_radians();
+                    prep_parts.push(format!("rotate={rad:.5}:fillcolor=none"));
+                }
+                let eff_op = clip.opacity.clamp(0.0, 1.0);
+                if eff_op < 0.99 {
+                    prep_parts.push(format!("colorchannelmixer=aa={eff_op:.3}"));
+                }
+
+                let layer_ref = if !prep_parts.is_empty() {
+                    let prep_lbl = format!("[vprep_{i}]");
+                    filter_parts.push(format!(
+                        "[{in_idx}:v]format=rgba,{}{prep_lbl}",
+                        prep_parts.join(",")
+                    ));
+                    prep_lbl
+                } else {
+                    format!("[{in_idx}:v]")
+                };
+
+                let out_v = format!("[vv2_{i}]");
+                let extra = divider_box.unwrap_or_default();
+                let use_blend = !is_pip
+                    && clip.layout == ClipLayout::Full
+                    && prep_parts.is_empty()
+                    && clip.blend_mode != BlendMode::Normal;
+                if use_blend {
+                    let bmode = match clip.blend_mode {
+                        BlendMode::Screen => "screen",
+                        BlendMode::Multiply => "multiply",
+                        BlendMode::Overlay => "overlay",
+                        BlendMode::Lighten => "lighten",
+                        BlendMode::Normal => "normal",
+                    };
+                    filter_parts.push(format!(
+                        "{current_v}{layer_ref}blend=all_mode={bmode}:all_opacity={eff_op:.3}:enable='between(t,{st:.3},{en:.3})'{extra}{out_v}"
+                    ));
+                } else {
+                    filter_parts.push(format!(
+                        "{current_v}{layer_ref}overlay={pos}:enable='between(t,{st:.3},{en:.3})':eof_action=pass{extra}{out_v}"
+                    ));
+                }
+                current_v = out_v;
+            }
+        }
     }
 
-    // Global Cinematic Color Look + Subtle Vignette + Unified Film Grain + 2.39:1 Letterbox
-    if let Some(look_vf) = build_finishing_filter(
-        timeline.color_look,
-        timeline.vignette,
-        timeline.film_grain,
-        timeline.letterbox,
-        w,
-        h,
-    ) {
+    // Global Cinematic Color Look + Global LUT + Subtle Vignette + Unified Film Grain + 2.39:1 Letterbox
+    if let Some(look_vf) = build_finishing_filter(timeline, h) {
         filter_parts.push(format!("{current_v}{look_vf}[vlook]"));
         current_v = "[vlook]".to_string();
     }
@@ -295,8 +442,11 @@ pub fn render_timeline_to_mp4(
         current_v.as_str()
     };
 
-    // Audio Mix: V1 speech/dialogue (synced atempo + optional studio voice EQ) + ducked A2 soundtrack + optional procedural DSP SFX -> -14 LUFS
+    // Audio Mix: V1 speech/dialogue (true J-cut pre-lap + synced atempo + optional studio voice EQ)
+    //          + dynamically ducked A2 soundtrack (smooth attack/release around speech/VO windows)
+    //          + A1 voiceover + optional procedural DSP SFX -> -14 LUFS
     let has_dialogue = !dialogue_inputs.is_empty();
+    let duck_windows = collect_speech_duck_windows(timeline, &v1, &asset_map);
     let sfx_events = if timeline.sound_fx {
         collect_procedural_sfx_events(&v1, &timeline.overlays, total_dur)
     } else {
@@ -304,16 +454,16 @@ pub fn render_timeline_to_mp4(
     };
     let audio_map = if !valid_audio.is_empty() || has_dialogue || !sfx_events.is_empty() {
         let mut mixed_labels = Vec::new();
-        for (i, (in_idx, clip)) in dialogue_inputs.iter().enumerate() {
+        for (i, (in_idx, clip, j_lead)) in dialogue_inputs.iter().enumerate() {
             if clip.freeze_frame {
                 continue;
             }
-            let dur = clip.duration.max(0.2);
+            let dur = (clip.duration + *j_lead).max(0.2);
             let speed = clip.speed.clamp(0.25, 4.0);
             let src_dur = dur * speed;
             let fade = 0.10_f64.min(dur * 0.25);
             let fade_out_st = (dur - fade).max(0.0);
-            let delay_ms = (clip.timeline_start.max(0.0) * 1000.0).round() as u64;
+            let delay_ms = ((clip.timeline_start - *j_lead).max(0.0) * 1000.0).round() as u64;
             let label = format!("d{i}");
             let mut chain = format!("[{in_idx}:a]atrim=0:{src_dur:.3},asetpts=PTS-STARTPTS");
             if clip.reverse {
@@ -343,15 +493,35 @@ pub fn render_timeline_to_mp4(
             let fade_out = au.fade_out.clamp(0.0, dur * 0.4);
             let fade_out_start = (dur - fade_out).max(0.0);
             let delay_ms = (au.timeline_start.max(0.0) * 1000.0).round() as u64;
-            let effective_vol = if has_dialogue && au.duck_under_speech {
-                (au.volume * 0.30).clamp(0.08, 0.45)
-            } else {
-                au.volume.clamp(0.0, 2.0)
-            };
+            let base_vol = au.volume.clamp(0.0, 2.0);
             let label = format!("a{i}");
+            let vol_filter = if let Some(vkfs) = &au.volume_keyframes {
+                if !vkfs.is_empty() {
+                    let kf_expr = build_keyframe_expr(vkfs, base_vol);
+                    if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
+                        format!(
+                            "volume='{kf_expr}':eval=frame,{}",
+                            build_dynamic_duck_volume_filter(1.0, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+                        )
+                    } else {
+                        format!("volume='{kf_expr}':eval=frame")
+                    }
+                } else if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
+                    build_dynamic_duck_volume_filter(base_vol, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+                } else {
+                    format!("volume={base_vol:.3}")
+                }
+            } else if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
+                build_dynamic_duck_volume_filter(base_vol, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+            } else {
+                format!("volume={base_vol:.3}")
+            };
             let mut chain = format!(
-                "[{in_idx}:a]atrim=0:{dur:.3},asetpts=PTS-STARTPTS,volume={effective_vol:.3}"
+                "[{in_idx}:a]atrim=0:{dur:.3},asetpts=PTS-STARTPTS,{vol_filter}"
             );
+            if au.track == 1 && timeline.voice_enhance {
+                chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
+            }
             if fade_in > 0.01 {
                 chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.3}"));
             }
@@ -489,19 +659,25 @@ fn render_single_segment(
     };
 
     let mut post_fx = String::new();
+    if let Some(crop) = &clip.crop {
+        let l = crop.left.clamp(0.0, 0.45);
+        let r = crop.right.clamp(0.0, 0.45);
+        let t = crop.top.clamp(0.0, 0.45);
+        let b = crop.bottom.clamp(0.0, 0.45);
+        if l + r > 0.01 || t + b > 0.01 {
+            let cw_f = (1.0 - l - r).max(0.1);
+            let ch_f = (1.0 - t - b).max(0.1);
+            post_fx.push_str(&format!(
+                ",crop=iw*{cw_f:.4}:ih*{ch_f:.4}:iw*{l:.4}:ih*{t:.4},scale={w}:{h}:flags=lanczos"
+            ));
+        }
+    }
     if clip.flip_h {
         post_fx.push_str(",hflip");
     }
-    if (clip.color.brightness.abs() > 0.01)
-        || ((clip.color.contrast - 1.0).abs() > 0.01)
-        || ((clip.color.saturation - 1.0).abs() > 0.01)
-    {
-        post_fx.push_str(&format!(
-            ",eq=brightness={:.3}:contrast={:.3}:saturation={:.3}",
-            clip.color.brightness.clamp(-0.4, 0.4),
-            clip.color.contrast.clamp(0.6, 1.5),
-            clip.color.saturation.clamp(0.4, 1.6)
-        ));
+    if let Some(cg_vf) = build_color_grade_filter(&clip.color) {
+        post_fx.push(',');
+        post_fx.push_str(&cg_vf);
     }
     if clip.blur > 0.02 {
         let sigma = (clip.blur.clamp(0.0, 1.0) * 18.0).max(1.0);
@@ -615,6 +791,17 @@ fn render_single_segment(
                     "trim=start_frame=0:end_frame=1,loop=loop={}:size=1:start=0,setpts=N/({fps}*TB)",
                     frames.saturating_sub(1)
                 ));
+            } else if let Some((ramp_src_dur, ramp_setpts)) = clip
+                .speed_ramp
+                .as_ref()
+                .and_then(|r| build_speed_ramp_setpts(r, dur, speed))
+            {
+                chain_parts.push(format!("trim=0:{ramp_src_dur:.3},setpts=PTS-STARTPTS"));
+                if clip.reverse {
+                    chain_parts.push("reverse".to_string());
+                    chain_parts.push("setpts=PTS-STARTPTS".to_string());
+                }
+                chain_parts.push(ramp_setpts);
             } else {
                 let src_dur = (dur * speed).max(0.4);
                 chain_parts.push(format!("trim=0:{src_dur:.3},setpts=PTS-STARTPTS"));
@@ -626,25 +813,57 @@ fn render_single_segment(
                     chain_parts.push(format!("setpts=PTS/{speed:.3}"));
                 }
             }
+            if clip.stabilize && !clip.freeze_frame {
+                chain_parts.push("deshake=rx=16:ry=16:edge=mirror".to_string());
+            }
             if let Some((x0_frac, w_frac)) = baked_crop {
                 chain_parts.push(format!("crop=iw*{w_frac:.4}:ih:iw*{x0_frac:.4}:0"));
             }
             chain_parts.push(format!(
                 "scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,crop={w}:{h}"
             ));
+            let has_scale_kf = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.scale.as_ref())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let has_x_kf = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.x.as_ref())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let has_y_kf = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.y.as_ref())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
             let s0 = clip.motion.start_scale.clamp(1.0, 1.8);
             let s1 = clip.motion.end_scale.clamp(1.0, 1.8);
-            if s0 > 1.01 || s1 > 1.01 {
-                let ds = s1 - s0;
-                let sx = clip.motion.start_x.clamp(0.15, 0.85);
-                let ex = clip.motion.end_x.clamp(0.15, 0.85);
-                let sy = clip.motion.start_y.clamp(0.15, 0.85);
-                let ey = clip.motion.end_y.clamp(0.15, 0.85);
+            if s0 > 1.01 || s1 > 1.01 || has_scale_kf || has_x_kf || has_y_kf {
                 let d_safe = dur.max(0.2);
                 let t_expr = format!("(0.5-0.5*cos(PI*min(1,t/{d_safe:.3})))");
-                let z_expr = format!("({s0:.4}+({ds:.4})*{t_expr})");
-                let fx_expr = format!("({sx:.3}+({:.3})*{t_expr})", ex - sx);
-                let fy_expr = format!("({sy:.3}+({:.3})*{t_expr})", ey - sy);
+                let z_expr = if let Some(skf) = clip.keyframes.as_ref().and_then(|k| k.scale.as_ref()).filter(|v| !v.is_empty()) {
+                    format!("max(1.0,{})", build_keyframe_expr(skf, s0))
+                } else {
+                    format!("({s0:.4}+({:.4})*{t_expr})", s1 - s0)
+                };
+                let fx_expr = if let Some(xkf) = clip.keyframes.as_ref().and_then(|k| k.x.as_ref()).filter(|v| !v.is_empty()) {
+                    format!("clip({},0.05,0.95)", build_keyframe_expr(xkf, 0.5))
+                } else {
+                    let sx = clip.motion.start_x.clamp(0.15, 0.85);
+                    let ex = clip.motion.end_x.clamp(0.15, 0.85);
+                    format!("({sx:.3}+({:.3})*{t_expr})", ex - sx)
+                };
+                let fy_expr = if let Some(ykf) = clip.keyframes.as_ref().and_then(|k| k.y.as_ref()).filter(|v| !v.is_empty()) {
+                    format!("clip({},0.05,0.95)", build_keyframe_expr(ykf, 0.5))
+                } else {
+                    let sy = clip.motion.start_y.clamp(0.15, 0.85);
+                    let ey = clip.motion.end_y.clamp(0.15, 0.85);
+                    format!("({sy:.3}+({:.3})*{t_expr})", ey - sy)
+                };
                 chain_parts.push(format!(
                     "scale='trunc(iw*{z_expr}/2)*2:trunc(ih*{z_expr}/2)*2':eval=frame,crop={w}:{h}:'(iw-{w})*{fx_expr}':'(ih-{h})*{fy_expr}'"
                 ));
@@ -853,16 +1072,161 @@ fn collect_procedural_sfx_events(
     events
 }
 
-fn build_finishing_filter(
-    look: ColorLook,
-    vignette: bool,
-    film_grain: f64,
-    letterbox: bool,
-    _w: u32,
-    h: u32,
-) -> Option<String> {
+/// Evaluate a keyframe track numerically in Rust (matches TypeScript `evaluateKeyframeTrack`).
+fn eval_keyframes_num(points: &[KeyframePoint], t: f64, fallback: f64) -> f64 {
+    if points.is_empty() {
+        return fallback;
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    if sorted.len() == 1 || t <= sorted[0].time_sec {
+        return sorted[0].value;
+    }
+    let last = sorted.last().unwrap();
+    if t >= last.time_sec {
+        return last.value;
+    }
+    for win in sorted.windows(2) {
+        let a = &win[0];
+        let b = &win[1];
+        if t >= a.time_sec && t <= b.time_sec {
+            let span = (b.time_sec - a.time_sec).max(1e-4);
+            let u = ((t - a.time_sec) / span).clamp(0.0, 1.0);
+            let p = match b.easing {
+                EasingKind::Linear => u,
+                EasingKind::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
+                EasingKind::EaseInOut => 0.5 - 0.5 * (std::f64::consts::PI * u).cos(),
+            };
+            return a.value + (b.value - a.value) * p;
+        }
+    }
+    last.value
+}
+
+/// Integrate a variable SpeedRampSpec into `(required_source_dur, "setpts='...'")` for smooth time remapping.
+fn build_speed_ramp_setpts(
+    ramp: &SpeedRampSpec,
+    output_dur: f64,
+    fallback_speed: f64,
+) -> Option<(f64, String)> {
+    if ramp.points.len() < 2 || output_dur <= 0.2 {
+        return None;
+    }
+    let segs = 10usize;
+    let dt = output_dur / segs as f64;
+    let mut table: Vec<(f64, f64)> = Vec::with_capacity(segs + 1); // (src_t, out_t)
+    let mut src_acc = 0.0_f64;
+    table.push((0.0, 0.0));
+    let mut prev_v = eval_keyframes_num(&ramp.points, 0.0, fallback_speed).clamp(0.25, 4.0);
+    for i in 1..=segs {
+        let out_t = i as f64 * dt;
+        let cur_v = eval_keyframes_num(&ramp.points, out_t, fallback_speed).clamp(0.25, 4.0);
+        src_acc += ((prev_v + cur_v) * 0.5) * dt;
+        table.push((src_acc, out_t));
+        prev_v = cur_v;
+    }
+
+    // Build piecewise-linear inverse mapping: T (source seconds) -> out_t (output seconds)
+    let mut expr = format!("{output_dur:.4}");
+    for i in (0..segs).rev() {
+        let (s0, o0) = table[i];
+        let (s1, o1) = table[i + 1];
+        let ds = (s1 - s0).max(0.001);
+        let slope = (o1 - o0) / ds;
+        let seg_expr = format!("({o0:.4}+(T-{s0:.4})*{slope:.4})");
+        expr = format!("if(lte(T,{s1:.4}),{seg_expr},{expr})");
+    }
+    Some((src_acc.max(0.4), format!("setpts='({expr})/TB'")))
+}
+
+/// Build an FFmpeg expression (in local time `t`) evaluating a multi-point keyframe track.
+fn build_keyframe_expr(points: &[KeyframePoint], fallback: f64) -> String {
+    if points.is_empty() {
+        return format!("{fallback:.4}");
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    if sorted.len() == 1 {
+        return format!("{:.4}", sorted[0].value);
+    }
+    let mut expr = format!("{:.4}", sorted.last().unwrap().value);
+    for idx in (0..sorted.len() - 1).rev() {
+        let a = &sorted[idx];
+        let b = &sorted[idx + 1];
+        let span = (b.time_sec - a.time_sec).max(0.001);
+        let u = format!("clip((t-{:.3})/{span:.3},0,1)", a.time_sec);
+        let p = match b.easing {
+            EasingKind::Linear => u,
+            EasingKind::EaseOut => format!("(1-(1-{u})*(1-{u}))"),
+            EasingKind::EaseInOut => format!("(0.5-0.5*cos(PI*{u}))"),
+        };
+        let dv = b.value - a.value;
+        let seg_val = if dv.abs() < 1e-5 {
+            format!("{:.4}", a.value)
+        } else {
+            format!("({:.4}+({dv:.4})*{p})", a.value)
+        };
+        expr = format!("if(lte(t,{:.3}),{seg_val},{expr})", b.time_sec);
+    }
+    format!("if(lte(t,{:.3}),{:.4},{expr})", sorted[0].time_sec, sorted[0].value)
+}
+
+fn build_lut_preset_filter(lut: LutPreset) -> Option<&'static str> {
+    match lut {
+        LutPreset::None => None,
+        LutPreset::Kodak2383 => {
+            Some("colorbalance=rs=0.06:gs=0.02:bs=-0.06:rm=0.04:bm=-0.04:rh=0.03:bh=-0.03,eq=contrast=1.10:saturation=1.12")
+        }
+        LutPreset::FujiEternal => {
+            Some("colorbalance=rs=-0.03:gs=0.04:bs=0.02:gh=0.03:bh=0.02,eq=contrast=1.04:saturation=0.92")
+        }
+        LutPreset::CineTeal => {
+            Some("colorbalance=rs=-0.08:gs=0.03:bs=0.09:rh=0.08:gh=0.02:bh=-0.06,eq=contrast=1.12:saturation=1.14")
+        }
+        LutPreset::MutedDoc => Some("eq=contrast=1.06:saturation=0.76:brightness=-0.02"),
+        LutPreset::PastelFilm => {
+            Some("colorbalance=rs=0.04:gs=0.02:bs=0.01:rh=0.05:gh=0.02,eq=brightness=0.04:contrast=0.94:saturation=0.88")
+        }
+        LutPreset::HighContrastBw => Some("hue=s=0,eq=contrast=1.24:brightness=-0.03"),
+    }
+}
+
+fn build_color_grade_filter(c: &ColorGrade) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    match look {
+    let eff_bright = (c.brightness + c.exposure * 0.28 + c.shadows * 0.08).clamp(-0.45, 0.45);
+    let eff_contrast = (c.contrast + c.highlights * 0.10).clamp(0.55, 1.65);
+    let eff_sat = c.saturation.clamp(0.0, 2.0);
+    if eff_bright.abs() > 0.01 || (eff_contrast - 1.0).abs() > 0.01 || (eff_sat - 1.0).abs() > 0.01 {
+        parts.push(format!(
+            "eq=brightness={eff_bright:.3}:contrast={eff_contrast:.3}:saturation={eff_sat:.3}"
+        ));
+    }
+    if c.temperature.abs() > 0.02 || c.tint.abs() > 0.02 {
+        let rm = (c.temperature * 0.16).clamp(-0.25, 0.25);
+        let bm = (-c.temperature * 0.16).clamp(-0.25, 0.25);
+        let gm = (-c.tint * 0.14).clamp(-0.22, 0.22);
+        parts.push(format!("colorbalance=rm={rm:.3}:gm={gm:.3}:bm={bm:.3}"));
+    }
+    if let Some(lut_vf) = build_lut_preset_filter(c.lut_preset) {
+        parts.push(lut_vf.to_string());
+    }
+    if let Some(lp) = &c.lut_path {
+        let trimmed = lp.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            let escaped = trimmed.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+            parts.push(format!("lut3d=file='{escaped}'"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+fn build_finishing_filter(timeline: &Timeline, h: u32) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match timeline.color_look {
         ColorLook::Natural => {}
         ColorLook::WarmGolden => {
             parts.push("colorbalance=rs=0.05:gs=0.02:bs=-0.05:rm=0.04:bm=-0.04,eq=contrast=1.05:saturation=1.08".to_string());
@@ -877,14 +1241,24 @@ fn build_finishing_filter(
             parts.push("hue=s=0,eq=contrast=1.18:brightness=-0.02".to_string());
         }
     }
-    if vignette {
+    if let Some(lut_vf) = build_lut_preset_filter(timeline.lut_preset) {
+        parts.push(lut_vf.to_string());
+    }
+    if let Some(lp) = timeline.lut_path.as_deref() {
+        let trimmed = lp.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            let escaped = trimmed.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+            parts.push(format!("lut3d=file='{escaped}'"));
+        }
+    }
+    if timeline.vignette {
         parts.push("vignette=angle=PI/5".to_string());
     }
-    if film_grain > 0.02 {
-        let strength = (film_grain.clamp(0.0, 1.0) * 10.0).round().max(2.0) as u32;
+    if timeline.film_grain > 0.02 {
+        let strength = (timeline.film_grain.clamp(0.0, 1.0) * 10.0).round().max(2.0) as u32;
         parts.push(format!("noise=alls={strength}:allf=t"));
     }
-    if letterbox {
+    if timeline.letterbox {
         let bar_h = ((h as f64) * 0.105).round() as u32;
         if bar_h >= 12 {
             parts.push(format!(
@@ -1086,6 +1460,164 @@ pub fn export_fcpxml(timeline: &Timeline, assets: &[MediaAsset], out_path: &Path
     Ok(())
 }
 
+fn effective_j_cut_lead(clip: &VideoClip, speed: f64) -> f64 {
+    if clip.freeze_frame || clip.reverse || clip.j_cut_sec <= 0.02 {
+        return 0.0;
+    }
+    let max_from_source = (clip.source_in / speed.max(0.25)).max(0.0);
+    clip.j_cut_sec
+        .clamp(0.0, 1.0)
+        .min(clip.timeline_start.max(0.0))
+        .min(max_from_source)
+}
+
+/// Collect and merge timeline speech/voiceover intervals `[start, end]` for smooth dynamic music ducking.
+fn collect_speech_duck_windows(
+    timeline: &Timeline,
+    v1: &[&VideoClip],
+    asset_map: &HashMap<&str, &MediaAsset>,
+) -> Vec<(f64, f64)> {
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+
+    // 1. A1 Voiceover / detached dialogue tracks
+    for au in &timeline.audio_clips {
+        if au.track != 1 || au.volume <= 0.02 {
+            continue;
+        }
+        let a_start = au.timeline_start.max(0.0);
+        let a_end = a_start + au.duration.max(0.1);
+        if let Some(asset) = asset_map.get(au.asset_id.as_str()) {
+            if !asset.signals.speech_segments.is_empty() {
+                for seg in &asset.signals.speech_segments {
+                    if seg.end <= au.source_in || seg.start >= au.source_in + au.duration {
+                        continue;
+                    }
+                    let s = a_start + (seg.start - au.source_in).max(0.0);
+                    let e = a_start + (seg.end - au.source_in).min(au.duration);
+                    if e > s + 0.05 {
+                        raw.push((s, e));
+                    }
+                }
+                continue;
+            }
+        }
+        raw.push((a_start, a_end));
+    }
+
+    // 2. V1 clips with embedded audio
+    for clip in v1 {
+        if clip.volume <= 0.02 || clip.freeze_frame {
+            continue;
+        }
+        let Some(asset) = asset_map.get(clip.asset_id.as_str()) else {
+            continue;
+        };
+        if asset.kind != MediaKind::Video || !asset.has_audio {
+            continue;
+        }
+        let speed = clip.speed.clamp(0.25, 4.0);
+        let j_lead = effective_j_cut_lead(clip, speed);
+        let win_src_start = (clip.source_in - j_lead * speed).max(0.0);
+        let win_src_end = clip.source_in + clip.duration * speed;
+        let tl_base = (clip.timeline_start - j_lead).max(0.0);
+
+        if !asset.signals.speech_segments.is_empty() {
+            for seg in &asset.signals.speech_segments {
+                if seg.end <= win_src_start || seg.start >= win_src_end {
+                    continue;
+                }
+                let s = tl_base + ((seg.start - win_src_start).max(0.0) / speed);
+                let e = tl_base + ((seg.end.min(win_src_end) - win_src_start).max(0.0) / speed);
+                if e > s + 0.05 {
+                    raw.push((s, e));
+                }
+            }
+        } else {
+            raw.push((tl_base, clip.timeline_start + clip.duration));
+        }
+    }
+
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Merge overlapping windows or short pauses (< 0.55s) so music doesn't pump between words
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 0.55 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged.truncate(24);
+    merged
+}
+
+/// Build an FFmpeg `volume='...':eval=frame` filter with smooth 0.25s attack / 0.45s release ducking
+/// around active speech windows (instead of flat global attenuation!).
+fn build_dynamic_duck_volume_filter(
+    base_vol: f64,
+    duck_ratio: f64,
+    audio_start: f64,
+    audio_dur: f64,
+    windows: &[(f64, f64)],
+) -> String {
+    let duck_vol = (base_vol * duck_ratio).clamp(0.05, base_vol);
+    let drop_amt = base_vol - duck_vol;
+    if drop_amt <= 0.01 {
+        return format!("volume={base_vol:.3}");
+    }
+
+    // Filter windows overlapping this audio clip's local [0, audio_dur] span
+    let attack = 0.25_f64;
+    let release = 0.45_f64;
+    let local_wins: Vec<(f64, f64)> = windows
+        .iter()
+        .filter_map(|(ws, we)| {
+            let ls = ws - audio_start;
+            let le = we - audio_start;
+            if le + release <= 0.0 || ls - attack >= audio_dur {
+                None
+            } else {
+                Some((ls.max(0.0), le.min(audio_dur)))
+            }
+        })
+        .collect();
+
+    if local_wins.is_empty() {
+        return format!("volume={base_vol:.3}");
+    }
+
+    // For each speech window [s, e], build a smooth trapezoidal ducking envelope 0..1:
+    //   0 before s-attack, ramps linearly 0->1 over [s-attack, s], holds 1 over [s, e], ramps 1->0 over [e, e+release].
+    // Combine with max(...) so overlapping transitions stay clean and bounded in [0, 1].
+    let mut env_expr = String::from("0");
+    for (s, e) in &local_wins {
+        let s0 = (s - attack).max(0.0);
+        let e1 = e + release;
+        let ramp_in = if *s - s0 > 0.02 {
+            format!("clip((t-{s0:.3})/{:.3},0,1)", s - s0)
+        } else {
+            format!("gte(t,{s:.3})")
+        };
+        let ramp_out = format!("clip(({e1:.3}-t)/{release:.3},0,1)");
+        let w_env = format!("min({ramp_in},{ramp_out})");
+        env_expr = if env_expr == "0" {
+            w_env
+        } else {
+            format!("max({env_expr},{w_env})")
+        };
+    }
+
+    format!(
+        "volume='{base_vol:.3}-{drop_amt:.3}*({env_expr})':eval=frame"
+    )
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1124,6 +1656,118 @@ mod tests {
             rgb_glitch: 0.0,
             light_leak: false,
             zoom_punch: false,
+            j_cut_sec: 0.0,
+            ..VideoClip::default()
+        }
+    }
+
+    #[test]
+    fn phase2_keyframe_and_color_lut_expressions_are_valid_ffmpeg() {
+        let kfs = vec![
+            KeyframePoint { time_sec: 0.0, value: 0.3, easing: EasingKind::Linear },
+            KeyframePoint { time_sec: 1.0, value: 0.9, easing: EasingKind::EaseInOut },
+            KeyframePoint { time_sec: 2.0, value: 0.4, easing: EasingKind::EaseOut },
+        ];
+        let expr = build_keyframe_expr(&kfs, 1.0);
+        assert!(expr.contains("if(lte(t,"));
+
+        let cg = ColorGrade {
+            temperature: 0.35,
+            tint: -0.1,
+            exposure: 0.2,
+            lut_preset: LutPreset::Kodak2383,
+            ..ColorGrade::default()
+        };
+        let vf = build_color_grade_filter(&cg).unwrap();
+        assert!(vf.contains("colorbalance="));
+        assert!(vf.contains("eq="));
+
+        // Live FFmpeg sanity check on volume keyframe expression
+        let dir = tempdir().unwrap();
+        let out_wav = dir.path().join("kf.wav");
+        let af = format!("volume='{expr}':eval=frame");
+        if let Ok(st) = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-af", &af])
+            .arg(&out_wav)
+            .status()
+        {
+            assert!(st.success(), "FFmpeg rejected keyframe expr: {af}");
+        }
+
+        // Live FFmpeg sanity check on Phase 3 speed ramp setpts + deshake stabilization!
+        let ramp = SpeedRampSpec {
+            preset: Some("beat_drop".into()),
+            points: vec![
+                KeyframePoint { time_sec: 0.0, value: 2.5, easing: EasingKind::EaseOut },
+                KeyframePoint { time_sec: 0.8, value: 0.4, easing: EasingKind::EaseOut },
+                KeyframePoint { time_sec: 2.0, value: 1.0, easing: EasingKind::Linear },
+            ],
+        };
+        let (src_dur, setpts_vf) = build_speed_ramp_setpts(&ramp, 2.0, 1.0).unwrap();
+        assert!(src_dur > 1.5);
+        assert!(setpts_vf.starts_with("setpts='"));
+        let ramp_mp4 = dir.path().join("ramp.mp4");
+        let vf_test = format!("{setpts_vf},deshake=rx=16:ry=16:edge=mirror");
+        if let Ok(st) = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=24:duration=2.5",
+                "-vf",
+                &vf_test,
+                "-t",
+                "1.5",
+            ])
+            .arg(&ramp_mp4)
+            .status()
+        {
+            assert!(st.success(), "FFmpeg rejected speed_ramp/deshake filter: {vf_test}");
+        }
+    }
+
+    #[test]
+    fn dynamic_ducking_and_j_cut_helpers_produce_valid_ffmpeg_filter() {
+        let mut tl = Timeline::new("main", 1920, 1080, 30);
+        let mut c1 = mk_clip("c1", 4.0, TransitionKind::Cut, 0.0);
+        c1.volume = 0.0;
+        let mut c2 = mk_clip("c2", 4.0, TransitionKind::Cut, 0.0);
+        c2.timeline_start = 4.0;
+        c2.source_in = 1.5;
+        c2.volume = 1.0;
+        c2.j_cut_sec = 0.35;
+        tl.video_clips.push(c1);
+        tl.video_clips.push(c2);
+
+        let lead = effective_j_cut_lead(&tl.video_clips[1], 1.0);
+        assert!((lead - 0.35).abs() < 1e-6);
+
+        let vf = build_dynamic_duck_volume_filter(0.85, 0.28, 0.0, 10.0, &[(2.0, 5.0), (7.5, 9.0)]);
+        assert!(vf.starts_with("volume='0.850-"));
+        assert!(vf.ends_with("':eval=frame"));
+
+        // Verify FFmpeg actually parses & executes our dynamic volume expression without error!
+        let dir = tempdir().unwrap();
+        let out_wav = dir.path().join("ducked.wav");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-af",
+                &vf,
+            ])
+            .arg(&out_wav)
+            .status();
+        if let Ok(st) = status {
+            assert!(st.success(), "FFmpeg rejected dynamic ducking expression: {vf}");
         }
     }
 
@@ -1139,7 +1783,12 @@ mod tests {
     #[test]
     fn finishing_filter_and_fcpxml_export_work() {
         let dir = tempdir().unwrap();
-        let vf = build_finishing_filter(ColorLook::TealOrange, true, 0.3, true, 1920, 1080).unwrap();
+        let mut style_tl = Timeline::new("style", 1920, 1080, 30);
+        style_tl.color_look = ColorLook::TealOrange;
+        style_tl.vignette = true;
+        style_tl.film_grain = 0.3;
+        style_tl.letterbox = true;
+        let vf = build_finishing_filter(&style_tl, 1080).unwrap();
         assert!(vf.contains("colorbalance"));
         assert!(vf.contains("vignette"));
         assert!(vf.contains("noise="));

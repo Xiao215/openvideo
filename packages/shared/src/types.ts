@@ -27,6 +27,41 @@ export type ColorLook =
   | "cool_cinema"
   | "teal_orange"
   | "noir_bw";
+export type LutPreset =
+  | "none"
+  | "kodak_2383"
+  | "fuji_eternal"
+  | "cine_teal"
+  | "muted_doc"
+  | "pastel_film"
+  | "high_contrast_bw";
+export type BlendMode = "normal" | "screen" | "multiply" | "overlay" | "lighten";
+export type MaskShape = "none" | "rounded_rect" | "circle" | "split_feather";
+export type SpeedRampPreset =
+  | "none"
+  | "hero_slowmo"
+  | "beat_drop"
+  | "fast_in"
+  | "fast_out"
+  | "custom";
+export type MotionTemplateId =
+  | "chapter_card"
+  | "diagonal_split"
+  | "comparison_bars"
+  | "process_flow"
+  | "map_route"
+  | "bento_grid"
+  | "browser_window"
+  | "terminal_card"
+  | "photo_stack"
+  | "kinetic_title"
+  | "svg_draw_on";
+
+export interface SpeedRampSpec {
+  preset?: SpeedRampPreset;
+  /** Control points mapping clip-local time_sec -> instantaneous speed multiplier (0.25..4.0) */
+  points: KeyframePoint[];
+}
 export type OverlayKind =
   | "title"
   | "subtitle"
@@ -185,10 +220,70 @@ export interface MotionSpec {
   easing: EasingKind;
 }
 
+export interface KeyframePoint {
+  /** Local seconds from clip start (0..duration) */
+  time_sec: number;
+  value: number;
+  easing?: EasingKind;
+}
+
+export interface ClipKeyframes {
+  scale?: KeyframePoint[];
+  x?: KeyframePoint[];
+  y?: KeyframePoint[];
+  rotation_deg?: KeyframePoint[];
+  opacity?: KeyframePoint[];
+  blur?: KeyframePoint[];
+}
+
+export interface ClipCrop {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface ClipMask {
+  shape: MaskShape;
+  /** Corner radius in pixels for rounded_rect (default 24) */
+  radius?: number;
+  /** Soft edge feather 0..1 */
+  feather?: number;
+}
+
+export interface ChromaKeySpec {
+  enabled: boolean;
+  /** Hex key color (default "#00b140" green screen) */
+  color_hex: string;
+  /** Color match tolerance 0.01..0.6 (default 0.22) */
+  similarity: number;
+  /** Edge spill blend 0..0.4 (default 0.08) */
+  blend: number;
+}
+
+export interface TrackState {
+  muted?: boolean;
+  locked?: boolean;
+}
+
 export interface ColorGrade {
   brightness: number;
   contrast: number;
   saturation: number;
+  /** Warm (+1) / Cool (-1) white balance */
+  temperature?: number;
+  /** Magenta (+1) / Green (-1) tint */
+  tint?: number;
+  /** Exposure stops (-1..+1) */
+  exposure?: number;
+  /** Highlights lift/recovery (-1..+1) */
+  highlights?: number;
+  /** Shadows lift/crush (-1..+1) */
+  shadows?: number;
+  /** Curated built-in film LUT preset */
+  lut_preset?: LutPreset;
+  /** Optional local .cube 3D LUT file path */
+  lut_path?: string | null;
 }
 
 export interface VideoClip {
@@ -217,6 +312,26 @@ export interface VideoClip {
   zoom_punch?: boolean;
   /** Optional J-cut audio lead in seconds (0..1.0) so dialogue leads slightly into the cut */
   j_cut_sec?: number;
+  /** Phase 2 compositing: clip opacity 0..1 (default 1.0) */
+  opacity?: number;
+  /** Phase 2 compositing: rotation in degrees (-360..360) */
+  rotation_deg?: number;
+  /** Phase 2 compositing: blend mode over lower tracks */
+  blend_mode?: BlendMode;
+  /** Phase 2 compositing: normalized edge crop (0..0.45 per edge) */
+  crop?: ClipCrop;
+  /** Phase 2 compositing: shape / feather mask */
+  mask?: ClipMask;
+  /** Phase 2 compositing: green/blue screen chroma key */
+  chroma_key?: ChromaKeySpec;
+  /** Phase 2 multi-point keyframes (overrides static motion/opacity/blur when present) */
+  keyframes?: ClipKeyframes;
+  /** Phase 2 adjustment layer: applies this clip's color/LUT/blur/FX to all lower video tracks */
+  is_adjustment_layer?: boolean;
+  /** Phase 3 time remapping: smooth variable speed ramp curve */
+  speed_ramp?: SpeedRampSpec | null;
+  /** Phase 3 1-click handheld video stabilization */
+  stabilize?: boolean;
 }
 
 export interface AudioClip {
@@ -230,6 +345,8 @@ export interface AudioClip {
   fade_in: number;
   fade_out: number;
   duck_under_speech: boolean;
+  /** Phase 2 keyframed volume automation points (local time_sec -> volume 0..1.5) */
+  volume_keyframes?: KeyframePoint[];
 }
 
 export interface OverlayClip {
@@ -249,6 +366,10 @@ export interface OverlayClip {
   box_width?: number | null;
   box_height?: number | null;
   render_code?: string | null;
+  /** Phase 3 typed MOGRT-style Motion Template ID (auto-compiles to render_code + editable Inspector props) */
+  template_id?: MotionTemplateId | null;
+  /** Phase 3 structured editable properties for template_id */
+  template_props?: Record<string, unknown> | null;
 }
 
 export interface TimelineMarker {
@@ -265,12 +386,15 @@ export interface Timeline {
   height: number;
   fps: number;
   color_look?: ColorLook;
+  lut_preset?: LutPreset;
+  lut_path?: string | null;
   letterbox?: boolean;
   vignette?: boolean;
   film_grain?: number;
   chapter_bar?: boolean;
   sound_fx?: boolean;
   voice_enhance?: boolean;
+  track_states?: Record<string, TrackState>;
   video_clips: VideoClip[];
   audio_clips: AudioClip[];
   overlays: OverlayClip[];
@@ -293,6 +417,8 @@ export interface DiffHunk {
     width?: number;
     height?: number;
     color_look?: ColorLook;
+    lut_preset?: LutPreset;
+    lut_path?: string | null;
     letterbox?: boolean;
     vignette?: boolean;
     film_grain?: number;

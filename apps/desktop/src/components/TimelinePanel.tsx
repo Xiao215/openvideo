@@ -33,17 +33,30 @@ import {
 } from "lucide-react";
 import {
   assetById,
+  buildSpeedRampSpec,
+  compileMotionTemplateToCode,
+  evaluateKeyframeTrack,
+  hasNonDefaultColorGrade,
+  isMotionTemplateId,
+  LUT_PRESETS,
+  MOTION_TEMPLATES,
   timelineDuration,
+  upsertKeyframePoint,
   type AudioClip,
+  type BlendMode,
   type CaptionStyle,
   type ClipLayout,
   type ColorLook,
   type DiffHunk,
   type LintReport,
+  type LutPreset,
+  type MaskShape,
   type MediaAsset,
+  type MotionTemplateId,
   type OverlayAnimation,
   type OverlayClip,
   type OverlayKind,
+  type SpeedRampPreset,
   type Timeline,
   type TimelineDiff,
   type TimeRange,
@@ -110,6 +123,9 @@ interface TimelinePanelProps {
   onUpdateOverlay: (ov: OverlayClip) => void;
   onDeleteOverlay: (overlayId: string) => void;
   onColorLookChange: (look: ColorLook) => void;
+  onLutPresetChange?: (lut: LutPreset) => void;
+  onAddAdjustmentLayer?: (atTime: number) => void;
+  onToggleTrackMute?: (trackKey: string) => void;
   onToggleLetterbox: () => void;
   onToggleVignette: () => void;
   onToggleGrain: () => void;
@@ -180,6 +196,9 @@ export function TimelinePanel({
   onUpdateOverlay,
   onDeleteOverlay,
   onColorLookChange,
+  onLutPresetChange,
+  onAddAdjustmentLayer,
+  onToggleTrackMute,
   onToggleLetterbox,
   onToggleVignette,
   onToggleGrain,
@@ -240,6 +259,12 @@ export function TimelinePanel({
   const timelineOsDragDepthRef = useRef(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
+  const [clipColorOpen, setClipColorOpen] = useState(false);
+  const [clipKfOpen, setClipKfOpen] = useState(false);
+  const [tplPropsOpen, setTplPropsOpen] = useState(false);
+  const clipColorRef = useRef<HTMLDivElement | null>(null);
+  const clipKfRef = useRef<HTMLDivElement | null>(null);
+  const tplPropsRef = useRef<HTMLDivElement | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
     onScrubbingChange?.(isScrubbing);
@@ -420,6 +445,36 @@ export function TimelinePanel({
       window.removeEventListener("keydown", onKey, true);
     };
   }, [clipMoreOpen]);
+
+  useEffect(() => {
+    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-studio-select-portal]")) return;
+      if (clipColorOpen && clipColorRef.current && !clipColorRef.current.contains(target)) {
+        setClipColorOpen(false);
+      }
+      if (clipKfOpen && clipKfRef.current && !clipKfRef.current.contains(target)) {
+        setClipKfOpen(false);
+      }
+      if (tplPropsOpen && tplPropsRef.current && !tplPropsRef.current.contains(target)) {
+        setTplPropsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setClipColorOpen(false);
+        setClipKfOpen(false);
+        setTplPropsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [clipColorOpen, clipKfOpen, tplPropsOpen]);
 
   // Clicking or double-clicking a graphic on the video preview opens (and optionally focuses) its Graphic Inspector!
   useEffect(() => {
@@ -687,6 +742,22 @@ export function TimelinePanel({
         .sort((a, b) => a.timeline_start - b.timeline_start),
     [timeline]
   );
+  const extraVideoTracks = useMemo(() => {
+    const byTrack = new Map<number, VideoClip[]>();
+    for (const c of timeline?.video_clips ?? []) {
+      if (c.track >= 3) {
+        const list = byTrack.get(c.track) ?? [];
+        list.push(c);
+        byTrack.set(c.track, list);
+      }
+    }
+    return Array.from(byTrack.entries())
+      .sort((a, b) => b[0] - a[0])
+      .map(([track, clips]) => ({
+        track,
+        clips: clips.sort((a, b) => a.timeline_start - b.timeline_start),
+      }));
+  }, [timeline]);
 
   const selectedClip = useMemo(
     () => (timeline?.video_clips ?? []).find((c) => c.id === selectedClipId) ?? null,
@@ -971,6 +1042,7 @@ export function TimelinePanel({
 
   const activeStyleCount =
     (timeline?.color_look && timeline.color_look !== "natural" ? 1 : 0) +
+    (timeline?.lut_preset && timeline.lut_preset !== "none" ? 1 : 0) +
     (timeline?.letterbox ? 1 : 0) +
     (timeline?.vignette ? 1 : 0) +
     ((timeline?.film_grain ?? 0) > 0.05 ? 1 : 0) +
@@ -1195,6 +1267,22 @@ export function TimelinePanel({
                         onChange={(v) => onColorLookChange(v as ColorLook)}
                       />
                     </div>
+                    {onLutPresetChange && (
+                      <div className="toggle-row" style={{ marginTop: 4 }}>
+                        <span>Film LUT</span>
+                        <StudioSelect
+                          ariaLabel="Global Film LUT"
+                          align="right"
+                          minMenuWidth={150}
+                          value={timeline.lut_preset ?? "none"}
+                          options={Object.values(LUT_PRESETS).map((l) => ({
+                            value: l.id,
+                            label: l.label,
+                          }))}
+                          onChange={(v) => onLutPresetChange(v as LutPreset)}
+                        />
+                      </div>
+                    )}
                     <div className="popover-divider" />
                     <div className="toggle-row">
                       <span>2.39:1 Cinema Bars</span>
@@ -1250,9 +1338,43 @@ export function TimelinePanel({
                         testId="toggle-voice-eq-btn"
                       />
                     </div>
-                    {onColorMatchClips && v1.length >= 2 && (
+                    {onAddAdjustmentLayer && (
                       <>
                         <div className="popover-divider" />
+                        <button
+                          type="button"
+                          className="popover-action-btn"
+                          onClick={() => {
+                            onAddAdjustmentLayer(currentTime);
+                            setStyleMenuOpen(false);
+                          }}
+                          title="Add an Adjustment Layer over the playhead to grade multiple clips at once"
+                          data-testid="add-adjustment-layer-btn"
+                        >
+                          <Layers size={12} />
+                          <span>+ Adjustment Layer</span>
+                        </button>
+                      </>
+                    )}
+                    {onColorMatchClips && v1.length >= 2 && (
+                      <>
+                        {onLutPresetChange && (
+                      <div className="toggle-row" style={{ marginTop: 4 }}>
+                        <span>Film LUT</span>
+                        <StudioSelect
+                          ariaLabel="Global Film LUT"
+                          align="right"
+                          minMenuWidth={150}
+                          value={timeline.lut_preset ?? "none"}
+                          options={Object.values(LUT_PRESETS).map((l) => ({
+                            value: l.id,
+                            label: l.label,
+                          }))}
+                          onChange={(v) => onLutPresetChange(v as LutPreset)}
+                        />
+                      </div>
+                    )}
+                    <div className="popover-divider" />
                         <button
                           type="button"
                           className="popover-action-btn"
@@ -1270,7 +1392,23 @@ export function TimelinePanel({
                     )}
                     {hasSpeechVideo && (
                       <>
-                        <div className="popover-divider" />
+                        {onLutPresetChange && (
+                      <div className="toggle-row" style={{ marginTop: 4 }}>
+                        <span>Film LUT</span>
+                        <StudioSelect
+                          ariaLabel="Global Film LUT"
+                          align="right"
+                          minMenuWidth={150}
+                          value={timeline.lut_preset ?? "none"}
+                          options={Object.values(LUT_PRESETS).map((l) => ({
+                            value: l.id,
+                            label: l.label,
+                          }))}
+                          onChange={(v) => onLutPresetChange(v as LutPreset)}
+                        />
+                      </div>
+                    )}
+                    <div className="popover-divider" />
                         <button
                           type="button"
                           className="popover-action-btn"
@@ -1374,11 +1512,15 @@ export function TimelinePanel({
             onChange={(v) => onSetClipTransition(selectedClip.id, v as TransitionKind)}
           />
           <StudioSelect
-            ariaLabel="Clip speed"
+            ariaLabel="Clip speed or speed ramp"
             prefix="Speed:"
             direction="up"
-            minMenuWidth={105}
-            value={String(selectedClip.speed || 1)}
+            minMenuWidth={155}
+            value={
+              selectedClip.speed_ramp?.preset && selectedClip.speed_ramp.preset !== "none"
+                ? `ramp:${selectedClip.speed_ramp.preset}`
+                : String(selectedClip.speed || 1)
+            }
             options={[
               { value: "0.5", label: "0.5×" },
               { value: "0.75", label: "0.75×" },
@@ -1386,8 +1528,28 @@ export function TimelinePanel({
               { value: "1.4", label: "1.4×" },
               { value: "2", label: "2×" },
               { value: "4", label: "4×" },
+              { value: "ramp:beat_drop", label: "Ramp · Beat Drop" },
+              { value: "ramp:hero_slowmo", label: "Ramp · Hero Slow-Mo" },
+              { value: "ramp:fast_in", label: "Ramp · Fast In" },
+              { value: "ramp:fast_out", label: "Ramp · Fast Out" },
             ]}
-            onChange={(v) => onSetClipSpeed(selectedClip.id, Number(v))}
+            onChange={(v) => {
+              if (v.startsWith("ramp:")) {
+                const preset = v.slice(5) as SpeedRampPreset;
+                onUpdateClip({
+                  ...selectedClip,
+                  speed: 1,
+                  speed_ramp: buildSpeedRampSpec(preset, selectedClip.duration),
+                });
+              } else {
+                onUpdateClip({
+                  ...selectedClip,
+                  speed: Number(v),
+                  speed_ramp: null,
+                });
+                onSetClipSpeed(selectedClip.id, Number(v));
+              }
+            }}
           />
           {selectedClip.track === 2 && (
             <StudioSelect
@@ -1527,19 +1689,352 @@ export function TimelinePanel({
               </button>
             )}
 
-          {/* Clean upward "More" popover for secondary tweaks (Exposure, Flip, Rev, Freeze, Slip In, Duplicate) */}
+          {/* Clean upward "Color" popover (Temp, Tint, Exposure, Contrast, Sat, Film LUT) */}
+          <div ref={clipColorRef} style={{ position: "relative" }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                clipColorOpen || hasNonDefaultColorGrade(selectedClip.color)
+                  ? "toolbar-btn-active"
+                  : ""
+              }`}
+              onClick={() => {
+                setClipColorOpen((v) => !v);
+                setClipMoreOpen(false);
+                setClipKfOpen(false);
+              }}
+              title="Color grade & Film LUT"
+              data-testid="clip-color-popover-btn"
+            >
+              <Palette size={11} /> Color
+            </button>
+            {clipColorOpen && (
+              <div className="clip-more-popover" style={{ minWidth: 230 }} data-testid="clip-color-popover">
+                <div className="toggle-row">
+                  <span>Film LUT</span>
+                  <StudioSelect
+                    ariaLabel="Clip Film LUT"
+                    align="right"
+                    minMenuWidth={140}
+                    value={selectedClip.color.lut_preset ?? "none"}
+                    options={Object.values(LUT_PRESETS).map((l) => ({
+                      value: l.id,
+                      label: l.label,
+                    }))}
+                    onChange={(v) =>
+                      onUpdateClip({
+                        ...selectedClip,
+                        color: { ...selectedClip.color, lut_preset: v as LutPreset },
+                      })
+                    }
+                  />
+                </div>
+                {(
+                  [
+                    ["Temp", "temperature", -1, 1, 0.05, 0],
+                    ["Tint", "tint", -1, 1, 0.05, 0],
+                    ["Exposure", "exposure", -1, 1, 0.05, 0],
+                    ["Contrast", "contrast", 0.65, 1.45, 0.05, 1],
+                    ["Saturation", "saturation", 0, 1.8, 0.05, 1],
+                  ] as const
+                ).map(([lbl, field, minV, maxV, stepV, defV]) => {
+                  const val = Number(selectedClip.color[field] ?? defV);
+                  return (
+                    <div className="toggle-row" key={field} style={{ gap: 8 }}>
+                      <span style={{ minWidth: 62 }}>{lbl}</span>
+                      <input
+                        type="range"
+                        min={minV}
+                        max={maxV}
+                        step={stepV}
+                        value={val}
+                        onChange={(e) =>
+                          onUpdateClip({
+                            ...selectedClip,
+                            color: { ...selectedClip.color, [field]: Number(e.target.value) },
+                          })
+                        }
+                        style={{ flex: 1, accentColor: "var(--accent)" }}
+                      />
+                      <span style={{ fontSize: 10, minWidth: 32, textAlign: "right", color: "var(--text-2)" }}>
+                        {val.toFixed(2)}
+                      </span>
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
+                  onClick={() =>
+                    onUpdateClip({
+                      ...selectedClip,
+                      color: {
+                        brightness: 0,
+                        contrast: 1,
+                        saturation: 1,
+                        temperature: 0,
+                        tint: 0,
+                        exposure: 0,
+                        highlights: 0,
+                        shadows: 0,
+                        lut_preset: "none",
+                        lut_path: null,
+                      },
+                    })
+                  }
+                >
+                  Reset Color
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Clean upward Keyframes popover (inline ◆ diamonds without graph-editor bloat!) */}
+          <div ref={clipKfRef} style={{ position: "relative" }}>
+            {(() => {
+              const kfCount = selectedClip.keyframes
+                ? Object.values(selectedClip.keyframes).reduce(
+                    (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+                    0
+                  )
+                : 0;
+              const localPlayT = Math.max(
+                0,
+                Math.min(selectedClip.duration, currentTime - selectedClip.timeline_start)
+              );
+              return (
+                <>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${clipKfOpen || kfCount > 0 ? "toolbar-btn-active" : ""}`}
+                    onClick={() => {
+                      setClipKfOpen((v) => !v);
+                      setClipColorOpen(false);
+                      setClipMoreOpen(false);
+                    }}
+                    title="Add or edit keyframe animation points"
+                    data-testid="clip-keyframes-btn"
+                  >
+                    ◆{kfCount > 0 ? ` ${kfCount}` : ""}
+                  </button>
+                  {clipKfOpen && (
+                    <div className="clip-more-popover" style={{ minWidth: 225 }} data-testid="clip-keyframes-popover">
+                      <div className="popover-section-title">
+                        Keyframes @ {localPlayT.toFixed(1)}s
+                      </div>
+                      <button
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          const curScale = evaluateKeyframeTrack(
+                            selectedClip.keyframes?.scale,
+                            localPlayT,
+                            selectedClip.motion.end_scale || 1.15
+                          );
+                          const curX = evaluateKeyframeTrack(
+                            selectedClip.keyframes?.x,
+                            localPlayT,
+                            selectedClip.motion.end_x || 0.5
+                          );
+                          const curY = evaluateKeyframeTrack(
+                            selectedClip.keyframes?.y,
+                            localPlayT,
+                            selectedClip.motion.end_y || 0.5
+                          );
+                          onUpdateClip({
+                            ...selectedClip,
+                            keyframes: {
+                              ...(selectedClip.keyframes ?? {}),
+                              scale: upsertKeyframePoint(selectedClip.keyframes?.scale, localPlayT, curScale),
+                              x: upsertKeyframePoint(selectedClip.keyframes?.x, localPlayT, curX),
+                              y: upsertKeyframePoint(selectedClip.keyframes?.y, localPlayT, curY),
+                            },
+                          });
+                        }}
+                      >
+                        ◆ Drop Transform Keyframe Here
+                      </button>
+                      <button
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          const d = Math.max(1.2, selectedClip.duration);
+                          onUpdateClip({
+                            ...selectedClip,
+                            keyframes: {
+                              ...(selectedClip.keyframes ?? {}),
+                              scale: [
+                                { time_sec: 0, value: 1.0, easing: "ease_in_out" },
+                                { time_sec: Math.round(d * 0.35 * 10) / 10, value: 1.35, easing: "ease_in_out" },
+                                { time_sec: Math.round(d * 0.72 * 10) / 10, value: 1.35, easing: "linear" },
+                                { time_sec: Math.round(d * 10) / 10, value: 1.0, easing: "ease_out" },
+                              ],
+                            },
+                          });
+                        }}
+                      >
+                        ✦ Preset: Zoom In → Hold → Out
+                      </button>
+                      <button
+                        type="button"
+                        className="popover-action-btn"
+                        onClick={() => {
+                          const d = Math.max(0.8, selectedClip.duration);
+                          const f = Math.min(0.45, d * 0.25);
+                          onUpdateClip({
+                            ...selectedClip,
+                            keyframes: {
+                              ...(selectedClip.keyframes ?? {}),
+                              opacity: [
+                                { time_sec: 0, value: 0, easing: "ease_out" },
+                                { time_sec: Math.round(f * 100) / 100, value: 1, easing: "linear" },
+                                { time_sec: Math.round((d - f) * 100) / 100, value: 1, easing: "ease_in_out" },
+                                { time_sec: Math.round(d * 100) / 100, value: 0, easing: "ease_out" },
+                              ],
+                            },
+                          });
+                        }}
+                      >
+                        ✦ Preset: Smooth Fade In / Out
+                      </button>
+                      {kfCount > 0 && (
+                        <>
+                          <div className="popover-divider" />
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-red"
+                            style={{ width: "100%", justifyContent: "center" }}
+                            onClick={() => onUpdateClip({ ...selectedClip, keyframes: undefined })}
+                          >
+                            Clear Keyframes ({kfCount})
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Clean upward "More" popover for secondary tweaks (Compositing, Chroma Key, Exposure, Flip, Rev, Freeze, Slip In, Duplicate) */}
           <div ref={clipMoreRef} style={{ position: "relative" }}>
             <button
               type="button"
               className={`btn btn-sm ${clipMoreOpen ? "toolbar-btn-active" : ""}`}
-              onClick={() => setClipMoreOpen((v) => !v)}
-              title="More clip adjustments (Exposure, Flip, Reverse, Freeze, Slip In)"
+              onClick={() => {
+                setClipMoreOpen((v) => !v);
+                setClipColorOpen(false);
+                setClipKfOpen(false);
+              }}
+              title="Compositing, Chroma Key, Flip, Reverse, Freeze, Slip In"
               data-testid="clip-more-popover-btn"
             >
               <MoreHorizontal size={12} /> More
             </button>
             {clipMoreOpen && (
               <div className="clip-more-popover" data-testid="clip-more-popover">
+                <div className="toggle-row" style={{ gap: 8 }}>
+                  <span>Opacity</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={selectedClip.opacity ?? 1}
+                    onChange={(e) =>
+                      onUpdateClip({ ...selectedClip, opacity: Number(e.target.value) })
+                    }
+                    style={{ flex: 1, accentColor: "var(--accent)" }}
+                  />
+                  <span style={{ fontSize: 10, minWidth: 30, textAlign: "right" }}>
+                    {Math.round((selectedClip.opacity ?? 1) * 100)}%
+                  </span>
+                </div>
+                <div className="toggle-row" style={{ gap: 8 }}>
+                  <span>Rotate</span>
+                  <input
+                    type="range"
+                    min={-45}
+                    max={45}
+                    step={1}
+                    value={selectedClip.rotation_deg ?? 0}
+                    onChange={(e) =>
+                      onUpdateClip({ ...selectedClip, rotation_deg: Number(e.target.value) })
+                    }
+                    style={{ flex: 1, accentColor: "var(--accent)" }}
+                  />
+                  <span style={{ fontSize: 10, minWidth: 30, textAlign: "right" }}>
+                    {Math.round(selectedClip.rotation_deg ?? 0)}°
+                  </span>
+                </div>
+                {selectedClip.track >= 2 && !selectedClip.is_adjustment_layer && (
+                  <>
+                    <div className="toggle-row">
+                      <span>Blend</span>
+                      <StudioSelect
+                        ariaLabel="Blend mode"
+                        align="right"
+                        minMenuWidth={120}
+                        value={selectedClip.blend_mode ?? "normal"}
+                        options={[
+                          { value: "normal", label: "Normal" },
+                          { value: "screen", label: "Screen" },
+                          { value: "multiply", label: "Multiply" },
+                          { value: "overlay", label: "Overlay" },
+                          { value: "lighten", label: "Lighten" },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateClip({ ...selectedClip, blend_mode: v as BlendMode })
+                        }
+                      />
+                    </div>
+                    <div className="toggle-row">
+                      <span>Mask</span>
+                      <StudioSelect
+                        ariaLabel="Mask shape"
+                        align="right"
+                        minMenuWidth={125}
+                        value={selectedClip.mask?.shape ?? "none"}
+                        options={[
+                          { value: "none", label: "None" },
+                          { value: "rounded_rect", label: "Rounded" },
+                          { value: "circle", label: "Circle" },
+                          { value: "split_feather", label: "Soft Split" },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateClip({
+                            ...selectedClip,
+                            mask: {
+                              shape: v as MaskShape,
+                              radius: v === "rounded_rect" ? 28 : undefined,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="toggle-row">
+                      <span>Green Screen</span>
+                      <StudioSwitch
+                        checked={Boolean(selectedClip.chroma_key?.enabled)}
+                        onChange={() =>
+                          onUpdateClip({
+                            ...selectedClip,
+                            chroma_key: {
+                              enabled: !selectedClip.chroma_key?.enabled,
+                              color_hex: selectedClip.chroma_key?.color_hex ?? "#00b140",
+                              similarity: selectedClip.chroma_key?.similarity ?? 0.22,
+                              blend: selectedClip.chroma_key?.blend ?? 0.08,
+                            },
+                          })
+                        }
+                        ariaLabel="Green Screen Chroma Key"
+                      />
+                    </div>
+                  </>
+                )}
+                <div className="popover-divider" />
                 <div className="toggle-row">
                   <span>Exposure</span>
                   <div className="pill-group">
@@ -1600,6 +2095,19 @@ export function TimelinePanel({
                           })
                         }
                         ariaLabel="Freeze Frame"
+                      />
+                    </div>
+                    <div className="toggle-row">
+                      <span>Stabilize Handheld</span>
+                      <StudioSwitch
+                        checked={Boolean(selectedClip.stabilize)}
+                        onChange={() =>
+                          onUpdateClip({
+                            ...selectedClip,
+                            stabilize: !selectedClip.stabilize,
+                          })
+                        }
+                        ariaLabel="Stabilize Handheld Video"
                       />
                     </div>
                     <div className="toggle-row">
@@ -1693,25 +2201,150 @@ export function TimelinePanel({
           <StudioSelect
             ariaLabel="Overlay kind"
             direction="up"
-            value={selectedOverlay.kind}
+            value={
+              selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id)
+                ? `tpl:${selectedOverlay.template_id}`
+                : selectedOverlay.kind
+            }
             options={[
               { value: "kinetic_intro", label: "Kinetic Intro" },
               { value: "stinger_wipe", label: "Stinger Wipe" },
               { value: "chapter_bumper", label: "Chapter Bumper" },
               { value: "route_progress", label: "Route Progress" },
               { value: "viewfinder", label: "REC Viewfinder" },
-              { value: "custom_canvas", label: "Custom Code Anim" },
               { value: "title", label: "Title" },
               { value: "lower_third", label: "Lower-Third" },
               { value: "callout", label: "Callout Pointer" },
               { value: "stat_counter", label: "Stat Rollup" },
               { value: "spotlight", label: "Spotlight" },
               { value: "subtitle", label: "Subtitle Pill" },
+              ...Object.values(MOTION_TEMPLATES).map((tpl) => ({
+                value: `tpl:${tpl.id}`,
+                label: `Template · ${tpl.label}`,
+              })),
+              { value: "custom_canvas", label: "Custom Code Anim" },
             ]}
-            onChange={(v) =>
-              onUpdateOverlay({ ...selectedOverlay, kind: v as OverlayKind })
-            }
+            onChange={(v) => {
+              if (v.startsWith("tpl:")) {
+                const tid = v.slice(4) as MotionTemplateId;
+                const def = MOTION_TEMPLATES[tid];
+                const merged = {
+                  ...def.defaultProps,
+                  ...(selectedOverlay.text ? { title: selectedOverlay.text, label: selectedOverlay.text, headline: selectedOverlay.text } : {}),
+                };
+                onUpdateOverlay({
+                  ...selectedOverlay,
+                  kind: "custom_canvas",
+                  template_id: tid,
+                  template_props: merged,
+                  render_code: compileMotionTemplateToCode(tid, merged),
+                });
+              } else {
+                onUpdateOverlay({
+                  ...selectedOverlay,
+                  kind: v as OverlayKind,
+                  template_id: null,
+                  template_props: null,
+                });
+              }
+            }}
           />
+          {selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id) && (
+            <div ref={tplPropsRef} style={{ position: "relative" }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${tplPropsOpen ? "toolbar-btn-active" : ""}`}
+                onClick={() => setTplPropsOpen((v) => !v)}
+                title="Edit Motion Template properties"
+                data-testid="template-props-btn"
+              >
+                <SlidersHorizontal size={11} /> Props
+              </button>
+              {tplPropsOpen && (() => {
+                const tid = selectedOverlay.template_id!;
+                const def = MOTION_TEMPLATES[tid];
+                const curProps = { ...def.defaultProps, ...(selectedOverlay.template_props ?? {}) };
+                const patchProp = (key: string, val: unknown) => {
+                  const nextProps = { ...curProps, [key]: val };
+                  onUpdateOverlay({
+                    ...selectedOverlay,
+                    text:
+                      key === "title" || key === "headline" || key === "label"
+                        ? String(val || selectedOverlay.text).slice(0, 80)
+                        : selectedOverlay.text,
+                    template_props: nextProps,
+                    render_code: compileMotionTemplateToCode(tid, nextProps),
+                  });
+                };
+                return (
+                  <div className="clip-more-popover" style={{ minWidth: 250 }} data-testid="template-props-popover">
+                    <div className="popover-section-title">{def.label} Template</div>
+                    {def.fields.map((f) => (
+                      <div className="toggle-row" key={f.key} style={{ gap: 8 }}>
+                        <span style={{ minWidth: 74 }}>{f.label}</span>
+                        {f.type === "boolean" ? (
+                          <StudioSwitch
+                            checked={Boolean(curProps[f.key])}
+                            onChange={() => patchProp(f.key, !curProps[f.key])}
+                            ariaLabel={f.label}
+                          />
+                        ) : f.type === "select" && f.options ? (
+                          <StudioSelect
+                            ariaLabel={f.label}
+                            align="right"
+                            minMenuWidth={120}
+                            value={String(curProps[f.key] ?? f.options[0]!.value)}
+                            options={f.options}
+                            onChange={(nv) => patchProp(f.key, nv)}
+                          />
+                        ) : f.type === "number" ? (
+                          <input
+                            type="number"
+                            min={f.min}
+                            max={f.max}
+                            step={f.step ?? 1}
+                            value={Number(curProps[f.key] ?? 0)}
+                            onChange={(e) => patchProp(f.key, Number(e.target.value))}
+                            style={{ width: 78, padding: "2px 6px", fontSize: 11 }}
+                          />
+                        ) : f.type === "color" ? (
+                          <input
+                            type="color"
+                            value={String(curProps[f.key] || "#6ea8fe")}
+                            onChange={(e) => patchProp(f.key, e.target.value)}
+                            style={{ width: 32, height: 22, padding: 0, border: "none", background: "transparent" }}
+                          />
+                        ) : (
+                          <input
+                            type="text"
+                            value={String(curProps[f.key] ?? "")}
+                            onChange={(e) => patchProp(f.key, e.target.value)}
+                            style={{ flex: 1, minWidth: 110, padding: "2px 6px", fontSize: 11 }}
+                          />
+                        )}
+                      </div>
+                    ))}
+                    <div className="popover-divider" />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ width: "100%", justifyContent: "center" }}
+                      onClick={() => {
+                        onUpdateOverlay({
+                          ...selectedOverlay,
+                          template_id: null,
+                          template_props: null,
+                        });
+                        setTplPropsOpen(false);
+                      }}
+                    >
+                      Convert to Custom Code
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
           <StudioSelect
             ariaLabel="Overlay animation"
             direction="up"
@@ -2342,6 +2975,62 @@ export function TimelinePanel({
                 )}
               </div>
             </div>
+
+            {/* Dynamic Extra Upper Video Tracks (V3, V4, ... & Adjustment Layers — hidden when empty!) */}
+            {extraVideoTracks.map(({ track, clips: tClips }) => {
+              const tKey = `V${track}`;
+              const isMuted = Boolean(timeline?.track_states?.[tKey]?.muted);
+              return (
+                <div className="track-row" key={tKey} style={{ height: 34, opacity: isMuted ? 0.45 : 1 }}>
+                  <div
+                    className="track-label track-accent-v2"
+                    style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
+                    title={onToggleTrackMute ? `Click to ${isMuted ? "unmute" : "mute"} ${tKey}` : tKey}
+                    onClick={() => onToggleTrackMute?.(tKey)}
+                  >
+                    {tKey}{isMuted ? " ×" : ""}
+                  </div>
+                  <div
+                    className="track-lane"
+                    style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
+                    onPointerDown={handleEmptyLanePointerDown}
+                    onPointerMove={handleEmptyLanePointerMove}
+                    onPointerUp={handleEmptyLanePointerUp}
+                  >
+                    {tClips.map((clip) => (
+                      <div
+                        key={clip.id}
+                        className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
+                        style={{
+                          left: clip.timeline_start * pxPerSec,
+                          width: Math.max(14, clip.duration * pxPerSec - 2),
+                          background: clip.is_adjustment_layer
+                            ? "linear-gradient(180deg, rgba(168, 85, 247, 0.24), rgba(126, 34, 206, 0.14))"
+                            : "rgba(245, 182, 66, 0.16)",
+                          borderColor: clip.is_adjustment_layer
+                            ? "rgba(192, 132, 252, 0.55)"
+                            : "rgba(245, 182, 66, 0.42)",
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedOverlayId(null);
+                          setAudioSelected(false);
+                          onSelectClip(clip.id);
+                          onSeek(clip.timeline_start + 0.05);
+                        }}
+                      >
+                        <span
+                          className="clip-name"
+                          style={{ color: clip.is_adjustment_layer ? "#d8b4fe" : "var(--amber)" }}
+                        >
+                          {clip.is_adjustment_layer ? `ADJ · ${clip.label || "Grade"}` : clip.label || clip.asset_id}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
 
             <div className="track-row" style={{ height: v2.length > 0 ? 38 : 28 }}>
               <div className="track-label track-accent-v2">V2</div>

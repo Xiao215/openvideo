@@ -6,9 +6,48 @@ export type ChatContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string | ChatContentPart[];
+export interface ToolFunctionSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolDefinition {
+  type: "function";
+  function: ToolFunctionSpec;
+}
+
+export interface ToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export type ChatMessage =
+  | {
+      role: "system" | "user";
+      content: string | ChatContentPart[];
+    }
+  | {
+      role: "assistant";
+      content: string | null;
+      tool_calls?: ToolCall[];
+    }
+  | {
+      role: "tool";
+      tool_call_id: string;
+      name?: string;
+      content: string;
+    };
+
+export interface ToolCompletionResult {
+  content: string;
+  reasoning: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
 }
 
 export interface ObservedModelEvent {
@@ -343,6 +382,153 @@ export async function chatCompletionText(
       opts?.onReasoning?.(combinedReasoning);
     }
     return clean || rawContent;
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+export function isToolsUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return (
+    /API (?:400|404|422|501):/i.test(msg) &&
+    /tool|function|unsupported|not support|invalid.*param|unknown.*field|schema/i.test(msg)
+  );
+}
+
+export async function chatCompletionWithTools(
+  cfg: OpenAiConfig,
+  messages: ChatMessage[],
+  tools: ToolDefinition[],
+  opts?: {
+    modelOverride?: string;
+    maxTokens?: number;
+    toolChoice?: "auto" | "none" | "required";
+    signal?: AbortSignal;
+    onReasoning?: (reasoning: string) => void;
+  }
+): Promise<ToolCompletionResult> {
+  if (!cfg.baseUrl.trim()) {
+    throw new Error("OpenAI-compatible API Base URL is not configured.");
+  }
+  const url = `${normalizeBaseUrl(cfg.baseUrl)}/chat/completions`;
+  const payload: Record<string, unknown> = {
+    model: opts?.modelOverride || cfg.model || "sonnet",
+    messages,
+    max_tokens: opts?.maxTokens ?? 4096,
+  };
+  if (tools.length > 0) {
+    payload.tools = tools;
+    payload.tool_choice = opts?.toolChoice ?? "auto";
+  }
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(
+    () => controller.abort(),
+    cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  );
+
+  try {
+    const res = shouldUseLocalDevProxy()
+      ? await fetch("/api/ai/proxy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            url,
+            method: "POST",
+            apiKey: cfg.apiKey.trim(),
+            payload,
+          }),
+        })
+      : await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`API ${res.status}: ${errText.slice(0, 320)}`);
+    }
+
+    const body = (await res.json()) as {
+      model?: string;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            id?: string;
+            type?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+    };
+    const reportedModel =
+      (typeof body.model === "string" && body.model.trim()) ||
+      res.headers?.get("openai-model")?.trim() ||
+      res.headers?.get("x-model")?.trim() ||
+      "";
+    if (reportedModel) {
+      notifyObservedModel({
+        requestedModel: String(payload.model),
+        resolvedModel: reportedModel,
+        baseUrl: normalizeBaseUrl(cfg.baseUrl),
+        isOverride: Boolean(opts?.modelOverride && opts.modelOverride !== cfg.model),
+      });
+    }
+
+    const choice = body.choices?.[0];
+    const msg = choice?.message;
+    const rawContent = typeof msg?.content === "string" ? msg.content : "";
+    const { clean, reasoning: tagReasoning } = stripThinkTags(rawContent);
+    const providerReasoning = (msg?.reasoning_content || msg?.reasoning || "").trim();
+    const combinedReasoning = [providerReasoning, tagReasoning].filter(Boolean).join("\n\n").trim();
+    if (combinedReasoning) {
+      opts?.onReasoning?.(combinedReasoning);
+    }
+
+    const toolCalls: ToolCall[] = Array.isArray(msg?.tool_calls)
+      ? msg!.tool_calls
+          .filter((tc) => tc && tc.function && typeof tc.function.name === "string" && tc.function.name.trim())
+          .map((tc, idx) => ({
+            id: typeof tc.id === "string" && tc.id.trim() ? tc.id : `call_${Date.now()}_${idx}`,
+            type: "function" as const,
+            function: {
+              name: tc.function!.name!.trim(),
+              arguments:
+                typeof tc.function!.arguments === "string"
+                  ? tc.function!.arguments
+                  : JSON.stringify(tc.function!.arguments ?? {}),
+            },
+          }))
+      : [];
+
+    if (!clean && !rawContent && toolCalls.length === 0) {
+      throw new Error("Model returned an empty response.");
+    }
+
+    return {
+      content: clean || rawContent,
+      reasoning: combinedReasoning,
+      toolCalls,
+      finishReason: choice?.finish_reason,
+    };
   } finally {
     clearTimeout(timer);
     opts?.signal?.removeEventListener("abort", onExternalAbort);

@@ -240,11 +240,138 @@ pub enum ColorLook {
     NoirBw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LutPreset {
+    #[default]
+    None,
+    Kodak2383,
+    FujiEternal,
+    CineTeal,
+    MutedDoc,
+    PastelFilm,
+    HighContrastBw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Screen,
+    Multiply,
+    Overlay,
+    Lighten,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskShape {
+    #[default]
+    None,
+    RoundedRect,
+    Circle,
+    SplitFeather,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyframePoint {
+    pub time_sec: f64,
+    pub value: f64,
+    #[serde(default = "default_easing")]
+    pub easing: EasingKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ClipKeyframes {
+    #[serde(default)]
+    pub scale: Option<Vec<KeyframePoint>>,
+    #[serde(default)]
+    pub x: Option<Vec<KeyframePoint>>,
+    #[serde(default)]
+    pub y: Option<Vec<KeyframePoint>>,
+    #[serde(default)]
+    pub rotation_deg: Option<Vec<KeyframePoint>>,
+    #[serde(default)]
+    pub opacity: Option<Vec<KeyframePoint>>,
+    #[serde(default)]
+    pub blur: Option<Vec<KeyframePoint>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ClipCrop {
+    #[serde(default)]
+    pub top: f64,
+    #[serde(default)]
+    pub right: f64,
+    #[serde(default)]
+    pub bottom: f64,
+    #[serde(default)]
+    pub left: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ClipMask {
+    #[serde(default)]
+    pub shape: MaskShape,
+    #[serde(default)]
+    pub radius: Option<f64>,
+    #[serde(default)]
+    pub feather: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChromaKeySpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_chroma_hex")]
+    pub color_hex: String,
+    #[serde(default = "default_chroma_sim")]
+    pub similarity: f64,
+    #[serde(default = "default_chroma_blend")]
+    pub blend: f64,
+}
+
+fn default_chroma_hex() -> String {
+    "#00b140".to_string()
+}
+fn default_chroma_sim() -> f64 {
+    0.22
+}
+fn default_chroma_blend() -> f64 {
+    0.08
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TrackState {
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorGrade {
+    #[serde(default)]
     pub brightness: f64,
+    #[serde(default = "default_one")]
     pub contrast: f64,
+    #[serde(default = "default_one")]
     pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default)]
+    pub tint: f64,
+    #[serde(default)]
+    pub exposure: f64,
+    #[serde(default)]
+    pub highlights: f64,
+    #[serde(default)]
+    pub shadows: f64,
+    #[serde(default)]
+    pub lut_preset: LutPreset,
+    #[serde(default)]
+    pub lut_path: Option<String>,
 }
 
 impl Default for ColorGrade {
@@ -253,8 +380,23 @@ impl Default for ColorGrade {
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            exposure: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            lut_preset: LutPreset::None,
+            lut_path: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedRampSpec {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub points: Vec<KeyframePoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +443,69 @@ pub struct VideoClip {
     pub light_leak: bool,
     #[serde(default)]
     pub zoom_punch: bool,
+    #[serde(default)]
+    pub j_cut_sec: f64,
+    #[serde(default = "default_one")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub crop: Option<ClipCrop>,
+    #[serde(default)]
+    pub mask: Option<ClipMask>,
+    #[serde(default)]
+    pub chroma_key: Option<ChromaKeySpec>,
+    #[serde(default)]
+    pub keyframes: Option<ClipKeyframes>,
+    #[serde(default)]
+    pub is_adjustment_layer: bool,
+    #[serde(default)]
+    pub speed_ramp: Option<SpeedRampSpec>,
+    #[serde(default)]
+    pub stabilize: bool,
+}
+
+impl Default for VideoClip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            asset_id: String::new(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 3.0,
+            source_in: 0.0,
+            motion: MotionSpec::default(),
+            transition_in: TransitionKind::Cut,
+            transition_sec: 0.0,
+            color: ColorGrade::default(),
+            speed: 1.0,
+            volume: 1.0,
+            label: String::new(),
+            alternatives: Vec::new(),
+            reverse: false,
+            flip_h: false,
+            blur: 0.0,
+            freeze_frame: false,
+            layout: ClipLayout::Full,
+            camera_shake: 0.0,
+            rgb_glitch: 0.0,
+            light_leak: false,
+            zoom_punch: false,
+            j_cut_sec: 0.0,
+            opacity: 1.0,
+            rotation_deg: 0.0,
+            blend_mode: BlendMode::Normal,
+            crop: None,
+            mask: None,
+            chroma_key: None,
+            keyframes: None,
+            is_adjustment_layer: false,
+            speed_ramp: None,
+            stabilize: false,
+        }
+    }
 }
 
 fn default_track_one() -> u8 {
@@ -331,6 +536,8 @@ pub struct AudioClip {
     pub fade_out: f64,
     #[serde(default = "default_true")]
     pub duck_under_speech: bool,
+    #[serde(default)]
+    pub volume_keyframes: Option<Vec<KeyframePoint>>,
 }
 
 fn default_track_two() -> u8 {
@@ -392,6 +599,10 @@ pub struct OverlayClip {
     pub box_height: Option<f64>,
     #[serde(default)]
     pub render_code: Option<String>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub template_props: Option<serde_json::Value>,
 }
 
 fn default_half() -> f64 {
@@ -428,6 +639,10 @@ pub struct Timeline {
     #[serde(default)]
     pub color_look: ColorLook,
     #[serde(default)]
+    pub lut_preset: LutPreset,
+    #[serde(default)]
+    pub lut_path: Option<String>,
+    #[serde(default)]
     pub letterbox: bool,
     #[serde(default)]
     pub vignette: bool,
@@ -439,6 +654,8 @@ pub struct Timeline {
     pub sound_fx: bool,
     #[serde(default)]
     pub voice_enhance: bool,
+    #[serde(default)]
+    pub track_states: BTreeMap<String, TrackState>,
     #[serde(default)]
     pub video_clips: Vec<VideoClip>,
     #[serde(default)]
@@ -459,12 +676,15 @@ impl Timeline {
             height,
             fps,
             color_look: ColorLook::Natural,
+            lut_preset: LutPreset::None,
+            lut_path: None,
             letterbox: false,
             vignette: false,
             film_grain: 0.0,
             chapter_bar: false,
             sound_fx: false,
             voice_enhance: false,
+            track_states: BTreeMap::new(),
             video_clips: Vec::new(),
             audio_clips: Vec::new(),
             overlays: Vec::new(),
@@ -523,6 +743,10 @@ pub struct StylePatch {
     pub height: Option<u32>,
     #[serde(default)]
     pub color_look: Option<ColorLook>,
+    #[serde(default)]
+    pub lut_preset: Option<LutPreset>,
+    #[serde(default)]
+    pub lut_path: Option<String>,
     #[serde(default)]
     pub letterbox: Option<bool>,
     #[serde(default)]

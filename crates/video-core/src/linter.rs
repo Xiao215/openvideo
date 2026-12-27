@@ -519,6 +519,8 @@ mod tests {
             rgb_glitch: 0.0,
             light_leak: false,
             zoom_punch: false,
+            j_cut_sec: 0.0,
+            ..VideoClip::default()
         });
         tl.video_clips.push(VideoClip {
             id: "c2".into(),
@@ -544,6 +546,8 @@ mod tests {
             rgb_glitch: 0.0,
             light_leak: false,
             zoom_punch: false,
+            j_cut_sec: 0.0,
+            ..VideoClip::default()
         });
         tl.audio_clips.push(AudioClip {
             id: "au1".into(),
@@ -556,6 +560,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             duck_under_speech: true,
+            volume_keyframes: None,
         });
 
         let assets = vec![
@@ -671,6 +676,8 @@ mod tests {
             rgb_glitch: 0.0,
             light_leak: false,
             zoom_punch: false,
+            j_cut_sec: 0.0,
+            ..VideoClip::default()
         });
         tl.overlays.push(OverlayClip {
             id: "ov1".into(),
@@ -689,6 +696,8 @@ mod tests {
             box_width: None,
             box_height: None,
             render_code: None,
+            template_id: None,
+            template_props: None,
         });
         tl.overlays.push(OverlayClip {
             id: "ov2".into(),
@@ -707,6 +716,8 @@ mod tests {
             box_width: None,
             box_height: None,
             render_code: None,
+            template_id: None,
+            template_props: None,
         });
         let assets = vec![MediaAsset {
             id: "p01".into(),

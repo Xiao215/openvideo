@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import { Upload } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
-  applyInlineRangeEdit,
   assembleTimelineFromPlan,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
@@ -41,10 +40,8 @@ import {
   listOpenAiModels,
   materializeDiff,
   mergeSessionMemoryDeterministic,
-  needsResourceScout,
   normalizeBaseUrl,
   pickInspectionTimestamps,
-  planResourceScoutTasks,
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
   renderSessionMemoryMarkdown,
@@ -52,6 +49,7 @@ import {
   resolveActiveModelName,
   resolveAllHunks,
   resolveEffectiveSettings,
+  runDirectorAgentLoop,
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
   selectBestResourceCandidate,
@@ -65,7 +63,6 @@ import {
   syncTimelineAndSubtitlesToVoiceover,
   tightenSpeechTimeline,
   timelineDuration,
-  wantsResourcePicker,
   type AgentMessage,
   type AgentThinkingStep,
   type AgentThinkingTrace,
@@ -76,16 +73,17 @@ import {
   type ChatAttachment,
   type ColorLook,
   type ConnectorConfig,
+  type DirectorHostHooks,
   type DuelCard,
   type FocalPoint,
   type HighlightCandidate,
+  type LutPreset,
   type MediaAsset,
   type OpenAiConfig,
   type OverlayClip,
   type Project,
   type ProjectSettingsOverride,
   type ResourceCandidate,
-  type ResourcePickerGroup,
   type ResourcePickerPayload,
   type SessionMemory,
   type SettingsTabId,
@@ -104,6 +102,7 @@ import {
 import {
   addAudioUrl,
   analyzeReferenceVideo,
+  callMcpToolApi,
   createBlankProject,
   exportFcpxml,
   getHealth,
@@ -136,22 +135,35 @@ import {
   OpenFolderModal,
   ShortcutsModal,
 } from "./components/Modals";
-import { PreviewCanvas, type PreviewCanvasHandle } from "./components/PreviewCanvas";
+import { PreviewCanvas, type PinnedTarget, type PreviewCanvasHandle } from "./components/PreviewCanvas";
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
 import {
+  APP_VERSION,
   createAppUpdaterController,
+  defaultUpdateChannelForVersion,
   type AppUpdateState,
   type AppUpdaterController,
 } from "./utils/appUpdater";
 
 function loadInitialSettingsFromStorage(): AppSettings {
+  const defaultChannel = defaultUpdateChannelForVersion(APP_VERSION);
   try {
     const unifiedRaw = localStorage.getItem("openvideo.settings");
     if (unifiedRaw) {
-      return sanitizeAppSettings(JSON.parse(unifiedRaw));
+      const parsed = JSON.parse(unifiedRaw) as Record<string, unknown>;
+      const hasExplicitChannel =
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.updates &&
+        typeof parsed.updates === "object" &&
+        "channel" in (parsed.updates as Record<string, unknown>);
+      const clean = sanitizeAppSettings(parsed);
+      return hasExplicitChannel
+        ? clean
+        : { ...clean, updates: { ...clean.updates, channel: defaultChannel } };
     }
     // One-time migration from legacy individual localStorage keys
     const legacyAiRaw = localStorage.getItem("cutgraph.aiConfig");
@@ -183,9 +195,16 @@ function loadInitialSettingsFromStorage(): AppSettings {
         pexelsApiKey: legacyPexels,
         pixabayApiKey: legacyPixabay,
       },
+      updates: {
+        ...DEFAULT_APP_SETTINGS.updates,
+        channel: defaultChannel,
+      },
     });
   } catch {
-    return DEFAULT_APP_SETTINGS;
+    return {
+      ...DEFAULT_APP_SETTINGS,
+      updates: { ...DEFAULT_APP_SETTINGS.updates, channel: defaultChannel },
+    };
   }
 }
 
@@ -1873,6 +1892,174 @@ export default function App() {
     []
   );
 
+  const stampPinsOnImageDataUrl = useCallback(
+    async (dataUrl: string, pins: PinnedTarget[]): Promise<string> => {
+      if (!dataUrl || pins.length === 0) return dataUrl;
+      return new Promise<string>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const w = img.naturalWidth || 960;
+            const h = img.naturalHeight || 540;
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              resolve(dataUrl);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, w, h);
+            const scale = Math.max(0.75, Math.min(1.6, w / 960));
+            for (const pin of pins) {
+              const px = Math.max(6, Math.min(w - 6, pin.x * w));
+              const py = Math.max(6, Math.min(h - 6, pin.y * h));
+              const ringR = Math.round(18 * scale);
+
+              ctx.save();
+              // Outer dark halo + crisp hollow target ring so exact pixels at (px, py) stay 100% visible
+              ctx.beginPath();
+              ctx.arc(px, py, ringR, 0, Math.PI * 2);
+              ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+              ctx.lineWidth = Math.max(4, 5 * scale);
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.arc(px, py, ringR, 0, Math.PI * 2);
+              ctx.strokeStyle = "#5b8cff";
+              ctx.lineWidth = Math.max(2.5, 3 * scale);
+              ctx.stroke();
+
+              // Precision crosshair ticks outside the ring + tiny center dot
+              const tickIn = ringR + 2 * scale;
+              const tickOut = ringR + 9 * scale;
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = Math.max(1.5, 2 * scale);
+              for (const [dx, dy] of [
+                [1, 0],
+                [-1, 0],
+                [0, 1],
+                [0, -1],
+              ] as const) {
+                ctx.beginPath();
+                ctx.moveTo(px + dx * tickIn, py + dy * tickIn);
+                ctx.lineTo(px + dx * tickOut, py + dy * tickOut);
+                ctx.stroke();
+              }
+
+              ctx.beginPath();
+              ctx.arc(px, py, Math.max(2.2, 2.6 * scale), 0, Math.PI * 2);
+              ctx.fillStyle = "#ff4d6d";
+              ctx.fill();
+
+              // Offset pill badge ("Pin 1") with thin leader line so the VLM reads the exact index clearly
+              const label = `Pin ${pin.index}`;
+              const fontPx = Math.round(13 * scale);
+              ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+              const tw = ctx.measureText(label).width;
+              const padX = Math.round(8 * scale);
+              const badgeW = tw + padX * 2;
+              const badgeH = Math.round(22 * scale);
+              const placeLeft = px + ringR + 12 * scale + badgeW > w - 8;
+              const placeBelow = py - ringR - 8 * scale - badgeH < 8;
+              const bx = Math.max(
+                8,
+                Math.min(
+                  w - badgeW - 8,
+                  placeLeft ? px - ringR - 12 * scale - badgeW : px + ringR + 12 * scale
+                )
+              );
+              const by = Math.max(
+                8,
+                Math.min(
+                  h - badgeH - 8,
+                  placeBelow ? py + ringR + 8 * scale : py - ringR - 8 * scale - badgeH
+                )
+              );
+
+              const anchorX = placeLeft ? bx + badgeW : bx;
+              const anchorY = by + badgeH / 2;
+              const angle = Math.atan2(anchorY - py, anchorX - px);
+              ctx.beginPath();
+              ctx.moveTo(px + Math.cos(angle) * ringR, py + Math.sin(angle) * ringR);
+              ctx.lineTo(anchorX, anchorY);
+              ctx.strokeStyle = "#5b8cff";
+              ctx.lineWidth = Math.max(1.5, 2 * scale);
+              ctx.stroke();
+
+              const br = Math.round(6 * scale);
+              ctx.beginPath();
+              ctx.roundRect(bx, by, badgeW, badgeH, br);
+              ctx.fillStyle = "rgba(12, 16, 26, 0.9)";
+              ctx.fill();
+              ctx.strokeStyle = "#5b8cff";
+              ctx.lineWidth = Math.max(1.5, 1.8 * scale);
+              ctx.stroke();
+
+              ctx.fillStyle = "#ffffff";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(label, bx + badgeW / 2, by + badgeH / 2 + 0.5);
+              ctx.restore();
+            }
+            resolve(canvas.toDataURL("image/jpeg", 0.88));
+          } catch {
+            resolve(dataUrl);
+          }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      });
+    },
+    []
+  );
+
+  const capturePinnedFrameAttachments = useCallback(
+    async (targetTimeline: Timeline, pins: PinnedTarget[]): Promise<ChatAttachment[]> => {
+      if (!previewCanvasRef.current || pins.length === 0) return [];
+      const sorted = [...pins].sort((a, b) => a.time - b.time);
+      const groups: Array<{ timeSec: number; pins: PinnedTarget[] }> = [];
+      for (const p of sorted) {
+        const last = groups[groups.length - 1];
+        if (last && Math.abs(p.time - last.timeSec) <= 0.15) {
+          last.pins.push(p);
+        } else {
+          groups.push({ timeSec: p.time, pins: [p] });
+        }
+      }
+      const capped = groups.slice(0, 6);
+      const moments = capped.map((g) => ({
+        timeSec: g.timeSec,
+        label: `Pin ${g.pins.map((p) => p.index).join(",")} @ ${g.timeSec.toFixed(1)}s`,
+      }));
+      try {
+        const { frames } = await previewCanvasRef.current.captureCompositedStrip(
+          targetTimeline,
+          moments
+        );
+        const out: ChatAttachment[] = [];
+        for (let i = 0; i < Math.min(frames.length, capped.length); i++) {
+          const frame = frames[i]!;
+          const grp = capped[i]!;
+          const annotatedUrl = await stampPinsOnImageDataUrl(frame.data_url, grp.pins);
+          const pinNums = grp.pins.map((p) => p.index).join("_");
+          out.push({
+            id: `pin-frame-${Date.now()}-${i}`,
+            name: `frame_${grp.timeSec.toFixed(1)}s_pin_${pinNums}.jpg`,
+            mimeType: "image/jpeg",
+            kind: "image",
+            sizeBytes: Math.round((annotatedUrl.length * 3) / 4),
+            dataUrl: annotatedUrl,
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    },
+    [stampPinsOnImageDataUrl]
+  );
+
   const executePromptNow = useCallback(
     async (
       prompt: string,
@@ -1885,6 +2072,13 @@ export default function App() {
       const curBaseTl = curProj.branches[curProj.active_branch] ?? null;
       const effectiveAutonomy = autonomyOverride ?? autonomy;
 
+      // Snapshot & clear any canvas pins attached to this prompt right away
+      const turnPins = pinnedTargetsRef.current;
+      const turnPrimaryPin: SpatialPin | null = turnPins[0] ?? null;
+      if (turnPins.length > 0) {
+        setPinnedTargets([]);
+      }
+
       pushMsg(
         "user",
         prompt,
@@ -1893,114 +2087,16 @@ export default function App() {
       );
       busyRef.current = true;
       setBusy(true);
-      startThinking("Reading timeline & creative brief...");
+      startThinking(
+        turnPins.length > 0
+          ? `Capturing ${turnPins.length} pinned frame${turnPins.length === 1 ? "" : "s"}...`
+          : "Thinking..."
+      );
       const controller = new AbortController();
       abortRef.current = controller;
 
       try {
-        // Transparently auto-index uncaptioned visual media before directing so users never have to click a manual "See" button!
-        let workingProjInit = curProj;
-        const uncaptioned = workingProjInit.assets.filter(
-          (a) =>
-            (a.kind === "photo" || a.kind === "video") &&
-            !a.signals.culled &&
-            !a.signals.visual_caption &&
-            Boolean(a.thumb_path)
-        );
-        if (aiConnected && uncaptioned.length > 0 && !controller.signal.aborted) {
-          try {
-            stepThinking(`Scanning ${uncaptioned.length} unindexed shots visually...`);
-            const payloads = await Promise.all(
-              uncaptioned.slice(0, 24).map(async (asset) => ({
-                asset,
-                thumbBase64: await readThumbBase64(asset.thumb_path),
-              }))
-            );
-            const captions = await captionMediaBatch(aiConfig, payloads, 6);
-            if (captions.length > 0 && !controller.signal.aborted) {
-              const capMap = new Map(captions.map((c) => [c.id, c]));
-              workingProjInit = {
-                ...workingProjInit,
-                assets: workingProjInit.assets.map((a) => {
-                  const hit = capMap.get(a.id);
-                  return hit
-                    ? {
-                        ...a,
-                        signals: {
-                          ...a.signals,
-                          visual_caption: hit.caption,
-                          tags: hit.tags,
-                          lighting: hit.lighting ?? a.signals.lighting ?? null,
-                          safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
-                          focal_point:
-                            a.signals.focal_point ??
-                            (hit.focalPoint ? { x: hit.focalPoint.x, y: hit.focalPoint.y } : null),
-                        },
-                      }
-                    : a;
-                }),
-              };
-              await persistProject(workingProjInit, false);
-            }
-          } catch {
-            // Non-fatal: continue directing with existing signal metadata
-          }
-        }
-
-        // Temporal video keyframe indexing: log multi-timestamp beats inside video tapes so the Director can mine exact source_in sub-clips!
-        const unloggedVideos = workingProjInit.assets.filter(
-          (a) =>
-            a.kind === "video" &&
-            !a.signals.culled &&
-            Array.isArray(a.keyframes) &&
-            a.keyframes.length > 0 &&
-            a.keyframes.some((kf) => !kf.caption && kf.thumb_path)
-        );
-        if (aiConnected && unloggedVideos.length > 0 && !controller.signal.aborted) {
-          try {
-            stepThinking(`Logging keyframes across ${unloggedVideos.length} video tape(s)...`);
-            const kfInputs = await Promise.all(
-              unloggedVideos.slice(0, 4).map(async (v) => ({
-                assetId: v.id,
-                filename: v.filename,
-                durationSec: v.duration_sec,
-                frames: await Promise.all(
-                  (v.keyframes ?? [])
-                    .filter((kf) => Boolean(kf.thumb_path))
-                    .slice(0, 6)
-                    .map(async (kf) => ({
-                      time: kf.time,
-                      thumbBase64: await readThumbBase64(kf.thumb_path),
-                    }))
-                ),
-              }))
-            );
-            const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
-            if (kfResults.length > 0 && !controller.signal.aborted) {
-              const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
-              workingProjInit = {
-                ...workingProjInit,
-                assets: workingProjInit.assets.map((a) => {
-                  const caps = kfMap.get(a.id);
-                  if (!caps || !a.keyframes) return a;
-                  return {
-                    ...a,
-                    keyframes: a.keyframes.map((kf, idx) => ({
-                      ...kf,
-                      caption:
-                        caps.find((c) => Math.abs(c.time - kf.time) < 0.8)?.caption ??
-                        caps[idx]?.caption ??
-                        kf.caption,
-                    })),
-                  };
-                }),
-              };
-              await persistProject(workingProjInit, false);
-            }
-          } catch {
-            // Non-fatal
-          }
-        }
+        const workingProjInit = curProj;
 
         if (shouldUseStoryPlanFlow(prompt, workingProjInit, skill)) {
           setBusyLabel("Pass 1: Drafting Story Plan...");
@@ -2049,349 +2145,17 @@ export default function App() {
             );
           }
         } else {
-          // ── Dedicated Resource Scout Agent (BGM, SFX, Stock B-Roll, Archival Photos & URL Clipping) ──
-          let effectiveAttachments: ChatAttachment[] = attachments ? [...attachments] : [];
+          const effectiveAttachments: ChatAttachment[] = attachments ? [...attachments] : [];
           const sourcedResources: SourcedResourceSummary[] = [];
-          const scoutNotes: string[] = [];
-          let analyzedRefUrlAlready = false;
-
           const sourcingPolicy = effectiveSettingsRef.current.director.onlineSourcing;
-          if (
-            sourcingPolicy !== "local_only" &&
-            aiConnected &&
-            needsResourceScout(prompt) &&
-            !controller.signal.aborted
-          ) {
-            try {
-              stepThinking("Resource Scout: planning online media search...");
-              const scoutPlan = await planResourceScoutTasks(
-                aiConfig,
-                prompt,
-                workingProjInit,
-                controller.signal
-              );
-              if (scoutPlan.shouldScout && scoutPlan.tasks.length > 0 && !controller.signal.aborted) {
-                addThinkingReasoning(`Resource Scout: ${scoutPlan.rationale}`);
-                const searchTasks = scoutPlan.tasks.filter(
-                  (t) =>
-                    t.kind === "audio_bgm" ||
-                    t.kind === "audio_sfx" ||
-                    t.kind === "video" ||
-                    t.kind === "photo"
-                );
-                const shouldPauseForPicker =
-                  !forceExecute &&
-                  searchTasks.length > 0 &&
-                  (sourcingPolicy === "ask" || wantsResourcePicker(prompt, effectiveAutonomy));
 
-                if (shouldPauseForPicker) {
-                  const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
-                  const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
-                  const pickerGroups: ResourcePickerGroup[] = [];
-                  for (let ti = 0; ti < searchTasks.length; ti++) {
-                    const task = searchTasks[ti]!;
-                    if (controller.signal.aborted) break;
-                    stepThinking(`Resource Scout: finding candidates for ${task.role}...`);
-                    try {
-                      const searchRes = await searchOnlineResources({
-                        kind: task.kind as "audio_bgm" | "audio_sfx" | "video" | "photo",
-                        query: task.query,
-                        orientation: task.orientation,
-                        limit: 6,
-                        pexelsKey,
-                        pixabayKey,
-                      });
-                      if (searchRes.candidates.length === 0) continue;
-                      const picked = await selectBestResourceCandidate(
-                        aiConfig,
-                        task,
-                        searchRes.candidates,
-                        controller.signal
-                      );
-                      const ordered = picked
-                        ? [
-                            picked.best,
-                            ...searchRes.candidates.filter((c) => c.id !== picked.best.id),
-                          ].slice(0, 4)
-                        : searchRes.candidates.slice(0, 4);
-                      pickerGroups.push({
-                        id: `grp_${ti}_${Date.now().toString(36)}`,
-                        role: task.role,
-                        kind: task.kind as ResourcePickerGroup["kind"],
-                        targetSlot:
-                          task.targetSlot === "reference_only" ? "v1_broll" : task.targetSlot,
-                        query: task.query,
-                        recommendedId: ordered[0]!.id,
-                        recommendedReason: picked?.reason,
-                        candidates: ordered,
-                      });
-                    } catch {
-                      // skip failed search task
-                    }
-                  }
-
-                  if (pickerGroups.length > 0 && !controller.signal.aborted) {
-                    const isZh = /[\u4e00-\u9fff]/.test(prompt);
-                    pushMsg(
-                      "assistant",
-                      isZh
-                        ? "已为你搜寻到以下备选素材（默认选中推荐项，可先试听/预览，确认后自动导入并剪辑）："
-                        : "Found candidate media below (top pick pre-selected — preview or swap, then click Import Picked & Build Cut):",
-                      undefined,
-                      {
-                        thinking: finalizeThinking(`${pickerGroups.length} media group${pickerGroups.length === 1 ? "" : "s"}`),
-                        resource_picker: {
-                          prompt,
-                          groups: pickerGroups,
-                        },
-                      }
-                    );
-                    return;
-                  }
-                }
-
-                for (const task of scoutPlan.tasks) {
-                  if (controller.signal.aborted) break;
-                  if (task.kind === "url_reference" && task.url) {
-                    analyzedRefUrlAlready = true;
-                    stepThinking(`Resource Scout: inspecting reference link...`);
-                    try {
-                      const refInfo = await analyzeReferenceVideo(task.url);
-                      if (refInfo.ok && refInfo.title) {
-                        const chapterStr =
-                          refInfo.chapters && refInfo.chapters.length > 0
-                            ? `\nChapters:\n${refInfo.chapters
-                                .map(
-                                  (c, i) =>
-                                    `  ${i + 1}. ${c.title} (${Math.round(c.start_time)}s–${Math.round(
-                                      c.end_time
-                                    )}s)`
-                                )
-                                .join("\n")}`
-                            : "";
-                        const refText = `REFERENCE VIDEO ANALYZED AUTOMATICALLY:\nURL: ${refInfo.url}\nTitle: ${refInfo.title}\nCreator: ${refInfo.uploader || "Unknown"}\nDuration: ${Math.round(refInfo.duration_sec || 0)}s\nTags: ${(refInfo.tags ?? []).join(", ")}${chapterStr}\nDescription:\n${refInfo.description || ""}`;
-                        effectiveAttachments.push({
-                          id: `ref-meta-${Date.now()}`,
-                          name: "reference_video_style.txt",
-                          mimeType: "text/plain",
-                          kind: "document",
-                          sizeBytes: refText.length,
-                          textContent: refText,
-                        });
-                        if (refInfo.thumbnailDataUrl) {
-                          effectiveAttachments.push({
-                            id: `ref-thumb-${Date.now()}`,
-                            name: `${refInfo.title.slice(0, 32)}_cover.jpg`,
-                            mimeType: "image/jpeg",
-                            kind: "image",
-                            sizeBytes: Math.round((refInfo.thumbnailDataUrl.length * 3) / 4),
-                            dataUrl: refInfo.thumbnailDataUrl,
-                          });
-                        }
-                      }
-                    } catch {
-                      // Non-fatal
-                    }
-                    continue;
-                  }
-
-                  if ((task.kind === "url_video" || task.kind === "url_audio") && task.url) {
-                    analyzedRefUrlAlready = true;
-                    stepThinking(
-                      `Resource Scout: importing ${task.kind === "url_audio" ? "audio" : "video clip"} from URL...`
-                    );
-                    try {
-                      const imported = await importOnlineResource({
-                        projectDir: workingProjInit.project_dir,
-                        url: task.url,
-                        kind: task.kind === "url_audio" ? "audio" : "video",
-                        title: task.role,
-                        source: /bilibili|b23\.tv/i.test(task.url) ? "bilibili" : "youtube",
-                        startSec: task.startSec,
-                        endSec: task.endSec,
-                      });
-                      workingProjInit = imported.project;
-                      await persistProject(workingProjInit, false);
-                      sourcedResources.push({
-                        assetId: imported.asset.id,
-                        kind: imported.asset.kind === "audio" ? "audio" : imported.asset.kind === "photo" ? "photo" : "video",
-                        role: task.role,
-                        title: imported.asset.filename,
-                        source: /bilibili|b23\.tv/i.test(task.url) ? "bilibili" : "url",
-                        license: "User-provided URL",
-                        reason:
-                          task.startSec !== undefined && task.endSec !== undefined
-                            ? `Clipped ${task.startSec}s–${task.endSec}s directly from URL`
-                            : "Imported directly from pasted URL",
-                        durationSec: imported.asset.duration_sec,
-                      });
-                      scoutNotes.push(
-                        `- Imported ${imported.asset.id} (${imported.asset.kind}, ${imported.asset.duration_sec.toFixed(1)}s) for "${task.role}" [slot: ${task.targetSlot}]`
-                      );
-                    } catch (urlErr) {
-                      scoutNotes.push(
-                        `- URL import failed for ${task.url}: ${urlErr instanceof Error ? urlErr.message : String(urlErr)}`
-                      );
-                    }
-                    continue;
-                  }
-
-                  // Online multi-provider search (BGM, SFX, Stock B-Roll Video, Archival Photos)
-                  stepThinking(`Resource Scout: searching ${task.role}...`);
-                  try {
-                    const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
-                    const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
-                    const searchRes = await searchOnlineResources({
-                      kind:
-                        task.kind === "audio_bgm" ||
-                        task.kind === "audio_sfx" ||
-                        task.kind === "photo"
-                          ? task.kind
-                          : "video",
-                      query: task.query,
-                      orientation: task.orientation,
-                      limit: 8,
-                      pexelsKey,
-                      pixabayKey,
-                    });
-                    if (searchRes.candidates.length === 0) {
-                      scoutNotes.push(`- No online candidates found for "${task.query}"`);
-                      continue;
-                    }
-                    const picked = await selectBestResourceCandidate(
-                      aiConfig,
-                      task,
-                      searchRes.candidates,
-                      controller.signal
-                    );
-                    if (!picked) continue;
-
-                    const tryOrder = [picked.best, ...picked.alternates.slice(0, 2)];
-                    let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
-                    let chosenCand = picked.best;
-                    let qcReason = picked.reason;
-                    const rejectedIds = new Set<string>();
-
-                    for (let ci = 0; ci < tryOrder.length; ci++) {
-                      const cand = tryOrder[ci]!;
-                      if (controller.signal.aborted) break;
-                      stepThinking(`Resource Scout: downloading "${cand.title.slice(0, 32)}"...`);
-                      try {
-                        const attempt = await importOnlineResource({
-                          projectDir: workingProjInit.project_dir,
-                          url: cand.downloadUrl,
-                          kind: cand.kind,
-                          title: cand.title,
-                          source: cand.source,
-                          creator: cand.creator,
-                          license: cand.license,
-                          pageUrl: cand.pageUrl,
-                          startSec: cand.clipStartSec,
-                          endSec: cand.clipEndSec,
-                        });
-
-                        // VLM Watermark & Quality Gatekeeper for visual assets (videos & photos)
-                        if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
-                          stepThinking(
-                            `Resource Scout: inspecting "${cand.title.slice(0, 26)}" for watermarks & quality...`
-                          );
-                          const framePaths =
-                            attempt.asset.kind === "video" && (attempt.asset.keyframes?.length ?? 0) > 0
-                              ? [
-                                  attempt.asset.keyframes![0]!.thumb_path,
-                                  attempt.asset.keyframes![
-                                    Math.min(2, attempt.asset.keyframes!.length - 1)
-                                  ]!.thumb_path,
-                                ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
-                              : attempt.asset.thumb_path
-                              ? [attempt.asset.thumb_path]
-                              : [];
-                          const b64Frames = (
-                            await Promise.all(
-                              framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
-                            )
-                          ).filter(Boolean);
-
-                          const qc = await inspectSourcedAssetQuality(
-                            aiConfig,
-                            attempt.asset,
-                            b64Frames,
-                            task.role,
-                            controller.signal
-                          );
-
-                          const hardFail = qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
-                          if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
-                            addThinkingReasoning(
-                              `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : !qc.matchesBrief ? "off-topic mismatch: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to avoid polluting Media Bin."}`
-                            );
-                            rejectedIds.add(cand.id);
-                            try {
-                              const cleaned = await removeProjectAsset({
-                                projectDir: workingProjInit.project_dir,
-                                assetId: attempt.asset.id,
-                              });
-                              workingProjInit = cleaned.project;
-                            } catch {
-                              // non-fatal cleanup
-                            }
-                            continue;
-                          }
-                          qcReason = qc.passed ? `QC ${qc.qualityScore}/10 · ${qc.reason}` : qc.reason;
-                        }
-
-                        importedResult = attempt;
-                        chosenCand = cand;
-                        break;
-                      } catch {
-                        // Try next alternate candidate cleanly
-                      }
-                    }
-
-                    if (importedResult?.asset) {
-                      workingProjInit = importedResult.project;
-                      await persistProject(workingProjInit, false);
-                      const remainingAlts = searchRes.candidates
-                        .filter((c) => c.id !== chosenCand.id && !rejectedIds.has(c.id))
-                        .slice(0, 3);
-                      const isZhPrompt = /[\u4e00-\u9fff]/.test(prompt);
-                      const creditText = formatAssetAttribution(
-                        importedResult.asset,
-                        isZhPrompt ? "zh" : "en"
-                      );
-                      sourcedResources.push({
-                        assetId: importedResult.asset.id,
-                        kind: chosenCand.kind,
-                        role: task.role,
-                        title: chosenCand.title,
-                        source: chosenCand.source,
-                        license: chosenCand.license,
-                        reason: qcReason,
-                        thumbnailUrl: chosenCand.thumbnailUrl,
-                        durationSec: importedResult.asset.duration_sec,
-                        alternates: remainingAlts,
-                      });
-                      scoutNotes.push(
-                        `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${chosenCand.title}" from ${chosenCand.source}) for "${task.role}" [slot: ${task.targetSlot}]${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
-                      );
-                    }
-                  } catch {
-                    // Non-fatal: continue with other scout tasks
-                  }
-                }
-              }
-            } catch {
-              // Non-fatal: proceed directly to Director
-            }
-          }
-
-          // Fallback: auto-analyze any pasted Bilibili / YouTube reference video URL if Scout didn't already process it
+          // Lightweight context serializer: auto-attach metadata & cover only if the user pasted a Bilibili / YouTube URL
           const refUrlMatch = prompt.match(
             /https?:\/\/(?:www\.)?(?:bilibili\.com\/video\/BV[A-Za-z0-9]+|b23\.tv\/[A-Za-z0-9]+|youtube\.com\/watch\?[^\s]+|youtu\.be\/[A-Za-z0-9_-]+)[^\s]*/i
           );
-          if (refUrlMatch && !analyzedRefUrlAlready && !controller.signal.aborted) {
+          if (refUrlMatch && !controller.signal.aborted) {
             try {
-              setBusyLabel("Inspecting reference video style, chapters & cover...");
+              stepThinking("Inspecting reference link...");
               const refInfo = await analyzeReferenceVideo(refUrlMatch[0]);
               if (refInfo.ok && refInfo.title) {
                 const chapterStr =
@@ -2426,44 +2190,35 @@ export default function App() {
                 }
               }
             } catch {
-              // Non-fatal: continue directing normally
+              // Non-fatal: continue normally
             }
           }
 
-          const turnPins = pinnedTargetsRef.current;
-          const turnPrimaryPin: SpatialPin | null = turnPins[0] ?? null;
-          if (turnPins.length > 0) {
-            setPinnedTargets([]);
+          const workingBaseTl = workingProjInit.branches[workingProjInit.active_branch] ?? curBaseTl!;
+          const workingTl = workingProjInit.pending_diff
+            ? materializeDiff(workingBaseTl, workingProjInit.pending_diff, true)
+            : workingBaseTl;
+          const total = timelineDuration(workingTl);
+
+          // Set-of-Mark Pin Context Serialization: whenever canvas pins are attached,
+          // render & stamp numbered target reticles directly onto captured frames for ALL turns (Q&A or edit).
+          if (turnPins.length > 0 && !controller.signal.aborted) {
+            const pinFrames = await capturePinnedFrameAttachments(workingTl, turnPins);
+            effectiveAttachments.push(...pinFrames);
           }
+
           const pinNotes =
             turnPins.length > 0
-              ? `[PINNED FRAME TARGETS REFERENCED BY USER]\n${turnPins
+              ? `[PINNED FRAME TARGETS REFERENCED BY USER — numbered hollow target reticles ("Pin 1", "Pin 2", ...) are drawn directly on the attached captured frames!]\n${turnPins
                   .map(
                     (p) =>
                       `- Pin ${p.index} at t=${p.time.toFixed(1)}s: normalized coordinates x=${p.x.toFixed(2)} (${Math.round(p.x * 100)}% from left), y=${p.y.toFixed(2)} (${Math.round(p.y * 100)}% from top)`
                   )
                   .join("\n")}`
               : "";
-          const directorPrompt = [
-            prompt,
-            pinNotes,
-            scoutNotes.length > 0
-              ? `[RESOURCE SCOUT AGENT RESULTS — USE THESE NEWLY IMPORTED ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
-              : "",
-          ]
-            .filter(Boolean)
-            .join("\n\n");
+          const directorPrompt = [prompt, pinNotes].filter(Boolean).join("\n\n");
 
-          stepThinking(
-            forceExecute
-              ? "Building approved cut..."
-              : "Directing & planning your edit..."
-          );
-          const workingBaseTl = workingProjInit.branches[workingProjInit.active_branch] ?? curBaseTl!;
-          const workingTl = workingProjInit.pending_diff
-            ? materializeDiff(workingBaseTl, workingProjInit.pending_diff, true)
-            : workingBaseTl;
-          const total = timelineDuration(workingTl);
+          stepThinking(forceExecute ? "Building approved cut..." : "Thinking...");
 
           // Claude-Code-style Automatic Rolling Context Compaction:
           // When the uncompacted conversation grows long, compress older turns into structured SessionMemory
@@ -2501,8 +2256,259 @@ export default function App() {
             activeSessionMem,
             8
           );
+          const buildHostsForTurn = (projForHost: Project): DirectorHostHooks => ({
+            captureFrames: previewCanvasRef.current
+              ? async (tl, timestamps) => {
+                  const cap = await previewCanvasRef.current!.captureCompositedStrip(
+                    tl,
+                    timestamps.map((t, i) => ({ timeSec: t, label: `Check #${i + 1}` }))
+                  );
+                  return cap.frames;
+                }
+              : undefined,
+            indexProjectMedia: aiConnected
+              ? async ({ assetIds, includeKeyframes = true }) => {
+                  let latestProj = projectRef.current ?? projForHost;
+                  let captionedCount = 0;
+                  let keyframedVideosCount = 0;
+                  const allowed = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
+
+                  const uncaptioned = latestProj.assets.filter(
+                    (a) =>
+                      (a.kind === "photo" || a.kind === "video") &&
+                      !a.signals.culled &&
+                      !a.signals.visual_caption &&
+                      Boolean(a.thumb_path) &&
+                      (!allowed || allowed.has(a.id))
+                  );
+                  if (uncaptioned.length > 0 && !controller.signal.aborted) {
+                    stepThinking(
+                      `Scanning ${uncaptioned.length} unindexed shot${uncaptioned.length === 1 ? "" : "s"} visually...`
+                    );
+                    const payloads = await Promise.all(
+                      uncaptioned.slice(0, 24).map(async (asset) => ({
+                        asset,
+                        thumbBase64: await readThumbBase64(asset.thumb_path),
+                      }))
+                    );
+                    const captions = await captionMediaBatch(aiConfig, payloads, 6);
+                    if (captions.length > 0 && !controller.signal.aborted) {
+                      captionedCount = captions.length;
+                      const capMap = new Map(captions.map((c) => [c.id, c]));
+                      latestProj = {
+                        ...latestProj,
+                        assets: latestProj.assets.map((a) => {
+                          const hit = capMap.get(a.id);
+                          return hit
+                            ? {
+                                ...a,
+                                signals: {
+                                  ...a.signals,
+                                  visual_caption: hit.caption,
+                                  tags: hit.tags,
+                                  lighting: hit.lighting ?? a.signals.lighting ?? null,
+                                  safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
+                                  focal_point:
+                                    a.signals.focal_point ??
+                                    (hit.focalPoint
+                                      ? { x: hit.focalPoint.x, y: hit.focalPoint.y }
+                                      : null),
+                                },
+                              }
+                            : a;
+                        }),
+                      };
+                      await persistProject(latestProj, false);
+                    }
+                  }
+
+                  if (includeKeyframes && !controller.signal.aborted) {
+                    const unloggedVideos = latestProj.assets.filter(
+                      (a) =>
+                        a.kind === "video" &&
+                        !a.signals.culled &&
+                        Array.isArray(a.keyframes) &&
+                        a.keyframes.length > 0 &&
+                        a.keyframes.some((kf) => !kf.caption && kf.thumb_path) &&
+                        (!allowed || allowed.has(a.id))
+                    );
+                    if (unloggedVideos.length > 0) {
+                      stepThinking(
+                        `Logging keyframes across ${unloggedVideos.length} video tape(s)...`
+                      );
+                      const kfInputs = await Promise.all(
+                        unloggedVideos.slice(0, 4).map(async (v) => ({
+                          assetId: v.id,
+                          filename: v.filename,
+                          durationSec: v.duration_sec,
+                          frames: await Promise.all(
+                            (v.keyframes ?? [])
+                              .filter((kf) => Boolean(kf.thumb_path))
+                              .slice(0, 6)
+                              .map(async (kf) => ({
+                                time: kf.time,
+                                thumbBase64: await readThumbBase64(kf.thumb_path),
+                              }))
+                          ),
+                        }))
+                      );
+                      const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
+                      if (kfResults.length > 0 && !controller.signal.aborted) {
+                        keyframedVideosCount = kfResults.length;
+                        const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
+                        latestProj = {
+                          ...latestProj,
+                          assets: latestProj.assets.map((a) => {
+                            const caps = kfMap.get(a.id);
+                            if (!caps || !a.keyframes) return a;
+                            return {
+                              ...a,
+                              keyframes: a.keyframes.map((kf, idx) => ({
+                                ...kf,
+                                caption:
+                                  caps.find((c) => Math.abs(c.time - kf.time) < 0.8)?.caption ??
+                                  caps[idx]?.caption ??
+                                  kf.caption,
+                              })),
+                            };
+                          }),
+                        };
+                        await persistProject(latestProj, false);
+                      }
+                    }
+                  }
+
+                  return {
+                    project: latestProj,
+                    captionedCount,
+                    keyframedVideosCount,
+                    summary:
+                      captionedCount === 0 && keyframedVideosCount === 0
+                        ? "All requested media assets were already visually indexed."
+                        : `Captioned ${captionedCount} shot(s) and logged keyframes for ${keyframedVideosCount} video(s).`,
+                  };
+                }
+              : undefined,
+            synthesizeVoiceover: async (voReq) => {
+              const audioCfg = effectiveSettingsRef.current.audio;
+              const resolvedVoice =
+                voReq.voice && voReq.voice !== "auto"
+                  ? voReq.voice
+                  : audioCfg.ttsVoice || "auto";
+              const resolvedSpeed =
+                typeof voReq.speed === "number" && voReq.speed !== 1.0
+                  ? voReq.speed
+                  : audioCfg.ttsSpeed || 1.0;
+              const ttsOut = await synthesizeVoiceover({
+                projectDir: projForHost.project_dir,
+                segments: voReq.segments,
+                voice: resolvedVoice,
+                speed: resolvedSpeed,
+                openaiBaseUrl: aiConfig.baseUrl,
+                openaiApiKey: aiConfig.apiKey,
+              });
+              if (!ttsOut.ok || !ttsOut.asset) return null;
+              return {
+                project: ttsOut.project,
+                asset: ttsOut.asset,
+                cues: ttsOut.cues ?? [],
+                total_duration_sec: ttsOut.total_duration_sec,
+              };
+            },
+            scoutMedia:
+              sourcingPolicy !== "local_only"
+                ? async (tasks) => {
+                    let latestProj = projForHost;
+                    const imported: SourcedResourceSummary[] = [];
+                    const notes: string[] = [];
+                    const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
+                    const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
+                    for (const t of tasks) {
+                      if (controller.signal.aborted) break;
+                      try {
+                        const searchRes = await searchOnlineResources({
+                          kind: t.kind,
+                          query: t.query,
+                          orientation: t.orientation,
+                          limit: 6,
+                          pexelsKey,
+                          pixabayKey,
+                        });
+                        if (searchRes.candidates.length === 0) {
+                          notes.push(`No candidates found for "${t.query}".`);
+                          continue;
+                        }
+                        const picked = await selectBestResourceCandidate(
+                          aiConfig,
+                          {
+                            kind: t.kind,
+                            query: t.query,
+                            role: t.role,
+                            targetSlot:
+                              t.kind === "audio_bgm"
+                                ? "soundtrack"
+                                : t.kind === "audio_sfx"
+                                ? "sfx"
+                                : t.kind === "photo"
+                                ? "photo_insert"
+                                : "v1_broll",
+                            orientation: t.orientation,
+                          },
+                          searchRes.candidates,
+                          controller.signal
+                        );
+                        const cand = picked?.best ?? searchRes.candidates[0]!;
+                        const imp = await importOnlineResource({
+                          projectDir: latestProj.project_dir,
+                          url: cand.downloadUrl,
+                          kind: cand.kind,
+                          title: cand.title,
+                          source: cand.source,
+                          creator: cand.creator,
+                          license: cand.license,
+                          pageUrl: cand.pageUrl,
+                          startSec: cand.clipStartSec,
+                          endSec: cand.clipEndSec,
+                        });
+                        latestProj = imp.project;
+                        imported.push({
+                          assetId: imp.asset.id,
+                          kind: cand.kind,
+                          role: t.role,
+                          title: cand.title,
+                          source: cand.source,
+                          license: cand.license,
+                          reason: picked?.reason,
+                          thumbnailUrl: cand.thumbnailUrl,
+                          durationSec: imp.asset.duration_sec,
+                        });
+                        notes.push(
+                          `Imported ${imp.asset.id} (${imp.asset.kind}, ${imp.asset.duration_sec.toFixed(1)}s) for "${t.role}".`
+                        );
+                      } catch (err) {
+                        notes.push(
+                          `Scout failed for "${t.query}": ${err instanceof Error ? err.message : String(err)}`
+                        );
+                      }
+                    }
+                    return { project: latestProj, imported, notes };
+                  }
+                : undefined,
+            mcpConnectors: connectors,
+            callMcpTool: async (conn, toolName, args) => {
+              const out = await callMcpToolApi({
+                mcpUrl: conn.mcpUrl,
+                toolName,
+                args,
+                authToken: conn.authToken,
+              });
+              if (!out.ok) throw new Error(out.error || `MCP tool ${toolName} failed`);
+              return out.result;
+            },
+          });
+
           const res = aiConnected
-            ? await applyInlineRangeEdit(
+            ? await runDirectorAgentLoop(
                 aiConfig,
                 workingProjInit,
                 directorPrompt,
@@ -2526,10 +2532,13 @@ export default function App() {
                   fullTimeline: true,
                   attachments: effectiveAttachments,
                   onReasoning: addThinkingReasoning,
+                  onToolStep: (label, detail) => stepThinking(label, detail),
+                  hosts: buildHostsForTurn(workingProjInit),
                 }
               )
             : {
                 mode: "edit" as const,
+                project: workingProjInit,
                 ...buildDeterministicCut(
                   workingProjInit,
                   workingProjInit.story_plan ??
@@ -2537,11 +2546,19 @@ export default function App() {
                 ),
                 reply: "Re-assembled timeline.",
                 thought: undefined as string | undefined,
+                highlights: undefined as HighlightCandidate[] | undefined,
+                sourcedResources: undefined as SourcedResourceSummary[] | undefined,
+                branchForked: undefined as string | undefined,
+                lockedVo: undefined,
+                toolLog: [],
               };
 
           if (res.thought) addThinkingReasoning(res.thought);
 
           if (res.mode === "answer") {
+            if (res.project && res.project !== workingProjInit) {
+              await persistProject(res.project, false);
+            }
             pushMsg("assistant", res.reply, undefined, {
               thinking: finalizeThinking("answered"),
             });
@@ -2557,91 +2574,15 @@ export default function App() {
             });
           } else {
             let finalRes = res;
-            let workingProj: Project = workingProjInit;
-            let lockedVoClip: AudioClip | null = null;
-            let lockedVoCues: Array<{ text: string; start_sec: number; end_sec: number; duration_sec?: number }> = [];
-            let lockedVoTotalSec = 0;
-            // Auto-synthesize spoken Voiceover (TTS) onto track A1 + auto-duck A2 music whenever the Director includes voiceover segments!
-            if (
-              res.voiceover &&
-              res.voiceover.segments.length > 0 &&
-              !controller.signal.aborted
-            ) {
-              try {
-                setBusyLabel(
-                  `Synthesizing ${res.voiceover.segments.length}-cue broadcast voiceover...`
-                );
-                const audioCfg = effectiveSettingsRef.current.audio;
-                const resolvedVoice =
-                  res.voiceover.voice && res.voiceover.voice !== "auto"
-                    ? res.voiceover.voice
-                    : audioCfg.ttsVoice || "auto";
-                const resolvedSpeed =
-                  typeof res.voiceover.speed === "number" && res.voiceover.speed !== 1.0
-                    ? res.voiceover.speed
-                    : audioCfg.ttsSpeed || 1.0;
-                const ttsOut = await synthesizeVoiceover({
-                  projectDir: workingProj.project_dir,
-                  segments: res.voiceover.segments,
-                  voice: resolvedVoice,
-                  speed: resolvedSpeed,
-                  openaiBaseUrl: aiConfig.baseUrl,
-                  openaiApiKey: aiConfig.apiKey,
-                });
-                if (ttsOut.ok && ttsOut.asset) {
-                  workingProj = {
-                    ...workingProj,
-                    assets: ttsOut.project.assets,
-                  };
-                  const existingNonVo = finalRes.proposed.audio_clips
-                    .filter((a) => a.track !== 1)
-                    .map((a) => ({
-                      ...a,
-                      duck_under_speech: true,
-                    }));
-                  const voClip: AudioClip = {
-                    id: `au_vo_${Date.now().toString(36).slice(-4)}`,
-                    asset_id: ttsOut.asset.id,
-                    track: 1,
-                    timeline_start: 0,
-                    duration: ttsOut.total_duration_sec,
-                    source_in: 0,
-                    volume: 1.0,
-                    fade_in: 0.05,
-                    fade_out: 0.15,
-                    duck_under_speech: false,
-                  };
-                  lockedVoClip = voClip;
-                  lockedVoCues = ttsOut.cues ?? [];
-                  lockedVoTotalSec = ttsOut.total_duration_sec;
-                  const withVo: Timeline = {
-                    ...finalRes.proposed,
-                    audio_clips: [voClip, ...existingNonVo],
-                  };
-                  const plannedVoStarts = res.voiceover.segments.map((seg) =>
-                    Number.isFinite(Number(seg.start_sec)) ? Number(seg.start_sec) : 0
-                  );
-                  const nextProposed = syncTimelineAndSubtitlesToVoiceover(
-                    withVo,
-                    lockedVoCues,
-                    lockedVoTotalSec,
-                    plannedVoStarts
-                  );
-                  finalRes = {
-                    ...finalRes,
-                    proposed: nextProposed,
-                    diff: computeTimelineDiff(
-                      `diff-vo-${Date.now()}`,
-                      prompt,
-                      curBaseTl!,
-                      nextProposed
-                    ),
-                  };
-                }
-              } catch (voErr) {
-                console.warn("[Voiceover TTS] skipped:", voErr);
-              }
+            let workingProj: Project = res.project ?? workingProjInit;
+            if (res.sourcedResources && res.sourcedResources.length > 0) {
+              sourcedResources.push(...res.sourcedResources);
             }
+            const effectiveBaseTl =
+              workingProj.branches[workingProj.active_branch] ?? curBaseTl!;
+            const lockedVoClip: AudioClip | null = res.lockedVo?.clip ?? null;
+            const lockedVoCues = res.lockedVo?.cues ?? [];
+            const lockedVoTotalSec = res.lockedVo?.totalSec ?? 0;
             let finalProj: Project = { ...workingProj, pending_diff: finalRes.diff };
             setDiffPreviewMode("after");
             await persistProject(finalProj);
@@ -2661,7 +2602,7 @@ export default function App() {
             ) {
               try {
                 stepThinking("Rendering & reviewing preview frames...", `${finalRes.diff.hunks.length} edits`);
-                const afterTl1 = materializeDiff(curBaseTl!, finalRes.diff, true);
+                const afterTl1 = materializeDiff(effectiveBaseTl, finalRes.diff, true);
                 const moments1 = pickInspectionTimestamps(afterTl1, finalProj, finalRes.diff);
                 const cap1 = await previewCanvasRef.current.captureCompositedStrip(afterTl1, moments1);
                 if (cap1.frames.length > 0 && !controller.signal.aborted) {
@@ -2718,7 +2659,7 @@ export default function App() {
                       },
                     ];
                     try {
-                      const refined = await applyInlineRangeEdit(
+                      const refined = await runDirectorAgentLoop(
                         aiConfig,
                         bestProj,
                         refinePrompt,
@@ -2738,6 +2679,9 @@ export default function App() {
                           forceExecute: true,
                           fullTimeline: true,
                           attachments: frameAtts,
+                          maxSteps: 5,
+                          onToolStep: (label, detail) => stepThinking(label, detail),
+                          hosts: buildHostsForTurn(bestProj),
                         }
                       );
                       if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
@@ -2756,7 +2700,7 @@ export default function App() {
                           diff: computeTimelineDiff(
                             `diff-ref-${refPass}-${Date.now()}`,
                             prompt,
-                            curBaseTl!,
+                            effectiveBaseTl,
                             relockedTl
                           ),
                         };
@@ -2765,7 +2709,7 @@ export default function App() {
                       await persistProject(candidateProj, false);
 
                       setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
-                      const afterTlNext = materializeDiff(curBaseTl!, syncedRefined.diff, true);
+                      const afterTlNext = materializeDiff(effectiveBaseTl, syncedRefined.diff, true);
                       const momentsNext = pickInspectionTimestamps(
                         afterTlNext,
                         candidateProj,
@@ -2850,7 +2794,11 @@ export default function App() {
             const steps = [
               autoAppliedEdits
                 ? `Auto-applied ${finalRes.diff.hunks.length} ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} to timeline (⌘Z to undo).`
-                : `${finalRes.diff.hunks.length} proposed ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
+                : finalRes.diff.hunks.length > 0
+                ? `${finalRes.diff.hunks.length} proposed ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`
+                : finalRes.branchForked
+                ? `Switched to new branch "${finalRes.branchForked}".`
+                : `Completed ${finalRes.toolLog.length} tool step${finalRes.toolLog.length === 1 ? "" : "s"}.`,
             ];
             if (passHistory.length >= 2) {
               const revertedPass = passHistory.find((p) => p.reverted);
@@ -2869,11 +2817,16 @@ export default function App() {
             }
             pushMsg("assistant", finalRes.reply, steps, {
               thinking: finalizeThinking(
-                finalReview ? `${finalReview.overall_score}/100` : `${finalRes.diff.hunks.length} edits`
+                finalReview
+                  ? `${finalReview.overall_score}/100`
+                  : finalRes.toolLog.length > 0
+                  ? `${finalRes.toolLog.length} tools · ${finalRes.diff.hunks.length} edits`
+                  : `${finalRes.diff.hunks.length} edits`
               ),
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
               review_prompt: prompt,
+              highlights: finalRes.highlights,
               sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
             });
           }
@@ -2896,7 +2849,19 @@ export default function App() {
         setBusyLabel("");
       }
     },
-    [aiConnected, aiConfig, skill, styleRules, autonomy, activePin, autoReview, persistProject, pushMsg]
+    [
+      aiConnected,
+      aiConfig,
+      skill,
+      styleRules,
+      autonomy,
+      activePin,
+      autoReview,
+      connectors,
+      persistProject,
+      pushMsg,
+      capturePinnedFrameAttachments,
+    ]
   );
 
   // AGY-style queue runner: automatically runs the next queued follow-up on top of the latest state!
@@ -3136,17 +3101,36 @@ export default function App() {
         .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
         .slice(-4)
         .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
-      const res = await applyInlineRangeEdit(
+      const res = await runDirectorAgentLoop(
         aiConfig,
         project,
         instruction,
         range,
         activePin,
-        { skillId: skill, styleRules, history: recentHistory }
+        {
+          skillId: skill,
+          styleRules,
+          history: recentHistory,
+          forceExecute: true,
+          maxSteps: 6,
+          hosts: {
+            mcpConnectors: connectors,
+            callMcpTool: async (conn, toolName, args) => {
+              const out = await callMcpToolApi({
+                mcpUrl: conn.mcpUrl,
+                toolName,
+                args,
+                authToken: conn.authToken,
+              });
+              if (!out.ok) throw new Error(out.error || `MCP tool ${toolName} failed`);
+              return out.result;
+            },
+          },
+        }
       );
       setDiffPreviewMode("after");
       setPinnedTargets([]);
-      await persistProject({ ...project, pending_diff: res.diff });
+      await persistProject({ ...(res.project ?? project), pending_diff: res.diff });
       pushMsg("assistant", res.reply);
     } catch (e) {
       pushMsg("assistant", `Inline edit failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -4285,7 +4269,7 @@ export default function App() {
             ? `${picker.prompt}\n\n[USER-SELECTED MEDIA IMPORTED — USE THESE EXACT ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
             : picker.prompt;
 
-        const res = await applyInlineRangeEdit(
+        const res = await runDirectorAgentLoop(
           aiConfig,
           workingProjInit,
           directorPrompt,
@@ -4297,11 +4281,13 @@ export default function App() {
             signal: controller.signal,
             autonomy: "autopilot",
             forceExecute: true,
+            fullTimeline: true,
             onReasoning: addThinkingReasoning,
+            onToolStep: (label, detail) => stepThinking(label, detail),
           }
         );
 
-        const finalProj: Project = { ...workingProjInit, pending_diff: res.diff };
+        const finalProj: Project = { ...(res.project ?? workingProjInit), pending_diff: res.diff };
         setDiffPreviewMode("after");
         await persistProject(finalProj);
         pushMsg(
@@ -4884,6 +4870,59 @@ export default function App() {
       }
       onColorLookChange={(look: ColorLook) =>
         void updateActiveTimeline((tl) => ({ ...tl, color_look: look }))
+      }
+      onLutPresetChange={(lut: LutPreset) =>
+        void updateActiveTimeline((tl) => ({ ...tl, lut_preset: lut }))
+      }
+      onAddAdjustmentLayer={(atTime: number) =>
+        void updateActiveTimeline((tl) => {
+          const id = `adj_${Date.now().toString(36).slice(-4)}`;
+          const adjClip: VideoClip = {
+            id,
+            asset_id: "adjustment",
+            track: 3,
+            timeline_start: Math.max(0, Math.round(atTime * 10) / 10),
+            duration: 4.0,
+            source_in: 0,
+            motion: {
+              start_scale: 1,
+              end_scale: 1,
+              start_x: 0.5,
+              start_y: 0.5,
+              end_x: 0.5,
+              end_y: 0.5,
+              easing: "linear",
+            },
+            transition_in: "cut",
+            transition_sec: 0,
+            color: {
+              brightness: 0,
+              contrast: 1.06,
+              saturation: 1.05,
+              lut_preset: "kodak_2383",
+            },
+            speed: 1,
+            volume: 0,
+            label: "Adjustment Layer",
+            alternatives: [],
+            opacity: 1,
+            is_adjustment_layer: true,
+          };
+          setSelectedClipId(id);
+          return { ...tl, video_clips: [...tl.video_clips, adjClip] };
+        })
+      }
+      onToggleTrackMute={(trackKey: string) =>
+        void updateActiveTimeline((tl) => {
+          const cur = tl.track_states?.[trackKey] ?? {};
+          return {
+            ...tl,
+            track_states: {
+              ...(tl.track_states ?? {}),
+              [trackKey]: { ...cur, muted: !cur.muted },
+            },
+          };
+        })
       }
       onToggleLetterbox={() =>
         void updateActiveTimeline((tl) => ({ ...tl, letterbox: !tl.letterbox }))

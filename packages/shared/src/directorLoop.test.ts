@@ -1,0 +1,665 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  buildDirectorToolDefinitions,
+  executeDirectorTool,
+  type DirectorToolContext,
+} from "./agentTools";
+import { resetNativeToolsSupportCache, runDirectorAgentLoop } from "./directorLoop";
+import type { MediaAsset, OpenAiConfig, Project, Timeline } from "./types";
+
+function makeTestProject(): Project {
+  const assets: MediaAsset[] = [
+    {
+      id: "v01",
+      path: "/tmp/talk.mp4",
+      filename: "talk.mp4",
+      kind: "video",
+      width: 1920,
+      height: 1080,
+      duration_sec: 12,
+      fps: 30,
+      has_audio: true,
+      proxy_path: "/tmp/talk_proxy.mp4",
+      thumb_path: "/tmp/talk.jpg",
+      keyframes: [
+        { time: 1.0, thumb_path: "/tmp/kf1.jpg", caption: "Speaker smiling at desk" },
+        { time: 6.0, thumb_path: "/tmp/kf2.jpg", caption: "Speaker pointing at laptop" },
+      ],
+      signals: {
+        sharpness: 82,
+        brightness: 0.42,
+        contrast: 0.55,
+        saturation: 0.48,
+        quality_score: 86,
+        orientation: "landscape",
+        scene_group: 1,
+        culled: false,
+        dominant_hex: "#2d3b4e",
+        beats: [],
+        energy_curve: [0.3, 0.7, 0.8, 0.5],
+        speech_segments: [
+          { start: 0.2, end: 5.0 },
+          { start: 6.8, end: 11.2 },
+        ],
+        transcript: "Welcome um to Tokyo where trains run on time",
+        transcript_words: [
+          { word: "Welcome", start: 0.2, end: 0.8, filler: false },
+          { word: "um", start: 0.9, end: 1.2, filler: true },
+          { word: "to", start: 1.3, end: 1.5, filler: false },
+          { word: "Tokyo", start: 1.6, end: 2.3, filler: false },
+          { word: "where", start: 2.4, end: 2.8, filler: false },
+          { word: "trains", start: 2.9, end: 3.6, filler: false },
+          { word: "run", start: 3.7, end: 4.1, filler: false },
+          { word: "on", start: 4.2, end: 4.5, filler: false },
+          { word: "time", start: 4.6, end: 5.0, filler: false },
+        ],
+        focal_point: { x: 0.35, y: 0.42 },
+        visual_caption: "Presenter talking about Tokyo bullet trains",
+        tags: ["tokyo", "presenter", "trains"],
+        lighting: "balanced",
+        safe_zone: "bottom",
+      },
+    },
+    {
+      id: "p02",
+      path: "/tmp/tokyo_train.jpg",
+      filename: "tokyo_train.jpg",
+      kind: "photo",
+      width: 1920,
+      height: 1080,
+      duration_sec: 4,
+      fps: 30,
+      has_audio: false,
+      proxy_path: "/tmp/tokyo_train.jpg",
+      thumb_path: "/tmp/tokyo_train_t.jpg",
+      signals: {
+        sharpness: 91,
+        brightness: 0.65,
+        contrast: 0.62,
+        saturation: 0.64,
+        quality_score: 92,
+        orientation: "landscape",
+        scene_group: 2,
+        culled: false,
+        dominant_hex: "#4a6fa5",
+        beats: [],
+        energy_curve: [],
+        speech_segments: [],
+        focal_point: { x: 0.6, y: 0.5 },
+        visual_caption: "Shinkansen bullet train arriving in Tokyo station",
+        tags: ["tokyo", "trains", "station", "shinkansen"],
+        lighting: "bright",
+        safe_zone: "top",
+      },
+    },
+    {
+      id: "a01",
+      path: "/tmp/bgm.mp3",
+      filename: "bgm.mp3",
+      kind: "audio",
+      width: 0,
+      height: 0,
+      duration_sec: 45,
+      fps: 0,
+      has_audio: true,
+      proxy_path: "/tmp/bgm.mp3",
+      thumb_path: "",
+      signals: {
+        sharpness: 0,
+        brightness: 0,
+        contrast: 0,
+        saturation: 0,
+        quality_score: 90,
+        orientation: "landscape",
+        scene_group: 99,
+        culled: false,
+        dominant_hex: "#000000",
+        beats: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
+        bpm: 120,
+        energy_curve: [0.2, 0.25, 0.3, 0.85, 0.9, 0.8, 0.4, 0.3],
+        speech_segments: [],
+        tags: ["upbeat"],
+      },
+    },
+  ];
+
+  const tl: Timeline = {
+    id: "tl-main",
+    name: "main",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    color_look: "natural",
+    letterbox: false,
+    vignette: false,
+    film_grain: 0,
+    chapter_bar: false,
+    sound_fx: false,
+    voice_enhance: false,
+    video_clips: [
+      {
+        id: "c01",
+        asset_id: "v01",
+        track: 1,
+        timeline_start: 0,
+        duration: 6.0,
+        source_in: 0,
+        motion: { start_scale: 1, end_scale: 1.04, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+        transition_in: "cut",
+        transition_sec: 0,
+        color: { brightness: 0, contrast: 1, saturation: 1 },
+        speed: 1,
+        volume: 1,
+        label: "Intro talk",
+        alternatives: [],
+      },
+      {
+        id: "c02",
+        asset_id: "p02",
+        track: 1,
+        timeline_start: 6.0,
+        duration: 4.0,
+        source_in: 0,
+        motion: { start_scale: 1, end_scale: 1.08, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+        transition_in: "cut",
+        transition_sec: 0,
+        color: { brightness: 0, contrast: 1, saturation: 1 },
+        speed: 1,
+        volume: 0,
+        label: "Train shot",
+        alternatives: [],
+      },
+    ],
+    audio_clips: [
+      {
+        id: "au01",
+        asset_id: "a01",
+        track: 2,
+        timeline_start: 0,
+        duration: 10.0,
+        source_in: 0,
+        volume: 0.8,
+        fade_in: 0.5,
+        fade_out: 1.2,
+        duck_under_speech: true,
+      },
+    ],
+    overlays: [],
+    markers: [],
+  };
+
+  return {
+    version: 1,
+    name: "Tokyo Test",
+    root_dir: "/tmp",
+    project_dir: "/tmp/tokyo.vproj",
+    assets,
+    branches: { main: tl },
+    active_branch: "main",
+    duel_cards: [],
+  };
+}
+
+function makeCtx(proj: Project, overrides?: Partial<DirectorToolContext>): DirectorToolContext {
+  return {
+    project: proj,
+    timeline: JSON.parse(JSON.stringify(proj.branches[proj.active_branch]!)),
+    allowDialogue: true,
+    sourcedResources: [],
+    pendingVisualFrames: [],
+    toolLog: [],
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetNativeToolsSupportCache();
+});
+
+describe("Phase 1 — Director Tool Registry & Patch Engine", () => {
+  it("exposes all studio tools + dynamic MCP tools cleanly", () => {
+    const proj = makeTestProject();
+    const ctx = makeCtx(proj, {
+      hosts: {
+        mcpConnectors: [
+          {
+            id: "notion-1",
+            name: "Notion",
+            kind: "mcp",
+            description: "Notion workspace",
+            enabled: true,
+            mcpUrl: "http://127.0.0.1:8080/mcp",
+            authToken: "",
+            status: "connected",
+            tools: [{ name: "search_notes", description: "Search project briefs" }],
+          },
+        ],
+        callMcpTool: async () => ({ items: [] }),
+        captureFrames: async () => [],
+      },
+    });
+    const defs = buildDirectorToolDefinitions(ctx);
+    const names = new Set(defs.map((d) => d.function.name));
+
+    for (const expected of [
+      "get_timeline_overview",
+      "inspect_asset_details",
+      "inspect_item_details",
+      "run_timeline_linter",
+      "inspect_preview_frames",
+      "remove_filler_words",
+      "cut_transcript_or_silences",
+      "generate_word_captions",
+      "smart_auto_reframe",
+      "auto_color_match",
+      "auto_match_broll",
+      "find_and_fork_highlights",
+      "polish_pacing",
+      "edit_video_clips",
+      "edit_overlays",
+      "edit_audio_and_style",
+      "ask_clarification",
+      "propose_direction",
+      "mcp__notion-1__search_notes",
+    ]) {
+      expect(names.has(expected), `Missing tool ${expected}`).toBe(true);
+    }
+  });
+
+  it("executes all deterministic Studio Tools cleanly via executeDirectorTool", async () => {
+    const proj = makeTestProject();
+    const ctx = makeCtx(proj);
+
+    // 1. Remove filler words ("um")
+    const rFill = await executeDirectorTool(ctx, "remove_filler_words", {});
+    expect(rFill.ok).toBe(true);
+    expect(Number(rFill.data.removed_count)).toBe(1);
+
+    // 2. Generate Pop captions
+    const rCap = await executeDirectorTool(ctx, "generate_word_captions", { style: "pop" });
+    expect(rCap.ok).toBe(true);
+    expect(Number(rCap.data.caption_count)).toBeGreaterThan(0);
+
+    // 3. Auto color match
+    const rColor = await executeDirectorTool(ctx, "auto_color_match", {});
+    expect(rColor.ok).toBe(true);
+    expect(Number(rColor.data.matched_count)).toBeGreaterThan(0);
+
+    // 4. Smart Auto-Reframe to 9:16
+    const rReframe = await executeDirectorTool(ctx, "smart_auto_reframe", { aspect_ratio: "9:16" });
+    expect(rReframe.ok).toBe(true);
+    expect(ctx.timeline.width).toBe(1080);
+    expect(ctx.timeline.height).toBe(1920);
+
+    // 5. Polish pacing
+    const rPace = await executeDirectorTool(ctx, "polish_pacing", { snap_to_beats: true });
+    expect(rPace.ok).toBe(true);
+
+    // 6. Run linter
+    const rLint = await executeDirectorTool(ctx, "run_timeline_linter", { autofix: true });
+    expect(rLint.ok).toBe(true);
+    expect((rLint.data.report as { score: number }).score).toBeGreaterThan(50);
+  });
+
+  it("performs surgical clip edits without clobbering untouched clips, and flags Canvas2D bugs immediately", async () => {
+    const proj = makeTestProject();
+    const ctx = makeCtx(proj);
+
+    // Surgical update of c02 only
+    const rClip = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [
+        { op: "update", id: "c02", transition_in: "crossfade", transition_sec: 0.4, j_cut_sec: 0.3 },
+      ],
+    });
+    expect(rClip.ok).toBe(true);
+    expect(ctx.timeline.video_clips.find((c) => c.id === "c01")?.label).toBe("Intro talk");
+    const c02 = ctx.timeline.video_clips.find((c) => c.id === "c02")!;
+    expect(c02.transition_in).toBe("crossfade");
+    expect(c02.j_cut_sec).toBe(0.3);
+
+    // Add a custom_canvas overlay with a classic shadow leak -> immediately warned!
+    const rOv = await executeDirectorTool(ctx, "edit_overlays", {
+      ops: [
+        {
+          op: "add",
+          id: "ov_bad",
+          kind: "custom_canvas",
+          timeline_start: 1.0,
+          duration: 3.0,
+          text: "Buggy Title",
+          render_code:
+            "ctx.shadowColor='rgba(0,0,0,0.8)'; ctx.shadowOffsetY=6; ctx.shadowBlur=0; ctx.fillText('Hi', 100, 100);",
+        },
+      ],
+    });
+    expect(rOv.ok).toBe(true);
+    expect(Array.isArray(rOv.data.warnings)).toBe(true);
+    expect((rOv.data.warnings as string[]).some((w) => w.includes("shadow"))).toBe(true);
+  });
+
+  it("dispatches connected MCP tools cleanly", async () => {
+    const proj = makeTestProject();
+    const mcpSpy = vi.fn(async () => ({ brief: "Focus on Shinkansen speed" }));
+    const ctx = makeCtx(proj, {
+      hosts: {
+        mcpConnectors: [
+          {
+            id: "gdrive",
+            name: "Google Drive",
+            kind: "gdrive",
+            description: "Drive",
+            enabled: true,
+            mcpUrl: "http://127.0.0.1:8080/mcp",
+            authToken: "tok",
+            status: "connected",
+            tools: [{ name: "read_brief", description: "Read doc" }],
+          },
+        ],
+        callMcpTool: mcpSpy,
+      },
+    });
+    const res = await executeDirectorTool(ctx, "mcp__gdrive__read_brief", {
+      args: { doc_id: "abc" },
+    });
+    expect(res.ok).toBe(true);
+    expect(mcpSpy).toHaveBeenCalledTimes(1);
+    expect((res.data.result as { brief: string }).brief).toContain("Shinkansen");
+  });
+});
+
+describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", () => {
+  const cfg: OpenAiConfig = {
+    baseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "test-key",
+    model: "test-director",
+  };
+
+  it("chains native tool calls across multiple turns and emits a unified TimelineDiff", async () => {
+    const proj = makeTestProject();
+    let turn = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      turn++;
+      if (turn === 1) {
+        return new Response(
+          JSON.stringify({
+            model: "test-director",
+            choices: [
+              {
+                message: {
+                  content: null,
+                  reasoning_content: "User wants fillers removed, Pop captions, and 9:16 vertical.",
+                  tool_calls: [
+                    { id: "tc_1", type: "function", function: { name: "remove_filler_words", arguments: "{}" } },
+                    {
+                      id: "tc_2",
+                      type: "function",
+                      function: { name: "generate_word_captions", arguments: '{"style":"pop"}' },
+                    },
+                    {
+                      id: "tc_3",
+                      type: "function",
+                      function: { name: "smart_auto_reframe", arguments: '{"aspect_ratio":"9:16"}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: "test-director",
+          choices: [
+            {
+              message: {
+                content: "Removed filler words, added Pop captions, and reframed to 9:16!",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const stepLabels: string[] = [];
+    const res = await runDirectorAgentLoop(
+      cfg,
+      proj,
+      "Remove my ums, add Pop captions, and convert to 9:16 Shorts",
+      { start: 0, end: 10 },
+      null,
+      {
+        autonomy: "autopilot",
+        onToolStep: (lbl) => stepLabels.push(lbl),
+      }
+    );
+
+    expect(res.mode).toBe("edit");
+    expect(res.toolLog.map((t) => t.name)).toEqual([
+      "remove_filler_words",
+      "generate_word_captions",
+      "smart_auto_reframe",
+    ]);
+    expect(res.proposed.width).toBe(1080);
+    expect(res.proposed.height).toBe(1920);
+    expect(res.proposed.overlays.length).toBeGreaterThan(0);
+    expect(res.diff.hunks.length).toBeGreaterThan(0);
+    expect(stepLabels.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("automatically falls back to Structured-JSON Tool Loop when a provider rejects native `tools`", async () => {
+    const proj = makeTestProject();
+    let callIdx = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return new Response("Error: tools parameter is not supported by this model", { status: 400 });
+      }
+      if (callIdx === 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    thought: "Using JSON tool fallback to match color and add vignette.",
+                    tool_calls: [
+                      { name: "auto_color_match", arguments: {} },
+                      {
+                        name: "edit_audio_and_style",
+                        arguments: { style: { color_look: "warm_golden", vignette: true } },
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  final_reply: "Matched clip colors and enabled Warm Golden + Vignette.",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const res = await runDirectorAgentLoop(
+      cfg,
+      proj,
+      "Match clip colors and give it a warm golden look with vignette",
+      { start: 0, end: 10 },
+      null,
+      { autonomy: "autopilot" }
+    );
+
+    expect(res.mode).toBe("edit");
+    expect(res.usedFallbackMode).toBe("json_tools");
+    expect(res.proposed.color_look).toBe("warm_golden");
+    expect(res.proposed.vignette).toBe(true);
+    expect(res.diff.hunks.length).toBeGreaterThan(0);
+  });
+
+  it("stops immediately when Co-Pilot calls ask_clarification with zero mutations", async () => {
+    const proj = makeTestProject();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc_clarify",
+                    type: "function",
+                    function: {
+                      name: "ask_clarification",
+                      arguments: JSON.stringify({
+                        reply: "Which animation style would you like?",
+                        questions: [
+                          {
+                            question: "Pick a visual layer:",
+                            options: ["Transition stingers", "Kinetic titles", "Data charts"],
+                            recommended_index: 0,
+                            recommended_reason: "Matches your fast travel cuts",
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const res = await runDirectorAgentLoop(cfg, proj, "add animation", { start: 0, end: 10 }, null, {
+      autonomy: "copilot",
+    });
+
+    expect(res.mode).toBe("clarify");
+    expect(res.clarify?.length).toBe(1);
+    expect(res.diff.hunks.length).toBe(0);
+  });
+
+  it("returns mode='answer' natively for read-only questions without nudging or mutating the timeline", async () => {
+    const proj = makeTestProject();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  "Pin 1 (0.0s) points at the speaker's desk microphone, and Pin 2 (6.0s) points at the Shinkansen nose.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const res = await runDirectorAgentLoop(
+      cfg,
+      proj,
+      "what does each of the pin point at?",
+      { start: 0, end: 10 },
+      null,
+      { autonomy: "autopilot" }
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(res.mode).toBe("answer");
+    expect(res.diff.hunks.length).toBe(0);
+    expect(res.reply).toContain("Pin 1");
+    expect(res.reply).toContain("Pin 2");
+  });
+
+  it("supports on-demand index_project_media + read-only inspection returning mode='answer'", async () => {
+    const proj = makeTestProject();
+    let callNum = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "tc_idx",
+                      type: "function",
+                      function: {
+                        name: "index_project_media",
+                        arguments: JSON.stringify({ include_keyframes: true }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "Your Media Bin contains a Tokyo presenter clip and a Shinkansen station photo.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const indexSpy = vi.fn(async () => ({
+      project: proj,
+      captionedCount: 1,
+      keyframedVideosCount: 1,
+      summary: "Indexed 1 shot and 1 video.",
+    }));
+
+    const res = await runDirectorAgentLoop(
+      cfg,
+      proj,
+      "what footage do I have in my project?",
+      { start: 0, end: 10 },
+      null,
+      {
+        autonomy: "autopilot",
+        hosts: { indexProjectMedia: indexSpy },
+      }
+    );
+
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+    expect(res.mode).toBe("answer");
+    expect(res.diff.hunks.length).toBe(0);
+    expect(res.toolLog.map((t) => t.name)).toEqual(["index_project_media"]);
+  });
+});
