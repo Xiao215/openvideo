@@ -605,9 +605,15 @@ export async function applyInlineRangeEdit(
     options?.autonomy === "copilot" && !options?.forceExecute;
 
   const historyMessages: ChatMessage[] = (options?.history ?? [])
-    .slice(-6)
+    .slice(-8)
     .filter((m) => m.content.trim().length > 0)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 700) }));
+    .map((m) => {
+      const content =
+        m.content.length <= 4000
+          ? m.content
+          : `${m.content.slice(0, 1800)}\n…[middle truncated]…\n${m.content.slice(-2200)}`;
+      return { role: m.role, content };
+    });
 
   const dialogueRules = allowDialogue
     ? `COLLABORATIVE CREATIVE DIRECTOR MODE (Co-Pilot):

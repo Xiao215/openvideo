@@ -2244,12 +2244,21 @@ export default function App() {
 
           stepThinking(forceExecute ? "Building approved cut..." : "Thinking...");
 
+          // Exclude the just-pushed current user turn from history/compaction so the LLM sees
+          // clean alternating turns ending with the assistant's previous reply (not a duplicate user turn!).
+          const priorMessages =
+            messagesRef.current.length > 0 &&
+            messagesRef.current[messagesRef.current.length - 1]?.role === "user" &&
+            messagesRef.current[messagesRef.current.length - 1]?.content === prompt
+              ? messagesRef.current.slice(0, -1)
+              : messagesRef.current;
+
           // Claude-Code-style Automatic Rolling Context Compaction:
           // When the uncompacted conversation grows long, compress older turns into structured SessionMemory
           // while keeping the latest verbatim turns intact!
           let activeSessionMem = sessionMemoryRef.current;
           const turnsToAutoCompact = selectMessagesForCompaction(
-            messagesRef.current,
+            priorMessages,
             activeSessionMem
           );
           if (turnsToAutoCompact.length > 0 && !controller.signal.aborted) {
@@ -2276,7 +2285,7 @@ export default function App() {
 
           const sessionMemBlock = formatSessionMemoryForPrompt(activeSessionMem);
           const recentHistory = getActiveConversationHistory(
-            messagesRef.current,
+            priorMessages,
             activeSessionMem,
             8
           );
