@@ -5125,9 +5125,87 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .settings-update-badge.uptodate {
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: var(--green);
+}
+
+.settings-commit-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1.5px 6px;
+  border-radius: 5px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid var(--border);
   color: var(--text-2);
+}
+
+.settings-sidebar-version {
+  margin-top: auto;
+  padding: 9px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.settings-sidebar-version:hover {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: var(--border-strong);
+}
+
+.settings-sidebar-version-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.settings-sidebar-version-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.settings-sidebar-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+
+.settings-sidebar-version-status.uptodate {
+  color: var(--green);
+}
+
+.settings-sidebar-version-status.uptodate .settings-sidebar-status-dot,
+.settings-sidebar-version-status.ready .settings-sidebar-status-dot {
+  background: var(--green);
+}
+
+.settings-sidebar-version-status.ready {
+  color: #6ee7b7;
+  font-weight: 500;
+}
+
+.settings-sidebar-version-status.available {
+  color: #93c5fd;
+  font-weight: 500;
+}
+
+.settings-sidebar-version-status.available .settings-sidebar-status-dot {
+  background: var(--accent);
 }
 
 /* Update Modal */
@@ -5344,7 +5422,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
-  .settings-tab-btn::before {
+  .settings-tab-btn::before,
+  .settings-sidebar-version {
     display: none;
   }
   .settings-connector-grid {

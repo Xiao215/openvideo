@@ -89,10 +89,16 @@ export function UpdateModal({
 
         <div className="update-version-banner">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span className="update-version-chip current">v{update.currentVersion}</span>
+            <span className="update-version-chip current">
+              v{update.currentVersion}
+              {updateState.currentCommit && updateState.currentCommit !== "dev"
+                ? ` (${updateState.currentCommit})`
+                : ""}
+            </span>
             <span style={{ color: "var(--text-3)", fontSize: 12 }}>→</span>
             <span className={`update-version-chip next ${isReady ? "ready" : ""}`}>
               v{update.version}
+              {update.commit ? ` (${update.commit})` : ""}
             </span>
             {update.channel === "beta" && (
               <span className="settings-update-badge downloading">Beta</span>

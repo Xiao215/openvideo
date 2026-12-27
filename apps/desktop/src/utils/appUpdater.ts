@@ -10,11 +10,27 @@ import {
 } from "../api/studioApi";
 
 declare const __APP_VERSION__: string | undefined;
+declare const __APP_COMMIT__: string | undefined;
 
 export const APP_VERSION: string =
   typeof __APP_VERSION__ === "string" && __APP_VERSION__.trim()
     ? __APP_VERSION__.trim()
     : "0.1.0";
+
+export const APP_COMMIT: string =
+  typeof __APP_COMMIT__ === "string" && __APP_COMMIT__.trim()
+    ? __APP_COMMIT__.trim().slice(0, 7)
+    : "dev";
+
+export function defaultUpdateChannelForVersion(_version = APP_VERSION): UpdateChannel {
+  return "beta";
+}
+
+export function extractCommitFromReleaseNotes(notes?: string | null): string | null {
+  if (!notes) return null;
+  const match = /\(`?([0-9a-f]{7,40})`?\)/i.exec(notes);
+  return match?.[1] ? match[1].slice(0, 7).toLowerCase() : null;
+}
 
 export const GITHUB_REPO = "Xiao215/openvideo";
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -36,6 +52,7 @@ export interface UpdateInfo {
   version: string;
   currentVersion: string;
   channel: UpdateChannel;
+  commit: string | null;
   releaseNotes: string;
   publishedAt: string | null;
   releaseUrl: string;
@@ -48,6 +65,7 @@ export interface AppUpdateState {
   phase: UpdatePhase;
   channel: UpdateChannel;
   currentVersion: string;
+  currentCommit: string;
   nativeUpdaterConfigured: boolean;
   update: UpdateInfo | null;
   downloadProgress: number | null;
@@ -213,12 +231,14 @@ export function pickPlatformAssetUrl(
 
 export function createInitialUpdateState(
   currentVersion = APP_VERSION,
-  channel: UpdateChannel = "stable"
+  channel: UpdateChannel = "beta",
+  currentCommit = APP_COMMIT
 ): AppUpdateState {
   return {
     phase: "idle",
     channel,
     currentVersion,
+    currentCommit,
     nativeUpdaterConfigured: false,
     update: null,
     downloadProgress: null,
@@ -252,7 +272,8 @@ export function createAppUpdaterController(options?: {
   const fetchFn = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
   let state: AppUpdateState = createInitialUpdateState(
     APP_VERSION,
-    options?.initialChannel ?? "stable"
+    options?.initialChannel ?? "beta",
+    APP_COMMIT
   );
   const listeners = new Set<(s: AppUpdateState) => void>();
   let nativeStaged = false;
@@ -299,11 +320,13 @@ export function createAppUpdaterController(options?: {
     if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
       return null;
     }
+    const releaseNotes = (data.body || "").trim();
     return {
       version: latestVersion,
       currentVersion,
       channel,
-      releaseNotes: (data.body || "").trim(),
+      commit: extractCommitFromReleaseNotes(releaseNotes),
+      releaseNotes,
       publishedAt: data.published_at ?? null,
       releaseUrl: data.html_url || defaultPage,
       downloadUrl: pickPlatformAssetUrl(data.assets, platform, arch),
@@ -403,8 +426,9 @@ export function createAppUpdaterController(options?: {
     const channelChanged = channel !== state.channel;
 
     activeCheckPromise = (async () => {
-      const status = await getUpdaterStatus(APP_VERSION);
+      const status = await getUpdaterStatus(APP_VERSION, APP_COMMIT);
       const currentVersion = normalizeVersion(status.currentVersion || APP_VERSION);
+      const currentCommit = (status.buildCommit || APP_COMMIT || "dev").trim().slice(0, 7);
 
       // Keep ready_to_restart intact during silent periodic checks on the same channel
       if (
@@ -417,6 +441,7 @@ export function createAppUpdaterController(options?: {
         emit({
           channel,
           currentVersion,
+          currentCommit,
           nativeUpdaterConfigured: status.nativeUpdaterConfigured,
           lastCheckedAt: Date.now(),
         });
@@ -431,6 +456,7 @@ export function createAppUpdaterController(options?: {
         phase: "checking",
         channel,
         currentVersion,
+        currentCommit,
         nativeUpdaterConfigured: status.nativeUpdaterConfigured,
         error: null,
       });
@@ -460,6 +486,7 @@ export function createAppUpdaterController(options?: {
               nativeStaged = true;
               nativeDownloaded = false;
 
+              const releaseNotes = (nativeMeta.body || "").trim();
               emit({
                 phase: "available",
                 channel,
@@ -471,7 +498,8 @@ export function createAppUpdaterController(options?: {
                   version,
                   currentVersion,
                   channel,
-                  releaseNotes: (nativeMeta.body || "").trim(),
+                  commit: extractCommitFromReleaseNotes(releaseNotes),
+                  releaseNotes,
                   publishedAt: nativeMeta.date ?? null,
                   releaseUrl:
                     channel === "beta"

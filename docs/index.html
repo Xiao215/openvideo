@@ -320,7 +320,7 @@
                 <span class="os-badge">Recommended</span>
               </div>
               <a
-                href="https://github.com/Xiao215/openvideo/releases/latest"
+                href="https://github.com/Xiao215/openvideo/releases"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="btn btn-primary download-btn"
@@ -330,7 +330,7 @@
               </a>
               <div class="download-alts">
                 <a
-                  href="https://github.com/Xiao215/openvideo/releases/latest"
+                  href="https://github.com/Xiao215/openvideo/releases"
                   target="_blank"
                   rel="noopener noreferrer"
                   data-asset="mac-x64"
@@ -356,7 +356,7 @@
                 <span class="os-badge">Recommended</span>
               </div>
               <a
-                href="https://github.com/Xiao215/openvideo/releases/latest"
+                href="https://github.com/Xiao215/openvideo/releases"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="btn btn-primary download-btn"
@@ -366,7 +366,7 @@
               </a>
               <div class="download-alts">
                 <a
-                  href="https://github.com/Xiao215/openvideo/releases/latest"
+                  href="https://github.com/Xiao215/openvideo/releases"
                   target="_blank"
                   rel="noopener noreferrer"
                   data-asset="win-msi"
@@ -393,7 +393,7 @@
                 <span class="os-badge">Recommended</span>
               </div>
               <a
-                href="https://github.com/Xiao215/openvideo/releases/latest"
+                href="https://github.com/Xiao215/openvideo/releases"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="btn btn-primary download-btn"
@@ -403,7 +403,7 @@
               </a>
               <div class="download-alts">
                 <a
-                  href="https://github.com/Xiao215/openvideo/releases/latest"
+                  href="https://github.com/Xiao215/openvideo/releases"
                   target="_blank"
                   rel="noopener noreferrer"
                   data-asset="linux-deb"
@@ -608,30 +608,54 @@ pnpm dev</code></pre>
           card.classList.toggle("recommended", card.getAttribute("data-os") === os);
         });
 
-        // Resolve direct installer asset links from the latest GitHub Release
-        fetch("https://api.github.com/repos/Xiao215/openvideo/releases/latest", {
+        // Resolve direct installer asset links from whichever GitHub Release is newest (including rolling beta builds)
+        fetch("https://api.github.com/repos/Xiao215/openvideo/releases?per_page=10", {
           headers: { Accept: "application/vnd.github+json" },
         })
           .then((r) => (r.ok ? r.json() : null))
-          .then((rel) => {
-            if (!rel || !Array.isArray(rel.assets)) return;
+          .then((list) => {
+            if (!Array.isArray(list) || list.length === 0) return;
+            const releases = list
+              .filter((r) => r && !r.draft && Array.isArray(r.assets) && r.assets.length > 0)
+              .sort(
+                (a, b) =>
+                  new Date(b.published_at || b.created_at || 0).getTime() -
+                  new Date(a.published_at || a.created_at || 0).getTime()
+              );
+            if (releases.length === 0) return;
+
+            const newest = releases[0];
+            const extractLabel = (rel) => {
+              const tag = typeof rel.tag_name === "string" ? rel.tag_name : "";
+              if (/^v?\d+\.\d+\.\d+/i.test(tag)) return tag.startsWith("v") ? tag : `v${tag}`;
+              const m = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(rel.name || "");
+              return m ? `v${m[1]}` : tag;
+            };
+
             const pill = document.getElementById("release-version-pill");
-            if (pill && rel.tag_name) {
-              pill.textContent = `Desktop Installers · ${rel.tag_name}`;
+            const versionLabel = extractLabel(newest);
+            if (pill && versionLabel) {
+              pill.textContent = `Desktop Installers · ${versionLabel}`;
             }
 
-            const findUrl = (regex) => {
-              const hit = rel.assets.find((a) => a && typeof a.name === "string" && regex.test(a.name));
-              return hit ? hit.browser_download_url : null;
+            // Pick the newest release that has each installer (so mid-flight builds fall back cleanly per OS)
+            const findNewestUrl = (regex) => {
+              for (const rel of releases) {
+                const hit = rel.assets.find(
+                  (a) => a && typeof a.name === "string" && regex.test(a.name)
+                );
+                if (hit && hit.browser_download_url) return hit.browser_download_url;
+              }
+              return null;
             };
 
             const urls = {
-              "mac-arm": findUrl(/(aarch64|arm64)\.dmg$/i) || findUrl(/\.dmg$/i),
-              "mac-x64": findUrl(/(x64|x86_64)\.dmg$/i),
-              "win-exe": findUrl(/(setup|x64).*\.exe$/i) || findUrl(/\.exe$/i),
-              "win-msi": findUrl(/\.msi$/i),
-              "linux-appimage": findUrl(/\.AppImage$/i),
-              "linux-deb": findUrl(/\.deb$/i),
+              "mac-arm": findNewestUrl(/(aarch64|arm64)\.dmg$/i) || findNewestUrl(/\.dmg$/i),
+              "mac-x64": findNewestUrl(/(x64|x86_64)\.dmg$/i),
+              "win-exe": findNewestUrl(/(setup|x64).*\.exe$/i) || findNewestUrl(/\.exe$/i),
+              "win-msi": findNewestUrl(/\.msi$/i),
+              "linux-appimage": findNewestUrl(/\.AppImage$/i),
+              "linux-deb": findNewestUrl(/\.deb$/i),
             };
 
             document.querySelectorAll("[data-asset]").forEach((el) => {

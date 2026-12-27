@@ -164,7 +164,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     pixabayApiKey: "",
   },
   updates: {
-    channel: "stable",
+    channel: "beta",
     autoCheck: true,
     autoDownload: true,
   },

@@ -91,7 +91,7 @@ describe("AppSettings schema & helpers", () => {
     expect(clean.director.onlineSourcing).toBe(DEFAULT_APP_SETTINGS.director.onlineSourcing);
     expect(clean.studio.defaultFps).toBe(30);
     expect(clean.studio.defaultExportCrf).toBe(19);
-    expect(clean.updates.channel).toBe("stable");
+    expect(clean.updates.channel).toBe("beta");
   });
 
   it("merges user settings and project overrides cleanly, combining style rules", () => {

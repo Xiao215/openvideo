@@ -65,6 +65,7 @@ struct RemoveAssetResponse {
 #[serde(rename_all = "camelCase")]
 struct UpdaterStatus {
     current_version: String,
+    build_commit: String,
     native_updater_configured: bool,
     platform: String,
     arch: String,
@@ -887,6 +888,7 @@ fn configured_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
 fn get_updater_status(app: tauri::AppHandle) -> UpdaterStatus {
     UpdaterStatus {
         current_version: app.package_info().version.to_string(),
+        build_commit: env!("OPENVIDEO_BUILD_COMMIT").to_string(),
         native_updater_configured: configured_updater_pubkey(&app).is_some(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),

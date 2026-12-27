@@ -3,6 +3,8 @@ import {
   GITHUB_BETA_RELEASE_API,
   compareSemver,
   createAppUpdaterController,
+  defaultUpdateChannelForVersion,
+  extractCommitFromReleaseNotes,
   extractReleaseVersion,
   isNewerVersion,
   pickPlatformAssetUrl,
@@ -46,6 +48,16 @@ describe("appUpdater semver & asset helpers", () => {
         ],
       })
     ).toBe("0.1.1-beta.43");
+  });
+
+  it("defaults to beta update channel and extracts build commits from release notes", () => {
+    expect(defaultUpdateChannelForVersion("0.1.1-beta.12")).toBe("beta");
+    expect(defaultUpdateChannelForVersion("0.1.0")).toBe("beta");
+    expect(defaultUpdateChannelForVersion("0.2.0")).toBe("beta");
+    expect(
+      extractCommitFromReleaseNotes("Rolling Beta build **v0.1.1-beta.12** from `main` (`6ec2405`).")
+    ).toBe("6ec2405");
+    expect(extractCommitFromReleaseNotes("No commit hash here")).toBeNull();
   });
 
   it("picks the right platform installer asset from GitHub Releases", () => {

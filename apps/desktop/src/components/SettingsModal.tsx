@@ -435,6 +435,14 @@ export function SettingsModal({
   }, [initialTab]);
 
   useEffect(() => {
+    if (updateState?.phase === "idle" && onCheckForUpdates) {
+      void onCheckForUpdates(draft.updates.channel);
+    }
+    // Run once when Settings opens if no check has completed yet
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (activeTab !== "integrations") return;
     let alive = true;
     void getRenderCacheStats(projectDir)
@@ -773,6 +781,49 @@ export function SettingsModal({
                   </button>
                 );
               })}
+
+              {updateState && (
+                <button
+                  type="button"
+                  className="settings-sidebar-version"
+                  onClick={() => handleSelectTab("integrations")}
+                  title={`OpenVideo v${updateState.currentVersion} (commit ${updateState.currentCommit}) — click to view updates`}
+                  data-testid="settings-sidebar-version"
+                >
+                  <div className="settings-sidebar-version-top">
+                    <span>v{updateState.currentVersion}</span>
+                    <span className="settings-commit-chip">{updateState.currentCommit}</span>
+                  </div>
+                  <div
+                    className={`settings-sidebar-version-status ${
+                      updateState.phase === "ready_to_restart"
+                        ? "ready"
+                        : updateState.phase === "available" || updateState.phase === "downloading"
+                        ? "available"
+                        : updateState.phase === "up_to_date"
+                        ? "uptodate"
+                        : ""
+                    }`}
+                  >
+                    <span className="settings-sidebar-status-dot" />
+                    <span>
+                      {updateState.phase === "ready_to_restart" && updateState.update
+                        ? `Restart for v${updateState.update.version}`
+                        : updateState.phase === "downloading"
+                        ? `Updating${updateState.downloadProgress !== null ? ` ${updateState.downloadProgress}%` : "…"}`
+                        : updateState.phase === "available" && updateState.update
+                        ? `Update v${updateState.update.version}`
+                        : updateState.phase === "checking"
+                        ? "Checking updates…"
+                        : updateState.phase === "up_to_date"
+                        ? "Up to date"
+                        : updateState.phase === "error"
+                        ? "Check failed"
+                        : "Check updates"}
+                    </span>
+                  </div>
+                </button>
+              )}
             </nav>
 
             {/* Right Panel */}
@@ -1684,16 +1735,24 @@ export function SettingsModal({
                   {updateState && (
                     <div className="settings-update-box" data-testid="settings-update-box">
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <span style={{ fontSize: 12.5, fontWeight: 600 }}>
                             OpenVideo v{updateState.currentVersion}
                           </span>
+                          <span
+                            className="settings-commit-chip"
+                            title={`Build commit ${updateState.currentCommit}`}
+                            data-testid="settings-build-commit"
+                          >
+                            {updateState.currentCommit}
+                          </span>
                           {draft.updates.channel === "beta" && (
-                            <span className="settings-update-badge downloading">Beta channel</span>
+                            <span className="settings-update-badge downloading">Beta</span>
                           )}
                           {updateState.phase === "ready_to_restart" && updateState.update && (
                             <span className="settings-update-badge ready">
-                              v{updateState.update.version} ready to install
+                              v{updateState.update.version}
+                              {updateState.update.commit ? ` (${updateState.update.commit})` : ""} ready
                             </span>
                           )}
                           {updateState.phase === "downloading" && updateState.update && (
@@ -1706,11 +1765,12 @@ export function SettingsModal({
                           )}
                           {updateState.phase === "available" && updateState.update && (
                             <span className="settings-update-badge available">
-                              v{updateState.update.version} available
+                              v{updateState.update.version}
+                              {updateState.update.commit ? ` (${updateState.update.commit})` : ""} available
                             </span>
                           )}
                           {updateState.phase === "up_to_date" && (
-                            <span className="settings-update-badge uptodate">Up to date</span>
+                            <span className="settings-update-badge uptodate">✓ Up to date</span>
                           )}
                         </div>
                         <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>
@@ -1812,8 +1872,8 @@ export function SettingsModal({
                     <div className="settings-seg">
                       {(
                         [
+                          ["beta", "Beta (Default)"],
                           ["stable", "Stable"],
-                          ["beta", "Beta"],
                         ] as Array<[UpdateChannel, string]>
                       ).map(([val, lbl]) => (
                         <button
