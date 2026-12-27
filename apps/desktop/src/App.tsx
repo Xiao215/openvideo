@@ -3221,6 +3221,19 @@ export default function App() {
     await persistProject(next);
   };
 
+  const handleResolveHunkBatch = async (hunkIds: string[], status: "accepted" | "rejected") => {
+    if (!project?.pending_diff || hunkIds.length === 0) return;
+    let updatedDiff = project.pending_diff;
+    for (const id of hunkIds) {
+      updatedDiff = setHunkStatus(updatedDiff, id, status);
+    }
+    const anyPending = updatedDiff.hunks.some((h) => h.status === "pending");
+    const next = anyPending
+      ? { ...project, pending_diff: updatedDiff }
+      : commitDiffToProject({ ...project, pending_diff: updatedDiff });
+    await persistProject(next);
+  };
+
   const handleAcceptAllDiff = async () => {
     if (!project?.pending_diff) return;
     const resolved = resolveAllHunks(project.pending_diff, "accepted");
@@ -3785,6 +3798,7 @@ export default function App() {
   const stableAssembleFromPlan = useStableCallback(() => handleAssembleFromPlan());
   const stableResolveDuel = useStableCallback((id: string, pick: "a" | "b") => void handleResolveDuel(id, pick));
   const stableResolveHunk = useStableCallback((id: string, status: "accepted" | "rejected") => void handleResolveHunk(id, status));
+  const stableResolveHunkBatch = useStableCallback((ids: string[], status: "accepted" | "rejected") => void handleResolveHunkBatch(ids, status));
   const stableAcceptAllDiff = useStableCallback(() => void handleAcceptAllDiff());
   const stableRejectAllDiff = useStableCallback(() => void handleRejectAllDiff());
   const stableSendPrompt = useStableCallback(
@@ -4527,8 +4541,11 @@ export default function App() {
       onResolveDuel={stableResolveDuel}
       pendingDiff={project?.pending_diff ?? null}
       onResolveHunk={stableResolveHunk}
+      onResolveHunkBatch={stableResolveHunkBatch}
       onAcceptAllDiff={stableAcceptAllDiff}
       onRejectAllDiff={stableRejectAllDiff}
+      diffPreviewMode={diffPreviewMode}
+      onDiffPreviewModeChange={setDiffPreviewMode}
       messages={messages}
       queuedPrompts={queuedPrompts}
       onSendPrompt={stableSendPrompt}

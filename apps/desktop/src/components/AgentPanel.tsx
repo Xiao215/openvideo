@@ -54,6 +54,7 @@ import {
   type CaptionStyle,
   type ChatAttachment,
   type ConnectorConfig,
+  type DiffHunk,
   type DuelCard,
   type HighlightCandidate,
   type MediaAsset,
@@ -104,8 +105,11 @@ interface AgentPanelProps {
   onResolveDuel: (duelId: string, pick: "a" | "b") => void;
   pendingDiff: TimelineDiff | null;
   onResolveHunk: (hunkId: string, status: "accepted" | "rejected") => void;
+  onResolveHunkBatch?: (hunkIds: string[], status: "accepted" | "rejected") => void;
   onAcceptAllDiff: () => void;
   onRejectAllDiff: () => void;
+  diffPreviewMode?: "after" | "split" | "before";
+  onDiffPreviewModeChange?: (mode: "after" | "split" | "before") => void;
   messages: AgentMessage[];
   queuedPrompts: Array<{ id: string; text: string; attachments?: ChatAttachment[] }>;
   onSendPrompt: (
@@ -301,8 +305,11 @@ export const AgentPanel = memo(function AgentPanel({
   onResolveDuel,
   pendingDiff,
   onResolveHunk,
+  onResolveHunkBatch,
   onAcceptAllDiff,
   onRejectAllDiff,
+  diffPreviewMode,
+  onDiffPreviewModeChange,
   messages,
   queuedPrompts,
   onSendPrompt,
@@ -369,6 +376,9 @@ export const AgentPanel = memo(function AgentPanel({
     title: string;
     subtitle?: string;
   } | null>(null);
+  const [diffExpanded, setDiffExpanded] = useState(false);
+  const [diffActiveGroup, setDiffActiveGroup] = useState<"all" | "clips" | "graphics" | "audio" | "style">("all");
+  const [inspectedHunkId, setInspectedHunkId] = useState<string | null>(null);
   const [pickerSelections, setPickerSelections] = useState<Record<string, Record<string, string>>>({});
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -542,6 +552,71 @@ export const AgentPanel = memo(function AgentPanel({
   const keptCount = assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
   const openDuels = duelCards.filter((d) => !d.resolved);
   const pendingHunks = pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [];
+
+  // Reset diff drawer state cleanly when a new diff arrives (auto-expand only for small <=4 diffs)
+  useEffect(() => {
+    setDiffActiveGroup("all");
+    setInspectedHunkId(null);
+    setDiffExpanded(pendingHunks.length > 0 && pendingHunks.length <= 4);
+  }, [pendingDiff?.id]);
+
+  const groupedPendingDiff = useMemo(() => {
+    const groups: Array<{
+      key: "clips" | "graphics" | "audio" | "style";
+      label: string;
+      hunks: DiffHunk[];
+    }> = [
+      { key: "clips", label: "Clips", hunks: [] },
+      { key: "graphics", label: "Graphics", hunks: [] },
+      { key: "audio", label: "Audio", hunks: [] },
+      { key: "style", label: "Style", hunks: [] },
+    ];
+    for (const h of pendingHunks) {
+      if (h.kind.endsWith("_clip")) {
+        groups[0]!.hunks.push(h);
+      } else if (h.kind.endsWith("_overlay")) {
+        groups[1]!.hunks.push(h);
+      } else if (h.kind.endsWith("_audio")) {
+        groups[2]!.hunks.push(h);
+      } else {
+        groups[3]!.hunks.push(h);
+      }
+    }
+    return groups.filter((g) => g.hunks.length > 0);
+  }, [pendingHunks]);
+
+  const inspectDiffHunk = (h: DiffHunk) => {
+    setInspectedHunkId(h.id);
+    const clip = h.after_clip ?? h.before_clip;
+    const t =
+      h.kind.startsWith("remove") && h.before_clip
+        ? h.before_clip.timeline_start + Math.min(0.4, h.before_clip.duration * 0.25)
+        : clip
+        ? clip.timeline_start + Math.min(0.4, clip.duration * 0.25)
+        : h.after_overlay
+        ? h.after_overlay.timeline_start + Math.min(0.3, h.after_overlay.duration * 0.25)
+        : h.time_range.start;
+    if (Number.isFinite(t)) {
+      onSeekToTime?.(Math.max(0, t));
+    }
+    if (onDiffPreviewModeChange) {
+      if (h.kind.startsWith("remove")) {
+        onDiffPreviewModeChange("before");
+      } else {
+        onDiffPreviewModeChange("after");
+      }
+    }
+  };
+
+  const resolveHunkGroup = (hunks: DiffHunk[], status: "accepted" | "rejected") => {
+    const ids = hunks.map((h) => h.id);
+    if (ids.length === 0) return;
+    if (onResolveHunkBatch) {
+      onResolveHunkBatch(ids, status);
+    } else {
+      for (const id of ids) onResolveHunk(id, status);
+    }
+  };
 
   const focusComposerWithCaret = (nextVal: string, caretPos: number) => {
     setPrompt(nextVal);
@@ -2095,102 +2170,217 @@ export const AgentPanel = memo(function AgentPanel({
         <div ref={chatEndRef} />
       </div>
 
-      {/* Pinned Pending Timeline Diff Review Card (always visible above composer during multi-turn Co-Pilot edits) */}
-      {pendingHunks.length > 0 && (
+      {/* Pending Timeline Diff Review Dock — hidden while agent is still running/reviewing, never overlaps chat */}
+      {!busy && pendingHunks.length > 0 && (
         <div
-          className="artifact-card"
-          style={{
-            margin: "0 10px 8px",
-            borderColor: "rgba(48, 209, 136, 0.45)",
-            background: "rgba(48, 209, 136, 0.08)",
-            flexShrink: 0,
-          }}
+          className="diff-review-dock"
           data-testid="agent-diff-review-card"
         >
-          <div className="artifact-title">
-            <span style={{ display: "flex", alignItems: "center", gap: 5, color: "var(--green)" }}>
-              <GitCompare size={13} />
-              Proposed Changes ({pendingHunks.length})
-            </span>
+          <div className="diff-review-header">
+            <button
+              type="button"
+              className="diff-review-toggle"
+              onClick={() => setDiffExpanded((v) => !v)}
+              title={diffExpanded ? "Collapse change details" : "Inspect individual changes"}
+            >
+              {diffExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <GitCompare size={13} color="var(--green)" />
+              <span className="diff-review-count">
+                {pendingHunks.length} {pendingHunks.length === 1 ? "change" : "changes"} ready
+              </span>
+            </button>
+            {onDiffPreviewModeChange && (
+              <div className="diff-review-mode-pills" role="group" aria-label="Preview original vs proposed">
+                {(["before", "after"] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`diff-mode-pill ${diffPreviewMode === m ? "active" : ""}`}
+                    onClick={() => onDiffPreviewModeChange(m)}
+                  >
+                    {m === "before" ? "Before" : "After"}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-              maxHeight: 112,
-              overflowY: "auto",
-              marginBottom: 8,
-            }}
-          >
-            {pendingHunks.map((h) => (
-              <div
-                key={h.id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 11,
-                  background: "var(--bg-1)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 6,
-                  padding: "4px 6px",
+
+          {/* Grouped category chips (click any chip to expand & filter to that track category) */}
+          <div className="diff-group-chips">
+            {groupedPendingDiff.length > 1 && (
+              <button
+                type="button"
+                className={`diff-group-chip ${diffExpanded && diffActiveGroup === "all" ? "active" : ""}`}
+                onClick={() => {
+                  setDiffActiveGroup("all");
+                  setDiffExpanded(true);
                 }}
               >
-                <span
-                  style={{
-                    color:
-                      h.kind === "remove_clip" || h.kind === "remove_overlay"
-                        ? "var(--red)"
-                        : h.kind === "add_clip" || h.kind === "add_overlay"
-                        ? "var(--green)"
-                        : "var(--amber)",
-                    fontWeight: 700,
-                    width: 10,
-                    textAlign: "center",
-                  }}
-                >
-                  {h.kind.startsWith("remove") ? "−" : h.kind.startsWith("add") ? "+" : "~"}
+                All ({pendingHunks.length})
+              </button>
+            )}
+            {groupedPendingDiff.map((g) => (
+              <button
+                key={g.key}
+                type="button"
+                className={`diff-group-chip ${diffExpanded && diffActiveGroup === g.key ? "active" : ""}`}
+                onClick={() => {
+                  if (diffExpanded && diffActiveGroup === g.key) {
+                    setDiffExpanded(false);
+                  } else {
+                    setDiffActiveGroup(g.key);
+                    setDiffExpanded(true);
+                  }
+                }}
+              >
+                {g.key === "clips" ? (
+                  <Film size={10} />
+                ) : g.key === "graphics" ? (
+                  <Layers size={10} />
+                ) : g.key === "audio" ? (
+                  <Music size={10} />
+                ) : (
+                  <Palette size={10} />
+                )}
+                <span>
+                  {g.hunks.length} {g.label.toLowerCase()}
                 </span>
-                <span
-                  style={{
-                    flex: 1,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                  title={h.summary}
-                >
-                  {h.summary}
-                </span>
-                <button
-                  className="btn btn-green btn-sm"
-                  style={{ padding: "2px 4px" }}
-                  onClick={() => onResolveHunk(h.id, "accepted")}
-                  title="Accept change"
-                >
-                  <Check size={10} />
-                </button>
-                <button
-                  className="btn btn-red btn-sm"
-                  style={{ padding: "2px 4px" }}
-                  onClick={() => onResolveHunk(h.id, "rejected")}
-                  title="Reject change"
-                >
-                  <X size={10} />
-                </button>
-              </div>
+              </button>
             ))}
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+
+          {/* Visually & temporally grounded diff list (click any row to jump playhead & preview Before/After/Split!) */}
+          {diffExpanded && (
+            <div className="diff-review-list">
+              {groupedPendingDiff
+                .filter((g) => diffActiveGroup === "all" || g.key === diffActiveGroup)
+                .map((g) => (
+                  <div key={g.key} className="diff-review-section">
+                    <div className="diff-review-section-head">
+                      <span className="diff-review-section-title">
+                        {g.label} ({g.hunks.length})
+                      </span>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="diff-group-action accept"
+                          onClick={() => resolveHunkGroup(g.hunks, "accepted")}
+                          title={`Accept all ${g.hunks.length} ${g.label.toLowerCase()} changes`}
+                        >
+                          <Check size={10} /> Keep
+                        </button>
+                        <button
+                          type="button"
+                          className="diff-group-action reject"
+                          onClick={() => resolveHunkGroup(g.hunks, "rejected")}
+                          title={`Reject all ${g.hunks.length} ${g.label.toLowerCase()} changes`}
+                        >
+                          <X size={10} /> Drop
+                        </button>
+                      </div>
+                    </div>
+                    {g.hunks.map((h) => {
+                      const clip = h.after_clip ?? h.before_clip ?? null;
+                      const clipAsset = clip ? assetById(assets, clip.asset_id) ?? null : null;
+                      const thumbUrl = clipAsset?.thumb_path ? mediaUrl(clipAsset.thumb_path) : "";
+                      const isRemove = h.kind.startsWith("remove");
+                      const isAdd = h.kind.startsWith("add");
+                      const trackBadge = clip
+                        ? `V${clip.track}`
+                        : h.after_audio
+                        ? `A${h.after_audio.track}`
+                        : h.after_overlay
+                        ? h.after_overlay.kind === "custom_canvas"
+                          ? "FX"
+                          : h.after_overlay.kind.replace(/_/g, " ")
+                        : null;
+                      const rangeLabel =
+                        h.kind !== "modify_style" &&
+                        Number.isFinite(h.time_range.start) &&
+                        h.time_range.end > h.time_range.start
+                          ? `${formatMentionTime(h.time_range.start)}–${formatMentionTime(h.time_range.end)}`
+                          : h.kind !== "modify_style" && Number.isFinite(h.time_range.start)
+                          ? formatMentionTime(h.time_range.start)
+                          : "";
+                      const detailSub = clipAsset?.filename
+                        ? `${clipAsset.filename}${clip ? ` · ${clip.duration.toFixed(1)}s` : ""}`
+                        : h.after_overlay?.text
+                        ? h.after_overlay.text.slice(0, 48)
+                        : h.reason && h.reason !== h.summary
+                        ? h.reason.slice(0, 56)
+                        : "";
+                      return (
+                        <div
+                          key={h.id}
+                          className={`diff-hunk-row ${inspectedHunkId === h.id ? "inspected" : ""}`}
+                          onClick={() => inspectDiffHunk(h)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              inspectDiffHunk(h);
+                            }
+                          }}
+                          title={`Click to preview ${isRemove ? "Before" : "After"} @ ${rangeLabel || "timeline"} — ${h.summary}`}
+                        >
+                          <span
+                            className={`diff-hunk-op ${isRemove ? "remove" : isAdd ? "add" : "modify"}`}
+                          >
+                            {isRemove ? "−" : isAdd ? "+" : "~"}
+                          </span>
+                          {thumbUrl && (
+                            <img src={thumbUrl} alt="" className="diff-hunk-thumb" />
+                          )}
+                          <div className="diff-hunk-info">
+                            <div className="diff-hunk-title-row">
+                              <span className="diff-hunk-summary">{h.summary}</span>
+                              {trackBadge && <span className="diff-hunk-track">{trackBadge}</span>}
+                              {rangeLabel && <span className="diff-hunk-time">{rangeLabel}</span>}
+                            </div>
+                            {detailSub && <div className="diff-hunk-sub">{detailSub}</div>}
+                          </div>
+                          <div
+                            className="diff-hunk-actions"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="btn btn-green btn-sm"
+                              style={{ padding: "2px 4px" }}
+                              onClick={() => onResolveHunk(h.id, "accepted")}
+                              title="Accept change"
+                            >
+                              <Check size={10} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-red btn-sm"
+                              style={{ padding: "2px 4px" }}
+                              onClick={() => onResolveHunk(h.id, "rejected")}
+                              title="Reject change"
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+            </div>
+          )}
+
+          <div className="diff-review-footer">
             <button
+              type="button"
               className="btn btn-green btn-sm"
               style={{ flex: 1, justifyContent: "center" }}
               onClick={onAcceptAllDiff}
             >
               <Check size={12} /> Apply All
             </button>
-            <button className="btn btn-red btn-sm" onClick={onRejectAllDiff}>
+            <button type="button" className="btn btn-red btn-sm" onClick={onRejectAllDiff}>
               Discard
             </button>
           </div>
@@ -2411,11 +2601,7 @@ export const AgentPanel = memo(function AgentPanel({
           <textarea
             ref={textareaRef}
             rows={1}
-            placeholder={
-              busy
-                ? "Send now (↵), or ⌘↵ / ⌥↵ to queue"
-                : "Ask anything, @ to mention, / for actions"
-            }
+            placeholder="Ask anything, @ to mention, / for actions"
             value={prompt}
             onChange={(e) => {
               const val = e.target.value;

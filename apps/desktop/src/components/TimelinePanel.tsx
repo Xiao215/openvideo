@@ -192,7 +192,6 @@ export function TimelinePanel({
   onSplitAtPlayhead,
   onDetachAudio,
   onAddGraphic,
-  onAddMotionTemplate,
   onRecordVoiceover,
   onDuplicateOverlay,
   onUpdateOverlay,
@@ -264,11 +263,9 @@ export function TimelinePanel({
   const [clipColorOpen, setClipColorOpen] = useState(false);
   const [clipKfOpen, setClipKfOpen] = useState(false);
   const [tplPropsOpen, setTplPropsOpen] = useState(false);
-  const [addGraphicMenuOpen, setAddGraphicMenuOpen] = useState(false);
   const clipColorRef = useRef<HTMLDivElement | null>(null);
   const clipKfRef = useRef<HTMLDivElement | null>(null);
   const tplPropsRef = useRef<HTMLDivElement | null>(null);
-  const addGraphicMenuRef = useRef<HTMLDivElement | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
     onScrubbingChange?.(isScrubbing);
@@ -451,7 +448,7 @@ export function TimelinePanel({
   }, [clipMoreOpen]);
 
   useEffect(() => {
-    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen && !addGraphicMenuOpen) return;
+    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen) return;
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest?.("[data-studio-select-portal]")) return;
@@ -464,16 +461,12 @@ export function TimelinePanel({
       if (tplPropsOpen && tplPropsRef.current && !tplPropsRef.current.contains(target)) {
         setTplPropsOpen(false);
       }
-      if (addGraphicMenuOpen && addGraphicMenuRef.current && !addGraphicMenuRef.current.contains(target)) {
-        setAddGraphicMenuOpen(false);
-      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setClipColorOpen(false);
         setClipKfOpen(false);
         setTplPropsOpen(false);
-        setAddGraphicMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -482,7 +475,7 @@ export function TimelinePanel({
       document.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [clipColorOpen, clipKfOpen, tplPropsOpen, addGraphicMenuOpen]);
+  }, [clipColorOpen, clipKfOpen, tplPropsOpen]);
 
   // Clicking or double-clicking a graphic on the video preview opens (and optionally focuses) its Graphic Inspector!
   useEffect(() => {
@@ -1127,80 +1120,17 @@ export function TimelinePanel({
             </button>
           </div>
 
-          <div ref={addGraphicMenuRef} style={{ position: "relative" }}>
-            <button
-              className={`btn btn-sm ${addGraphicMenuOpen ? "toolbar-btn-active" : ""}`}
-              onClick={() => {
-                if (onAddMotionTemplate) {
-                  setAddGraphicMenuOpen((v) => !v);
-                } else {
-                  onAddGraphic(currentTime);
-                }
-              }}
-              disabled={!timeline}
-              title="Add Title, Motion Template, or Adjustment Layer at playhead (T for quick title)"
-              data-testid="add-graphic-menu-btn"
-            >
-              <Plus size={12} />
-              Graphic
-            </button>
-            {addGraphicMenuOpen && onAddMotionTemplate && (
-              <div
-                className="style-popover"
-                style={{ left: 0, right: "auto", minWidth: 278, padding: 10 }}
-                data-testid="add-graphic-popover"
-              >
-                <div className="popover-section-title">Quick Insert @ {currentTime.toFixed(1)}s</div>
-                <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ flex: 1, justifyContent: "center" }}
-                    onClick={() => {
-                      onAddGraphic(currentTime);
-                      setAddGraphicMenuOpen(false);
-                    }}
-                  >
-                    <Type size={11} /> Simple Title
-                  </button>
-                  {onAddAdjustmentLayer && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ flex: 1, justifyContent: "center" }}
-                      onClick={() => {
-                        onAddAdjustmentLayer(currentTime);
-                        setAddGraphicMenuOpen(false);
-                      }}
-                    >
-                      <Layers size={11} /> Adj. Layer
-                    </button>
-                  )}
-                </div>
-                <div className="popover-section-title">Motion Templates (Editable)</div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
-                  {Object.values(MOTION_TEMPLATES).map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ justifyContent: "flex-start", fontSize: 11, padding: "5px 8px" }}
-                      title={tpl.tagline}
-                      onClick={() => {
-                        onAddMotionTemplate(tpl.id, currentTime);
-                        setAddGraphicMenuOpen(false);
-                      }}
-                    >
-                      <Sparkles size={10} style={{ opacity: 0.75, flexShrink: 0 }} />
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {tpl.label}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => onAddGraphic(currentTime)}
+            disabled={!timeline}
+            title="Add Text layer at playhead (T)"
+            data-testid="add-graphic-menu-btn"
+          >
+            <Plus size={12} />
+            Text
+          </button>
 
           {onRecordVoiceover && (
             <button
@@ -2251,7 +2181,9 @@ export function TimelinePanel({
 
       {selectedOverlay && (
         <div className="inspector-bar" data-testid="graphic-inspector-bar">
-          <span style={{ fontWeight: 600, color: "var(--accent)" }}>Graphic:</span>
+          <span style={{ fontWeight: 600, color: "var(--accent)" }}>
+            {selectedOverlay.kind === "custom_canvas" ? "FX:" : "Text:"}
+          </span>
           <input
             ref={graphicTextInputRef}
             data-testid="graphic-text-input"
@@ -2272,54 +2204,31 @@ export function TimelinePanel({
             style={{ flex: "1 1 190px", maxWidth: 300, minWidth: 130, padding: "3px 7px", fontSize: 11.5 }}
           />
           <StudioSelect
-            ariaLabel="Overlay kind"
+            ariaLabel="Text style"
             direction="up"
-            value={
-              selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id)
-                ? `tpl:${selectedOverlay.template_id}`
-                : selectedOverlay.kind
-            }
-            options={[
-              { value: "kinetic_intro", label: "Kinetic Intro" },
-              { value: "stinger_wipe", label: "Stinger Wipe" },
-              { value: "chapter_bumper", label: "Chapter Bumper" },
-              { value: "route_progress", label: "Route Progress" },
-              { value: "viewfinder", label: "REC Viewfinder" },
-              { value: "title", label: "Title" },
-              { value: "lower_third", label: "Lower-Third" },
-              { value: "callout", label: "Callout Pointer" },
-              { value: "stat_counter", label: "Stat Rollup" },
-              { value: "spotlight", label: "Spotlight" },
-              { value: "subtitle", label: "Subtitle Pill" },
-              ...Object.values(MOTION_TEMPLATES).map((tpl) => ({
-                value: `tpl:${tpl.id}`,
-                label: `Template · ${tpl.label}`,
-              })),
-              { value: "custom_canvas", label: "Custom Code Anim" },
-            ]}
-            onChange={(v) => {
-              if (v.startsWith("tpl:")) {
-                const tid = v.slice(4) as MotionTemplateId;
-                const def = MOTION_TEMPLATES[tid];
-                const merged = {
-                  ...def.defaultProps,
-                  ...(selectedOverlay.text ? { title: selectedOverlay.text, label: selectedOverlay.text, headline: selectedOverlay.text } : {}),
-                };
-                onUpdateOverlay({
-                  ...selectedOverlay,
-                  kind: "custom_canvas",
-                  template_id: tid,
-                  template_props: merged,
-                  render_code: compileMotionTemplateToCode(tid, merged),
-                });
-              } else {
-                onUpdateOverlay({
-                  ...selectedOverlay,
-                  kind: v as OverlayKind,
-                  template_id: null,
-                  template_props: null,
-                });
+            value={selectedOverlay.kind}
+            options={(() => {
+              const basics: Array<{ value: string; label: string }> = [
+                { value: "title", label: "Title" },
+                { value: "subtitle", label: "Subtitle" },
+                { value: "lower_third", label: "Lower-Third" },
+              ];
+              if (!basics.some((b) => b.value === selectedOverlay.kind)) {
+                const customLabel =
+                  selectedOverlay.kind === "custom_canvas"
+                    ? "AI Graphic"
+                    : selectedOverlay.kind.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+                basics.push({ value: selectedOverlay.kind, label: customLabel });
               }
+              return basics;
+            })()}
+            onChange={(v) => {
+              onUpdateOverlay({
+                ...selectedOverlay,
+                kind: v as OverlayKind,
+                template_id: null,
+                template_props: null,
+              });
             }}
           />
           {selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id) && (

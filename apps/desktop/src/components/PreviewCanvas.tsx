@@ -68,7 +68,7 @@ interface PreviewCanvasProps {
   onTogglePlay: () => void;
   hasPendingDiff: boolean;
   diffPreviewMode: "after" | "split" | "before";
-  onDiffPreviewModeChange: (mode: "after" | "split" | "before") => void;
+  onDiffPreviewModeChange?: (mode: "after" | "split" | "before") => void;
   pinnedTargets?: PinnedTarget[];
   onAddPin?: (pin: SpatialPin) => void;
   onRemovePin?: (id: string) => void;
@@ -151,7 +151,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onTogglePlay,
     hasPendingDiff,
     diffPreviewMode,
-    onDiffPreviewModeChange,
     pinnedTargets = [],
     onAddPin,
     onRemovePin,
@@ -2648,30 +2647,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             <Crosshair size={13} />
             <span className="transport-pin-label">{pinMode ? "Click Frame…" : "Pin Target"}</span>
           </button>
-
-          {hasPendingDiff && (
-            <div className="pill-group transport-diff" role="group" aria-label="Diff before after preview">
-              <button
-                className={`pill-btn ${diffPreviewMode === "before" ? "active" : ""}`}
-                onClick={() => onDiffPreviewModeChange("before")}
-              >
-                Before
-              </button>
-              <button
-                className={`pill-btn ${diffPreviewMode === "split" ? "active" : ""}`}
-                onClick={() => onDiffPreviewModeChange("split")}
-                title="Drag vertical divider to compare Before vs After side-by-side"
-              >
-                Split
-              </button>
-              <button
-                className={`pill-btn ${diffPreviewMode === "after" ? "active" : ""}`}
-                onClick={() => onDiffPreviewModeChange("after")}
-              >
-                After
-              </button>
-            </div>
-          )}
         </div>
 
         <div className="transport-center">
