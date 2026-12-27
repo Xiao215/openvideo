@@ -996,3 +996,93 @@ export function detachAudioFromClip(
     audioClip,
   };
 }
+
+export interface ResolvedAudioLanes {
+  a1: AudioClip[];
+  a2: AudioClip[];
+  extra: Array<{ track: number; clips: AudioClip[] }>;
+}
+
+/**
+ * Partition timeline audio clips into guaranteed non-overlapping visual/playback lanes:
+ * - A1: voiceover/speech clips first; any overlapping clip (including legacy detached audio saved on track 1) spills to A3+.
+ * - A2: primary soundtrack/BGM clips; any overlapping clip spills to A3+.
+ * - A3+: explicit extra audio tracks and overflow clips, each packed so no two clips ever visually collide.
+ */
+export function resolveAudioTrackLanes(
+  audioClips: AudioClip[],
+  assets: MediaAsset[]
+): ResolvedAudioLanes {
+  const overlaps = (list: AudioClip[], start: number, end: number): boolean =>
+    list.some((existing) => {
+      const aStart = existing.timeline_start;
+      const aEnd = existing.timeline_start + existing.duration;
+      return aStart < end - 0.02 && aEnd > start + 0.02;
+    });
+
+  const isDetachedVideo = (clip: AudioClip): boolean => {
+    const a = assetById(assets, clip.asset_id);
+    return a?.kind === "video";
+  };
+
+  const a1: AudioClip[] = [];
+  const a2: AudioClip[] = [];
+  const extraByTrack = new Map<number, AudioClip[]>();
+
+  const placeInExtra = (clip: AudioClip, preferredTrack: number) => {
+    let t = Math.max(3, preferredTrack);
+    const start = clip.timeline_start;
+    const end = clip.timeline_start + clip.duration;
+    while (overlaps(extraByTrack.get(t) ?? [], start, end)) {
+      t += 1;
+    }
+    const list = extraByTrack.get(t) ?? [];
+    list.push(clip);
+    extraByTrack.set(t, list);
+  };
+
+  const track2 = audioClips
+    .filter((a) => a.track === 2)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  for (const clip of track2) {
+    if (!overlaps(a2, clip.timeline_start, clip.timeline_start + clip.duration)) {
+      a2.push(clip);
+    } else {
+      placeInExtra(clip, 3);
+    }
+  }
+
+  const track1 = audioClips
+    .filter((a) => a.track === 1)
+    .sort((a, b) => {
+      const detA = isDetachedVideo(a) ? 1 : 0;
+      const detB = isDetachedVideo(b) ? 1 : 0;
+      if (detA !== detB) return detA - detB;
+      return a.timeline_start - b.timeline_start;
+    });
+  for (const clip of track1) {
+    if (!overlaps(a1, clip.timeline_start, clip.timeline_start + clip.duration)) {
+      a1.push(clip);
+    } else {
+      placeInExtra(clip, 3);
+    }
+  }
+
+  const track3Plus = audioClips
+    .filter((a) => a.track >= 3)
+    .sort((a, b) => a.track - b.track || a.timeline_start - b.timeline_start);
+  for (const clip of track3Plus) {
+    placeInExtra(clip, clip.track);
+  }
+
+  a1.sort((a, b) => a.timeline_start - b.timeline_start);
+  a2.sort((a, b) => a.timeline_start - b.timeline_start);
+  const extra = Array.from(extraByTrack.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([track, clips]) => ({
+      track,
+      clips: clips.sort((a, b) => a.timeline_start - b.timeline_start),
+    }));
+
+  return { a1, a2, extra };
+}

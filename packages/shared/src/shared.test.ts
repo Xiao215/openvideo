@@ -43,6 +43,7 @@ import {
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveActiveModelName,
+  resolveAudioTrackLanes,
   selectMessagesForCompaction,
   subscribeObservedModel,
   setHunkStatus,
@@ -1560,6 +1561,47 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     const detachedNoOverlap = detachAudioFromClip(tlWithVo, "c01", assets);
     expect(detachedNoOverlap).not.toBeNull();
     expect(detachedNoOverlap!.audioClip.track).toBe(3);
+
+    // Legacy projects with overlapping track-1 voiceover + detached video audio must auto-separate into A1 + A3
+    const voAsset: MediaAsset = {
+      ...makeAsset("a_vo", 1, 90),
+      kind: "audio",
+      duration_sec: 27,
+      has_audio: true,
+    };
+    const legacyResolved = resolveAudioTrackLanes(
+      [
+        {
+          id: "au_vo",
+          asset_id: "a_vo",
+          track: 1,
+          timeline_start: 0,
+          duration: 27,
+          source_in: 0,
+          volume: 1,
+          fade_in: 0.05,
+          fade_out: 0.05,
+          duck_under_speech: false,
+        },
+        {
+          id: "au_det_legacy",
+          asset_id: "v01",
+          track: 1,
+          timeline_start: 6.5,
+          duration: 6,
+          source_in: 1,
+          volume: 0.85,
+          fade_in: 0.05,
+          fade_out: 0.05,
+          duck_under_speech: false,
+        },
+      ],
+      [...assets, voAsset]
+    );
+    expect(legacyResolved.a1.map((c) => c.id)).toEqual(["au_vo"]);
+    expect(legacyResolved.extra.length).toBe(1);
+    expect(legacyResolved.extra[0]!.track).toBe(3);
+    expect(legacyResolved.extra[0]!.clips.map((c) => c.id)).toEqual(["au_det_legacy"]);
   });
 
   it("auto-compacts older conversation turns into bounded SessionMemory while keeping recent turns verbatim", () => {

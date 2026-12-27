@@ -40,6 +40,7 @@ import {
   isMotionTemplateId,
   LUT_PRESETS,
   MOTION_TEMPLATES,
+  resolveAudioTrackLanes,
   timelineDuration,
   upsertKeyframePoint,
   type AudioClip,
@@ -841,36 +842,19 @@ export function TimelinePanel({
     [pendingHunks]
   );
 
-  const a1AudioClips = useMemo(
-    () =>
-      (timeline?.audio_clips ?? [])
-        .filter((a) => a.track === 1)
-        .sort((a, b) => a.timeline_start - b.timeline_start),
-    [timeline]
+  const resolvedAudioLanes = useMemo(
+    () => resolveAudioTrackLanes(timeline?.audio_clips ?? [], assets),
+    [timeline?.audio_clips, assets]
   );
-  const extraAudioTracks = useMemo(() => {
-    const byTrack = new Map<number, AudioClip[]>();
-    for (const a of timeline?.audio_clips ?? []) {
-      if (a.track >= 3) {
-        const list = byTrack.get(a.track) ?? [];
-        list.push(a);
-        byTrack.set(a.track, list);
-      }
-    }
-    return Array.from(byTrack.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([track, clips]) => ({
-        track,
-        clips: clips.sort((a, b) => a.timeline_start - b.timeline_start),
-      }));
-  }, [timeline]);
+  const a1AudioClips = resolvedAudioLanes.a1;
+  const extraAudioTracks = resolvedAudioLanes.extra;
   const [liveA1Move, setLiveA1Move] = useState<{ id: string; start: number } | null>(null);
   const a1DragRef = useRef<{ clip: AudioClip; startX: number; baseStart: number } | null>(null);
   const primaryAudio = useMemo(
     () =>
-      timeline?.audio_clips.find((a) => a.track === 2) ??
+      resolvedAudioLanes.a2[0] ??
       (a1AudioClips.length > 0 || extraAudioTracks.length > 0 ? undefined : timeline?.audio_clips[0]),
-    [timeline, a1AudioClips.length, extraAudioTracks.length]
+    [resolvedAudioLanes.a2, a1AudioClips.length, extraAudioTracks.length, timeline?.audio_clips]
   );
   const audioAsset = useMemo(
     () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
@@ -3931,6 +3915,10 @@ export function TimelinePanel({
                             padding: "2px 6px",
                             borderRadius: 4,
                             pointerEvents: "none",
+                            maxWidth: "calc(100% - 12px)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
                           }}
                         >
                           {isDetachedVideo ? (
@@ -3938,7 +3926,7 @@ export function TimelinePanel({
                           ) : (
                             <Mic size={10} strokeWidth={2.2} style={{ color: "#38bdf8", flexShrink: 0 }} />
                           )}
-                          <span>
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {a1Asset.filename} · {a1Clip.duration.toFixed(1)}s
                           </span>
                         </span>
@@ -4380,6 +4368,7 @@ export function TimelinePanel({
                             const snap = snapTime(rawStart, st.baseStart);
                             onUpdateAudio({
                               ...aClip,
+                              track: aTrack,
                               timeline_start: Math.max(0, Math.round(snap.time * 100) / 100),
                             });
                           }

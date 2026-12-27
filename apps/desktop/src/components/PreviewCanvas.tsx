@@ -19,6 +19,7 @@ import {
   findActiveOverlayClipsAt,
   findActiveOverlaysAt,
   LUT_PRESETS,
+  resolveAudioTrackLanes,
   timelineDuration,
   type BlendMode,
   type ChromaKeySpec,
@@ -239,9 +240,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   >(null);
 
   const totalDur = timeline ? Math.max(timelineDuration(timeline), 0.1) : 0;
-  const a1AudioClips = (timeline?.audio_clips ?? [])
-    .filter((a) => a.track === 1)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const resolvedAudioLanes = resolveAudioTrackLanes(timeline?.audio_clips ?? [], assets);
+  const a1AudioClips = resolvedAudioLanes.a1;
   const voiceAudio =
     a1AudioClips.find(
       (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
@@ -249,8 +249,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     a1AudioClips[0] ??
     null;
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
-  const extraAudioClips = (timeline?.audio_clips ?? [])
-    .filter((a) => a.track >= 3)
+  const extraAudioClips = resolvedAudioLanes.extra
+    .flatMap((lane) => lane.clips)
     .sort((a, b) => a.timeline_start - b.timeline_start);
   const extraAudio =
     extraAudioClips.find(
@@ -259,8 +259,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     extraAudioClips[0] ??
     null;
   const extraAudioAsset = extraAudio ? assetById(assets, extraAudio.asset_id) : undefined;
+  const a2AudioClips = resolvedAudioLanes.a2;
   const primaryAudio =
-    timeline?.audio_clips.find((a) => a.track === 2) ??
+    a2AudioClips.find(
+      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+    ) ??
+    a2AudioClips[0] ??
     (a1AudioClips.length > 0 || extraAudioClips.length > 0 ? null : timeline?.audio_clips[0] ?? null);
   const primaryAudioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
