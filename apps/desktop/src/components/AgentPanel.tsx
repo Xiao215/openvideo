@@ -163,6 +163,7 @@ interface AgentPanelProps {
   aiConnected: boolean;
   aiModel?: string;
   aiModelSource?: "api_response" | "models_list" | "config";
+  composerDraft?: { id: number; text: string; attachments?: ChatAttachment[] } | null;
 }
 
 function fmtThoughtDur(ms: number): string {
@@ -321,12 +322,10 @@ export const AgentPanel = memo(function AgentPanel({
   onClearChat,
   connectors,
   onOpenConnectors,
-  onApproveProposal,
   onCancelCurrent,
   onRemoveQueued,
   onVisualIndex,
   onCritiqueCut,
-  onRefineFromReview,
   onSeekToTime,
   autoReview,
   onToggleAutoReview,
@@ -340,6 +339,7 @@ export const AgentPanel = memo(function AgentPanel({
   aiConnected,
   aiModel,
   aiModelSource,
+  composerDraft,
 }: AgentPanelProps) {
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -537,8 +537,28 @@ export const AgentPanel = memo(function AgentPanel({
       if (!ta) return;
       ta.focus();
       ta.setSelectionRange(caretPos, caretPos);
+      ta.scrollTop = ta.scrollHeight;
     });
   };
+
+  const prefillComposer = (text: string, extraAttachments?: ChatAttachment[]) => {
+    const clean = text.trim();
+    if (extraAttachments && extraAttachments.length > 0) {
+      setAttachments((prev) => {
+        const existingNames = new Set(prev.map((a) => a.name));
+        const uniqueNew = extraAttachments.filter((a) => !existingNames.has(a.name));
+        return uniqueNew.length > 0 ? [...prev, ...uniqueNew] : prev;
+      });
+    }
+    focusComposerWithCaret(clean, clean.length);
+  };
+
+  const lastDraftIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!composerDraft || composerDraft.id === lastDraftIdRef.current) return;
+    lastDraftIdRef.current = composerDraft.id;
+    prefillComposer(composerDraft.text, composerDraft.attachments);
+  }, [composerDraft]);
 
   const runSlashCommand = (cmd: string, args: string, curAtts: ChatAttachment[]): boolean => {
     const lc = cmd.toLowerCase();
@@ -884,9 +904,10 @@ export const AgentPanel = memo(function AgentPanel({
               className="btn btn-primary btn-sm"
               style={{ width: "100%", justifyContent: "center" }}
               disabled={busy}
-              onClick={() => void handleSend(critique.suggested_prompt)}
+              onClick={() => prefillComposer(critique.suggested_prompt)}
+              title="Load suggested polish prompt into the chat box to review & send"
             >
-              <Wand2 size={12} /> Apply Suggested Polish (Diff)
+              <Wand2 size={12} /> Draft Suggested Polish
             </button>
           </div>
         )}
@@ -1140,7 +1161,7 @@ export const AgentPanel = memo(function AgentPanel({
                                 key={opt}
                                 type="button"
                                 className={`clarify-option-card ${isRec ? "recommended" : ""}`}
-                                onClick={() => handleSend(`${q.question} -> ${opt}`)}
+                                onClick={() => prefillComposer(`${q.question} -> ${opt}`)}
                               >
                                 <MotionPreviewThumb kind={previewKind} accent={accent} />
                                 <div className="clarify-option-body">
@@ -1180,7 +1201,7 @@ export const AgentPanel = memo(function AgentPanel({
                             return `${q.question} -> ${q.options[idx]}`;
                           })
                           .join(" | ");
-                        handleSend(picks);
+                        prefillComposer(picks);
                       }}
                       data-testid="use-recommended-all-btn"
                     >
@@ -1230,7 +1251,12 @@ export const AgentPanel = memo(function AgentPanel({
                         type="button"
                         className="btn btn-primary btn-sm"
                         style={{ flex: 1, justifyContent: "center" }}
-                        onClick={() => onApproveProposal(m.id, m.proposal!.execution_prompt)}
+                        onClick={() =>
+                          prefillComposer(
+                            `Approve plan "${m.proposal!.title}": ${m.proposal!.execution_prompt}`
+                          )
+                        }
+                        title="Load approved plan into the chat box to review & send"
                         data-testid="approve-proposal-btn"
                       >
                         <Check size={12} /> Approve & Build Cut
@@ -1238,7 +1264,7 @@ export const AgentPanel = memo(function AgentPanel({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setPrompt("Adjust the plan: ")}
+                        onClick={() => prefillComposer("Adjust the plan: ")}
                       >
                         Tweak
                       </button>
@@ -1407,16 +1433,37 @@ export const AgentPanel = memo(function AgentPanel({
                     </div>
                   )}
 
-                  {m.visual_review.issues.length > 0 && onRefineFromReview && (
+                  {m.visual_review.issues.length > 0 && (
                     <button
                       type="button"
                       className="btn btn-sm clarify-rec-all-btn"
                       style={{ marginTop: 7 }}
                       disabled={busy}
-                      onClick={() => onRefineFromReview(m.visual_review!, m.review_prompt)}
+                      onClick={() => {
+                        const review = m.visual_review!;
+                        const issueLines = review.issues
+                          .slice(0, 6)
+                          .map(
+                            (iss) =>
+                              `- @${iss.timestamp_sec.toFixed(1)}s: ${iss.fix_directive || iss.observation}`
+                          );
+                        const draft = `Fix these visual review issues:\n${issueLines.join("\n")}`;
+                        const frameAtts: ChatAttachment[] = (review.sampled_frames ?? [])
+                          .filter((f) => typeof f.data_url === "string" && f.data_url.startsWith("data:image/"))
+                          .map((f, idx) => ({
+                            id: `vr-draft-${Date.now()}-${idx}`,
+                            name: `review_${f.label.replace(/\s+/g, "_")}_${f.timestamp_sec.toFixed(1)}s.jpg`,
+                            mimeType: "image/jpeg",
+                            kind: "image" as const,
+                            sizeBytes: Math.round((f.data_url.length * 3) / 4),
+                            dataUrl: f.data_url,
+                          }));
+                        prefillComposer(draft, frameAtts);
+                      }}
+                      title="Load refinement prompt into the chat box so you can edit & send it"
                       data-testid="auto-refine-visual-btn"
                     >
-                      <Wand2 size={12} /> Auto-Refine Visual Issues
+                      <Wand2 size={12} /> Refine Visual Issues
                     </button>
                   )}
                 </div>
@@ -1920,14 +1967,6 @@ export const AgentPanel = memo(function AgentPanel({
                 </span>
                 <span className="live-thinking-sec">{elapsedSec}s</span>
               </span>
-              <button
-                className="btn btn-red btn-sm"
-                onClick={onCancelCurrent}
-                title="Stop current generation"
-                data-testid="agent-stop-btn"
-              >
-                <Square size={9} fill="currentColor" /> Stop
-              </button>
             </div>
             {liveThinking && (liveThinking.steps.length > 0 || liveThinking.reasoning) && (
               <div className="thinking-body live">
@@ -2704,8 +2743,9 @@ export const AgentPanel = memo(function AgentPanel({
                   type="button"
                   className="composer-stop-btn"
                   onClick={onCancelCurrent}
-                  title="Stop generation"
+                  title="Stop generation (Esc)"
                   aria-label="Stop generation"
+                  data-testid="agent-stop-btn"
                 >
                   <Square size={9} fill="currentColor" />
                 </button>

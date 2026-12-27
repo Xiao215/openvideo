@@ -282,6 +282,7 @@ export default function App() {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [diffPreviewMode, setDiffPreviewMode] = useState<"after" | "split" | "before">("after");
   const [pinnedTargets, setPinnedTargets] = useState<PinnedTarget[]>([]);
+  const [composerDraft, setComposerDraft] = useState<{ id: number; text: string } | null>(null);
   const pinnedTargetsRef = useRef<PinnedTarget[]>([]);
   pinnedTargetsRef.current = pinnedTargets;
   const activePin: SpatialPin | null = pinnedTargets[0] ?? null;
@@ -2540,7 +2541,11 @@ export default function App() {
 
           if (res.thought) addThinkingReasoning(res.thought);
 
-          if (res.mode === "clarify" && res.clarify) {
+          if (res.mode === "answer") {
+            pushMsg("assistant", res.reply, undefined, {
+              thinking: finalizeThinking("answered"),
+            });
+          } else if (res.mode === "clarify" && res.clarify) {
             pushMsg("assistant", res.reply, undefined, {
               thinking: finalizeThinking("confirming direction"),
               clarify: res.clarify,
@@ -4436,7 +4441,10 @@ export default function App() {
         const hasV1 = (curTl?.video_clips.some((c) => c.track === 1) ?? false);
         void handleDropAssetOnTrack(assetId, hasV1 ? "v2" : "v1", hasV1 ? currentTime : 0);
       }}
-      onQuickPrompt={(p) => handleSendPrompt(p)}
+      onQuickPrompt={(p) => {
+        selectMediumRightTab("agent");
+        setComposerDraft({ id: Date.now(), text: p });
+      }}
       duckMultiplier={duckingMultiplierForStrength(effectiveSettings.audio.duckingStrength)}
     />
   );
@@ -4510,6 +4518,7 @@ export default function App() {
       aiConnected={aiConnected}
       aiModel={activeModelInfo.name}
       aiModelSource={activeModelInfo.source}
+      composerDraft={composerDraft}
     />
   );
 

@@ -1,4 +1,9 @@
-import { computeTimelineDiff, materializeDiff, repackV1Timeline, snapTimelineToBeats } from "./diffUtils";
+import {
+  computeTimelineDiff,
+  materializeDiff,
+  repackV1Timeline,
+  snapTimelineToBeats,
+} from "./diffUtils";
 import {
   chatCompletionJson,
   type ChatContentPart,
@@ -561,7 +566,7 @@ export interface VoiceoverRequest {
 }
 
 export interface AgentTurnResult {
-  mode: "edit" | "clarify" | "propose";
+  mode: "edit" | "clarify" | "propose" | "answer";
   proposed: Timeline;
   diff: TimelineDiff;
   reply: string;
@@ -606,7 +611,9 @@ export async function applyInlineRangeEdit(
 
   const dialogueRules = allowDialogue
     ? `COLLABORATIVE CREATIVE DIRECTOR MODE (Co-Pilot):
-You can choose one of 3 response modes based on how clear the user's intended visual design is:
+You can choose one of 4 response modes based on user intent:
+0. "answer": CRITICAL — If the user is purely asking a question, seeking information/explanation, inspecting pinned canvas points, or chatting WITHOUT requesting any edit to the timeline, DO NOT return timeline JSON! Return ONLY:
+   {"mode": "answer", "reply": "Direct, concise, accurate Markdown answer matching the user's language"}
 1. "clarify": CRITICAL — Users often use broad words like "add animation" / "加点动画" / "加点特效" / "make it cooler" / "做高级一点" / "make a video", which can mean COMPLETELY DIFFERENT editing layers! Whenever the request is ambiguous and they haven't yet chosen the design layer or style in conversation history, ask 1-2 ultra-crisp questions with 3-4 clickable visual options!
    Use this 5-Layer Video Design Taxonomy to disambiguate intent clearly:
    - Layer 1 · Transition Stingers (过场动画): whip-pan streaks, 35mm film burn, torn paper wipe, geometric shutter, glitch slice
@@ -619,7 +626,9 @@ You can choose one of 3 response modes based on how clear the user's intended vi
 2. "propose": If the user asks for a big stylistic overhaul or asks you to design/plan the look & animations first, present a vivid concrete Direction Proposal structured by animation layer (e.g., "[过场动画] ...", "[视觉特效] ...", "[动态排版] ...", "[信息动画] ...", "[音效设计] ...") and ask for 1-click approval!
    Return: {"mode": "propose", "reply": "1 concise sentence matching the user's language", "proposal": {"title": "...", "style_summary": "...", "animations": ["[Kinetic Title] 0:00 Masked reveal...", "[Stinger] 0:04 Film burn transition...", "[VFX] Subtle warm light leaks & particles", "[Audio] Synced whoosh & click Foley"], "pacing_and_audio": "...", "execution_prompt": "Detailed self-contained instruction to execute this exact plan when approved"}}
 3. "edit": If the instruction is specific & clear (e.g. mentions exact animation/stinger/VFX/text/time/aspect ratio, OR follows up on your previous question/proposal), execute directly and return the updated timeline JSON with "mode": "edit"!`
-    : `EXECUTION MODE: Always execute directly with "mode": "edit" and return the updated timeline JSON.`;
+    : `EXECUTION MODE:
+- If the user is ONLY asking an informational question or inspecting pins/timeline without asking to change the video, return ONLY {"mode": "answer", "reply": "Direct concise Markdown answer matching the user's language"} (do NOT emit timeline JSON!).
+- Otherwise, execute directly with "mode": "edit" and return the updated timeline JSON.`;
 
   const docSections = (options?.attachments ?? [])
     .filter((a) => a.kind !== "image" && (a.textContent || a.assetId))
@@ -830,6 +839,17 @@ RULES FOR "mode": "edit":
     .trim();
   if (combinedThought && combinedThought !== capturedProviderReasoning) {
     options?.onReasoning?.(combinedThought);
+  }
+
+  // Handle direct read-only "answer" mode (works in both Co-Pilot and Turbo modes!)
+  if (raw.mode === "answer" && typeof raw.reply === "string" && raw.reply.trim().length > 0) {
+    return {
+      mode: "answer",
+      proposed: workingBase,
+      diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
+      reply: raw.reply.trim(),
+      thought: combinedThought || undefined,
+    };
   }
 
   // Handle Collaborative "clarify" mode (ask user concise questions with clickable options)
