@@ -366,6 +366,24 @@ export default function App() {
       startThinking(nextLabel);
       return;
     }
+    const last = cur.steps[cur.steps.length - 1];
+    if (last && last.status === "running" && last.label === nextLabel) {
+      if (prevDetail && prevDetail !== last.detail) {
+        const updatedSame = {
+          ...cur,
+          steps: cur.steps.map((s, idx) =>
+            idx === cur.steps.length - 1 ? { ...s, detail: prevDetail } : s
+          ),
+        };
+        thinkingRef.current = updatedSame;
+        setLiveThinking({
+          startedAt: updatedSame.startedAt,
+          steps: updatedSame.steps,
+          reasoning: updatedSame.reasoning,
+        });
+      }
+      return;
+    }
     const doneSteps = cur.steps.map((s, idx) =>
       idx === cur.steps.length - 1 && s.status === "running"
         ? {

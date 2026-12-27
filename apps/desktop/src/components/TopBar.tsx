@@ -5,10 +5,8 @@ import {
   FolderOpen,
   HelpCircle,
   Loader2,
-  Redo2,
   RotateCw,
   Settings,
-  Undo2,
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
 import type { ProjectSummary } from "../api/studioApi";
@@ -30,10 +28,10 @@ interface TopBarProps {
   onOpenExport: () => void;
   aiConnected: boolean;
   aiModel: string;
-  canUndo: boolean;
-  onUndo: () => void;
-  canRedo: boolean;
-  onRedo: () => void;
+  canUndo?: boolean;
+  onUndo?: () => void;
+  canRedo?: boolean;
+  onRedo?: () => void;
   onOpenShortcuts: () => void;
   updateState?: AppUpdateState;
   onClickUpdate?: () => void;
@@ -53,10 +51,6 @@ export const TopBar = memo(function TopBar({
   onOpenExport,
   aiConnected,
   aiModel,
-  canUndo,
-  onUndo,
-  canRedo,
-  onRedo,
   onOpenShortcuts,
   updateState,
   onClickUpdate,
@@ -177,17 +171,6 @@ export const TopBar = memo(function TopBar({
                   : "Updating…"
                 : `Update v${updateState.update.version}`}
             </span>
-          </button>
-        )}
-
-        {canUndo && (
-          <button className="btn btn-sm" onClick={onUndo} title="Undo last edit (⌘Z)">
-            <Undo2 size={13} />
-          </button>
-        )}
-        {canRedo && (
-          <button className="btn btn-sm" onClick={onRedo} title="Redo edit (⌘⇧Z)">
-            <Redo2 size={13} />
           </button>
         )}
 
