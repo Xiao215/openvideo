@@ -970,4 +970,49 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(added).toBeDefined();
     expect(added!.volume).toBe(0);
   });
+
+  it("preserves MOGRT template_id/template_props on edit_overlays timing updates and flags SOURCE_EOF_OVERRUN + recomputed Rust lint score", async () => {
+    const proj = makeTestProject();
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    // 1. Add a MOGRT overlay, then shift its timing via edit_overlays -> template metadata must survive!
+    const addTpl = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      id: "ov_tpl",
+      template_id: "chapter_card",
+      timeline_start: 0,
+      duration: 3,
+      props: { title: "Chapter One", subtitle: "Berlin", badge: "01" },
+    });
+    expect(addTpl.ok).toBe(true);
+
+    const upd = await executeDirectorTool(ctx, "edit_overlays", {
+      ops: [{ op: "update", id: "ov_tpl", timeline_start: 1.5, duration: 4.0 }],
+    });
+    expect(upd.ok).toBe(true);
+    const updatedOv = ctx.timeline.overlays.find((o) => o.id === "ov_tpl");
+    expect(updatedOv?.timeline_start).toBe(1.5);
+    expect(updatedOv?.template_id).toBe("chapter_card");
+    expect(updatedOv?.template_props).toBeTruthy();
+
+    // 2. Push clip past v01's 12s duration -> linter must report SOURCE_EOF_OVERRUN and lower Rust host score!
+    ctx.timeline.video_clips[0] = { ...ctx.timeline.video_clips[0]!, source_in: 6, duration: 10, speed: 1 };
+    ctx.hosts = {
+      runLinter: async (tl) => ({
+        timeline: tl,
+        report: { passed: true, score: 100, issues: [] },
+      }),
+    };
+    const lintRes = await executeDirectorTool(ctx, "run_timeline_linter", { autofix: false });
+    const report = (lintRes.data as { report: { score: number; issues: Array<{ code: string }> } }).report;
+    expect(report.issues.some((i) => i.code === "SOURCE_EOF_OVERRUN")).toBe(true);
+    expect(report.score).toBeLessThan(100);
+  });
 });

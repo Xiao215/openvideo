@@ -951,10 +951,14 @@ export default function App() {
 
   const handleSplitAtPlayhead = useCallback((): boolean => {
     if (!project || !activeBaseTimeline) return false;
-    const split = splitClipAtTime(activeBaseTimeline, currentTimeRef.current, project.assets);
+    const effectiveTl = project.pending_diff
+      ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
+      : activeBaseTimeline;
+    const split = splitClipAtTime(effectiveTl, currentTimeRef.current, project.assets);
     if (!split) return false;
     void persistProject({
       ...project,
+      pending_diff: null,
       branches: { ...project.branches, [project.active_branch]: split },
     });
     return true;
@@ -965,11 +969,14 @@ export default function App() {
       const curProj = projectRef.current;
       const baseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
       if (!curProj || !baseTl) return false;
+      const effectiveTl = curProj.pending_diff
+        ? materializeDiff(baseTl, curProj.pending_diff, true)
+        : baseTl;
 
       let targetId = explicitClipId ?? selectedClipId;
       if (!targetId) {
         const t = currentTimeRef.current;
-        const underPlayhead = baseTl.video_clips.find(
+        const underPlayhead = effectiveTl.video_clips.find(
           (c) => t >= c.timeline_start && t <= c.timeline_start + c.duration
         );
         targetId = underPlayhead?.id ?? null;
@@ -978,18 +985,19 @@ export default function App() {
         flashToast("Select a video clip with audio to detach (⌥⌘B)");
         return false;
       }
-      const res = detachAudioFromClip(baseTl, targetId, curProj.assets);
+      const res = detachAudioFromClip(effectiveTl, targetId, curProj.assets);
       if (!res) {
         flashToast("Selected clip has no embedded audio track to detach");
         return false;
       }
       void persistProject({
         ...curProj,
+        pending_diff: null,
         branches: { ...curProj.branches, [curProj.active_branch]: res.timeline },
       });
       const a = curProj.assets.find((x) => x.id === res.audioClip.asset_id);
       flashToast(
-        `Detached audio from ${a?.filename ?? res.audioClip.asset_id} to A1 (⌥⌘B · ⌘Z to undo)`
+        `Detached audio from ${a?.filename ?? res.audioClip.asset_id} to A${res.audioClip.track} (⌥⌘B · ⌘Z to undo)`
       );
       return true;
     },
@@ -2782,7 +2790,15 @@ export default function App() {
                           ),
                         };
                       }
-                      const candidateProj: Project = { ...workingProj, pending_diff: syncedRefined.diff };
+                      const mergedAssetMap = new Map(workingProj.assets.map((a) => [a.id, a]));
+                      for (const a of syncedRefined.project.assets) {
+                        mergedAssetMap.set(a.id, a);
+                      }
+                      const candidateProj: Project = {
+                        ...workingProj,
+                        assets: Array.from(mergedAssetMap.values()),
+                        pending_diff: syncedRefined.diff,
+                      };
                       await persistProject(candidateProj, false);
 
                       setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
@@ -2864,7 +2880,8 @@ export default function App() {
                 pending_diff: acceptedDiff,
               });
               finalProj = committed;
-              await persistProject(committed, true);
+              // Do not push a second undo entry — line 2665 already captured the pre-edit snapshot so ⌘Z reverts cleanly in 1 step!
+              await persistProject(committed, false);
               autoAppliedEdits = true;
             }
 
@@ -3697,9 +3714,13 @@ export default function App() {
 
   const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
     if (!project || !activeBaseTimeline) return;
-    const updated = fn(activeBaseTimeline);
+    const effectiveTl = project.pending_diff
+      ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
+      : activeBaseTimeline;
+    const updated = fn(effectiveTl);
     await persistProject({
       ...project,
+      pending_diff: null,
       branches: { ...project.branches, [project.active_branch]: updated },
     });
   };
@@ -4991,12 +5012,15 @@ export default function App() {
         const nextProj = uploaded.project ?? curProj;
         const asset = uploaded.asset;
         if (asset) {
-          const tl = nextProj.branches[nextProj.active_branch];
-          if (tl) {
+          const baseTl = nextProj.branches[nextProj.active_branch];
+          if (baseTl) {
+            const tl = nextProj.pending_diff
+              ? materializeDiff(baseTl, nextProj.pending_diff, true)
+              : baseTl;
             const voClip: AudioClip = {
               id: `vo-${Date.now()}`,
               asset_id: asset.id,
-              track: 2,
+              track: 1,
               timeline_start: Math.max(0, Math.round(startSec * 10) / 10),
               duration: Math.max(0.5, Math.round((asset.duration_sec || durationSec) * 10) / 10),
               source_in: 0,
@@ -5005,18 +5029,22 @@ export default function App() {
               fade_out: 0.25,
               duck_under_speech: false,
             };
+            const preservedAudio = tl.audio_clips.map((ac) =>
+              ac.track === 2 ? { ...ac, duck_under_speech: true } : ac
+            );
             await persistProject({
               ...nextProj,
+              pending_diff: null,
               branches: {
                 ...nextProj.branches,
                 [nextProj.active_branch]: {
                   ...tl,
                   voice_enhance: true,
-                  audio_clips: [voClip],
+                  audio_clips: [...preservedAudio, voClip],
                 },
               },
             });
-            flashToast(`🎙 Added voiceover (${voClip.duration.toFixed(1)}s) + Studio Voice EQ`);
+            flashToast(`🎙 Added voiceover (${voClip.duration.toFixed(1)}s) on A1 VO + Studio Voice EQ`);
           }
         }
       }}

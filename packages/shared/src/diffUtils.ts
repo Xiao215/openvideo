@@ -541,40 +541,11 @@ export function repackV1Timeline(tl: Timeline, preserveOrder = false): Timeline 
     return { ...c, timeline_start: start, duration: dur };
   });
 
-  const overlayEnd = tl.overlays.reduce(
-    (m, o) => Math.max(m, o.timeline_start + o.duration),
-    0
-  );
-  const totalDur =
-    packedV1.length > 0
-      ? Math.max(cursor, 0.5)
-      : Math.max(overlayEnd, 0.5);
-  const adjustedAudio: AudioClip[] = tl.audio_clips.map((a) => ({
-    ...a,
-    duration: Math.round(Math.min(a.duration || totalDur, totalDur) * 100) / 100,
-  }));
-  const adjustedOverlays: OverlayClip[] =
-    packedV1.length === 0
-      ? tl.overlays.map((o) => ({
-          ...o,
-          timeline_start: Math.max(0, Math.round(o.timeline_start * 100) / 100),
-          duration: Math.max(0.4, Math.round(o.duration * 100) / 100),
-        }))
-      : tl.overlays
-          .filter((o) => o.timeline_start < totalDur - 0.15)
-          .map((o) => ({
-            ...o,
-            duration: Math.max(
-              0.4,
-              Math.round(Math.min(o.duration, Math.max(0.4, totalDur - o.timeline_start)) * 100) / 100
-            ),
-          }));
-
+  // Never destructively truncate A1 voiceover, multi-clip BGM, or delete later overlays/subtitles
+  // when V1 is temporarily shortened or repacked!
   return {
     ...tl,
     video_clips: [...packedV1, ...other],
-    audio_clips: adjustedAudio,
-    overlays: adjustedOverlays,
   };
 }
 

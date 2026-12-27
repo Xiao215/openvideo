@@ -297,6 +297,7 @@ export function TimelinePanel({
   }, [pxPerSec]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [audioSelected, setAudioSelected] = useState(false);
+  const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [reorderHover, setReorderHover] = useState<{
     clipId: string;
@@ -427,7 +428,7 @@ export function TimelinePanel({
     dropToV1?: boolean;
   } | null>(null);
   const v1LaneRef = useRef<HTMLDivElement | null>(null);
-  const [liveAudioDur, setLiveAudioDur] = useState<number | null>(null);
+  const [liveAudioDur, setLiveAudioDur] = useState<{ id: string; dur: number } | null>(null);
   const [recordingVo, setRecordingVo] = useState(false);
   const [voElapsed, setVoElapsed] = useState(0);
   const voRecorderRef = useRef<MediaRecorder | null>(null);
@@ -436,7 +437,7 @@ export function TimelinePanel({
   const v2DragRef = useRef<{ clip: VideoClip; mode: "move" | "resize"; startX: number } | null>(null);
   const v2DidDragRef = useRef(false);
   const overlayDidDragRef = useRef(false);
-  const a2ResizeDragRef = useRef<{ startX: number; baseDur: number; maxDur: number } | null>(null);
+  const a2ResizeDragRef = useRef<{ id: string; startX: number; baseDur: number; maxDur: number } | null>(null);
   const clipMoreRef = useRef<HTMLDivElement | null>(null);
   const graphicTextInputRef = useRef<HTMLInputElement | null>(null);
   const resizeDragYRef = useRef<number | null>(null);
@@ -446,12 +447,14 @@ export function TimelinePanel({
     atTime: number;
   } | null>(null);
   const [liveAudioEdit, setLiveAudioEdit] = useState<{
+    id: string;
     mode: "fade_in" | "fade_out" | "volume";
     fade_in: number;
     fade_out: number;
     volume: number;
   } | null>(null);
   const liveAudioRef = useRef<{
+    id: string;
     mode: "fade_in" | "fade_out" | "volume";
     fade_in: number;
     fade_out: number;
@@ -470,8 +473,9 @@ export function TimelinePanel({
   } | null>(null);
   const styleRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
-  const a2PointerRef = useRef<{ startX: number; moved: boolean } | null>(null);
+  const a2PointerRef = useRef<{ id: string; startX: number; moved: boolean } | null>(null);
   const a2ControlDragRef = useRef<{
+    id: string;
     mode: "fade_in" | "fade_out" | "volume";
     startX: number;
     startY: number;
@@ -765,17 +769,26 @@ export function TimelinePanel({
           onDeleteOverlay(selectedOverlayId);
           setSelectedOverlayId(null);
           window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Deleted graphic" }));
-        } else if (audioSelected && timeline?.audio_clips[0]) {
-          e.preventDefault();
-          onDeleteAudio(timeline.audio_clips[0].id);
-          setAudioSelected(false);
-          window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Removed soundtrack" }));
+        } else if (audioSelected) {
+          const targetId =
+            (selectedAudioId && timeline?.audio_clips.some((a) => a.id === selectedAudioId)
+              ? selectedAudioId
+              : undefined) ??
+            timeline?.audio_clips.find((a) => a.track === 2)?.id ??
+            timeline?.audio_clips[0]?.id;
+          if (targetId) {
+            e.preventDefault();
+            onDeleteAudio(targetId);
+            setAudioSelected(false);
+            setSelectedAudioId(null);
+            window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Removed soundtrack clip" }));
+          }
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
+  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
 
   const contentDur = useMemo(
     () => (timeline ? timelineDuration(timeline) : 0),
@@ -895,11 +908,20 @@ export function TimelinePanel({
   const extraAudioTracks = resolvedAudioLanes.extra;
   const [liveA1Move, setLiveA1Move] = useState<{ id: string; start: number } | null>(null);
   const a1DragRef = useRef<{ clip: AudioClip; startX: number; baseStart: number } | null>(null);
+  const a2AudioClips = useMemo(
+    () =>
+      resolvedAudioLanes.a2.length > 0
+        ? resolvedAudioLanes.a2
+        : a1AudioClips.length > 0 || extraAudioTracks.length > 0
+        ? []
+        : timeline?.audio_clips.slice(0, 1) ?? [],
+    [resolvedAudioLanes.a2, a1AudioClips.length, extraAudioTracks.length, timeline?.audio_clips]
+  );
   const primaryAudio = useMemo(
     () =>
-      resolvedAudioLanes.a2[0] ??
-      (a1AudioClips.length > 0 || extraAudioTracks.length > 0 ? undefined : timeline?.audio_clips[0]),
-    [resolvedAudioLanes.a2, a1AudioClips.length, extraAudioTracks.length, timeline?.audio_clips]
+      (selectedAudioId ? a2AudioClips.find((a) => a.id === selectedAudioId) : undefined) ??
+      a2AudioClips[0],
+    [a2AudioClips, selectedAudioId]
   );
   const audioAsset = useMemo(
     () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
@@ -4034,12 +4056,16 @@ export function TimelinePanel({
                 }}
                 onDrop={(e) => handleTrackBinDrop("a2", e)}
               >
-                {primaryAudio && (() => {
-                  const effAudioDur = liveAudioDur ?? primaryAudio.duration;
+                {a2AudioClips.map((a2Clip) => {
+                  const a2Asset = assetById(assets, a2Clip.asset_id);
+                  const isThisSelected = audioSelected && primaryAudio?.id === a2Clip.id;
+                  const thisLiveEdit = liveAudioEdit?.id === a2Clip.id ? liveAudioEdit : null;
+                  const thisLiveDur = liveAudioDur?.id === a2Clip.id ? liveAudioDur.dur : null;
+                  const effAudioDur = thisLiveDur ?? a2Clip.duration;
                   const audioWidthPx = Math.max(60, effAudioDur * pxPerSec);
-                  const effFadeIn = liveAudioEdit ? liveAudioEdit.fade_in : primaryAudio.fade_in;
-                  const effFadeOut = liveAudioEdit ? liveAudioEdit.fade_out : primaryAudio.fade_out;
-                  const effVol = liveAudioEdit ? liveAudioEdit.volume : primaryAudio.volume;
+                  const effFadeIn = thisLiveEdit ? thisLiveEdit.fade_in : a2Clip.fade_in;
+                  const effFadeOut = thisLiveEdit ? thisLiveEdit.fade_out : a2Clip.fade_out;
+                  const effVol = thisLiveEdit ? thisLiveEdit.volume : a2Clip.volume;
                   const safeAudioDur = Math.max(0.05, effAudioDur);
                   const canvasH = 48;
                   const topY = 4;
@@ -4063,26 +4089,28 @@ export function TimelinePanel({
                     e.preventDefault();
                     e.currentTarget.setPointerCapture(e.pointerId);
                     a2ControlDragRef.current = {
+                      id: a2Clip.id,
                       mode,
                       startX: e.clientX,
                       startY: e.clientY,
-                      baseFadeIn: primaryAudio.fade_in || 0,
-                      baseFadeOut: primaryAudio.fade_out || 0,
-                      baseVol: primaryAudio.volume,
+                      baseFadeIn: a2Clip.fade_in || 0,
+                      baseFadeOut: a2Clip.fade_out || 0,
+                      baseVol: a2Clip.volume,
                       clipWidthPx: audioWidthPx,
                       clipDuration: safeAudioDur,
                     };
                     setLiveAudioEdit({
+                      id: a2Clip.id,
                       mode,
-                      fade_in: primaryAudio.fade_in || 0,
-                      fade_out: primaryAudio.fade_out || 0,
-                      volume: primaryAudio.volume,
+                      fade_in: a2Clip.fade_in || 0,
+                      fade_out: a2Clip.fade_out || 0,
+                      volume: a2Clip.volume,
                     });
                   };
 
                   const moveA2ControlDrag = (e: React.PointerEvent<HTMLDivElement>) => {
                     const st = a2ControlDragRef.current;
-                    if (!st) return;
+                    if (!st || st.id !== a2Clip.id) return;
                     e.stopPropagation();
                     const maxFade = Math.min(8, st.clipDuration * 0.44);
                     if (st.mode === "fade_in") {
@@ -4092,6 +4120,7 @@ export function TimelinePanel({
                         Math.min(maxFade, Math.round((st.baseFadeIn + deltaSec) * 10) / 10)
                       );
                       setLiveAudioEdit({
+                        id: a2Clip.id,
                         mode: "fade_in",
                         fade_in: nextFade,
                         fade_out: st.baseFadeOut,
@@ -4105,6 +4134,7 @@ export function TimelinePanel({
                         Math.min(maxFade, Math.round((st.baseFadeOut + deltaSec) * 10) / 10)
                       );
                       setLiveAudioEdit({
+                        id: a2Clip.id,
                         mode: "fade_out",
                         fade_in: st.baseFadeIn,
                         fade_out: nextFade,
@@ -4118,6 +4148,7 @@ export function TimelinePanel({
                         Math.min(1, Math.round((st.baseVol + deltaVol) * 100) / 100)
                       );
                       setLiveAudioEdit({
+                        id: a2Clip.id,
                         mode: "volume",
                         fade_in: st.baseFadeIn,
                         fade_out: st.baseFadeOut,
@@ -4128,14 +4159,14 @@ export function TimelinePanel({
 
                   const endA2ControlDrag = (e: React.PointerEvent<HTMLDivElement>) => {
                     const st = a2ControlDragRef.current;
+                    if (!st || st.id !== a2Clip.id) return;
                     a2ControlDragRef.current = null;
-                    if (!st) return;
                     e.stopPropagation();
                     const latest = liveAudioRef.current;
                     setLiveAudioEdit(null);
-                    if (latest) {
+                    if (latest && latest.id === a2Clip.id) {
                       onUpdateAudio({
-                        ...primaryAudio,
+                        ...a2Clip,
                         fade_in: latest.fade_in,
                         fade_out: latest.fade_out,
                         volume: latest.volume,
@@ -4145,12 +4176,13 @@ export function TimelinePanel({
 
                   return (
                     <div
-                      className={`clip-block a2-waveform-clip ${audioSelected ? "selected" : ""}`}
+                      key={a2Clip.id}
+                      className={`clip-block a2-waveform-clip ${isThisSelected ? "selected" : ""}`}
                       style={{
-                        left: primaryAudio.timeline_start * pxPerSec,
+                        left: a2Clip.timeline_start * pxPerSec,
                         width: audioWidthPx,
                         background: "rgba(16, 185, 129, 0.065)",
-                        borderColor: audioSelected
+                        borderColor: isThisSelected
                           ? "rgba(52, 211, 153, 0.8)"
                           : "rgba(52, 211, 153, 0.26)",
                         overflow: "visible",
@@ -4159,24 +4191,25 @@ export function TimelinePanel({
                         cursor: "ew-resize",
                       }}
                       title="Drag white dots for Fade In/Out · Drag white line up/down for Volume · Drag right edge to trim · Right-click for options"
-                      data-testid="a2-audio-clip"
+                      data-testid={a2Clip.id === a2AudioClips[0]?.id ? "a2-audio-clip" : `a2-audio-clip-${a2Clip.id}`}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
                         onSelectClip(null);
                         setSelectedOverlayId(null);
+                        setSelectedAudioId(a2Clip.id);
                         setAudioSelected(true);
-                        setCtxMenu({ kind: "audio", audio: primaryAudio, x: e.clientX, y: e.clientY });
+                        setCtxMenu({ kind: "audio", audio: a2Clip, x: e.clientX, y: e.clientY });
                       }}
                       onPointerDown={(e) => {
                         if ((e.target as HTMLElement).closest("[data-a2-handle='1']")) return;
                         e.stopPropagation();
-                        a2PointerRef.current = { startX: e.clientX, moved: false };
+                        a2PointerRef.current = { id: a2Clip.id, startX: e.clientX, moved: false };
                         e.currentTarget.setPointerCapture(e.pointerId);
                       }}
                       onPointerMove={(e) => {
                         const st = a2PointerRef.current;
-                        if (!st) return;
+                        if (!st || st.id !== a2Clip.id) return;
                         if (Math.abs(e.clientX - st.startX) > 4) {
                           st.moved = true;
                           setIsScrubbing(true);
@@ -4188,13 +4221,18 @@ export function TimelinePanel({
                       }}
                       onPointerUp={(e) => {
                         const st = a2PointerRef.current;
+                        if (!st || st.id !== a2Clip.id) return;
                         a2PointerRef.current = null;
                         setIsScrubbing(false);
-                        if (!st) return;
                         if (!st.moved) {
                           onSelectClip(null);
                           setSelectedOverlayId(null);
-                          setAudioSelected((v) => !v);
+                          if (isThisSelected) {
+                            setAudioSelected(false);
+                          } else {
+                            setSelectedAudioId(a2Clip.id);
+                            setAudioSelected(true);
+                          }
                           const lane = e.currentTarget.parentElement as HTMLDivElement | null;
                           if (lane) seekFromClientX(lane, e.clientX);
                         }
@@ -4202,20 +4240,20 @@ export function TimelinePanel({
                     >
                       {/* Clipped inner container for Retina PCM waveform */}
                       <div style={{ position: "absolute", inset: 0, overflow: "hidden", borderRadius: 4, pointerEvents: "none" }}>
-                        {audioAsset && (
+                        {a2Asset && (
                           <AudioWaveformCanvas
-                            audioUrl={mediaUrl(audioAsset.path)}
+                            audioUrl={mediaUrl(a2Asset.path)}
                             widthPx={audioWidthPx}
                             heightPx={canvasH}
-                            sourceIn={primaryAudio.source_in}
-                            duration={primaryAudio.duration}
+                            sourceIn={a2Clip.source_in}
+                            duration={a2Clip.duration}
                             volume={effVol}
                             fadeIn={effFadeIn}
                             fadeOut={effFadeOut}
-                            beats={audioAsset.signals.beats}
+                            beats={a2Asset.signals.beats}
                             variant="music"
-                            selected={audioSelected || Boolean(liveAudioEdit)}
-                            fallbackEnergy={audioAsset.signals.energy_curve}
+                            selected={isThisSelected || Boolean(thisLiveEdit)}
+                            fallbackEnergy={a2Asset.signals.energy_curve}
                           />
                         )}
                       </div>
@@ -4225,7 +4263,7 @@ export function TimelinePanel({
                         <div
                           data-a2-handle="1"
                           data-testid="a2-volume-line"
-                          className={`a2-vol-handle ${liveAudioEdit?.mode === "volume" ? "dragging" : ""}`}
+                          className={`a2-vol-handle ${thisLiveEdit?.mode === "volume" ? "dragging" : ""}`}
                           style={{
                             left: fadeInX + 10,
                             width: Math.max(10, fadeOutX - fadeInX - 20),
@@ -4243,7 +4281,7 @@ export function TimelinePanel({
                       <div
                         data-a2-handle="1"
                         data-testid="a2-fade-in-handle"
-                        className={`a2-fade-handle ${liveAudioEdit?.mode === "fade_in" ? "dragging" : ""}`}
+                        className={`a2-fade-handle ${thisLiveEdit?.mode === "fade_in" ? "dragging" : ""}`}
                         style={{
                           left: Math.max(7, fadeInX),
                           top: volY,
@@ -4255,7 +4293,7 @@ export function TimelinePanel({
                         onPointerUp={endA2ControlDrag}
                       >
                         <span className="a2-fade-dot" />
-                        {liveAudioEdit?.mode === "fade_in" && (
+                        {thisLiveEdit?.mode === "fade_in" && (
                           <span className="a2-live-pill">Fade In {effFadeIn.toFixed(1)}s</span>
                         )}
                       </div>
@@ -4264,7 +4302,7 @@ export function TimelinePanel({
                       <div
                         data-a2-handle="1"
                         data-testid="a2-fade-out-handle"
-                        className={`a2-fade-handle ${liveAudioEdit?.mode === "fade_out" ? "dragging" : ""}`}
+                        className={`a2-fade-handle ${thisLiveEdit?.mode === "fade_out" ? "dragging" : ""}`}
                         style={{
                           left: Math.min(audioWidthPx - 7, fadeOutX),
                           top: volY,
@@ -4276,12 +4314,12 @@ export function TimelinePanel({
                         onPointerUp={endA2ControlDrag}
                       >
                         <span className="a2-fade-dot" />
-                        {liveAudioEdit?.mode === "fade_out" && (
+                        {thisLiveEdit?.mode === "fade_out" && (
                           <span className="a2-live-pill">Fade Out {effFadeOut.toFixed(1)}s</span>
                         )}
                       </div>
 
-                      {liveAudioEdit?.mode === "volume" && (
+                      {thisLiveEdit?.mode === "volume" && (
                         <span
                           className="a2-live-pill"
                           style={{
@@ -4300,12 +4338,12 @@ export function TimelinePanel({
                           zIndex: 3,
                         }}
                       >
-                        ♪ {audioAsset?.filename ?? primaryAudio.asset_id}
-                        {audioAsset?.signals.bpm
-                          ? ` · ${Math.round(audioAsset.signals.bpm)} BPM`
+                        ♪ {a2Asset?.filename ?? a2Clip.asset_id}
+                        {a2Asset?.signals.bpm
+                          ? ` · ${Math.round(a2Asset.signals.bpm)} BPM`
                           : ""}
                         {` · ${Math.round(effVol * 100)}%`}
-                        {liveAudioDur !== null ? ` · ${liveAudioDur.toFixed(1)}s` : ""}
+                        {thisLiveDur !== null ? ` · ${thisLiveDur.toFixed(1)}s` : ""}
                       </span>
 
                       <div
@@ -4319,62 +4357,63 @@ export function TimelinePanel({
                           e.preventDefault();
                           e.currentTarget.setPointerCapture(e.pointerId);
                           const maxDur =
-                            audioAsset && audioAsset.duration_sec > 0
-                              ? Math.max(1, audioAsset.duration_sec - primaryAudio.source_in)
-                              : Math.max(totalDur + 30, primaryAudio.duration + 30);
+                            a2Asset && a2Asset.duration_sec > 0
+                              ? Math.max(1, a2Asset.duration_sec - a2Clip.source_in)
+                              : Math.max(totalDur + 30, a2Clip.duration + 30);
                           a2ResizeDragRef.current = {
+                            id: a2Clip.id,
                             startX: e.clientX,
-                            baseDur: primaryAudio.duration,
+                            baseDur: a2Clip.duration,
                             maxDur,
                           };
-                          setLiveAudioDur(primaryAudio.duration);
+                          setLiveAudioDur({ id: a2Clip.id, dur: a2Clip.duration });
                         }}
                         onPointerMove={(e) => {
                           const st = a2ResizeDragRef.current;
-                          if (!st) return;
+                          if (!st || st.id !== a2Clip.id) return;
                           e.stopPropagation();
                           const deltaSec = (e.clientX - st.startX) / pxPerSec;
                           const rawEnd =
-                            primaryAudio.timeline_start +
+                            a2Clip.timeline_start +
                             Math.max(1.0, Math.min(st.maxDur, st.baseDur + deltaSec));
-                          const snap = snapTime(rawEnd, primaryAudio.timeline_start + st.baseDur);
+                          const snap = snapTime(rawEnd, a2Clip.timeline_start + st.baseDur);
                           setSnapGuideTime(snap.snapped ? snap.time : null);
                           const nextDur = Math.max(
                             1.0,
                             Math.min(
                               st.maxDur,
-                              Math.round((snap.time - primaryAudio.timeline_start) * 10) / 10
+                              Math.round((snap.time - a2Clip.timeline_start) * 10) / 10
                             )
                           );
-                          setLiveAudioDur(nextDur);
+                          setLiveAudioDur({ id: a2Clip.id, dur: nextDur });
                         }}
                         onPointerUp={(e) => {
                           const st = a2ResizeDragRef.current;
+                          if (!st || st.id !== a2Clip.id) return;
                           a2ResizeDragRef.current = null;
                           setSnapGuideTime(null);
-                          if (!st) return;
                           e.stopPropagation();
                           const deltaSec = (e.clientX - st.startX) / pxPerSec;
                           setLiveAudioDur(null);
                           if (Math.abs(deltaSec) > 0.08) {
                             const rawEnd =
-                              primaryAudio.timeline_start +
+                              a2Clip.timeline_start +
                               Math.max(1.0, Math.min(st.maxDur, st.baseDur + deltaSec));
-                            const snap = snapTime(rawEnd, primaryAudio.timeline_start + st.baseDur);
+                            const snap = snapTime(rawEnd, a2Clip.timeline_start + st.baseDur);
                             const nextDur = Math.max(
                               1.0,
                               Math.min(
                                 st.maxDur,
-                                Math.round((snap.time - primaryAudio.timeline_start) * 10) / 10
+                                Math.round((snap.time - a2Clip.timeline_start) * 10) / 10
                               )
                             );
-                            onUpdateAudio({ ...primaryAudio, duration: nextDur });
+                            onUpdateAudio({ ...a2Clip, duration: nextDur });
                           }
                         }}
                       />
                     </div>
                   );
-                })()}
+                })}
               </div>
             </div>
 

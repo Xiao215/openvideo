@@ -139,6 +139,27 @@ export function pickInspectionTimestamps(
   if (focusOverlay && focusOverlay.duration >= 0.8) {
     const s = focusOverlay.timeline_start;
     const d = focusOverlay.duration;
+    // Avoid single-overlay tunnel vision on longer timelines: if a single short overlay covers < 35%
+    // of a >= 15s cut (e.g. a 3s intro card on a 45s video), inspect 2 beats inside it + 2 across the rest!
+    if (total >= 15 && d < total * 0.35) {
+      const picks: InspectionMoment[] = [
+        { timeSec: clampT(s + d * 0.24), label: `${focusOverlay.text || focusOverlay.kind} (Entry)` },
+        { timeSec: clampT(s + d * 0.72), label: `${focusOverlay.text || focusOverlay.kind} (Peak)` },
+      ];
+      const candidates: Array<[number, string]> = [
+        [clampT(Math.min(1.0, total * 0.08)), "Opening Hook"],
+        [clampT(total * 0.38), "Mid Scene"],
+        [clampT(total * 0.68), "Act 2 Beat"],
+        [clampT(total * 0.9), "Closing Beat"],
+      ];
+      for (const [ct, clabel] of candidates) {
+        if (picks.length >= 4) break;
+        if (ct >= s - 0.5 && ct <= s + d + 0.5) continue;
+        if (picks.some((p) => Math.abs(p.timeSec - ct) < 1.0)) continue;
+        picks.push({ timeSec: ct, label: clabel });
+      }
+      return picks.sort((a, b) => a.timeSec - b.timeSec);
+    }
     return [
       { timeSec: clampT(s + d * 0.16), label: "Entry" },
       { timeSec: clampT(s + d * 0.42), label: "Early Motion" },
@@ -282,6 +303,22 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
     if (ov.kind !== "custom_canvas" || !ov.render_code) continue;
     const code = ov.render_code;
     const midT = Math.round((ov.timeline_start + ov.duration * 0.5) * 100) / 100;
+
+    // 0. Deterministic JS syntax verification — catches broken/truncated custom_canvas code that would render blank!
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-implied-eval
+      new Function("ctx", "w", "h", "t", "dur", "fx", "progress", code);
+    } catch (syntaxErr) {
+      const errMsg = syntaxErr instanceof Error ? syntaxErr.message : String(syntaxErr);
+      issues.push({
+        severity: "critical",
+        timestamp_sec: midT,
+        axis: "graphics_craft",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") has invalid JavaScript syntax (${errMsg}) and renders completely blank.`,
+        fix_directive: `Fix the syntax error in ${ov.id}'s render_code or replace it with a built-in MOGRT via add_or_update_motion_template.`,
+      });
+      continue;
+    }
 
     // 1. Shadow state leak: non-zero shadowOffsetY/X + shadowColor set, then shadowBlur=0 without clearing shadowColor/offset!
     const setsNonZeroShadowOffset =

@@ -1735,4 +1735,84 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     };
     expect(auditAudioMix(fixedTl, assets)).toEqual([]);
   });
+
+  it("repackV1Timeline preserves A1 voiceover & later overlays, and auditCustomCanvasCode catches invalid JS syntax", () => {
+    const proj = makeProject();
+    const tl: Timeline = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c1",
+          asset_id: "p01",
+          track: 1,
+          timeline_start: 1.5,
+          duration: 3.0,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.04, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0.85,
+          label: "Short V1",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [
+        {
+          id: "au_vo",
+          asset_id: "a01",
+          track: 1,
+          timeline_start: 0,
+          duration: 18.5,
+          source_in: 0,
+          volume: 1,
+          fade_in: 0.05,
+          fade_out: 0.1,
+          duck_under_speech: false,
+        },
+      ],
+      overlays: [
+        {
+          id: "ov_late",
+          kind: "title",
+          timeline_start: 10,
+          duration: 4,
+          text: "Outro Card",
+          subtext: null,
+          x: 0.5,
+          y: 0.5,
+          font_size: 56,
+          color: "#ffffff",
+          bg_color: "transparent",
+          animation: "fade",
+        },
+        {
+          id: "ov_broken",
+          kind: "custom_canvas",
+          timeline_start: 0.5,
+          duration: 2.5,
+          text: "Broken JS",
+          subtext: null,
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#ffffff",
+          bg_color: "transparent",
+          animation: "fade",
+          render_code: "ctx.fillRect(0, 0, w, ; // broken syntax",
+        },
+      ],
+    };
+
+    const repacked = repackV1Timeline(tl, true);
+    expect(repacked.video_clips[0]!.timeline_start).toBe(0);
+    // Voiceover duration & later overlays MUST NOT be truncated or deleted
+    expect(repacked.audio_clips[0]!.duration).toBe(18.5);
+    expect(repacked.overlays.some((o) => o.id === "ov_late")).toBe(true);
+
+    // Invalid JS syntax in custom_canvas must be caught as critical!
+    const canvasAudit = auditCustomCanvasCode(repacked);
+    expect(canvasAudit.some((i) => i.severity === "critical" && /invalid JavaScript syntax/i.test(i.observation))).toBe(true);
+  });
 });

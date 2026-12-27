@@ -458,8 +458,15 @@ function autoFixTimelineLocal(tl: Timeline, assets: MediaAsset[]): Timeline {
     ...tl,
     video_clips: tl.video_clips.map((c) => {
       let updated = c.track === 1 && c.duration < 0.6 ? { ...c, duration: 0.6 } : c;
+      const asset = assetMap.get(updated.asset_id);
+      if (asset?.kind === "video" && asset.duration_sec > 0.5 && !updated.is_adjustment_layer && !updated.freeze_frame) {
+        const speed = Math.max(0.25, updated.speed || 1);
+        const maxDur = Math.max(0.5, round2((asset.duration_sec - updated.source_in) / speed));
+        if (updated.duration > maxDur + 0.15) {
+          updated = { ...updated, duration: maxDur };
+        }
+      }
       if (hasBgmOrVo && !updated.is_adjustment_layer && updated.volume > 0.25) {
-        const asset = assetMap.get(updated.asset_id);
         if (asset?.kind === "video" && asset.has_audio && isSourcedBrollAsset(asset) && !hasDetectedSpeech(asset)) {
           updated = { ...updated, volume: 0 };
         }
@@ -472,6 +479,12 @@ function autoFixTimelineLocal(tl: Timeline, assets: MediaAsset[]): Timeline {
         au.track === 1 || Boolean(a?.signals.tags?.some((t) => t === "voiceover" || t === "tts"));
       const minFade = isVo ? 0.08 : 0.6;
       let updated = au.fade_out < (isVo ? 0.04 : 0.3) ? { ...au, fade_out: minFade } : au;
+      if (a && a.duration_sec > 0.5) {
+        const maxAuDur = Math.max(0.5, round2(a.duration_sec - updated.source_in));
+        if (updated.duration > maxAuDur + 0.15) {
+          updated = { ...updated, duration: maxAuDur };
+        }
+      }
       if (hasVo && updated.track === 2 && updated.duck_under_speech === false && updated.volume > 0.45) {
         updated = { ...updated, duck_under_speech: true };
       }
@@ -546,16 +559,16 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
         auto_fixable: false,
       });
     }
-    if (c.duration < 0.6) {
-      issues.push({
-        code: "CLIP_TOO_SHORT",
-        severity: "warning",
-        message: `Clip ${c.id} is very brief (${c.duration.toFixed(2)}s); viewers may miss it.`,
-        time: c.timeline_start,
-        clip_id: c.id,
-        auto_fixable: true,
-      });
-    } else if (asset?.kind === "photo" && c.duration > 9.5) {
+      if (c.duration < 0.6) {
+        issues.push({
+          code: "CLIP_TOO_SHORT",
+          severity: "warning",
+          message: `Clip ${c.id} is very brief (${c.duration.toFixed(2)}s); viewers may miss it.`,
+          time: c.timeline_start,
+          clip_id: c.id,
+          auto_fixable: true,
+        });
+      } else if (asset?.kind === "photo" && c.duration > 9.5) {
       const hasOverlay = tl.overlays.some(
         (ov) =>
           ov.timeline_start < c.timeline_start + c.duration &&
@@ -605,6 +618,24 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
     }
   }
 
+  // Source-EOF overrun checks across ALL video clips (V1..Vn) & audio clips
+  for (const c of tl.video_clips) {
+    if (c.is_adjustment_layer || c.freeze_frame) continue;
+    const asset = assetById(assets, c.asset_id);
+    if (!asset || asset.kind !== "video" || asset.duration_sec <= 0.5) continue;
+    const neededEnd = c.source_in + c.duration * Math.max(0.25, c.speed || 1);
+    if (neededEnd > asset.duration_sec + 0.2) {
+      issues.push({
+        code: "SOURCE_EOF_OVERRUN",
+        severity: "warning",
+        message: `Clip '${c.id}' reads to ${neededEnd.toFixed(1)}s of '${asset.filename}' (only ${asset.duration_sec.toFixed(1)}s long) — will freeze on the last frame.`,
+        time: c.timeline_start,
+        clip_id: c.id,
+        auto_fixable: true,
+      });
+    }
+  }
+
   // Audio asset & abrupt fade-out checks
   for (const au of tl.audio_clips) {
     if (!assetIds.has(au.asset_id)) {
@@ -618,6 +649,16 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
       });
     }
     const a = assetById(assets, au.asset_id);
+    if (a && a.duration_sec > 0.5 && au.source_in + au.duration > a.duration_sec + 0.25) {
+      issues.push({
+        code: "SOURCE_EOF_OVERRUN",
+        severity: "warning",
+        message: `Audio '${au.id}' reads to ${(au.source_in + au.duration).toFixed(1)}s of '${a.filename}' (only ${a.duration_sec.toFixed(1)}s long) — will cut silent early.`,
+        time: au.timeline_start,
+        clip_id: au.id,
+        auto_fixable: true,
+      });
+    }
     const isVo =
       au.track === 1 || Boolean(a?.signals.tags?.some((t) => t === "voiceover" || t === "tts"));
     const minFadeOut = isVo ? 0.04 : 0.3;
@@ -2011,29 +2052,53 @@ export async function executeDirectorTool(
           const out = await ctx.hosts.runLinter(ctx.timeline, autofix);
           ctx.timeline = out.timeline;
           report = out.report;
-          // Merge static canvas & audio-mix audit issues so the agent always sees render_code and audio clash issues
+          // Merge static canvas, audio-mix, and source-EOF audit issues AND recompute score/passed accurately
           const canvasIssues = auditCustomCanvasCode(ctx.timeline);
           const audioIssues = auditAudioMix(ctx.timeline, ctx.project.assets);
-          if (canvasIssues.length > 0 || audioIssues.length > 0) {
+          const eofIssues: LintReport["issues"] = [];
+          for (const vc of ctx.timeline.video_clips) {
+            if (vc.is_adjustment_layer || vc.freeze_frame) continue;
+            const a = assetById(ctx.project.assets, vc.asset_id);
+            if (!a || a.kind !== "video" || a.duration_sec <= 0.5) continue;
+            const endNeeded = vc.source_in + vc.duration * Math.max(0.25, vc.speed || 1);
+            if (endNeeded > a.duration_sec + 0.2) {
+              eofIssues.push({
+                code: "SOURCE_EOF_OVERRUN",
+                severity: "warning",
+                message: `Clip '${vc.id}' reads to ${endNeeded.toFixed(1)}s of '${a.filename}' (only ${a.duration_sec.toFixed(1)}s long) — will freeze on the last frame.`,
+                time: vc.timeline_start,
+                clip_id: vc.id,
+                auto_fixable: true,
+              });
+            }
+          }
+          const extraIssues: LintReport["issues"] = [
+            ...canvasIssues.map((ci) => ({
+              code: "CANVAS_AUDIT",
+              severity: (ci.severity === "critical" ? "error" : "warning") as "error" | "warning",
+              message: `${ci.observation} Fix: ${ci.fix_directive}`,
+              time: ci.timestamp_sec,
+              auto_fixable: false,
+            })),
+            ...audioIssues.map((ai) => ({
+              code: /duck_under_speech/i.test(ai.observation) ? "UNDUCKED_BGM_UNDER_VO" : "AUDIO_MIX_CLASH",
+              severity: (ai.severity === "critical" ? "error" : "warning") as "error" | "warning",
+              message: `${ai.observation} Fix: ${ai.fix_directive}`,
+              time: ai.timestamp_sec,
+              auto_fixable: true,
+            })),
+            ...eofIssues,
+          ];
+          if (extraIssues.length > 0) {
+            const mergedIssues = [...report.issues, ...extraIssues];
+            const errCount = mergedIssues.filter((i) => i.severity === "error").length;
+            const warnCount = mergedIssues.filter((i) => i.severity === "warning").length;
+            const infoCount = mergedIssues.filter((i) => i.severity === "info").length;
+            const recomputedScore = Math.max(0, 100 - errCount * 30 - warnCount * 8 - infoCount * 2);
             report = {
-              ...report,
-              issues: [
-                ...report.issues,
-                ...canvasIssues.map((ci) => ({
-                  code: "CANVAS_AUDIT",
-                  severity: (ci.severity === "critical" ? "error" : "warning") as "error" | "warning",
-                  message: `${ci.observation} Fix: ${ci.fix_directive}`,
-                  time: ci.timestamp_sec,
-                  auto_fixable: false,
-                })),
-                ...audioIssues.map((ai) => ({
-                  code: /duck_under_speech/i.test(ai.observation) ? "UNDUCKED_BGM_UNDER_VO" : "AUDIO_MIX_CLASH",
-                  severity: (ai.severity === "critical" ? "error" : "warning") as "error" | "warning",
-                  message: `${ai.observation} Fix: ${ai.fix_directive}`,
-                  time: ai.timestamp_sec,
-                  auto_fixable: true,
-                })),
-              ],
+              passed: errCount === 0,
+              score: Math.min(report.score, recomputedScore),
+              issues: mergedIssues,
             };
           }
         } else {
@@ -2803,6 +2868,13 @@ export async function executeDirectorTool(
                   ? clamp(Number(opObj.box_height), 0.08, 0.9)
                   : existing?.box_height ?? null,
               render_code: renderCode,
+              // Preserve MOGRT template linkage on timing/position updates so Inspector Props never break!
+              ...(existing?.template_id && opObj.render_code === undefined && kind === "custom_canvas"
+                ? {
+                    template_id: existing.template_id,
+                    template_props: existing.template_props,
+                  }
+                : {}),
             };
 
             if (existingIdx >= 0) overlays[existingIdx] = ov;

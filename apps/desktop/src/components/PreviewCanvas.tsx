@@ -2272,47 +2272,120 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           sctx.fillRect(0, 0, sheet.width, sheet.height);
         }
 
+        const ensureVideoReadyAndSeek = async (
+          clip: Timeline["video_clips"][number],
+          atSec: number
+        ) => {
+          const asset = assetById(assets, clip.asset_id);
+          if (!asset) return;
+          if (asset.kind === "video") {
+            const vSrc = mediaUrl(asset.proxy_path || asset.path);
+            if (!vSrc) return;
+            let vid = videoCacheRef.current.get(vSrc);
+            if (!vid) {
+              vid = document.createElement("video");
+              vid.crossOrigin = "anonymous";
+              vid.muted = true;
+              vid.playsInline = true;
+              vid.preload = "auto";
+              vid.src = vSrc;
+              videoCacheRef.current.set(vSrc, vid);
+            }
+            if (vid.readyState < 2) {
+              await new Promise<void>((resolve) => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  vid!.removeEventListener("loadeddata", finish);
+                  vid!.removeEventListener("canplay", finish);
+                  vid!.removeEventListener("error", finish);
+                  resolve();
+                };
+                vid!.addEventListener("loadeddata", finish, { once: true });
+                vid!.addEventListener("canplay", finish, { once: true });
+                vid!.addEventListener("error", finish, { once: true });
+                setTimeout(finish, 1100);
+              });
+            }
+            if (vid.readyState >= 1) {
+              const elapsed = Math.max(0, atSec - clip.timeline_start);
+              const spd = clip.speed || 1;
+              const rampedOffset = evaluateSpeedRampSourceOffset(
+                clip.speed_ramp,
+                elapsed,
+                spd
+              );
+              const targetT = clip.freeze_frame
+                ? clip.source_in
+                : clip.reverse
+                ? Math.max(0, clip.source_in + (clip.duration - elapsed) * spd)
+                : clip.source_in + rampedOffset;
+              const clampedT =
+                Number.isFinite(vid.duration) && vid.duration > 0
+                  ? Math.max(0, Math.min(Math.max(0, vid.duration - 0.02), targetT))
+                  : Math.max(0, targetT);
+              if (Math.abs(vid.currentTime - clampedT) > 0.06) {
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    vid!.removeEventListener("seeked", finish);
+                    resolve();
+                  };
+                  vid!.addEventListener("seeked", finish, { once: true });
+                  try {
+                    vid!.currentTime = clampedT;
+                  } catch {
+                    finish();
+                  }
+                  setTimeout(finish, 450);
+                });
+              }
+              snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+            }
+          } else if (asset.kind === "photo") {
+            const pSrc = mediaUrl(asset.proxy_path || asset.thumb_path || asset.path);
+            if (!pSrc) return;
+            let img = imgCacheRef.current.get(pSrc);
+            if (!img) {
+              img = new Image();
+              img.crossOrigin = "anonymous";
+              img.src = pSrc;
+              imgCacheRef.current.set(pSrc, img);
+            }
+            if (!img.complete) {
+              await new Promise<void>((resolve) => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  img!.removeEventListener("load", finish);
+                  img!.removeEventListener("error", finish);
+                  resolve();
+                };
+                img!.addEventListener("load", finish, { once: true });
+                img!.addEventListener("error", finish, { once: true });
+                setTimeout(finish, 900);
+              });
+            }
+          } else if (asset.kind === "scene_3d" && globeRendererRef.current) {
+            await globeRendererRef.current.waitUntilReady();
+          }
+        };
+
         const samples: RenderedFrameSample[] = [];
         for (let idx = 0; idx < moments.length; idx++) {
           const m = moments[idx]!;
-          // Ensure video source (if any) is seeked to the exact moment before capturing
-          const clip = findActiveClipAt(targetTimeline, m.timeSec, 1);
-          if (clip) {
-            const asset = assetById(assets, clip.asset_id);
-            if (asset?.kind === "video") {
-              const vSrc = mediaUrl(asset.proxy_path || asset.path);
-              const vid = vSrc ? videoCacheRef.current.get(vSrc) : undefined;
-              if (vid && vid.readyState >= 1) {
-                const elapsed = Math.max(0, m.timeSec - clip.timeline_start);
-                const spd = clip.speed || 1;
-                const targetT = clip.freeze_frame
-                  ? clip.source_in
-                  : clip.reverse
-                  ? Math.max(0, clip.source_in + (clip.duration - elapsed) * spd)
-                  : clip.source_in + elapsed * spd;
-                if (Math.abs(vid.currentTime - targetT) > 0.08) {
-                  await new Promise<void>((resolve) => {
-                    let done = false;
-                    const finish = () => {
-                      if (done) return;
-                      done = true;
-                      vid.removeEventListener("seeked", finish);
-                      resolve();
-                    };
-                    vid.addEventListener("seeked", finish, { once: true });
-                    try {
-                      vid.currentTime = Math.min(vid.duration || targetT, targetT);
-                    } catch {
-                      finish();
-                    }
-                    setTimeout(finish, 320);
-                  });
-                }
-              }
-            } else if (asset?.kind === "scene_3d" && globeRendererRef.current) {
-              await globeRendererRef.current.waitUntilReady();
-            }
-          }
+          // Ensure BOTH V1 and every active upper-track (V2..Vn) video/photo clip are loaded & seeked accurately!
+          const v1Clip = findActiveClipAt(targetTimeline, m.timeSec, 1);
+          const upperClips = findActiveOverlayClipsAt(targetTimeline, m.timeSec);
+          const activeClips = [
+            ...(v1Clip ? [v1Clip] : []),
+            ...upperClips,
+          ];
+          await Promise.all(activeClips.map((c) => ensureVideoReadyAndSeek(c, m.timeSec)));
 
           renderSceneRef.current?.(off, targetTimeline, m.timeSec, true);
 
