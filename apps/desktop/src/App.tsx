@@ -4,7 +4,6 @@ import { Upload } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyInlineRangeEdit,
-  applySpatialPinZoom,
   assembleTimelineFromPlan,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
@@ -282,7 +281,34 @@ export default function App() {
   }, []);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [diffPreviewMode, setDiffPreviewMode] = useState<"after" | "split" | "before">("after");
-  const [activePin, setActivePin] = useState<SpatialPin | null>(null);
+  const [pinnedTargets, setPinnedTargets] = useState<PinnedTarget[]>([]);
+  const pinnedTargetsRef = useRef<PinnedTarget[]>([]);
+  pinnedTargetsRef.current = pinnedTargets;
+  const activePin: SpatialPin | null = pinnedTargets[0] ?? null;
+
+  const handleAddPinnedTarget = useCallback(
+    (pin: SpatialPin) => {
+      setPinnedTargets((prev) => {
+        const nextIdx = prev.length > 0 ? Math.max(...prev.map((p) => p.index)) + 1 : 1;
+        return [
+          ...prev,
+          {
+            ...pin,
+            id: `pin-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            index: nextIdx,
+          },
+        ];
+      });
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new CustomEvent("openvideo:focus-composer"));
+      });
+    },
+    []
+  );
+
+  const handleRemovePinnedTarget = useCallback((id: string) => {
+    setPinnedTargets((prev) => prev.filter((p) => p.id !== id));
+  }, []);
   const [cmdKOpen, setCmdKOpen] = useState(false);
   const [vlmCritique, setVlmCritique] = useState<VlmCritiqueResult | null>(null);
 
@@ -967,8 +993,8 @@ export default function App() {
           setCmdKOpen(false);
           return;
         }
-        if (activePin) {
-          setActivePin(null);
+        if (pinnedTargetsRef.current.length > 0) {
+          setPinnedTargets([]);
           return;
         }
         if (selectedClipId) {
@@ -2403,10 +2429,29 @@ export default function App() {
             }
           }
 
-          const directorPrompt =
+          const turnPins = pinnedTargetsRef.current;
+          const turnPrimaryPin: SpatialPin | null = turnPins[0] ?? null;
+          if (turnPins.length > 0) {
+            setPinnedTargets([]);
+          }
+          const pinNotes =
+            turnPins.length > 0
+              ? `[PINNED FRAME TARGETS REFERENCED BY USER]\n${turnPins
+                  .map(
+                    (p) =>
+                      `- Pin ${p.index} at t=${p.time.toFixed(1)}s: normalized coordinates x=${p.x.toFixed(2)} (${Math.round(p.x * 100)}% from left), y=${p.y.toFixed(2)} (${Math.round(p.y * 100)}% from top)`
+                  )
+                  .join("\n")}`
+              : "";
+          const directorPrompt = [
+            prompt,
+            pinNotes,
             scoutNotes.length > 0
-              ? `${prompt}\n\n[RESOURCE SCOUT AGENT RESULTS — USE THESE NEWLY IMPORTED ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
-              : prompt;
+              ? `[RESOURCE SCOUT AGENT RESULTS — USE THESE NEWLY IMPORTED ASSET IDs DIRECTLY IN THE TIMELINE!]\n${scoutNotes.join("\n")}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n");
 
           stepThinking(
             forceExecute
@@ -2461,7 +2506,7 @@ export default function App() {
                 workingProjInit,
                 directorPrompt,
                 { start: 0, end: total },
-                activePin,
+                turnPrimaryPin,
                 {
                   skillId: skill,
                   styleRules: [
@@ -2673,7 +2718,7 @@ export default function App() {
                         bestProj,
                         refinePrompt,
                         { start: 0, end: total },
-                        activePin,
+                        turnPrimaryPin,
                         {
                           skillId: skill,
                           styleRules: [
@@ -3095,7 +3140,7 @@ export default function App() {
         { skillId: skill, styleRules, history: recentHistory }
       );
       setDiffPreviewMode("after");
-      setActivePin(null);
+      setPinnedTargets([]);
       await persistProject({ ...project, pending_diff: res.diff });
       pushMsg("assistant", res.reply);
     } catch (e) {
@@ -4334,26 +4379,13 @@ export default function App() {
       hasPendingDiff={Boolean(project?.pending_diff)}
       diffPreviewMode={diffPreviewMode}
       onDiffPreviewModeChange={setDiffPreviewMode}
-      activePin={activePin}
-      onPlacePin={setActivePin}
-      onApplyPinZoom={(pin) => {
-        if (!project || !activeBaseTimeline) return;
-        const zoomed = applySpatialPinZoom(activeBaseTimeline, pin, 1.45);
-        const diff = computeTimelineDiff(
-          `diff-pin-${Date.now()}`,
-          "Spatial pin zoom",
-          activeBaseTimeline,
-          zoomed
-        );
-        setActivePin(null);
-        setDiffPreviewMode("after");
-        void persistProject({ ...project, pending_diff: diff });
+      pinnedTargets={pinnedTargets}
+      onAddPin={(pin) => {
+        if (layoutMode === "medium") selectMediumRightTab("agent");
+        else if (layoutMode === "compact") selectCompactTab("agent");
+        handleAddPinnedTarget(pin);
       }}
-      onOpenPinPrompt={(pin) => {
-        setActivePin(pin);
-        setCmdKOpen(true);
-        if (layoutMode === "compact") setCompactTab("timeline");
-      }}
+      onRemovePin={handleRemovePinnedTarget}
       onMoveOverlay={(overlayId, x, y) => {
         void updateActiveTimeline((tl) => ({
           ...tl,
@@ -4431,6 +4463,8 @@ export default function App() {
       messages={messages}
       queuedPrompts={queuedPrompts}
       onSendPrompt={stableSendPrompt}
+      pinnedTargets={pinnedTargets}
+      onRemovePin={handleRemovePinnedTarget}
       onAttachFiles={handleAttachFiles}
       onOpenFolder={stableOpenFolder}
       onOpenExport={stableOpenExport}

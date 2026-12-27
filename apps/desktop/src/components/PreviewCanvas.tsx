@@ -7,10 +7,8 @@ import {
   Play,
   SkipBack,
   SkipForward,
-  Sparkles,
   Volume2,
   VolumeX,
-  ZoomIn,
 } from "lucide-react";
 import {
   assetById,
@@ -46,6 +44,11 @@ export interface PreviewCanvasHandle {
   toggleMute: () => boolean;
 }
 
+export interface PinnedTarget extends SpatialPin {
+  id: string;
+  index: number;
+}
+
 interface PreviewCanvasProps {
   timeline: Timeline | null;
   beforeTimeline?: Timeline | null;
@@ -59,10 +62,9 @@ interface PreviewCanvasProps {
   hasPendingDiff: boolean;
   diffPreviewMode: "after" | "split" | "before";
   onDiffPreviewModeChange: (mode: "after" | "split" | "before") => void;
-  activePin: SpatialPin | null;
-  onPlacePin: (pin: SpatialPin | null) => void;
-  onApplyPinZoom: (pin: SpatialPin) => void;
-  onOpenPinPrompt: (pin: SpatialPin) => void;
+  pinnedTargets?: PinnedTarget[];
+  onAddPin?: (pin: SpatialPin) => void;
+  onRemovePin?: (id: string) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
@@ -143,10 +145,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     hasPendingDiff,
     diffPreviewMode,
     onDiffPreviewModeChange,
-    activePin,
-    onPlacePin,
-    onApplyPinZoom,
-    onOpenPinPrompt,
+    pinnedTargets = [],
+    onAddPin,
+    onRemovePin,
     onMoveOverlay,
     onMovePip,
     onQuickUploadFiles,
@@ -2042,7 +2043,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       return;
     }
     if (pinMode) {
-      onPlacePin({ x: nx, y: ny, time: currentTime });
+      onAddPin?.({ x: nx, y: ny, time: currentTime });
       setPinMode(false);
       return;
     }
@@ -2354,55 +2355,26 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             </div>
           )}
 
-          {activePin && (
-            <>
-              <div
-                className="spatial-pin-dot"
-                style={{
-                  left: `${activePin.x * 100}%`,
-                  top: `${activePin.y * 100}%`,
-                }}
-              />
-              <div
-                style={{
-                  position: "absolute",
-                  left: `${Math.min(72, Math.max(8, activePin.x * 100))}%`,
-                  top: `${Math.min(78, Math.max(12, activePin.y * 100 + 6))}%`,
-                  background: "rgba(18, 18, 22, 0.96)",
-                  backdropFilter: "blur(14px)",
-                  border: "1px solid rgba(255, 255, 255, 0.16)",
-                  boxShadow: "0 14px 36px rgba(0, 0, 0, 0.7)",
-                  borderRadius: 8,
-                  padding: "6px 8px",
-                  display: "flex",
-                  gap: 6,
-                  alignItems: "center",
-                  zIndex: 15,
-                }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <button
-                  className="btn btn-primary btn-sm"
-                  onClick={() => onApplyPinZoom(activePin)}
-                >
-                  <ZoomIn size={12} /> Zoom Here
-                </button>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => onOpenPinPrompt(activePin)}
-                >
-                  <Sparkles size={12} /> Ask Agent
-                </button>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => onPlacePin(null)}
-                  title="Dismiss pin"
-                >
-                  ✕
-                </button>
-              </div>
-            </>
-          )}
+          {pinnedTargets.map((pin) => (
+            <button
+              key={pin.id}
+              type="button"
+              className="spatial-pin-dot"
+              data-testid={`spatial-pin-${pin.index}`}
+              style={{
+                left: `${pin.x * 100}%`,
+                top: `${pin.y * 100}%`,
+              }}
+              title={`Pin ${pin.index} · ${formatTc(pin.time)} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%) — click to remove`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemovePin?.(pin.id);
+              }}
+            >
+              {pin.index}
+            </button>
+          ))}
         </div>
       </div>
 

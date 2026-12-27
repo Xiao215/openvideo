@@ -1074,13 +1074,53 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .spatial-pin-dot {
   position: absolute;
-  width: 22px;
-  height: 22px;
-  margin-left: -11px;
-  margin-top: -11px;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  padding: 0;
   border-radius: 50%;
   border: 2px solid #fff;
-  background: rgba(108, 140, 255, 0.85);
+  background: rgba(91, 140, 255, 0.92);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 12;
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.spatial-pin-dot:hover {
+  transform: scale(1.12);
+  background: #ef4444;
+}
+
+.chat-pin-chip {
+  border-color: rgba(91, 140, 255, 0.42);
+  background: rgba(91, 140, 255, 0.11);
+}
+
+.chat-pin-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+}
+
+.chat-pin-label {
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+}
   box-shadow: 0 0 0 6px rgba(108, 140, 255, 0.25);
   pointer-events: none;
 }

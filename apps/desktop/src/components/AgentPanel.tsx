@@ -73,11 +73,13 @@ import {
   expandPromptSlashCommand,
   filterMentionItems,
   filterSlashCommands,
+  formatMentionTime,
   replaceTriggerToken,
   type ActiveTrigger,
   type MentionItem,
   type SlashCommandDef,
 } from "./composerCommands";
+import type { PinnedTarget } from "./PreviewCanvas";
 import {
   inferAccentColor,
   inferMotionPreview,
@@ -109,6 +111,8 @@ interface AgentPanelProps {
     attachments?: ChatAttachment[],
     autonomyOverride?: AutonomyMode
   ) => void;
+  pinnedTargets?: PinnedTarget[];
+  onRemovePin?: (id: string) => void;
   onAttachFiles: (files: File[]) => Promise<ChatAttachment[]>;
   onOpenFolder: () => void;
   onOpenExport: () => void;
@@ -292,6 +296,8 @@ export const AgentPanel = memo(function AgentPanel({
   messages,
   queuedPrompts,
   onSendPrompt,
+  pinnedTargets = [],
+  onRemovePin,
   onAttachFiles,
   onOpenFolder,
   onOpenExport,
@@ -2203,9 +2209,37 @@ export const AgentPanel = memo(function AgentPanel({
             </div>
           )}
 
-          {/* Attached Files & Images Tray (Drag-and-Drop / Paste / + Files) */}
-          {(attachments.length > 0 || uploadingFiles) && (
+          {/* Context Reference Tray (Pinned Frame Targets + Attached Files/Images, Antigravity style!) */}
+          {(pinnedTargets.length > 0 || attachments.length > 0 || uploadingFiles) && (
             <div className="chat-attachments-tray" data-testid="chat-attachments-tray">
+              {pinnedTargets.map((pin) => (
+                <div
+                  key={pin.id}
+                  className="chat-att-chip chat-pin-chip"
+                  data-testid={`chat-pin-chip-${pin.index}`}
+                >
+                  <button
+                    type="button"
+                    className="chat-pin-jump"
+                    onClick={() => onSeekToTime?.(pin.time)}
+                    title={`Jump playhead to ${formatMentionTime(pin.time)} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%)`}
+                  >
+                    <MapPin size={11} color="var(--accent)" />
+                    <span className="chat-pin-label">Pin {pin.index}</span>
+                    <span className="chat-att-size">
+                      {formatMentionTime(pin.time)} · {Math.round(pin.x * 100)}%,{Math.round(pin.y * 100)}%
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-att-remove"
+                    onClick={() => onRemovePin?.(pin.id)}
+                    aria-label={`Remove Pin ${pin.index}`}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
               {attachments.map((att) => (
                 <div key={att.id} className="chat-att-chip">
                   {att.kind === "image" && att.dataUrl ? (
