@@ -1,4 +1,9 @@
-import { auditCustomCanvasCode } from "./critic";
+import {
+  auditAudioMix,
+  auditCustomCanvasCode,
+  hasDetectedSpeech,
+  isSourcedBrollAsset,
+} from "./critic";
 import {
   buildSpeedRampSpec,
   evaluateKeyframeTrack,
@@ -443,17 +448,34 @@ export function buildCompactTimelineOverview(tl: Timeline, assets: MediaAsset[])
  */
 function autoFixTimelineLocal(tl: Timeline, assets: MediaAsset[]): Timeline {
   const assetMap = new Map(assets.map((a) => [a.id, a]));
+  const hasBgmOrVo = tl.audio_clips.some(
+    (au) => au.volume > 0.05 && (au.track === 2 || (au.track === 1 && assetMap.get(au.asset_id)?.kind !== "video"))
+  );
+  const hasVo = tl.audio_clips.some(
+    (au) => au.volume > 0.05 && au.track === 1 && assetMap.get(au.asset_id)?.kind !== "video"
+  );
   let next: Timeline = {
     ...tl,
-    video_clips: tl.video_clips.map((c) =>
-      c.track === 1 && c.duration < 0.6 ? { ...c, duration: 0.6 } : c
-    ),
+    video_clips: tl.video_clips.map((c) => {
+      let updated = c.track === 1 && c.duration < 0.6 ? { ...c, duration: 0.6 } : c;
+      if (hasBgmOrVo && !updated.is_adjustment_layer && updated.volume > 0.25) {
+        const asset = assetMap.get(updated.asset_id);
+        if (asset?.kind === "video" && asset.has_audio && isSourcedBrollAsset(asset) && !hasDetectedSpeech(asset)) {
+          updated = { ...updated, volume: 0 };
+        }
+      }
+      return updated;
+    }),
     audio_clips: tl.audio_clips.map((au) => {
       const a = assetMap.get(au.asset_id);
       const isVo =
         au.track === 1 || Boolean(a?.signals.tags?.some((t) => t === "voiceover" || t === "tts"));
       const minFade = isVo ? 0.08 : 0.6;
-      return au.fade_out < (isVo ? 0.04 : 0.3) ? { ...au, fade_out: minFade } : au;
+      let updated = au.fade_out < (isVo ? 0.04 : 0.3) ? { ...au, fade_out: minFade } : au;
+      if (hasVo && updated.track === 2 && updated.duck_under_speech === false && updated.volume > 0.45) {
+        updated = { ...updated, duck_under_speech: true };
+      }
+      return updated;
     }),
   };
   next = repackV1Timeline(next, true);
@@ -609,6 +631,17 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
         auto_fixable: true,
       });
     }
+  }
+
+  // Audio mix clash & unducked BGM checks (unmuted sourced B-roll fighting soundtrack/VO)
+  for (const ai of auditAudioMix(tl, assets)) {
+    issues.push({
+      code: /duck_under_speech/i.test(ai.observation) ? "UNDUCKED_BGM_UNDER_VO" : "AUDIO_MIX_CLASH",
+      severity: ai.severity === "critical" ? "error" : "warning",
+      message: `${ai.observation} Fix: ${ai.fix_directive}`,
+      time: ai.timestamp_sec,
+      auto_fixable: true,
+    });
   }
 
   // Muted track diagnostics (helps AI diagnose "why is my music silent / B-roll invisible?")
@@ -1646,7 +1679,9 @@ function buildClipFromInput(
   raw: Record<string, unknown>,
   id: string,
   validVisual: Set<string>,
-  existing?: VideoClip
+  existing?: VideoClip,
+  assets?: MediaAsset[],
+  hasActiveAudioTrack?: boolean
 ): VideoClip | null {
   const isAdjustment =
     raw.is_adjustment_layer !== undefined
@@ -1769,11 +1804,15 @@ function buildClipFromInput(
           : baseColor.lut_path ?? null,
     },
     speed: clamp(Number(raw.speed ?? existing?.speed ?? 1) || 1, 0.25, 4.0),
-    volume: clamp(
-      raw.volume !== undefined ? Number(raw.volume) : existing?.volume ?? 0.85,
-      0,
-      1.5
-    ),
+    volume: (() => {
+      if (raw.volume !== undefined) return clamp(Number(raw.volume), 0, 1.5);
+      if (existing) return clamp(existing.volume, 0, 1.5);
+      const asset = assets && assetId ? assetById(assets, assetId) : undefined;
+      if (asset?.kind === "video" && !hasDetectedSpeech(asset)) {
+        if (isSourcedBrollAsset(asset) || hasActiveAudioTrack) return 0;
+      }
+      return 0.85;
+    })(),
     label: typeof raw.label === "string" ? raw.label.slice(0, 64) : existing?.label ?? assetId!,
     alternatives: Array.isArray(raw.alternatives)
       ? raw.alternatives.map(String).filter((aid) => validVisual.has(aid) && aid !== assetId)
@@ -1972,9 +2011,10 @@ export async function executeDirectorTool(
           const out = await ctx.hosts.runLinter(ctx.timeline, autofix);
           ctx.timeline = out.timeline;
           report = out.report;
-          // Merge static canvas audit issues too so the agent always sees render_code issues
+          // Merge static canvas & audio-mix audit issues so the agent always sees render_code and audio clash issues
           const canvasIssues = auditCustomCanvasCode(ctx.timeline);
-          if (canvasIssues.length > 0) {
+          const audioIssues = auditAudioMix(ctx.timeline, ctx.project.assets);
+          if (canvasIssues.length > 0 || audioIssues.length > 0) {
             report = {
               ...report,
               issues: [
@@ -1985,6 +2025,13 @@ export async function executeDirectorTool(
                   message: `${ci.observation} Fix: ${ci.fix_directive}`,
                   time: ci.timestamp_sec,
                   auto_fixable: false,
+                })),
+                ...audioIssues.map((ai) => ({
+                  code: /duck_under_speech/i.test(ai.observation) ? "UNDUCKED_BGM_UNDER_VO" : "AUDIO_MIX_CLASH",
+                  severity: (ai.severity === "critical" ? "error" : "warning") as "error" | "warning",
+                  message: `${ai.observation} Fix: ${ai.fix_directive}`,
+                  time: ai.timestamp_sec,
+                  auto_fixable: true,
                 })),
               ],
             };
@@ -2474,6 +2521,7 @@ export async function executeDirectorTool(
         let v1Touched = false;
         let preserveV1Order = false;
 
+        const hasActiveAudioTrack = tl.audio_clips.some((a) => a.volume > 0.05);
         for (const opObj of ops) {
           const op = String(opObj.op || "");
           if (op === "replace_all_v1" && Array.isArray(opObj.clips)) {
@@ -2486,7 +2534,14 @@ export async function executeDirectorTool(
                   ? rawClip.id.trim()
                   : nextUniqueId(ids, "c");
               ids.add(cid);
-              const built = buildClipFromInput({ ...rawClip, track: 1 }, cid, validVisual);
+              const built = buildClipFromInput(
+                { ...rawClip, track: 1 },
+                cid,
+                validVisual,
+                undefined,
+                ctx.project.assets,
+                hasActiveAudioTrack
+              );
               if (built) {
                 nextV1.push(built);
                 changedIds.push(built.id);
@@ -2505,7 +2560,14 @@ export async function executeDirectorTool(
               typeof opObj.id === "string" && opObj.id.trim() && !ids.has(opObj.id.trim())
                 ? opObj.id.trim()
                 : nextUniqueId(ids, "c");
-            const built = buildClipFromInput(opObj, cid, validVisual);
+            const built = buildClipFromInput(
+              opObj,
+              cid,
+              validVisual,
+              undefined,
+              ctx.project.assets,
+              hasActiveAudioTrack
+            );
             if (!built) {
               warnings.push(`Cannot add clip: invalid or missing asset_id '${String(opObj.asset_id)}'.`);
               continue;
@@ -2533,7 +2595,14 @@ export async function executeDirectorTool(
               continue;
             }
             const cur = tl.video_clips[idx]!;
-            const updated = buildClipFromInput(opObj, cur.id, validVisual, cur);
+            const updated = buildClipFromInput(
+              opObj,
+              cur.id,
+              validVisual,
+              cur,
+              ctx.project.assets,
+              hasActiveAudioTrack
+            );
             if (!updated) {
               warnings.push(`Invalid asset_id update for clip '${id}'.`);
               continue;

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   alignScriptToSpeechSegments,
   applySpatialPinZoom,
+  auditAudioMix,
   auditCustomCanvasCode,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
@@ -1606,7 +1607,17 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
 
   it("auto-compacts older conversation turns into bounded SessionMemory while keeping recent turns verbatim", () => {
     const empty = createEmptySessionMemory();
-    const msgs = Array.from({ length: 12 }, (_, idx) => ({
+    // 12 short messages stay comfortably below the 32-message / 60k-char threshold (no premature compaction!)
+    const shortSession = Array.from({ length: 12 }, (_, idx) => ({
+      id: `s-${idx + 1}`,
+      role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `Short turn ${idx + 1}.`,
+      timestamp: 500 + idx,
+    }));
+    expect(selectMessagesForCompaction(shortSession, empty)).toEqual([]);
+
+    // 34 uncompacted messages exceeds threshold (32), folding oldest 24 while keeping latest 10 verbatim
+    const msgs = Array.from({ length: 34 }, (_, idx) => ({
       id: `m-${idx + 1}`,
       role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
       content:
@@ -1618,25 +1629,110 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
       timestamp: 1000 + idx,
     }));
 
-    // 12 uncompacted messages exceeds threshold (10), folding oldest 6 while keeping latest 6 verbatim
     const toFold = selectMessagesForCompaction(msgs, empty);
-    expect(toFold.map((m) => m.id)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-5", "m-6"]);
+    expect(toFold.length).toBe(24);
+    expect(toFold[0]!.id).toBe("m-1");
+    expect(toFold[toFold.length - 1]!.id).toBe("m-24");
 
     const merged = mergeSessionMemoryDeterministic(empty, toFold);
-    expect(merged.compacted_through_id).toBe("m-6");
-    expect(merged.compacted_count).toBe(6);
+    expect(merged.compacted_through_id).toBe("m-24");
+    expect(merged.compacted_count).toBe(24);
     expect(merged.creative_goal).toContain("Norway road trip");
     expect(merged.user_corrections.some((c) => /tiny step badges/i.test(c))).toBe(true);
 
-    // After advancing watermark to m-6, only 6 uncompacted turns remain -> no redundant compaction!
+    // After advancing watermark to m-24, only 10 uncompacted turns remain -> no redundant compaction!
     expect(selectMessagesForCompaction(msgs, merged)).toEqual([]);
     const activeWindow = getActiveConversationHistory(msgs, merged);
-    expect(activeWindow.length).toBe(6);
-    expect(activeWindow[0]!.content).toContain("Turn 7");
+    expect(activeWindow.length).toBe(10);
+    expect(activeWindow[0]!.content).toContain("Turn 25");
 
     // Prompt block concisely injects constraints & goal
     const promptBlock = formatSessionMemoryForPrompt(merged);
     expect(promptBlock).toContain("User Corrections & Constraints");
     expect(promptBlock).toContain("Norway road trip");
+  });
+
+  it("audits audio mix clashes when unmuted sourced B-roll or unducked BGM overlaps soundtrack/voiceover", () => {
+    const proj = makeProject();
+    const sourcedVid: MediaAsset = {
+      ...makeAsset("v_yt", 1, 90),
+      kind: "video",
+      duration_sec: 12,
+      has_audio: true,
+      attribution: { source: "youtube", title: "City B-Roll", creator: "Tester", license: "YT", url: "https://example.com" },
+    };
+    const voAsset: MediaAsset = {
+      ...makeAsset("a_vo", 1, 90),
+      kind: "audio",
+      duration_sec: 12,
+      has_audio: true,
+    };
+    const bgmAsset: MediaAsset = {
+      ...makeAsset("a_bgm", 1, 90),
+      kind: "audio",
+      duration_sec: 30,
+      has_audio: true,
+    };
+    const assets = [...proj.assets, sourcedVid, voAsset, bgmAsset];
+    const tl: Timeline = {
+      ...proj.branches.main!,
+      video_clips: [
+        {
+          id: "c_broll",
+          asset_id: "v_yt",
+          track: 1,
+          timeline_start: 0,
+          duration: 8,
+          source_in: 0,
+          motion: { start_scale: 1, end_scale: 1.05, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+          transition_in: "cut",
+          transition_sec: 0,
+          color: { brightness: 0, contrast: 1, saturation: 1 },
+          speed: 1,
+          volume: 0.85,
+          label: "YouTube B-Roll",
+          alternatives: [],
+        },
+      ],
+      audio_clips: [
+        {
+          id: "au_vo",
+          asset_id: "a_vo",
+          track: 1,
+          timeline_start: 0,
+          duration: 8,
+          source_in: 0,
+          volume: 1,
+          fade_in: 0.05,
+          fade_out: 0.05,
+          duck_under_speech: false,
+        },
+        {
+          id: "au_bgm",
+          asset_id: "a_bgm",
+          track: 2,
+          timeline_start: 0,
+          duration: 12,
+          source_in: 0,
+          volume: 0.85,
+          fade_in: 0.5,
+          fade_out: 1.0,
+          duck_under_speech: false,
+        },
+      ],
+    };
+
+    const issues = auditAudioMix(tl, assets);
+    expect(issues.length).toBe(2);
+    expect(issues.some((i) => /unmuted sourced B-roll/i.test(i.observation))).toBe(true);
+    expect(issues.some((i) => /duck_under_speech disabled/i.test(i.observation))).toBe(true);
+
+    // Muting sourced B-roll + enabling ducking resolves all audio mix alerts cleanly
+    const fixedTl: Timeline = {
+      ...tl,
+      video_clips: [{ ...tl.video_clips[0]!, volume: 0 }],
+      audio_clips: [tl.audio_clips[0]!, { ...tl.audio_clips[1]!, duck_under_speech: true }],
+    };
+    expect(auditAudioMix(fixedTl, assets)).toEqual([]);
   });
 });

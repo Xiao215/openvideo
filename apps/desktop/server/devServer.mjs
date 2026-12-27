@@ -697,16 +697,54 @@ const server = http.createServer(async (req, res) => {
           "-i",
           `color=c=0x0c0d10:s=${w}x${h}:r=${fps}:d=${totalDur.toFixed(3)}`,
         ];
+        const trackStates = activeTl?.track_states ?? {};
+        const isTrackMuted = (key) => Boolean(trackStates?.[key]?.muted);
         const audioClips = Array.isArray(activeTl?.audio_clips) ? activeTl.audio_clips : [];
         const resolvedAudio = audioClips
           .map((ac) => {
+            if (isTrackMuted(`A${ac.track}`)) return null;
+            if ((Number(ac.volume ?? 0.85) || 0) <= 0.01) return null;
             const asset = (proj?.assets ?? []).find((a) => a.id === ac.asset_id);
             return asset && fs.existsSync(asset.path) ? { ac, asset } : null;
           })
           .filter(Boolean);
-        const hasVoiceover = resolvedAudio.some(({ ac }) => ac.track === 1);
+        const videoClips = Array.isArray(activeTl?.video_clips) ? activeTl.video_clips : [];
+        const resolvedVideoAudio = videoClips
+          .map((vc) => {
+            if (vc.is_adjustment_layer || vc.freeze_frame || vc.reverse) return null;
+            if (isTrackMuted(`V${vc.track}`)) return null;
+            const vol = Number(vc.volume ?? 0);
+            if (!Number.isFinite(vol) || vol <= 0.02) return null;
+            const asset = (proj?.assets ?? []).find((a) => a.id === vc.asset_id);
+            if (!asset || asset.kind !== "video" || !asset.has_audio || !fs.existsSync(asset.path)) {
+              return null;
+            }
+            return { vc, asset };
+          })
+          .filter(Boolean);
+        const hasVoiceover = resolvedAudio.some(
+          ({ ac, asset }) => ac.track === 1 && asset.kind !== "video"
+        );
+        const reqDuck = Number(body.duckMultiplier);
+        const activeDuck = Number.isFinite(reqDuck) && reqDuck > 0.04 && reqDuck <= 1 ? reqDuck : 0.26;
+        const buildAtempoFilters = (rawSpeed) => {
+          const sp = Math.max(0.25, Math.min(4.0, Number(rawSpeed) || 1));
+          if (Math.abs(sp - 1) < 0.02) return [];
+          const filters = [];
+          let rem = sp;
+          while (rem > 2.0) {
+            filters.push("atempo=2.0");
+            rem /= 2.0;
+          }
+          while (rem < 0.5) {
+            filters.push("atempo=0.5");
+            rem /= 0.5;
+          }
+          filters.push(`atempo=${rem.toFixed(3)}`);
+          return filters;
+        };
         let sfxWavToClean = null;
-        if (resolvedAudio.length > 0) {
+        if (resolvedAudio.length > 0 || resolvedVideoAudio.length > 0) {
           const ffFilterParts = [];
           const mixLabels = [];
           let inIdx = 1;
@@ -715,8 +753,6 @@ const server = http.createServer(async (req, res) => {
             const tlStartMs = Math.max(0, Math.round((Number(ac.timeline_start) || 0) * 1000));
             const aDur = Math.max(0.5, Number(ac.duration) || totalDur);
             const baseVol = Math.max(0, Math.min(2, Number(ac.volume ?? 0.85)));
-            const reqDuck = Number(body.duckMultiplier);
-            const activeDuck = Number.isFinite(reqDuck) && reqDuck > 0.04 && reqDuck <= 1 ? reqDuck : 0.26;
             const duckMul = hasVoiceover && ac.track !== 1 && ac.duck_under_speech !== false ? activeDuck : 1.0;
             const effVol = baseVol * duckMul;
             const fIn = Math.max(0, Number(ac.fade_in) || 0);
@@ -728,6 +764,32 @@ const server = http.createServer(async (req, res) => {
             }
             if (tlStartMs > 0) af.push(`adelay=${tlStartMs}|${tlStartMs}`);
             baseArgs.push("-ss", aStart.toFixed(3), "-t", Math.min(aDur, totalDur).toFixed(3), "-i", asset.path);
+            ffFilterParts.push(`[${inIdx}:a]${af.join(",")}[am${inIdx}]`);
+            mixLabels.push(`[am${inIdx}]`);
+            inIdx++;
+          }
+          // Mix intentionally unmuted embedded V1/V2 video clip audio for 100% Preview <-> Export parity
+          for (const { vc, asset } of resolvedVideoAudio) {
+            const speed = Math.max(0.25, Math.min(4.0, Number(vc.speed) || 1));
+            const vStart = Math.max(0, Number(vc.source_in) || 0);
+            const tlStartSec = Math.max(0, Number(vc.timeline_start) || 0);
+            const tlDur = Math.max(0.2, Math.min(Number(vc.duration) || 1, totalDur - tlStartSec));
+            if (tlDur <= 0.05) continue;
+            const srcDur = Math.max(0.2, tlDur * speed);
+            const hasSpeech =
+              (asset.signals?.speech_segments?.length ?? 0) > 0 ||
+              Boolean(asset.signals?.transcript && String(asset.signals.transcript).trim());
+            const baseVol = Math.max(0, Math.min(2, Number(vc.volume ?? 0.85)));
+            const duckMul = hasVoiceover && !hasSpeech ? activeDuck : 1.0;
+            const effVol = baseVol * duckMul;
+            const af = [...buildAtempoFilters(speed), `volume=${effVol.toFixed(3)}`];
+            if (tlDur > 0.2) {
+              af.push("afade=t=in:st=0:d=0.04");
+              af.push(`afade=t=out:st=${Math.max(0, tlDur - 0.05).toFixed(2)}:d=0.05`);
+            }
+            const tlStartMs = Math.round(tlStartSec * 1000);
+            if (tlStartMs > 0) af.push(`adelay=${tlStartMs}|${tlStartMs}`);
+            baseArgs.push("-ss", vStart.toFixed(3), "-t", srcDur.toFixed(3), "-i", asset.path);
             ffFilterParts.push(`[${inIdx}:a]${af.join(",")}[am${inIdx}]`);
             mixLabels.push(`[am${inIdx}]`);
             inIdx++;

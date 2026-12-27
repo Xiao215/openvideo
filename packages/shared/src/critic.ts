@@ -1,7 +1,8 @@
 import { chatCompletionJson, type ChatContentPart } from "./openaiClient";
-import { timelineDuration } from "./diffUtils";
+import { assetById, timelineDuration } from "./diffUtils";
 import type {
   CraftSubscores,
+  MediaAsset,
   OpenAiConfig,
   Project,
   RenderedFrameSample,
@@ -411,6 +412,166 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
   return issues;
 }
 
+const SOURCED_BROLL_TAGS = new Set([
+  "sourced",
+  "broll",
+  "youtube",
+  "pexels",
+  "pixabay",
+  "wikimedia",
+  "stock",
+]);
+
+export function isSourcedBrollAsset(asset: MediaAsset | undefined): boolean {
+  if (!asset || asset.kind !== "video") return false;
+  if (asset.attribution?.source) return true;
+  return (asset.signals.tags ?? []).some((t) => SOURCED_BROLL_TAGS.has(t.toLowerCase()));
+}
+
+export function hasDetectedSpeech(asset: MediaAsset | undefined): boolean {
+  if (!asset) return false;
+  return (
+    (asset.signals.speech_segments?.length ?? 0) > 0 ||
+    Boolean(asset.signals.transcript && asset.signals.transcript.trim().length > 0)
+  );
+}
+
+/**
+ * Compact audio-mix ledger passed to the Reviewer so it is never "deaf" to overlapping
+ * B-roll music, unducked BGM under voiceover, or unintended embedded clip audio.
+ */
+export function buildAudioMixSummary(timeline: Timeline, assets: MediaAsset[]): string {
+  const lines: string[] = [];
+  for (const au of timeline.audio_clips) {
+    const asset = assetById(assets, au.asset_id);
+    const trackMuted = Boolean(timeline.track_states?.[`A${au.track}`]?.muted);
+    lines.push(
+      `- A${au.track} ${au.id} "${asset?.filename ?? au.asset_id}" [${au.timeline_start.toFixed(1)}s..${(
+        au.timeline_start + au.duration
+      ).toFixed(1)}s] vol=${Math.round(au.volume * 100)}% duck=${au.duck_under_speech ? "on" : "off"}${
+        trackMuted ? " [TRACK MUTED]" : ""
+      }`
+    );
+  }
+  const unmutedVideoClips = timeline.video_clips
+    .filter((c) => {
+      if (c.is_adjustment_layer || c.volume <= 0.05) return false;
+      if (timeline.track_states?.[`V${c.track}`]?.muted) return false;
+      const asset = assetById(assets, c.asset_id);
+      return Boolean(asset && asset.kind === "video" && asset.has_audio);
+    })
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  if (unmutedVideoClips.length > 0) {
+    lines.push("Unmuted embedded video clip audio:");
+    for (const c of unmutedVideoClips) {
+      const asset = assetById(assets, c.asset_id);
+      const kindTag = isSourcedBrollAsset(asset)
+        ? "SOURCED B-ROLL"
+        : hasDetectedSpeech(asset)
+        ? "speech"
+        : "ambient/no-speech";
+      lines.push(
+        `- V${c.track} ${c.id} "${asset?.filename ?? c.asset_id}" [${c.timeline_start.toFixed(1)}s..${(
+          c.timeline_start + c.duration
+        ).toFixed(1)}s] vol=${Math.round(c.volume * 100)}% (${kindTag})`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Deterministic Audio Mix Defect Linter:
+ * 1) Catches unmuted sourced stock/YouTube B-roll (or loud non-speech V1/V2 clips) clashing with A2 BGM or A1 VO.
+ * 2) Catches A2 BGM overlapping A1 VO with duck_under_speech=false and high volume.
+ */
+export function auditAudioMix(timeline: Timeline, assets: MediaAsset[]): VisualCritiqueIssue[] {
+  const issues: VisualCritiqueIssue[] = [];
+  const activeAudio = timeline.audio_clips.filter(
+    (au) => au.volume > 0.05 && !timeline.track_states?.[`A${au.track}`]?.muted
+  );
+  const bgmClips = activeAudio.filter((au) => au.track === 2);
+  const voClips = activeAudio.filter((au) => {
+    if (au.track !== 1) return false;
+    const asset = assetById(assets, au.asset_id);
+    return asset?.kind !== "video";
+  });
+
+  const overlapsAny = (
+    list: Timeline["audio_clips"],
+    start: number,
+    end: number
+  ): boolean =>
+    list.some((au) => au.timeline_start < end - 0.1 && au.timeline_start + au.duration > start + 0.1);
+
+  if (bgmClips.length > 0 || voClips.length > 0) {
+    const clashingSourced: Array<{ id: string; start: number; vol: number }> = [];
+    const clashingAmbient: Array<{ id: string; start: number; vol: number }> = [];
+
+    for (const c of timeline.video_clips) {
+      if (c.is_adjustment_layer || c.volume <= 0.25) continue;
+      if (timeline.track_states?.[`V${c.track}`]?.muted) continue;
+      const asset = assetById(assets, c.asset_id);
+      if (!asset || asset.kind !== "video" || !asset.has_audio) continue;
+      if (hasDetectedSpeech(asset)) continue;
+      const cStart = c.timeline_start;
+      const cEnd = c.timeline_start + c.duration;
+      if (!overlapsAny(bgmClips, cStart, cEnd) && !overlapsAny(voClips, cStart, cEnd)) continue;
+
+      if (isSourcedBrollAsset(asset)) {
+        clashingSourced.push({ id: c.id, start: cStart, vol: c.volume });
+      } else if (c.volume > 0.45) {
+        clashingAmbient.push({ id: c.id, start: cStart, vol: c.volume });
+      }
+    }
+
+    if (clashingSourced.length > 0) {
+      const sampleIds = clashingSourced.slice(0, 6).map((c) => c.id).join(", ");
+      const more = clashingSourced.length > 6 ? ` (+${clashingSourced.length - 6} more)` : "";
+      const loudCount = clashingSourced.filter((c) => c.vol >= 0.5).length;
+      issues.push({
+        severity: loudCount >= 2 ? "critical" : "high",
+        timestamp_sec: Math.round(clashingSourced[0]!.start * 100) / 100,
+        axis: "prompt_fidelity",
+        observation: `${clashingSourced.length} unmuted sourced B-roll clip${
+          clashingSourced.length === 1 ? "" : "s"
+        } (${sampleIds}${more}) play embedded audio/music on top of your soundtrack/voiceover.`,
+        fix_directive: `Set volume: 0 via edit_video_clips on sourced B-roll clips (${sampleIds}${more}) so their baked-in audio does not clash with A2 BGM or A1 VO.`,
+      });
+    } else if (clashingAmbient.length > 0) {
+      const sampleIds = clashingAmbient.slice(0, 5).map((c) => c.id).join(", ");
+      issues.push({
+        severity: "high",
+        timestamp_sec: Math.round(clashingAmbient[0]!.start * 100) / 100,
+        axis: "prompt_fidelity",
+        observation: `Loud non-speech clip audio (${sampleIds}) competes with A2 BGM / A1 voiceover.`,
+        fix_directive: `Mute (volume: 0) or lower non-speech B-roll clips (${sampleIds}) to <= 0.18 ambient level so the soundtrack and voiceover stay clean.`,
+      });
+    }
+  }
+
+  if (voClips.length > 0 && bgmClips.length > 0) {
+    const unducked = bgmClips.filter(
+      (bgm) =>
+        bgm.duck_under_speech === false &&
+        bgm.volume > 0.45 &&
+        overlapsAny(voClips, bgm.timeline_start, bgm.timeline_start + bgm.duration)
+    );
+    if (unducked.length > 0) {
+      const ids = unducked.map((b) => b.id).join(", ");
+      issues.push({
+        severity: "high",
+        timestamp_sec: Math.round(unducked[0]!.timeline_start * 100) / 100,
+        axis: "prompt_fidelity",
+        observation: `Background music (${ids}) overlaps A1 voiceover at high volume with duck_under_speech disabled.`,
+        fix_directive: `Enable duck_under_speech: true (or lower volume <= 0.35) on ${ids} via edit_audio_and_style so voiceover stays crisp.`,
+      });
+    }
+  }
+
+  return issues;
+}
+
 /**
  * Closed-Loop Visual Critic (inspired by Renderer-in-the-Loop / ManimAgent / FrontierCutBench).
  * Inspects ACTUAL composited frames rendered by CutGraph's live Canvas2D + WebGL2 engine
@@ -478,13 +639,21 @@ export async function critiqueRenderedFrames(
     )
     .join("\n");
 
-  const staticIssues = auditCustomCanvasCode(timeline);
+  const staticIssues = [
+    ...auditCustomCanvasCode(timeline),
+    ...auditAudioMix(timeline, project.assets),
+  ];
   const staticAlertBlock =
     staticIssues.length > 0
-      ? `\nSTATIC CANVAS2D CODE AUDIT ALERTS (CONFIRMED BUGS — MUST BE PENALIZED & FIXED):\n${staticIssues
+      ? `\nSTATIC CODE & AUDIO MIX AUDIT ALERTS (CONFIRMED BUGS — MUST BE PENALIZED & FIXED):\n${staticIssues
           .map((s) => `- [${s.severity.toUpperCase()} @ ${s.timestamp_sec}s] ${s.observation}`)
           .join("\n")}\n`
       : "";
+
+  const audioMixSummary = buildAudioMixSummary(timeline, project.assets);
+  const audioMixBlock = audioMixSummary
+    ? `\nAUDIO MIX LEDGER (CHECK FOR CLASHING B-ROLL AUDIO OR UNDUCKED MUSIC UNDER VOICEOVER!):\n${audioMixSummary}\n`
+    : "";
 
   const alignmentSummary = buildSceneCaptionAlignmentSummary(timeline);
   const alignmentBlock = alignmentSummary
@@ -504,7 +673,7 @@ Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
 PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
-ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${alignmentBlock}${memoryBlock}${staticAlertBlock}
+ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${audioMixBlock}${alignmentBlock}${memoryBlock}${staticAlertBlock}
 
 NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, or layout adjustments — never suggest generating new AI artwork or stock photos.
 
@@ -517,6 +686,7 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 6. Caption / Narration vs. On-Screen Graphic Desync (CRITICAL): Compare the visible subtitle text (and Active Caption in the panel legend) against the chart/map/slide shown in that exact panel! If the caption is still talking about the PREVIOUS topic while the visual already jumped ahead, OR talking about the NEXT topic before its visual appears -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & motion_flow (<55), verdict "refine", and specify the exact overlay timeline_start/duration adjustment needed to lock graphics to the matching caption cues!
 7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number, axis label, and diagram card! If step numbers or badges look tiny/speck-sized relative to their container, OR if cards are huge mostly-empty boxes (>65% dead space around a small label) -> IMMEDIATELY mark severity "high" on typography (<70) & composition (<72), verdict "refine", and require bold larger badges/titles and tighter proportional card sizing!
 8. Poor Page Harmony or Low Legibility (HIGH): Step back and judge EACH frame as a cohesive cinema/editorial layout! Penalize ANY element that is hard to read at a glance (low-contrast text over bright or busy footage without a soft scrim, muted dark text on dark panels, truncated/clipped words, crowded spacing) OR feels visually uncoordinated (clashing accent colors, lopsided margins, mismatched card widths/heights, inconsistent style between scenes) -> mark severity "high" on composition/typography (<72), verdict "refine", and prescribe concrete contrast, scrim, proportion, or palette alignment fixes!
+9. Audio Mix Clash (HIGH/CRITICAL): Check the AUDIO MIX LEDGER! If sourced stock/YouTube B-roll clips are left unmuted (vol > 25%) on top of A2 BGM or A1 voiceover, OR if A2 music overlaps A1 voiceover with duck=off at high volume -> IMMEDIATELY flag it and require muting the B-roll (volume: 0) or enabling duck_under_speech so the final audio mix is broadcast-clean!
 
 Score 5 axes (0-100):
 - "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), effortless legibility at a glance (strong contrast over every background, generous readable sizes — zero tiny specks!), editorial hierarchy, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual footage/VFX without text, score typography >= 88 and do NOT demand unwanted text!)

@@ -237,14 +237,57 @@ export function TimelinePanel({
     setViewAnim("lift");
     setViewMode(next);
   }, []);
+  const MIN_PX_PER_SEC = 4;
+  const MAX_PX_PER_SEC = 160;
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("cutgraph.pxPerSec"));
-      return Number.isFinite(saved) && saved >= 14 && saved <= 96 ? saved : 34;
+      return Number.isFinite(saved) && saved >= MIN_PX_PER_SEC && saved <= MAX_PX_PER_SEC
+        ? saved
+        : 34;
     } catch {
       return 34;
     }
   });
+  const pxToZoomSlider = (px: number): number => {
+    const clamped = Math.max(MIN_PX_PER_SEC, Math.min(MAX_PX_PER_SEC, px));
+    return Math.round(
+      (Math.log(clamped / MIN_PX_PER_SEC) / Math.log(MAX_PX_PER_SEC / MIN_PX_PER_SEC)) * 100
+    );
+  };
+  const zoomSliderToPx = (val: number): number => {
+    const norm = Math.max(0, Math.min(1, val / 100));
+    return Math.round(
+      MIN_PX_PER_SEC * Math.pow(MAX_PX_PER_SEC / MIN_PX_PER_SEC, norm) * 10
+    ) / 10;
+  };
+  const applyTimelineZoom = useCallback(
+    (nextRaw: number, anchorClientX?: number) => {
+      const nextPx = Math.max(
+        MIN_PX_PER_SEC,
+        Math.min(MAX_PX_PER_SEC, Math.round(nextRaw * 10) / 10)
+      );
+      const body = timelineBodyRef.current;
+      setPxPerSec((prevPx) => {
+        if (Math.abs(nextPx - prevPx) < 0.05) return prevPx;
+        if (body) {
+          const LABEL_W = 62;
+          const rect = body.getBoundingClientRect();
+          const viewportOffset =
+            anchorClientX !== undefined
+              ? Math.max(0, anchorClientX - rect.left - LABEL_W)
+              : Math.max(0, currentTime * prevPx - body.scrollLeft);
+          const anchorSec = Math.max(0, (body.scrollLeft + viewportOffset) / prevPx);
+          requestAnimationFrame(() => {
+            if (!timelineBodyRef.current) return;
+            timelineBodyRef.current.scrollLeft = Math.max(0, anchorSec * nextPx - viewportOffset);
+          });
+        }
+        return nextPx;
+      });
+    },
+    [currentTime]
+  );
   useEffect(() => {
     try {
       localStorage.setItem("cutgraph.pxPerSec", String(pxPerSec));
@@ -695,18 +738,20 @@ export function TimelinePanel({
         e.preventDefault();
         const actualDur = timeline ? timelineDuration(timeline) : 0;
         const dur = actualDur > 0 ? Math.max(actualDur, 8) : 30;
-        setPxPerSec(Math.max(14, Math.min(80, Math.round(viewportLaneWidth / dur))));
+        setPxPerSec(
+          Math.max(MIN_PX_PER_SEC, Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10))
+        );
         window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Zoom to Fit (⇧Z)" }));
         return;
       }
       if ((e.key === "=" || e.key === "+") && !e.altKey) {
         e.preventDefault();
-        setPxPerSec((z) => Math.min(96, z + 8));
+        applyTimelineZoom(pxPerSec * 1.25);
         return;
       }
       if ((e.key === "-" || e.key === "_") && !e.altKey) {
         e.preventDefault();
-        setPxPerSec((z) => Math.max(14, z - 8));
+        applyTimelineZoom(pxPerSec / 1.25);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && key === "d" && selectedOverlayId && onDuplicateOverlay) {
@@ -1076,7 +1121,18 @@ export function TimelinePanel({
   const fxPillH = fxRowCount >= 4 ? 19 : 23;
   const isFxCollapsed = fxCollapsed && fxRowCount >= 2;
   const fxLaneHeight = isFxCollapsed ? 28 : fxRowCount * fxRowPitch + 4;
-  const rulerMajorStep = pxPerSec >= 56 ? 1 : pxPerSec >= 26 ? 2 : pxPerSec >= 16 ? 5 : 10;
+  const rulerMajorStep =
+    pxPerSec >= 80
+      ? 1
+      : pxPerSec >= 36
+      ? 2
+      : pxPerSec >= 18
+      ? 5
+      : pxPerSec >= 9
+      ? 10
+      : pxPerSec >= 5.5
+      ? 15
+      : 30;
   const trackGridStyle = useMemo(
     () => ({
       backgroundImage: `repeating-linear-gradient(to right, rgba(255, 255, 255, 0.032) 0 1px, transparent 1px ${
@@ -1216,33 +1272,55 @@ export function TimelinePanel({
           )}
 
           {viewMode === "tracks" && (
-            <div className="pill-group" title="Zoom timeline">
+            <div
+              className="pill-group timeline-zoom-group"
+              title="Zoom timeline (⌥/⌘ + Scroll, +/- keys, or drag slider)"
+            >
               <button
+                type="button"
                 className="pill-btn"
-                style={{ padding: "3px 6px" }}
-                onClick={() => setPxPerSec((z) => Math.max(16, z - 8))}
+                style={{ padding: "3px 5px" }}
+                onClick={() => applyTimelineZoom(pxPerSec / 1.3)}
                 aria-label="Zoom out timeline"
               >
                 <Minus size={11} />
               </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={pxToZoomSlider(pxPerSec)}
+                onChange={(e) => applyTimelineZoom(zoomSliderToPx(Number(e.target.value)))}
+                className="timeline-zoom-slider"
+                aria-label="Timeline zoom level"
+                data-testid="timeline-zoom-slider"
+              />
               <button
+                type="button"
                 className="pill-btn"
-                style={{ padding: "3px 7px", fontSize: 10.5 }}
-                onClick={() => {
-                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
-                  setPxPerSec(Math.max(16, Math.min(72, Math.round(viewportLaneWidth / dur))));
-                }}
-                title="Fit timeline to window"
-              >
-                Fit
-              </button>
-              <button
-                className="pill-btn"
-                style={{ padding: "3px 6px" }}
-                onClick={() => setPxPerSec((z) => Math.min(80, z + 8))}
+                style={{ padding: "3px 5px" }}
+                onClick={() => applyTimelineZoom(pxPerSec * 1.3)}
                 aria-label="Zoom in timeline"
               >
                 <Plus size={11} />
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ padding: "3px 6px", fontSize: 10.5 }}
+                onClick={() => {
+                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
+                  setPxPerSec(
+                    Math.max(
+                      MIN_PX_PER_SEC,
+                      Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10)
+                    )
+                  );
+                }}
+                title="Fit timeline to window (⇧Z)"
+              >
+                Fit
               </button>
             </div>
           )}
@@ -2614,10 +2692,12 @@ export function TimelinePanel({
         ref={timelineBodyRef}
         className="timeline-body"
         onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
+          if (e.ctrlKey || e.metaKey || e.altKey) {
             e.preventDefault();
-            const dir = e.deltaY < 0 ? 6 : -6;
-            setPxPerSec((z) => Math.max(14, Math.min(96, z + dir)));
+            // Smooth exponential cursor-anchored zoom for both mouse scroll wheels & trackpad pinch
+            const delta = Math.max(-80, Math.min(80, e.deltaY));
+            const factor = Math.exp(-delta * 0.0085);
+            applyTimelineZoom(pxPerSec * factor, e.clientX);
           }
         }}
       >

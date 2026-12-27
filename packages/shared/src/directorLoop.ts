@@ -132,6 +132,9 @@ ${params.skillDirectives}${rulesBlock}
 NON-GENERATIVE PRINCIPLE (STRICT):
 - NEVER invent fake image/video URLs or propose AI-generated video clips. Build exclusively from Media Bin assets (or verified assets imported via \`scout_online_media\`) + deterministic programmatic graphics (\`fx.*\`) + FFmpeg color/motion/transitions.
 
+AUDIO MIX HYGIENE:
+- When placing sourced stock/YouTube B-roll under A2 BGM or A1 voiceover, keep clip \`volume: 0\` (muted) unless it contains wanted dialogue so its baked-in audio/music never clashes with your soundtrack; keep user-filmed speech clips at \`0.85–1.0\` and enable \`duck_under_speech: true\` on A2 BGM whenever A1 voiceover is present.
+
 STRICT LANGUAGE RULE:
 - Match the EXACT language of the user's instruction in every reply, title, clarification, or proposal.
 
@@ -179,6 +182,32 @@ function parseToolArgs(raw: string): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+/**
+ * Some local BYO-AI proxies wrap OpenAI function tools inside an internal MCP bridge
+ * (e.g. `mcp__caller__edit_video_clips` or `functions.edit_video_clips`).
+ * Strip such wrapper prefixes ONLY when they map cleanly to a built-in OpenVideo tool
+ * and are not an actual user-configured external MCP tool.
+ */
+export function normalizeDirectorToolName(
+  rawName: string,
+  builtInNames: Set<string>,
+  externalMcpNames: Set<string>
+): string {
+  const trimmed = (rawName || "").trim();
+  if (!trimmed || builtInNames.has(trimmed) || externalMcpNames.has(trimmed)) {
+    return trimmed;
+  }
+  const mcpStripped = trimmed.replace(/^mcp__[^_]+(?:_[^_]+)*__/, "");
+  if (mcpStripped !== trimmed && builtInNames.has(mcpStripped)) {
+    return mcpStripped;
+  }
+  const dotStripped = trimmed.replace(/^(?:functions|tools|default_api)[.:/]/i, "");
+  if (dotStripped !== trimmed && builtInNames.has(dotStripped)) {
+    return dotStripped;
+  }
+  return trimmed;
 }
 
 function buildUserContextMessage(
@@ -267,6 +296,12 @@ export async function runDirectorAgentLoop(
   const resolvedSkill = options?.skillId ?? "custom";
   const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.custom;
   const tools = buildDirectorToolDefinitions(ctx);
+  const externalMcpToolNames = new Set(
+    tools.map((t) => t.function.name).filter((n) => n.startsWith("mcp__"))
+  );
+  const builtInToolNames = new Set(
+    tools.map((t) => t.function.name).filter((n) => !n.startsWith("mcp__"))
+  );
   const maxSteps = Math.max(2, Math.min(16, options?.maxSteps ?? 10));
 
   const cacheKey = `${normalizeBaseUrl(cfg.baseUrl)}::${cfg.model}`;
@@ -365,8 +400,13 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
 
       for (const tc of resp.toolCalls) {
         const parsedArgs = parseToolArgs(tc.function.arguments);
-        options?.onToolStep?.(`Running ${tc.function.name.replace(/_/g, " ")}…`);
-        const res = await executeDirectorTool(ctx, tc.function.name, parsedArgs);
+        const dispatchName = normalizeDirectorToolName(
+          tc.function.name,
+          builtInToolNames,
+          externalMcpToolNames
+        );
+        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`);
+        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
         options?.onToolStep?.(res.label, res.summary);
 
         messages.push({
@@ -501,8 +541,13 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
 
       for (const tc of calls) {
         const parsedArgs = parseToolArgs(tc.function.arguments);
-        options?.onToolStep?.(`Running ${tc.function.name.replace(/_/g, " ")}…`);
-        const res = await executeDirectorTool(ctx, tc.function.name, parsedArgs);
+        const dispatchName = normalizeDirectorToolName(
+          tc.function.name,
+          builtInToolNames,
+          externalMcpToolNames
+        );
+        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`);
+        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
         options?.onToolStep?.(res.label, res.summary);
         resultsText.push(`Tool ${tc.function.name} -> ${JSON.stringify(res.data)}`);
         if (res.frames && res.frames.length > 0) stepFrames.push(...res.frames);

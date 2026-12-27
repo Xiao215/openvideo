@@ -6,7 +6,11 @@ import {
   type DirectorToolContext,
 } from "./agentTools";
 import { computeTimelineDiff, materializeDiff } from "./diffUtils";
-import { resetNativeToolsSupportCache, runDirectorAgentLoop } from "./directorLoop";
+import {
+  normalizeDirectorToolName,
+  resetNativeToolsSupportCache,
+  runDirectorAgentLoop,
+} from "./directorLoop";
 import { sanitizeToolDefinitionsForCompat } from "./openaiClient";
 import type { MediaAsset, OpenAiConfig, Project, Timeline } from "./types";
 
@@ -907,5 +911,63 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(res.reply).toContain("text-only mode");
     // On retry (call 3), all messages must have plain string content (no image_url objects)
     expect(seenPayloads[2]!.messages.every((m) => !Array.isArray(m.content))).toBe(true);
+  });
+
+  it("strips proxy-injected mcp__caller__ prefixes for built-in tools without touching real external MCP tools", () => {
+    const builtIn = new Set(["edit_video_clips", "run_timeline_linter", "edit_audio_and_style"]);
+    const external = new Set(["mcp__notion__search_pages"]);
+
+    expect(normalizeDirectorToolName("mcp__caller__edit_video_clips", builtIn, external)).toBe(
+      "edit_video_clips"
+    );
+    expect(normalizeDirectorToolName("functions.run_timeline_linter", builtIn, external)).toBe(
+      "run_timeline_linter"
+    );
+    expect(normalizeDirectorToolName("mcp__notion__search_pages", builtIn, external)).toBe(
+      "mcp__notion__search_pages"
+    );
+    expect(normalizeDirectorToolName("edit_audio_and_style", builtIn, external)).toBe(
+      "edit_audio_and_style"
+    );
+  });
+
+  it("defaults sourced non-speech B-roll clips to muted (volume=0) when added via edit_video_clips", async () => {
+    const proj = makeTestProject();
+    proj.assets.push({
+      ...proj.assets[0]!,
+      id: "v_broll",
+      filename: "Berlin_Drone.mp4",
+      attribution: {
+        source: "youtube",
+        title: "Berlin Drone",
+        creator: "DroneGuy",
+        license: "YouTube",
+        url: "https://example.com",
+      },
+      signals: {
+        ...proj.assets[0]!.signals,
+        speech_segments: [],
+        transcript: null,
+        transcript_words: [],
+        tags: ["sourced", "youtube", "broll"],
+      },
+    });
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    const res = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "add", id: "c_broll", asset_id: "v_broll", duration: 4 }],
+    });
+    expect(res.ok).toBe(true);
+    const added = ctx.timeline.video_clips.find((c) => c.id === "c_broll");
+    expect(added).toBeDefined();
+    expect(added!.volume).toBe(0);
   });
 });

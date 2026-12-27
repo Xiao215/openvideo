@@ -29,9 +29,9 @@ export interface SessionMemory {
   open_threads: string[];
 }
 
-export const SESSION_MEMORY_KEEP_RECENT = 6;
-export const SESSION_MEMORY_AUTO_COMPACT_MIN_MSGS = 10;
-export const SESSION_MEMORY_AUTO_COMPACT_CHAR_BUDGET = 9000;
+export const SESSION_MEMORY_KEEP_RECENT = 10;
+export const SESSION_MEMORY_AUTO_COMPACT_MIN_MSGS = 32;
+export const SESSION_MEMORY_AUTO_COMPACT_CHAR_BUDGET = 60000;
 
 export function createEmptySessionMemory(): SessionMemory {
   return {
@@ -189,7 +189,7 @@ export function selectMessagesForCompaction(
 export function getActiveConversationHistory(
   messages: AgentMessage[],
   memory: SessionMemory | null | undefined,
-  maxRecent = 8
+  maxRecent = SESSION_MEMORY_KEEP_RECENT
 ): Array<{ role: "user" | "assistant"; content: string }> {
   const uncompacted = getUncompactedTurns(messages, memory);
   return uncompacted.slice(-maxRecent).map((m) => ({
