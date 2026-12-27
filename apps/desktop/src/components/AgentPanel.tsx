@@ -1428,7 +1428,12 @@ export const AgentPanel = memo(function AgentPanel({
                     const resolveFrameSrc = (raw?: string) => {
                       const s = (raw || "").trim();
                       if (!s) return "";
-                      if (s.startsWith("data:") || s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/")) {
+                      if (
+                        s.startsWith("data:") ||
+                        s.startsWith("http://") ||
+                        s.startsWith("https://") ||
+                        s.startsWith("/api/")
+                      ) {
                         return s;
                       }
                       return mediaUrl(s);

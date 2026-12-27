@@ -3040,16 +3040,22 @@ export function TimelinePanel({
                         position: "absolute",
                         left: 6,
                         bottom: 3,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
                         fontSize: 10,
                         fontWeight: 600,
                         color: "#e0f2fe",
                         background: "rgba(7, 13, 24, 0.78)",
-                        padding: "1px 5px",
+                        padding: "2px 6px",
                         borderRadius: 4,
                         pointerEvents: "none",
                       }}
                     >
-                      🎙 {voiceAsset.filename} · {voiceAudio.duration.toFixed(1)}s
+                      <Mic size={10} strokeWidth={2.2} style={{ color: "#38bdf8", flexShrink: 0 }} />
+                      <span>
+                        {voiceAsset.filename} · {voiceAudio.duration.toFixed(1)}s
+                      </span>
                     </span>
                   </div>
                 </div>
