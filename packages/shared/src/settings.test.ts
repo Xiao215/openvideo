@@ -3,6 +3,7 @@ import {
   DEFAULT_APP_SETTINGS,
   canvasDimensionsForPreset,
   duckingMultiplierForStrength,
+  getActiveTtsConfig,
   resolveEffectiveSettings,
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
@@ -146,5 +147,53 @@ describe("AppSettings schema & helpers", () => {
     expect(canvasDimensionsForPreset("9:16_1080p")).toEqual({ width: 1080, height: 1920 });
     expect(canvasDimensionsForPreset("16:9_4k")).toEqual({ width: 3840, height: 2160 });
     expect(canvasDimensionsForPreset("1:1_1080p")).toEqual({ width: 1080, height: 1080 });
+  });
+
+  it("sanitizes pluggable TTS provider configs and migrates legacy ttsVoice settings", () => {
+    const migratedEdge = sanitizeAppSettings({ audio: { ttsVoice: "auto" } });
+    expect(migratedEdge.audio.ttsProvider).toBe("edge");
+    expect(migratedEdge.audio.ttsVoice).toBe("en-US-AvaMultilingualNeural");
+
+    const migratedOpenAi = sanitizeAppSettings({ audio: { ttsVoice: "nova" } });
+    expect(migratedOpenAi.audio.ttsProvider).toBe("openai_compat");
+    expect(migratedOpenAi.audio.ttsVoice).toBe("nova");
+
+    const migratedMac = sanitizeAppSettings({ audio: { ttsVoice: "Tingting" } });
+    expect(migratedMac.audio.ttsProvider).toBe("macos");
+    expect(migratedMac.audio.ttsVoice).toBe("Tingting");
+
+    const gemini = sanitizeAppSettings({
+      audio: {
+        ttsProvider: "gemini",
+        ttsStyle: "Calm documentary narrator",
+        ttsProviders: {
+          gemini: {
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+            apiKey: "AIza-test",
+            model: "gemini-2.5-flash-preview-tts",
+            voice: "Charon",
+            style: "Calm documentary narrator",
+          },
+          elevenlabs: {
+            baseUrl: "https://api.elevenlabs.io/v1",
+            apiKey: "sk_el_123",
+            model: "eleven_multilingual_v2",
+            voice: "JBFqnCBsd6RMkjVDRZzb",
+          },
+        },
+      },
+    });
+    expect(gemini.audio.ttsProvider).toBe("gemini");
+    expect(gemini.audio.ttsVoice).toBe("Charon");
+    expect(gemini.audio.ttsProviders.elevenlabs.apiKey).toBe("sk_el_123");
+    expect(getActiveTtsConfig(gemini.audio)).toEqual({
+      provider: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      apiKey: "AIza-test",
+      model: "gemini-2.5-flash-preview-tts",
+      voice: "Charon",
+      style: "Calm documentary narrator",
+      speed: 1,
+    });
   });
 });

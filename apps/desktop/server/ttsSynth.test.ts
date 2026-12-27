@@ -1,90 +1,162 @@
 import { describe, expect, it } from "vitest";
 import {
-  canTryOpenAiSpeech,
-  classifyRequestedVoice,
+  alignChunkCues,
+  formatEngineLabel,
+  groupSegmentsIntoSceneChunks,
+  normalizeTtsProvider,
+  pcm16ToWavBuffer,
   pickEdgeVoice,
   pickMacVoice,
-  resolveEngineOrder,
+  probeTtsProvider,
   speedToEdgeRate,
+  synthesizeVoicePreviewBase64,
 } from "./ttsSynth.mjs";
 
-describe("ttsSynth voice routing & fallbacks", () => {
-  it("classifies auto, OpenAI, Edge Neural, and local macOS voices accurately", () => {
-    expect(classifyRequestedVoice("auto")).toBe("auto");
-    expect(classifyRequestedVoice("nova")).toBe("openai");
-    expect(classifyRequestedVoice("onyx")).toBe("openai");
-    expect(classifyRequestedVoice("en-US-AvaMultilingualNeural")).toBe("edge-neural");
-    expect(classifyRequestedVoice("zh-CN-XiaoxiaoNeural")).toBe("edge-neural");
-    expect(classifyRequestedVoice("Samantha")).toBe("local");
-    expect(classifyRequestedVoice("Daniel (English (UK))")).toBe("local");
-    expect(classifyRequestedVoice("Tingting")).toBe("local");
+describe("ttsSynth strict providers, chunking, alignment & probes", () => {
+  it("normalizes explicit provider IDs and rejects unknown providers", () => {
+    expect(normalizeTtsProvider("gemini")).toBe("gemini");
+    expect(normalizeTtsProvider("openai_compat")).toBe("openai_compat");
+    expect(normalizeTtsProvider("openai")).toBe("openai_compat");
+    expect(normalizeTtsProvider("elevenlabs")).toBe("elevenlabs");
+    expect(normalizeTtsProvider("fish_audio")).toBe("fish_audio");
+    expect(normalizeTtsProvider("edge")).toBe("edge");
+    expect(normalizeTtsProvider("macos")).toBe("macos");
+
+    // Legacy inference only when provider is omitted
+    expect(normalizeTtsProvider("", "nova")).toBe("openai_compat");
+    expect(normalizeTtsProvider("", "en-US-AvaMultilingualNeural")).toBe("edge");
+    expect(normalizeTtsProvider("", "auto")).toBe("edge");
+    expect(normalizeTtsProvider("", "Samantha")).toBe("macos");
+
+    // Unknown explicit provider throws strictly
+    expect(() => normalizeTtsProvider("bogus_provider")).toThrow(/Unsupported voiceover provider/);
   });
 
-  it("only enables OpenAI speech endpoint when URL supports /audio/speech and key is present", () => {
-    expect(canTryOpenAiSpeech("https://api.openai.com/v1", "sk-test")).toBe(true);
-    expect(canTryOpenAiSpeech("https://api.openai.com/v1", "")).toBe(false);
-    expect(canTryOpenAiSpeech("http://127.0.0.1:8787/v1", "sk-test")).toBe(false);
-    expect(canTryOpenAiSpeech("http://127.0.0.1:11434/v1", "sk-test")).toBe(false);
-    expect(canTryOpenAiSpeech("https://openrouter.ai/api/v1", "sk-or-test")).toBe(false);
-    expect(
-      canTryOpenAiSpeech("https://generativelanguage.googleapis.com/v1beta/openai", "AIza-test")
-    ).toBe(false);
+  it("never silently falls back when a configured provider is missing credentials", async () => {
+    await expect(
+      synthesizeVoicePreviewBase64({
+        provider: "gemini",
+        apiKey: "",
+        voice: "Kore",
+        text: "Hello test",
+      })
+    ).rejects.toThrow(/Gemini Native TTS: API key is required/);
+
+    await expect(
+      synthesizeVoicePreviewBase64({
+        provider: "elevenlabs",
+        apiKey: "",
+        voice: "JBFqnCBsd6RMkjVDRZzb",
+        text: "Hello test",
+      })
+    ).rejects.toThrow(/ElevenLabs: API key is required/);
+
+    await expect(
+      synthesizeVoicePreviewBase64({
+        provider: "fish_audio",
+        apiKey: "",
+        text: "Hello test",
+      })
+    ).rejects.toThrow(/Fish Audio: API key is required/);
+
+    await expect(
+      synthesizeVoicePreviewBase64({
+        provider: "openai_compat",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "",
+        voice: "nova",
+        text: "Hello test",
+      })
+    ).rejects.toThrow(/OpenAI-Compatible TTS: API key is required/);
   });
 
-  it("honors explicit local macOS voices even when an OpenAI key is configured", () => {
-    expect(
-      resolveEngineOrder({
-        requestedVoice: "Samantha",
-        openaiBaseUrl: "https://api.openai.com/v1",
-        openaiApiKey: "sk-real-key",
-      })
-    ).toEqual(["local"]);
+  it("probes provider readiness accurately without faking connection", async () => {
+    const gemNoKey = await probeTtsProvider({ provider: "gemini", apiKey: "" });
+    expect(gemNoKey.connected).toBe(false);
+    expect(gemNoKey.voices.length).toBeGreaterThan(5);
 
-    expect(
-      resolveEngineOrder({
-        requestedVoice: "Tingting",
-        openaiBaseUrl: "https://api.openai.com/v1",
-        openaiApiKey: "sk-real-key",
-      })
-    ).toEqual(["local"]);
-  });
+    const elevenNoKey = await probeTtsProvider({ provider: "elevenlabs", apiKey: "" });
+    expect(elevenNoKey.connected).toBe(false);
 
-  it("falls back from OpenAI voice to Free Edge Neural then Local on CLI Bridge / missing key", () => {
-    expect(
-      resolveEngineOrder({
-        requestedVoice: "nova",
-        openaiBaseUrl: "http://127.0.0.1:8787/v1",
-        openaiApiKey: "",
-      })
-    ).toEqual(["edge-neural", "local"]);
+    const fishNoKey = await probeTtsProvider({ provider: "fish_audio", apiKey: "" });
+    expect(fishNoKey.connected).toBe(false);
 
-    expect(
-      resolveEngineOrder({
-        requestedVoice: "nova",
-        openaiBaseUrl: "https://api.openai.com/v1",
-        openaiApiKey: "sk-real-key",
-      })
-    ).toEqual(["openai", "edge-neural", "local"]);
-  });
+    const openaiNoKey = await probeTtsProvider({
+      provider: "openai_compat",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "",
+    });
+    expect(openaiNoKey.connected).toBe(false);
 
-  it("never passes cloud or neural voice IDs directly to macOS say", () => {
-    expect(pickMacVoice("Hello world", "nova")).toBe("Samantha");
-    expect(pickMacVoice("Hello world", "onyx")).toBe("Daniel (English (UK))");
-    expect(pickMacVoice("你好世界", "nova")).toBe("Tingting");
-    expect(pickMacVoice("你好世界", "onyx")).toBe("Reed (Chinese (China mainland))");
-    expect(pickMacVoice("Hello world", "en-US-AvaMultilingualNeural")).toBe("Samantha");
-    expect(pickMacVoice("Hello world", "en-US-AndrewMultilingualNeural")).toBe(
-      "Daniel (English (UK))"
+    if (process.platform === "darwin") {
+      const mac = await probeTtsProvider({ provider: "macos" });
+      expect(mac.connected).toBe(true);
+      expect(mac.voices.length).toBeGreaterThan(0);
+    }
+  }, 25000);
+
+  it("groups adjacent cues into scene chunks and splits on scene gaps, voice changes, or char budget", () => {
+    const chunks = groupSegmentsIntoSceneChunks(
+      [
+        { start_sec: 0, text: "Welcome to Norway." },
+        { start_sec: 1.5, text: "A land of dramatic fjords." },
+        { start_sec: 9.0, text: "Now let's head south to Oslo." },
+        { start_sec: 11.0, text: "Different narrator line.", voice: "Puck" },
+      ],
+      { maxCharsPerChunk: 420, maxSegmentsPerChunk: 6, sceneGapThresholdSec: 0.85 }
     );
-    expect(pickMacVoice("Hello world", "Samantha")).toBe("Samantha");
+
+    expect(chunks.length).toBe(3);
+    expect(chunks[0]!.segments.length).toBe(2);
+    expect(chunks[0]!.text).toBe("Welcome to Norway. A land of dramatic fjords.");
+    expect(chunks[1]!.segments.length).toBe(1);
+    expect(chunks[1]!.start_sec).toBe(9.0);
+    expect(chunks[2]!.voice).toBe("Puck");
   });
 
-  it("picks language-appropriate Free Edge Neural voices and formats speed rate", () => {
+  it("aligns multi-cue chunk timings to real acoustic pauses monotonically", () => {
+    const aligned = alignChunkCues(
+      [
+        { text: "First sentence of the opening scene." },
+        { text: "Second sentence right after the breath." },
+      ],
+      6.0,
+      [
+        { start: 0.0, end: 2.85 },
+        { start: 3.15, end: 6.0 },
+      ],
+      1.0
+    );
+
+    expect(aligned.length).toBe(2);
+    expect(aligned[0]!.start_sec).toBe(1.0);
+    expect(aligned[0]!.end_sec).toBe(4.0); // snapped to 3.0s pause midpoint + 1.0s offset
+    expect(aligned[1]!.start_sec).toBe(4.0);
+    expect(aligned[1]!.end_sec).toBe(7.0);
+  });
+
+  it("wraps raw 16-bit PCM into a valid RIFF/WAVE header", () => {
+    const pcm = Buffer.alloc(4800, 0);
+    const wav = pcm16ToWavBuffer(pcm, 24000, 1);
+    expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(wav.toString("ascii", 8, 12)).toBe("WAVE");
+    expect(wav.readUInt32LE(24)).toBe(24000);
+    expect(wav.readUInt16LE(22)).toBe(1);
+    expect(wav.readUInt32LE(40)).toBe(4800);
+    expect(wav.byteLength).toBe(44 + 4800);
+  });
+
+  it("formats provider labels, picks language voices, and converts Edge speed rates", () => {
+    expect(formatEngineLabel("gemini")).toBe("Gemini Native TTS");
+    expect(formatEngineLabel("elevenlabs")).toBe("ElevenLabs");
+    expect(formatEngineLabel("fish_audio")).toBe("Fish Audio");
+    expect(formatEngineLabel("edge")).toBe("Microsoft Edge Neural");
+
     expect(pickEdgeVoice("Hello world", "auto")).toBe("en-US-AvaMultilingualNeural");
     expect(pickEdgeVoice("欢迎来到视频剪辑", "auto")).toBe("zh-CN-XiaoxiaoNeural");
-    expect(pickEdgeVoice("欢迎来到视频剪辑", "onyx")).toBe("zh-CN-YunxiNeural");
-    expect(pickEdgeVoice("Hello world", "onyx")).toBe("en-US-AndrewMultilingualNeural");
     expect(pickEdgeVoice("Hello world", "en-GB-SoniaNeural")).toBe("en-GB-SoniaNeural");
+    expect(pickMacVoice("Hello world", "Samantha")).toBe("Samantha");
+    expect(pickMacVoice("你好世界", "auto")).toBe("Tingting");
 
     expect(speedToEdgeRate(1.0)).toBe("+0%");
     expect(speedToEdgeRate(1.15)).toBe("+15%");

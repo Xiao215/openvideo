@@ -47,6 +47,7 @@ import {
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
   renderSessionMemoryMarkdown,
+  getActiveTtsConfig,
   repackV1Timeline,
   resolveActiveModelName,
   resolveAllHunks,
@@ -2426,22 +2427,25 @@ export default function App() {
                 }
               : undefined,
             synthesizeVoiceover: async (voReq) => {
-              const audioCfg = effectiveSettingsRef.current.audio;
+              const ttsCfg = getActiveTtsConfig(effectiveSettingsRef.current.audio);
               const resolvedVoice =
                 voReq.voice && voReq.voice !== "auto"
                   ? voReq.voice
-                  : audioCfg.ttsVoice || "auto";
+                  : ttsCfg.voice;
               const resolvedSpeed =
                 typeof voReq.speed === "number" && voReq.speed !== 1.0
                   ? voReq.speed
-                  : audioCfg.ttsSpeed || 1.0;
+                  : ttsCfg.speed;
               const ttsOut = await synthesizeVoiceover({
                 projectDir: projForHost.project_dir,
                 segments: voReq.segments,
+                provider: ttsCfg.provider,
+                baseUrl: ttsCfg.baseUrl,
+                apiKey: ttsCfg.apiKey,
+                model: ttsCfg.model,
                 voice: resolvedVoice,
+                style: ttsCfg.style,
                 speed: resolvedSpeed,
-                openaiBaseUrl: aiConfig.baseUrl,
-                openaiApiKey: aiConfig.apiKey,
               });
               if (!ttsOut.ok || !ttsOut.asset) return null;
               return {
@@ -4090,15 +4094,24 @@ export default function App() {
       .split(/(?<=[.!?。！？])\s+|\n+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const audioCfg = effectiveSettingsRef.current.audio;
-    const ttsOut = await synthesizeVoiceover({
-      projectDir: cur.project_dir,
-      segments: sentences.map((text, idx) => ({ text, start_sec: idx === 0 ? 0.2 : 0 })),
-      voice: audioCfg.ttsVoice || "auto",
-      speed: audioCfg.ttsSpeed || 1.0,
-      openaiBaseUrl: aiConfig.baseUrl,
-      openaiApiKey: aiConfig.apiKey,
-    });
+    const ttsCfg = getActiveTtsConfig(effectiveSettingsRef.current.audio);
+    let ttsOut;
+    try {
+      ttsOut = await synthesizeVoiceover({
+        projectDir: cur.project_dir,
+        segments: sentences.map((text, idx) => ({ text, start_sec: idx === 0 ? 0.2 : 0 })),
+        provider: ttsCfg.provider,
+        baseUrl: ttsCfg.baseUrl,
+        apiKey: ttsCfg.apiKey,
+        model: ttsCfg.model,
+        voice: ttsCfg.voice,
+        style: ttsCfg.style,
+        speed: ttsCfg.speed,
+      });
+    } catch (err) {
+      flashToast(err instanceof Error ? err.message : "Voiceover synthesis failed");
+      return;
+    }
     if (ttsOut.ok && ttsOut.asset) {
       const voClip: AudioClip = {
         id: `au_vo_${Date.now().toString(36).slice(-4)}`,

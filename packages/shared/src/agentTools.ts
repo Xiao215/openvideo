@@ -2147,11 +2147,22 @@ export async function executeDirectorTool(
             data: { ok: false, error: "Provide at least 1 non-empty segment with start_sec and text." },
           });
         }
-        const tts = await ctx.hosts.synthesizeVoiceover({
-          voice: typeof rawArgs.voice === "string" ? rawArgs.voice : "auto",
-          speed: typeof rawArgs.speed === "number" ? rawArgs.speed : undefined,
-          segments,
-        });
+        let tts;
+        try {
+          tts = await ctx.hosts.synthesizeVoiceover({
+            voice: typeof rawArgs.voice === "string" ? rawArgs.voice : "auto",
+            speed: typeof rawArgs.speed === "number" ? rawArgs.speed : undefined,
+            segments,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return finish({
+            ok: false,
+            label: "Voiceover synthesis failed",
+            summary: msg,
+            data: { ok: false, error: msg },
+          });
+        }
         if (!tts) {
           return finish({
             ok: false,

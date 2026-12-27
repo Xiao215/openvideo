@@ -22,7 +22,11 @@ import {
 } from "./googleOAuth.mjs";
 import { renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
-import { synthesizeVoiceoverTrack, synthesizeVoicePreviewBase64 } from "./ttsSynth.mjs";
+import {
+  synthesizeVoiceoverTrack,
+  synthesizeVoicePreviewBase64,
+  probeTtsProvider,
+} from "./ttsSynth.mjs";
 import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
 import { getMapSnapshotPng } from "./mapSnapshot.mjs";
 import { importOnlineResource, searchOnlineResources } from "./resourceScout.mjs";
@@ -1594,7 +1598,12 @@ const server = http.createServer(async (req, res) => {
       const tts = await synthesizeVoiceoverTrack({
         projectDir,
         segments: body.segments,
-        voice: body.voice || "auto",
+        provider: body.provider,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+        model: body.model,
+        voice: body.voice || "",
+        style: body.style || "",
         speed: body.speed || 1.0,
         openaiBaseUrl: body.openaiBaseUrl,
         openaiApiKey: body.openaiApiKey,
@@ -1854,11 +1863,26 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, clearRenderCache(REPO_ROOT, String(body.projectDir || "")));
     }
 
+    if (req.method === "POST" && pathname === "/api/audio/tts-probe") {
+      const body = await readJsonBody(req);
+      const probed = await probeTtsProvider({
+        provider: body.provider,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+      });
+      return sendJson(res, 200, probed);
+    }
+
     if (req.method === "POST" && pathname === "/api/audio/tts-preview") {
       const body = await readJsonBody(req);
       const preview = await synthesizeVoicePreviewBase64({
         text: body.text,
-        voice: body.voice || "auto",
+        provider: body.provider,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+        model: body.model,
+        voice: body.voice || "",
+        style: body.style || "",
         speed: body.speed || 1.0,
         openaiBaseUrl: body.openaiBaseUrl,
         openaiApiKey: body.openaiApiKey,

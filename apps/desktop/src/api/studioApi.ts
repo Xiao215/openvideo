@@ -443,7 +443,12 @@ export interface VoiceoverCue {
 export async function synthesizeVoiceover(params: {
   projectDir: string;
   segments: Array<{ text: string; start_sec?: number; voice?: string }>;
+  provider?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
   voice?: string;
+  style?: string;
   speed?: number;
   openaiBaseUrl?: string;
   openaiApiKey?: string;
@@ -708,9 +713,33 @@ export async function clearRenderCacheApi(projectDir?: string): Promise<{
   return postJson("/api/cache/clear", { projectDir: projectDir ?? "" });
 }
 
+export interface TtsProbeResult {
+  ok: boolean;
+  connected: boolean;
+  provider: string;
+  providerLabel: string;
+  statusText: string;
+  models: string[];
+  voices: Array<{ value: string; label: string; meta?: string }>;
+  error?: string;
+}
+
+export async function probeVoiceoverProvider(params: {
+  provider: string;
+  baseUrl?: string;
+  apiKey?: string;
+}): Promise<TtsProbeResult> {
+  return postJson("/api/audio/tts-probe", params);
+}
+
 export async function previewVoiceoverTts(params: {
   text?: string;
+  provider?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
   voice?: string;
+  style?: string;
   speed?: number;
   openaiBaseUrl?: string;
   openaiApiKey?: string;
@@ -722,7 +751,6 @@ export async function previewVoiceoverTts(params: {
   engine: string;
   engineLabel?: string;
   voiceUsed?: string;
-  fallback?: boolean;
 }> {
   return postJson("/api/audio/tts-preview", params);
 }

@@ -14,6 +14,45 @@ export type CanvasPresetId = "16:9_1080p" | "9:16_1080p" | "16:9_4k" | "1:1_1080
 export type DefaultTransitionKind = "cut" | "crossfade" | "dip_black";
 export type UpdateChannel = "stable" | "beta";
 export type SettingsTabId = "ai" | "director" | "audio" | "studio" | "integrations";
+export type TtsProviderId =
+  | "gemini"
+  | "openai_compat"
+  | "elevenlabs"
+  | "fish_audio"
+  | "edge"
+  | "macos";
+
+export interface TtsProviderConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  voice: string;
+  style?: string;
+}
+
+export interface TtsProviderMeta {
+  id: TtsProviderId;
+  label: string;
+  shortLabel: string;
+  badge: string;
+  description: string;
+  needsApiKey: boolean;
+  optionalApiKey?: boolean;
+  needsBaseUrl: boolean;
+  supportsModel: boolean;
+  supportsStyle: boolean;
+  defaultBaseUrl: string;
+  apiKeyPlaceholder: string;
+  baseUrlPlaceholder: string;
+  defaultModel: string;
+  defaultVoice: string;
+}
+
+export interface TtsVoiceOption {
+  value: string;
+  label: string;
+  meta?: string;
+}
 
 export interface AppSettings {
   version: 1;
@@ -34,8 +73,11 @@ export interface AppSettings {
     globalStyleRules: string;
   };
   audio: {
+    ttsProvider: TtsProviderId;
+    ttsProviders: Record<TtsProviderId, TtsProviderConfig>;
     ttsVoice: string;
     ttsSpeed: number;
+    ttsStyle: string;
     defaultCaptionStyle: CaptionStyle;
     autoRemoveFillers: boolean;
     duckingStrength: AudioDuckingStrength;
@@ -105,14 +147,164 @@ export const STYLE_RULE_PRESETS: Array<{ id: string; label: string; rule: string
   },
 ];
 
+export const TTS_PROVIDER_CATALOG: TtsProviderMeta[] = [
+  {
+    id: "gemini",
+    label: "Gemini Native TTS",
+    shortLabel: "Gemini TTS",
+    badge: "Free Tier · Expressive",
+    description:
+      "Google AI Studio native speech models with prompt-steerable acting, tone, and pacing. Free API key supported.",
+    needsApiKey: true,
+    needsBaseUrl: true,
+    supportsModel: true,
+    supportsStyle: true,
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiKeyPlaceholder: "AIza...",
+    baseUrlPlaceholder: "https://generativelanguage.googleapis.com/v1beta",
+    defaultModel: "gemini-2.5-flash-preview-tts",
+    defaultVoice: "Kore",
+  },
+  {
+    id: "openai_compat",
+    label: "OpenAI-Compatible TTS",
+    shortLabel: "OpenAI / Local",
+    badge: "OpenAI · Kokoro · MLX",
+    description:
+      "Any /v1/audio/speech endpoint — works with OpenAI TTS or local open-source servers (Kokoro-FastAPI, Qwen3-TTS, mlx-audio).",
+    needsApiKey: false,
+    optionalApiKey: true,
+    needsBaseUrl: true,
+    supportsModel: true,
+    supportsStyle: true,
+    defaultBaseUrl: "https://api.openai.com/v1",
+    apiKeyPlaceholder: "sk-... (optional for local servers)",
+    baseUrlPlaceholder: "https://api.openai.com/v1 or http://127.0.0.1:8880/v1",
+    defaultModel: "gpt-4o-mini-tts",
+    defaultVoice: "nova",
+  },
+  {
+    id: "elevenlabs",
+    label: "ElevenLabs",
+    shortLabel: "ElevenLabs",
+    badge: "Studio · Voice Cloning",
+    description:
+      "Studio-grade narration and cloned voices via ElevenLabs REST API. Voices are fetched directly from your account.",
+    needsApiKey: true,
+    needsBaseUrl: true,
+    supportsModel: true,
+    supportsStyle: false,
+    defaultBaseUrl: "https://api.elevenlabs.io/v1",
+    apiKeyPlaceholder: "sk_...",
+    baseUrlPlaceholder: "https://api.elevenlabs.io/v1",
+    defaultModel: "eleven_multilingual_v2",
+    defaultVoice: "JBFqnCBsd6RMkjVDRZzb",
+  },
+  {
+    id: "fish_audio",
+    label: "Fish Audio",
+    shortLabel: "Fish Audio",
+    badge: "Creator · EN / ZH",
+    description:
+      "Natural creator voices and voice cloning in English & Chinese via Fish Audio API.",
+    needsApiKey: true,
+    needsBaseUrl: true,
+    supportsModel: true,
+    supportsStyle: false,
+    defaultBaseUrl: "https://api.fish.audio",
+    apiKeyPlaceholder: "Fish Audio API key",
+    baseUrlPlaceholder: "https://api.fish.audio",
+    defaultModel: "s3-pro",
+    defaultVoice: "",
+  },
+  {
+    id: "edge",
+    label: "Microsoft Edge Neural",
+    shortLabel: "Edge Neural",
+    badge: "Free · Zero Setup",
+    description:
+      "Free cloud neural voices via Edge Read Aloud (no API key required). Fast, but more recognizable as standard TTS.",
+    needsApiKey: false,
+    needsBaseUrl: false,
+    supportsModel: false,
+    supportsStyle: false,
+    defaultBaseUrl: "",
+    apiKeyPlaceholder: "",
+    baseUrlPlaceholder: "",
+    defaultModel: "",
+    defaultVoice: "en-US-AvaMultilingualNeural",
+  },
+  {
+    id: "macos",
+    label: "System Offline Voice",
+    shortLabel: "Offline OS",
+    badge: "Offline · Local",
+    description:
+      "Built-in macOS `say` (or Linux `espeak-ng`) voices. 100% offline with zero external requests.",
+    needsApiKey: false,
+    needsBaseUrl: false,
+    supportsModel: false,
+    supportsStyle: false,
+    defaultBaseUrl: "",
+    apiKeyPlaceholder: "",
+    baseUrlPlaceholder: "",
+    defaultModel: "",
+    defaultVoice: "Samantha",
+  },
+];
+
+export const DEFAULT_TTS_PROVIDERS: Record<TtsProviderId, TtsProviderConfig> = {
+  gemini: {
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiKey: "",
+    model: "gemini-2.5-flash-preview-tts",
+    voice: "Kore",
+    style: "",
+  },
+  openai_compat: {
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "",
+    model: "gpt-4o-mini-tts",
+    voice: "nova",
+    style: "",
+  },
+  elevenlabs: {
+    baseUrl: "https://api.elevenlabs.io/v1",
+    apiKey: "",
+    model: "eleven_multilingual_v2",
+    voice: "JBFqnCBsd6RMkjVDRZzb",
+    style: "",
+  },
+  fish_audio: {
+    baseUrl: "https://api.fish.audio",
+    apiKey: "",
+    model: "s3-pro",
+    voice: "",
+    style: "",
+  },
+  edge: {
+    baseUrl: "",
+    apiKey: "",
+    model: "",
+    voice: "en-US-AvaMultilingualNeural",
+    style: "",
+  },
+  macos: {
+    baseUrl: "",
+    apiKey: "",
+    model: "",
+    voice: "Samantha",
+    style: "",
+  },
+};
+
 export const TTS_VOICE_OPTIONS: Array<{ value: string; label: string; meta: string }> = [
-  { value: "auto", label: "Auto (Best Available)", meta: "Free Neural / OpenAI" },
-  { value: "en-US-AvaMultilingualNeural", label: "Ava (Multilingual)", meta: "Free Neural · EN/ZH" },
-  { value: "en-US-AndrewMultilingualNeural", label: "Andrew (Multilingual)", meta: "Free Neural · EN/ZH" },
-  { value: "en-US-BrianMultilingualNeural", label: "Brian (Narrator)", meta: "Free Neural · Warm" },
-  { value: "en-GB-SoniaNeural", label: "Sonia (UK)", meta: "Free Neural · Crisp" },
-  { value: "zh-CN-XiaoxiaoNeural", label: "Xiaoxiao (晓晓)", meta: "Free Neural · ZH Female" },
-  { value: "zh-CN-YunxiNeural", label: "Yunxi (云希)", meta: "Free Neural · ZH Male" },
+  { value: "en-US-AvaMultilingualNeural", label: "Ava (Multilingual)", meta: "Edge Neural · EN/ZH" },
+  { value: "en-US-AndrewMultilingualNeural", label: "Andrew (Multilingual)", meta: "Edge Neural · EN/ZH" },
+  { value: "en-US-BrianMultilingualNeural", label: "Brian (Narrator)", meta: "Edge Neural · Warm" },
+  { value: "en-GB-SoniaNeural", label: "Sonia (UK)", meta: "Edge Neural · Crisp" },
+  { value: "zh-CN-XiaoxiaoNeural", label: "Xiaoxiao (晓晓)", meta: "Edge Neural · ZH Female" },
+  { value: "zh-CN-YunxiNeural", label: "Yunxi (云希)", meta: "Edge Neural · ZH Male" },
   { value: "nova", label: "Nova", meta: "OpenAI · Warm" },
   { value: "alloy", label: "Alloy", meta: "OpenAI · Neutral" },
   { value: "onyx", label: "Onyx", meta: "OpenAI · Deep" },
@@ -144,8 +336,18 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     globalStyleRules: "",
   },
   audio: {
-    ttsVoice: "auto",
+    ttsProvider: "edge",
+    ttsProviders: {
+      gemini: { ...DEFAULT_TTS_PROVIDERS.gemini },
+      openai_compat: { ...DEFAULT_TTS_PROVIDERS.openai_compat },
+      elevenlabs: { ...DEFAULT_TTS_PROVIDERS.elevenlabs },
+      fish_audio: { ...DEFAULT_TTS_PROVIDERS.fish_audio },
+      edge: { ...DEFAULT_TTS_PROVIDERS.edge },
+      macos: { ...DEFAULT_TTS_PROVIDERS.macos },
+    },
+    ttsVoice: DEFAULT_TTS_PROVIDERS.edge.voice,
     ttsSpeed: 1.0,
+    ttsStyle: "",
     defaultCaptionStyle: "clean",
     autoRemoveFillers: false,
     duckingStrength: "balanced",
@@ -187,6 +389,50 @@ const VALID_DUCKING = new Set<AudioDuckingStrength>(["subtle", "balanced", "broa
 const VALID_CANVAS = new Set<CanvasPresetId>(["16:9_1080p", "9:16_1080p", "16:9_4k", "1:1_1080p"]);
 const VALID_TRANSITION = new Set<DefaultTransitionKind>(["cut", "crossfade", "dip_black"]);
 const VALID_UPDATE_CHANNEL = new Set<UpdateChannel>(["stable", "beta"]);
+const VALID_TTS_PROVIDERS = new Set<TtsProviderId>([
+  "gemini",
+  "openai_compat",
+  "elevenlabs",
+  "fish_audio",
+  "edge",
+  "macos",
+]);
+const LEGACY_OPENAI_VOICES = new Set(["alloy", "echo", "fable", "onyx", "nova", "shimmer", "ash", "coral", "sage"]);
+const LEGACY_EDGE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$/;
+
+function inferLegacyTtsProvider(rawVoice: string): TtsProviderId {
+  const v = rawVoice.trim();
+  const lower = v.toLowerCase();
+  if (!v || lower === "auto" || LEGACY_EDGE_VOICE_RE.test(v)) return "edge";
+  if (LEGACY_OPENAI_VOICES.has(lower)) return "openai_compat";
+  return "macos";
+}
+
+function sanitizeTtsProvidersMap(raw: unknown): Record<TtsProviderId, TtsProviderConfig> {
+  const rec = asRec(raw);
+  const out = {} as Record<TtsProviderId, TtsProviderConfig>;
+  for (const id of VALID_TTS_PROVIDERS) {
+    const def = DEFAULT_TTS_PROVIDERS[id];
+    const item = asRec(rec[id]);
+    out[id] = {
+      baseUrl:
+        typeof item.baseUrl === "string"
+          ? item.baseUrl.trim() || def.baseUrl
+          : def.baseUrl,
+      apiKey: typeof item.apiKey === "string" ? item.apiKey.trim() : def.apiKey,
+      model:
+        typeof item.model === "string"
+          ? item.model.trim() || def.model
+          : def.model,
+      voice:
+        typeof item.voice === "string"
+          ? item.voice.trim()
+          : def.voice,
+      style: typeof item.style === "string" ? item.style.trim() : def.style,
+    };
+  }
+  return out;
+}
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -264,23 +510,58 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
           ? director.globalStyleRules
           : DEFAULT_APP_SETTINGS.director.globalStyleRules,
     },
-    audio: {
-      ttsVoice:
-        typeof audio.ttsVoice === "string" && audio.ttsVoice.trim()
-          ? audio.ttsVoice.trim()
-          : DEFAULT_APP_SETTINGS.audio.ttsVoice,
-      ttsSpeed: Math.round(clampNum(audio.ttsSpeed, 0.75, 1.4, DEFAULT_APP_SETTINGS.audio.ttsSpeed) * 100) / 100,
-      defaultCaptionStyle: VALID_CAPTIONS.has(audio.defaultCaptionStyle as CaptionStyle)
-        ? (audio.defaultCaptionStyle as CaptionStyle)
-        : DEFAULT_APP_SETTINGS.audio.defaultCaptionStyle,
-      autoRemoveFillers:
-        typeof audio.autoRemoveFillers === "boolean"
-          ? audio.autoRemoveFillers
-          : DEFAULT_APP_SETTINGS.audio.autoRemoveFillers,
-      duckingStrength: VALID_DUCKING.has(audio.duckingStrength as AudioDuckingStrength)
-        ? (audio.duckingStrength as AudioDuckingStrength)
-        : DEFAULT_APP_SETTINGS.audio.duckingStrength,
-    },
+    audio: (() => {
+      const legacyVoice =
+        typeof audio.ttsVoice === "string" && audio.ttsVoice.trim() ? audio.ttsVoice.trim() : "";
+      const hasExplicitProvider = VALID_TTS_PROVIDERS.has(audio.ttsProvider as TtsProviderId);
+      const ttsProvider: TtsProviderId = hasExplicitProvider
+        ? (audio.ttsProvider as TtsProviderId)
+        : inferLegacyTtsProvider(legacyVoice);
+      const ttsProviders = sanitizeTtsProvidersMap(audio.ttsProviders);
+      const rawProvMap = asRec(audio.ttsProviders);
+      const activeRaw = asRec(rawProvMap[ttsProvider]);
+      if (legacyVoice && legacyVoice.toLowerCase() !== "auto" && typeof activeRaw.voice !== "string") {
+        ttsProviders[ttsProvider] = {
+          ...ttsProviders[ttsProvider],
+          voice: legacyVoice,
+        };
+      }
+      const activeCfg = ttsProviders[ttsProvider];
+      const resolvedVoice =
+        activeCfg.voice ||
+        (legacyVoice && legacyVoice.toLowerCase() !== "auto" ? legacyVoice : "") ||
+        DEFAULT_TTS_PROVIDERS[ttsProvider].voice;
+      const ttsStyle =
+        typeof audio.ttsStyle === "string"
+          ? audio.ttsStyle.trim()
+          : activeCfg.style || "";
+      return {
+        ttsProvider,
+        ttsProviders: {
+          ...ttsProviders,
+          [ttsProvider]: {
+            ...activeCfg,
+            voice: resolvedVoice,
+            style: ttsStyle,
+          },
+        },
+        ttsVoice: resolvedVoice,
+        ttsSpeed:
+          Math.round(clampNum(audio.ttsSpeed, 0.75, 1.4, DEFAULT_APP_SETTINGS.audio.ttsSpeed) * 100) /
+          100,
+        ttsStyle,
+        defaultCaptionStyle: VALID_CAPTIONS.has(audio.defaultCaptionStyle as CaptionStyle)
+          ? (audio.defaultCaptionStyle as CaptionStyle)
+          : DEFAULT_APP_SETTINGS.audio.defaultCaptionStyle,
+        autoRemoveFillers:
+          typeof audio.autoRemoveFillers === "boolean"
+            ? audio.autoRemoveFillers
+            : DEFAULT_APP_SETTINGS.audio.autoRemoveFillers,
+        duckingStrength: VALID_DUCKING.has(audio.duckingStrength as AudioDuckingStrength)
+          ? (audio.duckingStrength as AudioDuckingStrength)
+          : DEFAULT_APP_SETTINGS.audio.duckingStrength,
+      };
+    })(),
     studio: {
       defaultCanvasPreset: VALID_CANVAS.has(studio.defaultCanvasPreset as CanvasPresetId)
         ? (studio.defaultCanvasPreset as CanvasPresetId)
@@ -366,11 +647,17 @@ export function sanitizeProjectSettingsOverride(raw: unknown): ProjectSettingsOv
   const aud = asRec(root.audio);
   if (Object.keys(aud).length > 0) {
     const cleanAud: NonNullable<ProjectSettingsOverride["audio"]> = {};
+    if (VALID_TTS_PROVIDERS.has(aud.ttsProvider as TtsProviderId)) {
+      cleanAud.ttsProvider = aud.ttsProvider as TtsProviderId;
+    }
     if (typeof aud.ttsVoice === "string" && aud.ttsVoice.trim()) {
       cleanAud.ttsVoice = aud.ttsVoice.trim();
     }
     if (aud.ttsSpeed !== undefined) {
       cleanAud.ttsSpeed = Math.round(clampNum(aud.ttsSpeed, 0.75, 1.4, 1.0) * 100) / 100;
+    }
+    if (typeof aud.ttsStyle === "string") {
+      cleanAud.ttsStyle = aud.ttsStyle.trim();
     }
     if (VALID_CAPTIONS.has(aud.defaultCaptionStyle as CaptionStyle)) {
       cleanAud.defaultCaptionStyle = aud.defaultCaptionStyle as CaptionStyle;
@@ -439,6 +726,28 @@ export function resolveEffectiveSettings(
     updates: { ...user.updates },
     projectStyleRules: projectRules,
     effectiveStyleRules,
+  };
+}
+
+export function getActiveTtsConfig(audio: AppSettings["audio"]): {
+  provider: TtsProviderId;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  voice: string;
+  style: string;
+  speed: number;
+} {
+  const provider = audio.ttsProvider;
+  const provCfg = audio.ttsProviders?.[provider] ?? DEFAULT_TTS_PROVIDERS[provider];
+  return {
+    provider,
+    baseUrl: provCfg.baseUrl || DEFAULT_TTS_PROVIDERS[provider].baseUrl,
+    apiKey: provCfg.apiKey || "",
+    model: provCfg.model || DEFAULT_TTS_PROVIDERS[provider].model,
+    voice: audio.ttsVoice || provCfg.voice || DEFAULT_TTS_PROVIDERS[provider].voice,
+    style: audio.ttsStyle || provCfg.style || "",
+    speed: audio.ttsSpeed || 1.0,
   };
 }
 
