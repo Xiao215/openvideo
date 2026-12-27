@@ -64,7 +64,6 @@ export const MediaBin = memo(function MediaBin({
   assets,
   pendingUploads = [],
   onAddAssetToTimeline,
-  onAddAssetAsPip,
   onAddAudioUrl,
   onImportOnlineResource,
   onRestoreCulled,
@@ -428,7 +427,7 @@ export const MediaBin = memo(function MediaBin({
       title={
         a.signals.culled
           ? a.filename
-          : `${a.filename} — drag onto V1/V2 timeline or click + Cut`
+          : `${a.filename} — drag onto V1/V2 timeline, preview, or chat`
       }
       data-testid={`media-card-${a.id}`}
       onDragStart={(e) => {
@@ -482,48 +481,13 @@ export const MediaBin = memo(function MediaBin({
         <span className="media-badge-right">
           {Math.round(a.signals.quality_score)}
         </span>
-        {a.signals.culled ? (
+        {a.signals.culled && (
           <button
             className="media-add-btn"
             onClick={() => onRestoreCulled(a.id)}
           >
             Restore
           </button>
-        ) : (
-          <div
-            className="media-add-btn"
-            style={{ display: "flex", gap: 4, padding: 0, background: "transparent" }}
-          >
-            {onAddAssetAsPip && (
-              <button
-                style={{
-                  background: "rgba(245, 182, 66, 0.92)",
-                  color: "#0b0e14",
-                  fontSize: 10,
-                  fontWeight: 700,
-                  padding: "3px 6px",
-                  borderRadius: 5,
-                }}
-                onClick={() => onAddAssetAsPip(a)}
-                title="Layer as V2 Picture-in-Picture B-Roll at playhead"
-              >
-                + PiP
-              </button>
-            )}
-            <button
-              style={{
-                background: "#f4f4f6",
-                color: "#09090b",
-                fontSize: 10.5,
-                fontWeight: 600,
-                padding: "3px 7px",
-                borderRadius: 5,
-              }}
-              onClick={() => onAddAssetToTimeline(a)}
-            >
-              + Cut
-            </button>
-          </div>
         )}
       </div>
       <div className="media-meta">
