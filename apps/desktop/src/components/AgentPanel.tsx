@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowUp,
   AtSign,
@@ -67,6 +68,7 @@ import {
   type VlmCritiqueResult,
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
+import { ChatMarkdown } from "./ChatMarkdown";
 import {
   buildMentionItems,
   detectActiveTrigger,
@@ -355,6 +357,11 @@ export const AgentPanel = memo(function AgentPanel({
   const [duelsOpen, setDuelsOpen] = useState(!hasClips);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const [previewSourced, setPreviewSourced] = useState<{
+    asset: MediaAsset;
+    title: string;
+    subtitle?: string;
+  } | null>(null);
   const [pickerSelections, setPickerSelections] = useState<Record<string, Record<string, string>>>({});
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -385,6 +392,18 @@ export const AgentPanel = memo(function AgentPanel({
   };
 
   useEffect(() => () => stopPreviewAudio(), []);
+  useEffect(() => {
+    if (!previewSourced) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPreviewSourced(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [previewSourced]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1120,7 +1139,13 @@ export const AgentPanel = memo(function AgentPanel({
                   ))}
                 </div>
               )}
-              <div className="chat-msg-text">{m.content}</div>
+              <div className="chat-msg-text">
+                {m.role === "assistant" ? (
+                  <ChatMarkdown content={m.content} />
+                ) : (
+                  <span style={{ whiteSpace: "pre-wrap" }}>{m.content}</span>
+                )}
+              </div>
               {m.steps && m.steps.length > 0 && (
                 <div className="chat-steps">
                   {m.steps.map((s, idx) => (
@@ -1481,83 +1506,153 @@ export const AgentPanel = memo(function AgentPanel({
                     gap: 6,
                   }}
                 >
-                  {m.sourced_resources.map((sr) => (
-                    <div
-                      key={`${sr.assetId}-${sr.role}`}
-                      style={{
-                        border: "1px solid var(--border)",
-                        background: "rgba(255,255,255,0.025)",
-                        borderRadius: 8,
-                        padding: "7px 9px",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 5,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        {sr.kind === "audio" ? (
-                          <Music size={12} color="var(--green)" />
-                        ) : sr.kind === "photo" ? (
-                          <ImageIcon size={12} color="var(--accent)" />
-                        ) : (
-                          <Film size={12} color="var(--accent)" />
-                        )}
-                        <span
-                          style={{
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            color: "var(--text-1)",
-                            flex: 1,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={sr.title}
-                        >
-                          {sr.title}
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 600,
-                            color: "var(--accent)",
-                            background: "rgba(108,140,255,0.12)",
-                            padding: "1px 5px",
-                            borderRadius: 4,
-                          }}
-                        >
-                          {sr.assetId}
-                        </span>
-                      </div>
+                  {m.sourced_resources.map((sr) => {
+                    const matchedAsset = assets.find((a) => a.id === sr.assetId) ?? null;
+                    const thumbSrc = matchedAsset?.thumb_path
+                      ? mediaUrl(matchedAsset.thumb_path)
+                      : sr.thumbnailUrl || "";
+                    const isAudioPlaying = playingAudioId === `sr-${sr.assetId}`;
+                    const canPreview = Boolean(matchedAsset);
+                    const handlePreviewSourced = () => {
+                      if (!matchedAsset) return;
+                      if (matchedAsset.kind === "audio") {
+                        togglePreviewAudio(`sr-${sr.assetId}`, mediaUrl(matchedAsset.path));
+                        return;
+                      }
+                      const subParts = [sr.role, sr.source, sr.license].filter(Boolean);
+                      setPreviewSourced({
+                        asset: matchedAsset,
+                        title: sr.title || matchedAsset.filename,
+                        subtitle: subParts.join(" · "),
+                      });
+                    };
+                    return (
                       <div
-                        style={{
-                          fontSize: 10.5,
-                          color: "var(--text-3)",
-                          display: "flex",
-                          flexWrap: "wrap",
-                          gap: 6,
-                        }}
+                        key={`${sr.assetId}-${sr.role}`}
+                        className={`scout-resource-card ${canPreview ? "clickable" : ""} ${isAudioPlaying ? "playing" : ""}`}
+                        onClick={canPreview ? handlePreviewSourced : undefined}
+                        role={canPreview ? "button" : undefined}
+                        tabIndex={canPreview ? 0 : undefined}
+                        onKeyDown={
+                          canPreview
+                            ? (e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  handlePreviewSourced();
+                                }
+                              }
+                            : undefined
+                        }
+                        title={
+                          canPreview
+                            ? sr.kind === "audio"
+                              ? `Click to ${isAudioPlaying ? "stop" : "preview"} ${sr.title}`
+                              : `Click to preview ${sr.title}`
+                            : sr.title
+                        }
+                        data-testid={`scout-card-${sr.assetId}`}
                       >
-                        <span>{sr.role}</span>
-                        <span>· {sr.source}</span>
-                        {sr.license && <span>· {sr.license}</span>}
-                        {sr.durationSec ? <span>· {sr.durationSec.toFixed(1)}s</span> : null}
-                      </div>
-                      {sr.alternates && sr.alternates.length > 0 && onSwapSourcedResource && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
-                          {sr.alternates.slice(0, 2).map((alt) => (
+                        <div className="scout-resource-main">
+                          {sr.kind !== "audio" && (
+                            <div className="scout-resource-thumb">
+                              {thumbSrc ? (
+                                <img src={thumbSrc} alt={sr.title} />
+                              ) : sr.kind === "photo" ? (
+                                <ImageIcon size={14} color="var(--accent)" />
+                              ) : (
+                                <Film size={14} color="var(--accent)" />
+                              )}
+                              {canPreview && (
+                                <span className="scout-resource-play-pill">
+                                  {sr.kind === "photo" ? (
+                                    <Eye size={10} />
+                                  ) : (
+                                    <Play size={10} fill="currentColor" style={{ marginLeft: 1 }} />
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              {sr.kind === "audio" ? (
+                                isAudioPlaying ? (
+                                  <Square size={11} fill="var(--green)" color="var(--green)" />
+                                ) : (
+                                  <Music size={12} color="var(--green)" />
+                                )
+                              ) : sr.kind === "photo" ? (
+                                <ImageIcon size={12} color="var(--accent)" />
+                              ) : (
+                                <Film size={12} color="var(--accent)" />
+                              )}
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  color: "var(--text-1)",
+                                  flex: 1,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                                title={sr.title}
+                              >
+                                {sr.title}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  color: "var(--accent)",
+                                  background: "rgba(108,140,255,0.12)",
+                                  padding: "1px 5px",
+                                  borderRadius: 4,
+                                  flex: "none",
+                                }}
+                              >
+                                {sr.assetId}
+                              </span>
+                            </div>
                             <div
-                              key={alt.id}
                               style={{
+                                fontSize: 10.5,
+                                color: "var(--text-3)",
                                 display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                padding: "3px 5px",
-                                borderRadius: 6,
-                                background: "rgba(255,255,255,0.03)",
-                                border: "1px solid var(--border)",
+                                flexWrap: "wrap",
+                                gap: 5,
                               }}
-                              data-testid={`scout-alt-${alt.id}`}
+                            >
+                              <span>{sr.role}</span>
+                              <span>· {sr.source}</span>
+                              {sr.license && <span>· {sr.license}</span>}
+                              {sr.durationSec ? <span>· {sr.durationSec.toFixed(1)}s</span> : null}
+                              {canPreview && (
+                                <span className="scout-preview-hint">
+                                  · {sr.kind === "audio" ? (isAudioPlaying ? "Playing" : "Click to play") : "Click to preview"}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        {sr.alternates && sr.alternates.length > 0 && onSwapSourcedResource && (
+                          <div
+                            style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {sr.alternates.slice(0, 2).map((alt) => (
+                              <div
+                                key={alt.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  padding: "3px 5px",
+                                  borderRadius: 6,
+                                  background: "rgba(255,255,255,0.03)",
+                                  border: "1px solid var(--border)",
+                                }}
+                                data-testid={`scout-alt-${alt.id}`}
                             >
                               {alt.kind === "audio" && alt.previewUrl ? (
                                 <button
@@ -1632,8 +1727,9 @@ export const AgentPanel = memo(function AgentPanel({
                           ))}
                         </div>
                       )}
-                    </div>
-                  ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -2767,6 +2863,74 @@ export const AgentPanel = memo(function AgentPanel({
           </div>
         </div>
       </div>
+
+      {previewSourced &&
+        createPortal(
+          <div
+            className="media-preview-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${previewSourced.title}`}
+            data-testid="chat-sourced-preview-modal"
+            onClick={() => setPreviewSourced(null)}
+          >
+            <div className="media-preview-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="media-preview-head">
+                <div className="media-preview-title">
+                  {previewSourced.asset.kind === "video" ? (
+                    <Film size={13} color="var(--accent)" />
+                  ) : (
+                    <ImageIcon size={13} color="var(--accent)" />
+                  )}
+                  <span title={previewSourced.title}>{previewSourced.title}</span>
+                  <span className="media-preview-meta">
+                    {previewSourced.asset.id}
+                    {previewSourced.asset.width > 0 && previewSourced.asset.height > 0
+                      ? ` · ${previewSourced.asset.width}×${previewSourced.asset.height}`
+                      : ""}
+                    {previewSourced.asset.kind === "video" && previewSourced.asset.duration_sec > 0
+                      ? ` · ${previewSourced.asset.duration_sec.toFixed(1)}s`
+                      : ""}
+                    {previewSourced.subtitle ? ` · ${previewSourced.subtitle}` : ""}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon-ghost"
+                  onClick={() => setPreviewSourced(null)}
+                  title="Close preview (Esc)"
+                  aria-label="Close preview"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="media-preview-body">
+                {previewSourced.asset.kind === "video" ? (
+                  <video
+                    key={previewSourced.asset.id}
+                    src={mediaUrl(previewSourced.asset.proxy_path || previewSourced.asset.path)}
+                    poster={
+                      previewSourced.asset.thumb_path
+                        ? mediaUrl(previewSourced.asset.thumb_path)
+                        : undefined
+                    }
+                    controls
+                    autoPlay
+                    playsInline
+                    className="media-preview-video"
+                  />
+                ) : (
+                  <img
+                    src={mediaUrl(previewSourced.asset.path)}
+                    alt={previewSourced.title}
+                    className="media-preview-image"
+                  />
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </aside>
   );
 });
