@@ -1538,6 +1538,28 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(detached!.audioClip.source_in).toBe(2.0);
     expect(detached!.audioClip.volume).toBe(0.85);
     expect(detached!.timeline.audio_clips.length).toBe(1);
+
+    // When A1 is already occupied by a Voiceover overlapping [1.5..6.0], detaching MUST pick A3 (track 3) with zero overlap!
+    const tlWithVo = {
+      ...tl,
+      audio_clips: [
+        {
+          id: "au_vo",
+          asset_id: "v01",
+          track: 1,
+          timeline_start: 0,
+          duration: 10,
+          source_in: 0,
+          volume: 1,
+          fade_in: 0.05,
+          fade_out: 0.05,
+          duck_under_speech: false,
+        },
+      ],
+    };
+    const detachedNoOverlap = detachAudioFromClip(tlWithVo, "c01", assets);
+    expect(detachedNoOverlap).not.toBeNull();
+    expect(detachedNoOverlap!.audioClip.track).toBe(3);
   });
 
   it("auto-compacts older conversation turns into bounded SessionMemory while keeping recent turns verbatim", () => {

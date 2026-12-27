@@ -166,6 +166,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const extraAudioRef = useRef<HTMLAudioElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const lastFrameCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -245,9 +246,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     a1AudioClips[0] ??
     null;
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
+  const extraAudioClips = (timeline?.audio_clips ?? [])
+    .filter((a) => a.track >= 3)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const extraAudio =
+    extraAudioClips.find(
+      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+    ) ??
+    extraAudioClips[0] ??
+    null;
+  const extraAudioAsset = extraAudio ? assetById(assets, extraAudio.asset_id) : undefined;
   const primaryAudio =
-    timeline?.audio_clips.find((a) => a.track !== 1) ??
-    (a1AudioClips.length > 0 ? null : timeline?.audio_clips[0] ?? null);
+    timeline?.audio_clips.find((a) => a.track === 2) ??
+    (a1AudioClips.length > 0 || extraAudioClips.length > 0 ? null : timeline?.audio_clips[0] ?? null);
   const primaryAudioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
     : undefined;
@@ -495,7 +506,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       vel.muted = muted;
       vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
     }
-  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
+    const eel = extraAudioRef.current;
+    if (eel && extraAudio && extraAudioAsset) {
+      eel.muted = muted;
+      eel.volume = Math.min(1, Math.max(0, (extraAudio.volume ?? 1) * masterVol));
+    }
+  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
 
   useEffect(() => {
     const syncTrackEl = (
@@ -529,6 +545,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     };
     syncTrackEl(audioRef.current, primaryAudio, primaryAudioAsset);
     syncTrackEl(voiceAudioRef.current, voiceAudio, voiceAudioAsset);
+    syncTrackEl(extraAudioRef.current, extraAudio, extraAudioAsset);
 
     // Pause any non-active cached <video> elements so audio never bleeds across cuts
     const activeSrc =
@@ -576,6 +593,20 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           void vel.play().catch(() => {});
         }
       }
+      const eel = extraAudioRef.current;
+      if (eel && extraAudio && extraAudioAsset) {
+        const eTarget = Math.max(0, tPlay - extraAudio.timeline_start + extraAudio.source_in);
+        try {
+          eel.currentTime = eTarget;
+        } catch {
+          // ignore
+        }
+        eel.muted = muted;
+        eel.volume = Math.min(1, Math.max(0, (extraAudio.volume ?? 1) * masterVol));
+        if (tPlay >= extraAudio.timeline_start && tPlay <= extraAudio.timeline_start + extraAudio.duration) {
+          void eel.play().catch(() => {});
+        }
+      }
       if (activeClipNow && activeClipAsset?.kind === "video") {
         const vSrc = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);
         const vid = videoCacheRef.current.get(vSrc);
@@ -588,6 +619,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     } else {
       audioRef.current?.pause();
       voiceAudioRef.current?.pause();
+      extraAudioRef.current?.pause();
       for (const vid of videoCacheRef.current.values()) {
         vid.pause();
       }
@@ -2413,6 +2445,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         <audio
           ref={voiceAudioRef}
           src={mediaUrl(voiceAudioAsset.path)}
+          preload="auto"
+        />
+      )}
+      {extraAudioAsset && (
+        <audio
+          ref={extraAudioRef}
+          src={mediaUrl(extraAudioAsset.path)}
           preload="auto"
         />
       )}

@@ -948,12 +948,34 @@ export function detachAudioFromClip(
     audioId = `au-det-${clip.id}-${seq}`;
   }
 
+  const startSec = Math.round(clip.timeline_start * 100) / 100;
+  const durSec = Math.round(clip.duration * 100) / 100;
+  const endSec = startSec + durSec;
+
+  // Pick A1 if free during [startSec, endSec]; otherwise pick the first non-overlapping A3+ lane
+  // so detached audio NEVER overlaps Voiceover (A1) or BGM (A2)!
+  const overlapsTrack = (trackNum: number): boolean =>
+    tl.audio_clips.some((a) => {
+      if (a.track !== trackNum) return false;
+      const aStart = a.timeline_start;
+      const aEnd = a.timeline_start + a.duration;
+      return aStart < endSec - 0.02 && aEnd > startSec + 0.02;
+    });
+
+  let targetTrack = 1;
+  if (overlapsTrack(1)) {
+    targetTrack = 3;
+    while (overlapsTrack(targetTrack)) {
+      targetTrack += 1;
+    }
+  }
+
   const audioClip: AudioClip = {
     id: audioId,
     asset_id: clip.asset_id,
-    track: 1,
-    timeline_start: Math.round(clip.timeline_start * 100) / 100,
-    duration: Math.round(clip.duration * 100) / 100,
+    track: targetTrack,
+    timeline_start: startSec,
+    duration: durSec,
     source_in: Math.round(clip.source_in * 100) / 100,
     volume: clip.volume > 0.01 ? clip.volume : 1.0,
     fade_in: 0.05,

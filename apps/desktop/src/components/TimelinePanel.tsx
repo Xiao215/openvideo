@@ -848,13 +848,29 @@ export function TimelinePanel({
         .sort((a, b) => a.timeline_start - b.timeline_start),
     [timeline]
   );
+  const extraAudioTracks = useMemo(() => {
+    const byTrack = new Map<number, AudioClip[]>();
+    for (const a of timeline?.audio_clips ?? []) {
+      if (a.track >= 3) {
+        const list = byTrack.get(a.track) ?? [];
+        list.push(a);
+        byTrack.set(a.track, list);
+      }
+    }
+    return Array.from(byTrack.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([track, clips]) => ({
+        track,
+        clips: clips.sort((a, b) => a.timeline_start - b.timeline_start),
+      }));
+  }, [timeline]);
   const [liveA1Move, setLiveA1Move] = useState<{ id: string; start: number } | null>(null);
   const a1DragRef = useRef<{ clip: AudioClip; startX: number; baseStart: number } | null>(null);
   const primaryAudio = useMemo(
     () =>
-      timeline?.audio_clips.find((a) => a.track !== 1) ??
-      (a1AudioClips.length > 0 ? undefined : timeline?.audio_clips[0]),
-    [timeline, a1AudioClips.length]
+      timeline?.audio_clips.find((a) => a.track === 2) ??
+      (a1AudioClips.length > 0 || extraAudioTracks.length > 0 ? undefined : timeline?.audio_clips[0]),
+    [timeline, a1AudioClips.length, extraAudioTracks.length]
   );
   const audioAsset = useMemo(
     () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
@@ -4293,6 +4309,128 @@ export function TimelinePanel({
                 })()}
               </div>
             </div>
+
+            {extraAudioTracks.map(({ track: aTrack, clips: extraClips }) => (
+              <div key={`a-track-${aTrack}`} className="track-row" style={{ height: 42 }}>
+                <div className="track-label track-accent-a2" style={{ color: "#34d399" }}>
+                  A{aTrack}
+                </div>
+                <div
+                  className="track-lane"
+                  style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
+                  data-testid={`a${aTrack}-audio-lane`}
+                  onPointerDown={handleEmptyLanePointerDown}
+                  onPointerMove={handleEmptyLanePointerMove}
+                  onPointerUp={handleEmptyLanePointerUp}
+                >
+                  {extraClips.map((aClip) => {
+                    const aAsset = assetById(assets, aClip.asset_id);
+                    if (!aAsset) return null;
+                    const effStart =
+                      liveA1Move && liveA1Move.id === aClip.id
+                        ? liveA1Move.start
+                        : aClip.timeline_start;
+                    return (
+                      <div
+                        key={aClip.id}
+                        className="clip-block"
+                        data-testid={`a${aTrack}-audio-clip-${aClip.id}`}
+                        style={{
+                          left: effStart * pxPerSec,
+                          width: Math.max(48, aClip.duration * pxPerSec),
+                          top: 2,
+                          bottom: 2,
+                          background:
+                            "linear-gradient(180deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.16))",
+                          borderColor: "rgba(52, 211, 153, 0.48)",
+                          padding: 0,
+                          overflow: "hidden",
+                          cursor: "grab",
+                        }}
+                        title={`Detached Audio: ${aAsset.filename} (${aClip.duration.toFixed(1)}s) · Drag to slip · Right-click for options`}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          a1DragRef.current = {
+                            clip: aClip,
+                            startX: e.clientX,
+                            baseStart: aClip.timeline_start,
+                          };
+                          setLiveA1Move({ id: aClip.id, start: aClip.timeline_start });
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        }}
+                        onPointerMove={(e) => {
+                          const st = a1DragRef.current;
+                          if (!st || st.clip.id !== aClip.id) return;
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          const rawStart = Math.max(0, st.baseStart + deltaSec);
+                          const snap = snapTime(rawStart, st.baseStart);
+                          setSnapGuideTime(snap.snapped ? snap.time : null);
+                          setLiveA1Move({ id: aClip.id, start: Math.max(0, snap.time) });
+                        }}
+                        onPointerUp={(e) => {
+                          const st = a1DragRef.current;
+                          if (!st || st.clip.id !== aClip.id) return;
+                          a1DragRef.current = null;
+                          setSnapGuideTime(null);
+                          const deltaSec = (e.clientX - st.startX) / pxPerSec;
+                          setLiveA1Move(null);
+                          if (Math.abs(deltaSec) > 0.05) {
+                            const rawStart = Math.max(0, st.baseStart + deltaSec);
+                            const snap = snapTime(rawStart, st.baseStart);
+                            onUpdateAudio({
+                              ...aClip,
+                              timeline_start: Math.max(0, Math.round(snap.time * 100) / 100),
+                            });
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCtxMenu({ kind: "audio", audio: aClip, x: e.clientX, y: e.clientY });
+                        }}
+                      >
+                        <AudioWaveformCanvas
+                          audioUrl={mediaUrl(aAsset.path)}
+                          widthPx={Math.max(48, aClip.duration * pxPerSec)}
+                          heightPx={36}
+                          sourceIn={aClip.source_in}
+                          duration={aClip.duration}
+                          volume={aClip.volume}
+                          variant="music"
+                        />
+                        <span
+                          style={{
+                            position: "absolute",
+                            left: 6,
+                            bottom: 3,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: "#d1fae5",
+                            background: "rgba(7, 13, 24, 0.78)",
+                            padding: "2px 6px",
+                            borderRadius: 4,
+                            pointerEvents: "none",
+                            maxWidth: "calc(100% - 12px)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <Volume2 size={10} strokeWidth={2.2} style={{ color: "#34d399", flexShrink: 0 }} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {aAsset.filename} · {aClip.duration.toFixed(1)}s
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
 
             </div>
 
