@@ -169,6 +169,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const extraAudioRef = useRef<HTMLAudioElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const mediaErrorRef = useRef<Map<string, { attempts: number; failed: boolean }>>(new Map());
+  const mediaRetryTimersRef = useRef<Map<string, number>>(new Map());
   const lastFrameCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const clipSnapshotCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const pendingSeekRef = useRef<Map<string, number>>(new Map());
@@ -209,6 +211,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     return () => window.removeEventListener("keydown", onKey, true);
   }, [fullPage]);
   const [imgLoadTick, setImgLoadTick] = useState(0);
+  const [mediaRetryTick, setMediaRetryTick] = useState(0);
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
   mutedRef.current = muted;
@@ -312,9 +315,59 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
   };
 
+  // Clear pending media retry timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const timerId of mediaRetryTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      mediaRetryTimersRef.current.clear();
+    };
+  }, []);
+
+  // Retry failed media elements automatically if the server comes back or window regains focus
+  useEffect(() => {
+    const retryFailedMedia = () => {
+      let changed = false;
+      for (const [src, state] of mediaErrorRef.current.entries()) {
+        if (!state.failed) continue;
+        videoCacheRef.current.delete(src);
+        imgCacheRef.current.delete(src);
+        mediaErrorRef.current.set(src, { attempts: 0, failed: false });
+        changed = true;
+      }
+      if (changed) setMediaRetryTick((n) => n + 1);
+    };
+    window.addEventListener("focus", retryFailedMedia);
+    window.addEventListener("online", retryFailedMedia);
+    return () => {
+      window.removeEventListener("focus", retryFailedMedia);
+      window.removeEventListener("online", retryFailedMedia);
+    };
+  }, []);
+
   // Preload proxy images & live <video> elements used on the timeline for silky 60fps Canvas playback
   useEffect(() => {
     if (!timeline) return;
+    const scheduleMediaRetry = (src: string, kind: "video" | "image") => {
+      const prev = mediaErrorRef.current.get(src) ?? { attempts: 0, failed: false };
+      const attempts = prev.attempts + 1;
+      mediaErrorRef.current.set(src, { attempts, failed: true });
+      setImgLoadTick((n) => n + 1);
+      if (attempts > 4 || mediaRetryTimersRef.current.has(src)) return;
+      const delayMs = Math.min(8000, 1200 * Math.pow(2, attempts - 1));
+      const timerId = window.setTimeout(() => {
+        mediaRetryTimersRef.current.delete(src);
+        if (kind === "video") {
+          videoCacheRef.current.delete(src);
+        } else {
+          imgCacheRef.current.delete(src);
+        }
+        setMediaRetryTick((n) => n + 1);
+      }, delayMs);
+      mediaRetryTimersRef.current.set(src, timerId);
+    };
+
     for (const clip of timeline.video_clips) {
       const asset = assetById(assets, clip.asset_id);
       if (!asset) continue;
@@ -326,9 +379,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           vid.muted = true;
           vid.playsInline = true;
           vid.preload = "auto";
-          vid.onloadeddata = () => {
+          const markReady = () => {
+            mediaErrorRef.current.delete(vSrc);
             snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
             setImgLoadTick((n) => n + 1);
+          };
+          vid.onloadeddata = markReady;
+          vid.oncanplay = markReady;
+          vid.onerror = () => {
+            scheduleMediaRetry(vSrc, "video");
           };
           vid.onseeked = () => {
             // 1. Freeze freshly decoded frame into lastFrameCache so future seeks NEVER flash back to 0:00 thumb!
@@ -360,7 +419,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (!src || imgCacheRef.current.has(src)) continue;
       const img = new Image();
       img.crossOrigin = "anonymous";
-      img.onload = () => setImgLoadTick((n) => n + 1);
+      img.onload = () => {
+        mediaErrorRef.current.delete(src);
+        setImgLoadTick((n) => n + 1);
+      };
+      img.onerror = () => {
+        scheduleMediaRetry(src, "image");
+      };
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
@@ -375,7 +440,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (!src || imgCacheRef.current.has(src)) continue;
       const img = new Image();
       img.crossOrigin = "anonymous";
-      img.onload = () => setImgLoadTick((n) => n + 1);
+      img.onload = () => {
+        mediaErrorRef.current.delete(src);
+        setImgLoadTick((n) => n + 1);
+      };
+      img.onerror = () => {
+        scheduleMediaRetry(src, "image");
+      };
       img.src = src;
       imgCacheRef.current.set(src, img);
     }
@@ -392,7 +463,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         imgCacheRef.current.set(src, img);
       }
     }
-  }, [timeline, assets]);
+  }, [timeline, assets, mediaRetryTick]);
 
   // Playback loop (60fps requestAnimationFrame) — pauses clock while scrubbing & honors every explicit seek!
   useEffect(() => {
@@ -1045,12 +1116,23 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         }
         ctx.restore();
       } else if (asset) {
+        const primaryUrl = mediaUrl(asset.proxy_path || asset.path);
+        const thumbUrl = mediaUrl(asset.thumb_path);
+        const errState =
+          (primaryUrl && mediaErrorRef.current.get(primaryUrl)) ||
+          (thumbUrl && mediaErrorRef.current.get(thumbUrl)) ||
+          null;
         ctx.fillStyle = "#181f2e";
         ctx.fillRect(0, 0, cw, ch);
-        ctx.fillStyle = "#9aa7c0";
+        ctx.fillStyle = errState?.failed ? "#f59e0b" : "#9aa7c0";
         ctx.font = "600 18px system-ui";
         ctx.textAlign = "center";
-        ctx.fillText(`Loading ${asset.filename}...`, cw / 2, ch / 2);
+        const statusText = errState?.failed
+          ? errState.attempts <= 4
+            ? `Unable to load ${asset.filename} — retrying...`
+            : `Media unavailable: ${asset.filename}`
+          : `Loading ${asset.filename}...`;
+        ctx.fillText(statusText, cw / 2, ch / 2);
       }
     };
 
