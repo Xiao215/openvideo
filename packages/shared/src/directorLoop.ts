@@ -12,8 +12,10 @@ import {
   chatCompletionJson,
   chatCompletionWithTools,
   isToolsUnsupportedError,
+  isVisionUnsupportedError,
   normalizeBaseUrl,
   parseRelaxedJson,
+  stripImagesFromMessages,
   type ChatContentPart,
   type ChatMessage,
   type ToolCall,
@@ -35,9 +37,11 @@ import type {
 } from "./types";
 
 const nativeToolsSupportCache = new Map<string, boolean>();
+const visionSupportCache = new Map<string, boolean>();
 
 export function resetNativeToolsSupportCache(): void {
   nativeToolsSupportCache.clear();
+  visionSupportCache.clear();
 }
 
 export interface DirectorLoopOptions extends InlineEditOptions {
@@ -263,16 +267,23 @@ export async function runDirectorAgentLoop(
   const resolvedSkill = options?.skillId ?? "custom";
   const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.custom;
   const tools = buildDirectorToolDefinitions(ctx);
-  const maxSteps = Math.max(2, Math.min(12, options?.maxSteps ?? 8));
+  const maxSteps = Math.max(2, Math.min(16, options?.maxSteps ?? 10));
 
   const cacheKey = `${normalizeBaseUrl(cfg.baseUrl)}::${cfg.model}`;
   let useJsonMode =
     Boolean(options?.forceJsonToolMode) || nativeToolsSupportCache.get(cacheKey) === false;
 
+function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars * 0.45);
+  const tail = maxChars - head;
+  return `${text.slice(0, head)}\n…[middle truncated]…\n${text.slice(-tail)}`;
+}
+
   const historyMessages: ChatMessage[] = (options?.history ?? [])
-    .slice(-6)
+    .slice(-8)
     .filter((m) => m.content.trim().length > 0)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 700) }));
+    .map((m) => ({ role: m.role, content: trimHistoryContentPreservingTail(m.content, 4000) }));
 
   const userContent = buildUserContextMessage(instruction, ctx, options?.attachments);
 
@@ -289,7 +300,7 @@ export async function runDirectorAgentLoop(
 
   // ── NATIVE TOOL-CALLING LOOP ──────────────────────────────────────────────
   if (!useJsonMode) {
-    const messages: ChatMessage[] = [
+    let messages: ChatMessage[] = [
       {
         role: "system",
         content: buildDirectorSystemPrompt({
@@ -304,6 +315,9 @@ export async function runDirectorAgentLoop(
       ...historyMessages,
       { role: "user", content: userContent },
     ];
+    if (visionSupportCache.get(cacheKey) === false) {
+      messages = stripImagesFromMessages(messages);
+    }
 
     for (let step = 0; step < maxSteps; step++) {
       if (options?.signal?.aborted) {
@@ -312,13 +326,19 @@ export async function runDirectorAgentLoop(
       let resp;
       try {
         resp = await chatCompletionWithTools(cfg, messages, tools, {
-          maxTokens: 6000,
+          maxTokens: 12000,
           signal: options?.signal,
           onReasoning: captureReasoning,
         });
         nativeToolsSupportCache.set(cacheKey, true);
       } catch (err) {
         if (options?.signal?.aborted) throw err;
+        if (isVisionUnsupportedError(err) && visionSupportCache.get(cacheKey) !== false) {
+          visionSupportCache.set(cacheKey, false);
+          messages = stripImagesFromMessages(messages);
+          step -= 1;
+          continue;
+        }
         if (step === 0 && isToolsUnsupportedError(err)) {
           nativeToolsSupportCache.set(cacheKey, false);
           useJsonMode = true;
@@ -333,10 +353,10 @@ export async function runDirectorAgentLoop(
         break;
       }
 
-      // Record assistant tool-call turn
+      // Record assistant tool-call turn (use "" rather than null for Anthropic/OpenRouter/Ollama proxy compat)
       messages.push({
         role: "assistant",
-        content: resp.content || null,
+        content: resp.content || "",
         tool_calls: resp.toolCalls,
       });
 
@@ -364,22 +384,31 @@ export async function runDirectorAgentLoop(
         }
       }
 
-      // If inspect_preview_frames captured visual frames, attach them as multimodal context for the next turn!
+      // If inspect_preview_frames captured visual frames, attach them as multimodal context (unless text-only model)
       if (stepFrames.length > 0 && !shouldStop) {
-        const frameParts: ChatContentPart[] = [
-          {
-            type: "text",
-            text: "Here are the live rendered preview frames you requested. Inspect typography, framing, alignment, and polish — fix any issues via tools or finish with your concise reply:",
-          },
-          ...stepFrames.flatMap((fr): ChatContentPart[] => [
-            { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s (${fr.label}):` },
+        if (visionSupportCache.get(cacheKey) === false) {
+          messages.push({
+            role: "user",
+            content: `Captured ${stepFrames.length} preview frame(s) (${stepFrames
+              .map((fr) => `${fr.timestamp_sec.toFixed(1)}s`)
+              .join(", ")}), omitted because this model is text-only. Continue using timeline metadata & linter output, or finish with your concise reply.`,
+          });
+        } else {
+          const frameParts: ChatContentPart[] = [
             {
-              type: "image_url",
-              image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" },
+              type: "text",
+              text: "Here are the live rendered preview frames you requested. Inspect typography, framing, alignment, and polish — fix any issues via tools or finish with your concise reply:",
             },
-          ]),
-        ];
-        messages.push({ role: "user", content: frameParts });
+            ...stepFrames.flatMap((fr): ChatContentPart[] => [
+              { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s (${fr.label}):` },
+              {
+                type: "image_url",
+                image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" },
+              },
+            ]),
+          ];
+          messages.push({ role: "user", content: frameParts });
+        }
       }
 
       if (shouldStop) {
@@ -391,7 +420,7 @@ export async function runDirectorAgentLoop(
   // ── STRUCTURED-JSON TOOL LOOP FALLBACK (BYO-AI providers without native `tools`) ──
   if (useJsonMode) {
     usedFallbackMode = "json_tools";
-    const messages: ChatMessage[] = [
+    let messages: ChatMessage[] = [
       {
         role: "system",
         content: buildDirectorSystemPrompt({
@@ -407,21 +436,41 @@ export async function runDirectorAgentLoop(
       ...historyMessages,
       { role: "user", content: userContent },
     ];
+    if (visionSupportCache.get(cacheKey) === false) {
+      messages = stripImagesFromMessages(messages);
+    }
 
     for (let step = 0; step < maxSteps; step++) {
       if (options?.signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
-      const parsed = await chatCompletionJson<{
+      let parsed: {
         thought?: string;
         tool_calls?: Array<{ name?: string; arguments?: Record<string, unknown> }>;
         final_reply?: string;
         reply?: string;
-      }>(cfg, messages, {
-        maxTokens: 6000,
-        signal: options?.signal,
-        onReasoning: captureReasoning,
-      });
+      };
+      try {
+        parsed = await chatCompletionJson<{
+          thought?: string;
+          tool_calls?: Array<{ name?: string; arguments?: Record<string, unknown> }>;
+          final_reply?: string;
+          reply?: string;
+        }>(cfg, messages, {
+          maxTokens: 12000,
+          signal: options?.signal,
+          onReasoning: captureReasoning,
+        });
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        if (isVisionUnsupportedError(err) && visionSupportCache.get(cacheKey) !== false) {
+          visionSupportCache.set(cacheKey, false);
+          messages = stripImagesFromMessages(messages);
+          step -= 1;
+          continue;
+        }
+        throw err;
+      }
 
       if (typeof parsed.thought === "string" && parsed.thought.trim()) {
         captureReasoning(parsed.thought.trim());
@@ -460,7 +509,7 @@ export async function runDirectorAgentLoop(
         if (res.terminateLoop) shouldStop = true;
       }
 
-      if (stepFrames.length > 0 && !shouldStop) {
+      if (stepFrames.length > 0 && !shouldStop && visionSupportCache.get(cacheKey) !== false) {
         const parts: ChatContentPart[] = [
           { type: "text", text: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nInspect rendered frames below:` },
           ...stepFrames.flatMap((fr): ChatContentPart[] => [

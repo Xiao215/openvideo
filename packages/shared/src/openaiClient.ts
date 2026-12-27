@@ -396,6 +396,73 @@ export function isToolsUnsupportedError(err: unknown): boolean {
   );
 }
 
+/**
+ * Detect provider errors when a text-only BYO-AI model (e.g., DeepSeek-R1, Llama 3.3, Qwen)
+ * rejects multimodal `image_url` content parts so callers can retry cleanly as text-only.
+ */
+export function isVisionUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return (
+    /API (?:400|404|422|501):/i.test(msg) &&
+    /image_url|vision|multimodal|does not support image|cannot read image|content.*must be.*string|invalid.*image/i.test(
+      msg
+    )
+  );
+}
+
+/**
+ * Flatten any multimodal `ChatContentPart[]` messages into plain text strings
+ * (preserving all text, tool_calls, and tool responses) for text-only BYO-AI models.
+ */
+export function stripImagesFromMessages(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    const textParts: string[] = [];
+    let omittedImages = 0;
+    for (const part of m.content) {
+      if (part.type === "text" && part.text) {
+        textParts.push(part.text);
+      } else if (part.type === "image_url") {
+        omittedImages += 1;
+      }
+    }
+    if (omittedImages > 0) {
+      textParts.push(
+        `[${omittedImages} visual frame${omittedImages === 1 ? "" : "s"} omitted — active model is text-only; rely on timeline overview, clip metadata, and linter output]`
+      );
+    }
+    return {
+      ...m,
+      content: textParts.join("\n"),
+    };
+  });
+}
+
+function sanitizeSchemaForProviderCompat(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeSchemaForProviderCompat(item));
+  }
+  if (!node || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    // Gemini OpenAI-compat, Vertex, and several Ollama/vLLM backends reject `additionalProperties` / `$schema`
+    if (k === "additionalProperties" || k === "$schema") continue;
+    out[k] = sanitizeSchemaForProviderCompat(v);
+  }
+  return out;
+}
+
+export function sanitizeToolDefinitionsForCompat(tools: ToolDefinition[]): ToolDefinition[] {
+  return tools.map((t) => ({
+    type: "function",
+    function: {
+      name: t.function.name,
+      description: t.function.description,
+      parameters: sanitizeSchemaForProviderCompat(t.function.parameters) as Record<string, unknown>,
+    },
+  }));
+}
+
 export async function chatCompletionWithTools(
   cfg: OpenAiConfig,
   messages: ChatMessage[],
@@ -418,7 +485,7 @@ export async function chatCompletionWithTools(
     max_tokens: opts?.maxTokens ?? 4096,
   };
   if (tools.length > 0) {
-    payload.tools = tools;
+    payload.tools = sanitizeToolDefinitionsForCompat(tools);
     payload.tool_choice = opts?.toolChoice ?? "auto";
   }
 

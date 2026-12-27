@@ -256,6 +256,14 @@ pub fn compute_timeline_diff(
             "voice EQ off".to_string()
         });
     }
+    if proposed.track_states != base.track_states {
+        patch.track_states = Some(proposed.track_states.clone());
+        style_changes.push("track mute/lock".to_string());
+    }
+    if proposed.markers != base.markers {
+        patch.markers = Some(proposed.markers.clone());
+        style_changes.push(format!("markers ({})", proposed.markers.len()));
+    }
     if !style_changes.is_empty() {
         hunks.push(DiffHunk {
             id: format!("hunk-{seq:02}"),
@@ -378,6 +386,12 @@ pub fn materialize_diff(
                     }
                     if let Some(ve) = st.voice_enhance {
                         out.voice_enhance = ve;
+                    }
+                    if let Some(ts) = &st.track_states {
+                        out.track_states = ts.clone();
+                    }
+                    if let Some(ms) = &st.markers {
+                        out.markers = ms.clone();
                     }
                 }
             }

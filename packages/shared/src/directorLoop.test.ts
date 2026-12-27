@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildCompactTimelineOverview,
   buildDirectorToolDefinitions,
   executeDirectorTool,
   type DirectorToolContext,
 } from "./agentTools";
+import { computeTimelineDiff, materializeDiff } from "./diffUtils";
 import { resetNativeToolsSupportCache, runDirectorAgentLoop } from "./directorLoop";
+import { sanitizeToolDefinitionsForCompat } from "./openaiClient";
 import type { MediaAsset, OpenAiConfig, Project, Timeline } from "./types";
 
 function makeTestProject(): Project {
@@ -661,5 +664,248 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(res.mode).toBe("answer");
     expect(res.diff.hunks.length).toBe(0);
     expect(res.toolLog.map((t) => t.name)).toEqual(["index_project_media"]);
+  });
+
+  it("preserves long assistant recommendations at the tail of recent history so follow-ups like 'sure go ahead' work", async () => {
+    const proj = makeTestProject();
+    const longAssistantReply =
+      `${"Detailed inventory of Berlin clips and search results. ".repeat(24)}` +
+      "Options: 1. Build a 2-3 minute polished cut now. 2. Keep collecting. 3. Supply footage. " +
+      "I recommend option 1 now, and option 3 later if you want the full length. Which would you like?";
+    expect(longAssistantReply.length).toBeGreaterThan(1200);
+
+    let capturedMessages: Array<{ role: string; content: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      if (Array.isArray(body.messages)) capturedMessages = body.messages;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "Building Option 1 (the 2-3 minute polished cut) now.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    await runDirectorAgentLoop(cfg, proj, "sure go ahead", { start: 0, end: 10 }, null, {
+      autonomy: "autopilot",
+      history: [{ role: "assistant", content: longAssistantReply }],
+    });
+
+    const histMsg = capturedMessages.find((m) => m.role === "assistant");
+    expect(typeof histMsg?.content).toBe("string");
+    expect(String(histMsg?.content)).toContain("I recommend option 1 now");
+    expect(String(histMsg?.content)).toContain("Which would you like?");
+  });
+
+  it("diffs & materializes AI-added markers and track_states, exposes muted tracks in overview, and preserves audio volume_keyframes", async () => {
+    const proj = makeTestProject();
+    const baseTl = proj.branches.main!;
+    baseTl.audio_clips = [
+      {
+        id: "au01",
+        asset_id: "a01",
+        track: 2,
+        timeline_start: 0,
+        duration: 10,
+        source_in: 0,
+        volume: 0.4,
+        fade_in: 0.5,
+        fade_out: 0.5,
+        duck_under_speech: true,
+        volume_keyframes: [
+          { time_sec: 0, value: 0.2, easing: "linear" },
+          { time_sec: 1, value: 0.8, easing: "ease_in_out" },
+        ],
+      },
+    ];
+
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(baseTl)) as Timeline,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    const res = await executeDirectorTool(ctx, "edit_audio_and_style", {
+      audio_ops: [{ op: "update", id: "au01", fade_out: 2.0 }],
+      marker_ops: [{ op: "add", time: 4.0, label: "Act 2 Drop", kind: "chapter" }],
+      track_states: { a2: { muted: true } },
+    });
+    expect(res.ok).toBe(true);
+
+    // Volume keyframes preserved on audio update
+    expect(ctx.timeline.audio_clips[0]?.fade_out).toBe(2.0);
+    expect(ctx.timeline.audio_clips[0]?.volume_keyframes?.length).toBe(2);
+
+    // Overview exposes muted track_states & volume_keyframes count for diagnostics
+    const overview = buildCompactTimelineOverview(ctx.timeline, proj.assets) as Record<string, unknown>;
+    expect(overview.track_states).toEqual({ A2: { muted: true, locked: false } });
+
+    // computeTimelineDiff + materializeDiff preserve markers AND track_states cleanly
+    const diff = computeTimelineDiff("diff-mk", "add marker & mute A2", baseTl, ctx.timeline);
+    const styleHunk = diff.hunks.find((h) => h.kind === "modify_style");
+    expect(styleHunk).toBeDefined();
+    expect(styleHunk?.after_style?.markers?.length).toBe(1);
+    expect(styleHunk?.after_style?.track_states?.A2?.muted).toBe(true);
+
+    const materialized = materializeDiff(baseTl, diff, true);
+    expect(materialized.markers[0]?.label).toBe("Act 2 Drop");
+    expect(materialized.track_states?.A2?.muted).toBe(true);
+  });
+
+  it("in-memory run_timeline_linter detects abrupt audio, muted tracks, safe-zone edges, and autofixes cleanly", async () => {
+    const proj = makeTestProject();
+    const tl = proj.branches.main!;
+    tl.width = 1080;
+    tl.height = 1920;
+    tl.track_states = { A2: { muted: true, locked: false } };
+    tl.audio_clips = [
+      {
+        id: "au01",
+        asset_id: "a01",
+        track: 2,
+        timeline_start: 0,
+        duration: 8,
+        source_in: 0,
+        volume: 0.5,
+        fade_in: 0.2,
+        fade_out: 0,
+        duck_under_speech: true,
+      },
+    ];
+    tl.overlays = [
+      {
+        id: "ov01",
+        kind: "title",
+        timeline_start: 0,
+        duration: 3,
+        text: "Edge Title",
+        x: 0.5,
+        y: 0.92,
+        font_size: 48,
+        color: "#ffffff",
+        bg_color: "transparent",
+        animation: "fade",
+      },
+    ];
+
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(tl)) as Timeline,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    const diag = await executeDirectorTool(ctx, "run_timeline_linter", { autofix: false });
+    const codes = ((diag.data.report as { issues: Array<{ code: string }> }).issues ?? []).map((i) => i.code);
+    expect(codes).toContain("ABRUPT_AUDIO_END");
+    expect(codes).toContain("SAFE_ZONE_MARGIN");
+    expect(codes).toContain("MUTED_TRACK_WITH_CLIPS");
+
+    const fixed = await executeDirectorTool(ctx, "run_timeline_linter", { autofix: true });
+    const fixedCodes = ((fixed.data.report as { issues: Array<{ code: string }> }).issues ?? []).map((i) => i.code);
+    expect(fixedCodes).not.toContain("ABRUPT_AUDIO_END");
+    expect(fixedCodes).not.toContain("SAFE_ZONE_MARGIN");
+    expect(ctx.timeline.audio_clips[0]?.fade_out).toBeGreaterThanOrEqual(0.3);
+    expect(ctx.timeline.overlays[0]?.y).toBeLessThanOrEqual(0.84);
+  });
+
+  it("strips additionalProperties from tool schemas and gracefully retries text-only when a BYO model rejects image_url frames", async () => {
+    const proj = makeTestProject();
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: proj.branches.main!,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+    const sanitized = sanitizeToolDefinitionsForCompat(buildDirectorToolDefinitions(ctx));
+    expect(JSON.stringify(sanitized)).not.toContain("additionalProperties");
+
+    let callNum = 0;
+    const seenPayloads: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      callNum += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      seenPayloads.push(body);
+      if (callNum === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "tc_vis",
+                      type: "function",
+                      function: {
+                        name: "inspect_preview_frames",
+                        arguments: JSON.stringify({ timestamps: [1.5] }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (callNum === 2) {
+        return new Response("image_url is not supported by this text-only model", {
+          status: 400,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "Checked timeline metadata cleanly in text-only mode.",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const res = await runDirectorAgentLoop(
+      cfg,
+      proj,
+      "Check how the intro frame looks",
+      { start: 0, end: 10 },
+      null,
+      {
+        autonomy: "autopilot",
+        hosts: {
+          captureFrames: async () => [
+            { timestamp_sec: 1.5, label: "Check #1", data_url: "data:image/jpeg;base64,AAA" },
+          ],
+        },
+      }
+    );
+
+    expect(callNum).toBe(3);
+    expect(res.mode).toBe("answer");
+    expect(res.reply).toContain("text-only mode");
+    // On retry (call 3), all messages must have plain string content (no image_url objects)
+    expect(seenPayloads[2]!.messages.every((m) => !Array.isArray(m.content))).toBe(true);
   });
 });

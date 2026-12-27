@@ -759,6 +759,10 @@ pub struct StylePatch {
     pub sound_fx: Option<bool>,
     #[serde(default)]
     pub voice_enhance: Option<bool>,
+    #[serde(default)]
+    pub track_states: Option<BTreeMap<String, TrackState>>,
+    #[serde(default)]
+    pub markers: Option<Vec<TimelineMarker>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

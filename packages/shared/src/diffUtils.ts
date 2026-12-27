@@ -320,7 +320,11 @@ export function computeTimelineDiff(
     }
   }
 
-  // Detect timeline-level style / aspect changes (ColorLook, Letterbox, Vignette, Grain, ChapterBar, 9:16/16:9)
+  // Detect timeline-level style / aspect / track-state / marker changes
+  const trackStatesChanged =
+    JSON.stringify(base.track_states ?? {}) !== JSON.stringify(proposed.track_states ?? {});
+  const markersChanged =
+    JSON.stringify(base.markers ?? []) !== JSON.stringify(proposed.markers ?? []);
   const styleChanged =
     base.width !== proposed.width ||
     base.height !== proposed.height ||
@@ -332,7 +336,9 @@ export function computeTimelineDiff(
     Math.abs((base.film_grain ?? 0) - (proposed.film_grain ?? 0)) > 0.02 ||
     Boolean(base.chapter_bar) !== Boolean(proposed.chapter_bar) ||
     Boolean(base.sound_fx) !== Boolean(proposed.sound_fx) ||
-    Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance);
+    Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance) ||
+    trackStatesChanged ||
+    markersChanged;
 
   if (styleChanged) {
     const notes: string[] = [];
@@ -363,6 +369,12 @@ export function computeTimelineDiff(
     if (Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance)) {
       notes.push(`voice_EQ=${proposed.voice_enhance ? "on" : "off"}`);
     }
+    if (trackStatesChanged) {
+      notes.push("track mute/lock");
+    }
+    if (markersChanged) {
+      notes.push(`markers (${(proposed.markers ?? []).length})`);
+    }
     hunks.push({
       id: `hunk-${String(seq++).padStart(2, "0")}`,
       kind: "modify_style",
@@ -383,6 +395,8 @@ export function computeTimelineDiff(
         chapter_bar: proposed.chapter_bar,
         sound_fx: proposed.sound_fx,
         voice_enhance: proposed.voice_enhance,
+        ...(trackStatesChanged ? { track_states: proposed.track_states ?? {} } : {}),
+        ...(markersChanged ? { markers: proposed.markers ?? [] } : {}),
       },
     });
   }

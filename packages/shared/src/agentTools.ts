@@ -404,7 +404,14 @@ export function buildCompactTimelineOverview(tl: Timeline, assets: MediaAsset[])
     fade_in: round2(a.fade_in),
     fade_out: round2(a.fade_out),
     duck: a.duck_under_speech,
+    ...(a.volume_keyframes && a.volume_keyframes.length > 0
+      ? { volume_keyframes: a.volume_keyframes.length }
+      : {}),
   }));
+
+  const activeTrackStates = Object.fromEntries(
+    Object.entries(tl.track_states ?? {}).filter(([, st]) => st && (st.muted || st.locked))
+  );
 
   return {
     branch: tl.name,
@@ -422,6 +429,7 @@ export function buildCompactTimelineOverview(tl: Timeline, assets: MediaAsset[])
       sound_fx: Boolean(tl.sound_fx),
       voice_enhance: Boolean(tl.voice_enhance),
     },
+    ...(Object.keys(activeTrackStates).length > 0 ? { track_states: activeTrackStates } : {}),
     v1_clips: v1.map(mapClip),
     upper_track_clips: v2.map(mapClip),
     overlays,
@@ -431,7 +439,51 @@ export function buildCompactTimelineOverview(tl: Timeline, assets: MediaAsset[])
 }
 
 /**
- * Deterministic local linter fallback (when Rust host hook isn't attached, e.g., in unit tests).
+ * Deterministic in-memory auto-fix mirroring Rust `auto_fix_timeline` without touching disk.
+ */
+function autoFixTimelineLocal(tl: Timeline, assets: MediaAsset[]): Timeline {
+  const assetMap = new Map(assets.map((a) => [a.id, a]));
+  let next: Timeline = {
+    ...tl,
+    video_clips: tl.video_clips.map((c) =>
+      c.track === 1 && c.duration < 0.6 ? { ...c, duration: 0.6 } : c
+    ),
+    audio_clips: tl.audio_clips.map((au) => {
+      const a = assetMap.get(au.asset_id);
+      const isVo =
+        au.track === 1 || Boolean(a?.signals.tags?.some((t) => t === "voiceover" || t === "tts"));
+      const minFade = isVo ? 0.08 : 0.6;
+      return au.fade_out < (isVo ? 0.04 : 0.3) ? { ...au, fade_out: minFade } : au;
+    }),
+  };
+  next = repackV1Timeline(next, true);
+  const totalDur = Math.max(0.5, timelineDuration(next));
+  const isVertical = next.height > next.width;
+  next = {
+    ...next,
+    overlays: next.overlays.map((ov) => {
+      let updated = ov;
+      if (updated.timeline_start + updated.duration > totalDur + 0.2) {
+        const clampedStart = Math.min(updated.timeline_start, Math.max(0, totalDur - 0.5));
+        const clampedDur = Math.max(0.4, round2(totalDur - clampedStart));
+        updated = { ...updated, timeline_start: round2(clampedStart), duration: clampedDur };
+      }
+      if (isVertical && (updated.y > 0.84 || updated.y < 0.14 || updated.x < 0.18 || updated.x > 0.82)) {
+        updated = {
+          ...updated,
+          x: round2(clamp(updated.x, 0.2, 0.8)),
+          y: round2(clamp(updated.y, 0.16, 0.82)),
+        };
+      }
+      return updated;
+    }),
+  };
+  return next;
+}
+
+/**
+ * Deterministic in-memory timeline linter with full parity to Rust `lint_timeline`
+ * plus muted-track diagnostics and static Canvas2D code auditing.
  */
 function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport {
   const issues: LintReport["issues"] = [];
@@ -451,7 +503,7 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
 
   for (let i = 0; i < v1.length; i++) {
     const c = v1[i]!;
-    if (!assetIds.has(c.asset_id)) {
+    if (!c.is_adjustment_layer && !assetIds.has(c.asset_id)) {
       issues.push({
         code: "MISSING_ASSET",
         severity: "error",
@@ -472,6 +524,32 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
         auto_fixable: false,
       });
     }
+    if (c.duration < 0.6) {
+      issues.push({
+        code: "CLIP_TOO_SHORT",
+        severity: "warning",
+        message: `Clip ${c.id} is very brief (${c.duration.toFixed(2)}s); viewers may miss it.`,
+        time: c.timeline_start,
+        clip_id: c.id,
+        auto_fixable: true,
+      });
+    } else if (asset?.kind === "photo" && c.duration > 9.5) {
+      const hasOverlay = tl.overlays.some(
+        (ov) =>
+          ov.timeline_start < c.timeline_start + c.duration &&
+          ov.timeline_start + ov.duration > c.timeline_start
+      );
+      if (!hasOverlay) {
+        issues.push({
+          code: "CLIP_TOO_LONG",
+          severity: "warning",
+          message: `Still photo '${asset.filename}' lingers for ${c.duration.toFixed(1)}s without a cut or graphic.`,
+          time: c.timeline_start,
+          clip_id: c.id,
+          auto_fixable: false,
+        });
+      }
+    }
     if (i > 0) {
       const prev = v1[i - 1]!;
       const gap = c.timeline_start - (prev.timeline_start + prev.duration);
@@ -489,6 +567,7 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
       if (
         asset &&
         prevAsset &&
+        asset.signals.scene_group > 0 &&
         asset.signals.scene_group === prevAsset.signals.scene_group &&
         asset.id !== prevAsset.id
       ) {
@@ -498,6 +577,99 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
           message: `Clips ${prev.id} and ${c.id} share scene_group #${asset.signals.scene_group} consecutively.`,
           time: c.timeline_start,
           clip_id: c.id,
+          auto_fixable: false,
+        });
+      }
+    }
+  }
+
+  // Audio asset & abrupt fade-out checks
+  for (const au of tl.audio_clips) {
+    if (!assetIds.has(au.asset_id)) {
+      issues.push({
+        code: "MISSING_AUDIO_ASSET",
+        severity: "error",
+        message: `Audio clip '${au.id}' references missing asset '${au.asset_id}'.`,
+        time: au.timeline_start,
+        clip_id: au.id,
+        auto_fixable: false,
+      });
+    }
+    const a = assetById(assets, au.asset_id);
+    const isVo =
+      au.track === 1 || Boolean(a?.signals.tags?.some((t) => t === "voiceover" || t === "tts"));
+    const minFadeOut = isVo ? 0.04 : 0.3;
+    if (au.fade_out < minFadeOut) {
+      issues.push({
+        code: "ABRUPT_AUDIO_END",
+        severity: "warning",
+        message: `Audio '${au.id}' ends abruptly without a fade-out.`,
+        time: au.timeline_start + au.duration,
+        clip_id: au.id,
+        auto_fixable: true,
+      });
+    }
+  }
+
+  // Muted track diagnostics (helps AI diagnose "why is my music silent / B-roll invisible?")
+  for (const [trackKey, state] of Object.entries(tl.track_states ?? {})) {
+    if (!state?.muted) continue;
+    const m = /^([VA])(\d+)$/i.exec(trackKey);
+    if (!m) continue;
+    const isVideo = m[1]!.toUpperCase() === "V";
+    const num = Number(m[2]);
+    const count = isVideo
+      ? tl.video_clips.filter((c) => c.track === num).length
+      : tl.audio_clips.filter((a) => a.track === num).length;
+    if (count > 0) {
+      issues.push({
+        code: "MUTED_TRACK_WITH_CLIPS",
+        severity: "info",
+        message: `Track ${trackKey.toUpperCase()} is muted while containing ${count} ${isVideo ? "video" : "audio"} clip${count === 1 ? "" : "s"}.`,
+        auto_fixable: false,
+      });
+    }
+  }
+
+  // Overlay bounds, 9:16 safe-zone, and text collision checks
+  const totalDur = timelineDuration(tl);
+  const isVertical = tl.height > tl.width;
+  const nonCardKinds = new Set(["spotlight", "stinger_wipe", "viewfinder", "custom_canvas"]);
+  for (let i = 0; i < tl.overlays.length; i++) {
+    const ov = tl.overlays[i]!;
+    if (totalDur > 0 && ov.timeline_start + ov.duration > totalDur + 0.2) {
+      issues.push({
+        code: "OVERLAY_OUT_OF_BOUNDS",
+        severity: "warning",
+        message: `Overlay '${ov.text || ov.id}' extends past video end.`,
+        time: ov.timeline_start,
+        clip_id: ov.id,
+        auto_fixable: true,
+      });
+    }
+    if (isVertical && (ov.y > 0.84 || ov.y < 0.14 || ov.x < 0.18 || ov.x > 0.82)) {
+      issues.push({
+        code: "SAFE_ZONE_MARGIN",
+        severity: "warning",
+        message: `Overlay '${ov.text || ov.id}' sits near 9:16 vertical edge (x=${ov.x.toFixed(2)}, y=${ov.y.toFixed(2)}).`,
+        time: ov.timeline_start,
+        clip_id: ov.id,
+        auto_fixable: true,
+      });
+    }
+    for (let j = i + 1; j < tl.overlays.length; j++) {
+      const other = tl.overlays[j]!;
+      const timeOverlap =
+        ov.timeline_start < other.timeline_start + other.duration - 0.1 &&
+        other.timeline_start < ov.timeline_start + ov.duration - 0.1;
+      const yClose = Math.abs(ov.y - other.y) < 0.14;
+      if (timeOverlap && yClose && !nonCardKinds.has(ov.kind) && !nonCardKinds.has(other.kind)) {
+        issues.push({
+          code: "OVERLAY_COLLISION",
+          severity: "warning",
+          message: `Overlays '${ov.text || ov.id}' and '${other.text || other.id}' overlap on screen at ${ov.timeline_start.toFixed(1)}s.`,
+          time: ov.timeline_start,
+          clip_id: other.id,
           auto_fixable: false,
         });
       }
@@ -517,7 +689,8 @@ function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): LintReport 
 
   const errCount = issues.filter((i) => i.severity === "error").length;
   const warnCount = issues.filter((i) => i.severity === "warning").length;
-  const score = Math.max(0, 100 - errCount * 22 - warnCount * 8);
+  const infoCount = issues.filter((i) => i.severity === "info").length;
+  const score = Math.max(0, 100 - errCount * 30 - warnCount * 8 - infoCount * 2);
   return {
     passed: errCount === 0,
     score,
@@ -1244,8 +1417,12 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 required: ["op"],
               },
             },
+            track_states: {
+              type: "object",
+              description:
+                "Optional map of track keys (e.g. 'V1', 'V2', 'V3', 'A1', 'A2', 'A3') to { muted?: boolean, locked?: boolean } to mute/unmute or lock tracks.",
+            },
           },
-          additionalProperties: false,
         },
       },
     },
@@ -1740,15 +1917,15 @@ export async function executeDirectorTool(
             tags: a.signals.tags,
             keyframes: (a.keyframes ?? []).map((k) => ({ time: round2(k.time), caption: k.caption })),
             bpm: a.signals.bpm,
-            beats: a.signals.beats.slice(0, 48),
+            beats: a.signals.beats.slice(0, 240),
             music_drops_sec: a.kind === "audio" ? detectMusicDrops(a) : [],
-            speech_segments: a.signals.speech_segments.slice(0, 24),
+            speech_segments: a.signals.speech_segments.slice(0, 80),
             transcript: a.signals.transcript,
             transcript_words_count: a.signals.transcript_words?.length ?? 0,
             filler_words: (a.signals.transcript_words ?? [])
               .filter((w) => w.filler)
-              .slice(0, 20),
-            data_preview: a.data_preview ? a.data_preview.slice(0, 1200) : undefined,
+              .slice(0, 40),
+            data_preview: a.data_preview ? a.data_preview.slice(0, 4000) : undefined,
           };
         });
         return finish({
@@ -1814,7 +1991,7 @@ export async function executeDirectorTool(
           }
         } else {
           if (autofix) {
-            ctx.timeline = repackV1Timeline(ctx.timeline, true);
+            ctx.timeline = autoFixTimelineLocal(ctx.timeline, ctx.project.assets);
           }
           report = runLocalFallbackLinter(ctx.timeline, ctx.project.assets);
         }
@@ -2138,7 +2315,7 @@ export async function executeDirectorTool(
             };
           })
           .filter((s) => s.text.length > 0)
-          .slice(0, 24);
+          .slice(0, 80);
         if (segments.length === 0) {
           return finish({
             ok: false,
@@ -2247,7 +2424,7 @@ export async function executeDirectorTool(
             };
           })
           .filter((t) => t.query.length > 0)
-          .slice(0, 4);
+          .slice(0, 8);
         if (tasks.length === 0) {
           return finish({
             ok: false,
@@ -2518,16 +2695,16 @@ export async function executeDirectorTool(
               duration: clamp(
                 round2(Number(opObj.duration ?? existing?.duration ?? 3.0) || 3.0),
                 kind === "custom_canvas" || kind === "stinger_wipe" ? 0.35 : 0.6,
-                kind === "custom_canvas" ? 120 : 12
+                180
               ),
               text:
                 opObj.text !== undefined
-                  ? String(opObj.text).trim().slice(0, 120)
+                  ? String(opObj.text).trim().slice(0, 320)
                   : existing?.text ?? "",
               subtext:
                 opObj.subtext !== undefined
                   ? opObj.subtext
-                    ? String(opObj.subtext).slice(0, 120)
+                    ? String(opObj.subtext).slice(0, 320)
                     : null
                   : existing?.subtext ?? null,
               x: clamp(Number(opObj.x ?? existing?.x ?? 0.5), 0.08, 0.92),
@@ -2966,12 +3143,32 @@ export async function executeDirectorTool(
                   rawOp.duck_under_speech !== undefined
                     ? Boolean(rawOp.duck_under_speech)
                     : cur?.duck_under_speech ?? true,
+                ...(cur?.volume_keyframes ? { volume_keyframes: cur.volume_keyframes } : {}),
               };
               if (idx >= 0) tl.audio_clips[idx] = nextAu;
               else tl.audio_clips.push(nextAu);
               changes.push(`audio:${nextAu.id}`);
             }
           }
+        }
+
+        if (rawArgs.track_states && typeof rawArgs.track_states === "object" && !Array.isArray(rawArgs.track_states)) {
+          const nextStates = { ...(tl.track_states ?? {}) };
+          for (const [rawKey, rawVal] of Object.entries(rawArgs.track_states as Record<string, unknown>)) {
+            const match = /^([va])(\d+)$/i.exec(rawKey.trim());
+            if (!match || !rawVal || typeof rawVal !== "object") continue;
+            const key = `${match[1]!.toUpperCase()}${match[2]}`;
+            const curSt = nextStates[key] ?? { muted: false, locked: false };
+            const patchObj = rawVal as Record<string, unknown>;
+            nextStates[key] = {
+              muted: typeof patchObj.muted === "boolean" ? patchObj.muted : curSt.muted,
+              locked: typeof patchObj.locked === "boolean" ? patchObj.locked : curSt.locked,
+            };
+            changes.push(
+              `track:${key}(${nextStates[key]!.muted ? "muted" : "active"}${nextStates[key]!.locked ? ",locked" : ""})`
+            );
+          }
+          tl.track_states = nextStates;
         }
 
         if (Array.isArray(rawArgs.marker_ops)) {

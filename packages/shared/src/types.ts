@@ -425,6 +425,8 @@ export interface DiffHunk {
     chapter_bar?: boolean;
     sound_fx?: boolean;
     voice_enhance?: boolean;
+    track_states?: Record<string, TrackState>;
+    markers?: TimelineMarker[];
   } | null;
 }
 
