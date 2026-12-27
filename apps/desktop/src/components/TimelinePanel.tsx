@@ -152,7 +152,8 @@ interface TimelinePanelProps {
   onToggleCmdK: (open: boolean) => void;
   onSubmitInlineEdit: (instruction: string, range: TimeRange) => Promise<void>;
   busyAgent: boolean;
-  onResizeHeight?: (deltaY: number) => void;
+  onResizeHeight?: (deltaY: number, maxHeight?: number) => void;
+  onClampMaxHeight?: (maxHeight: number) => void;
   onDropAssetOnTrack?: (assetId: string, track: "v1" | "v2" | "a2", atTime?: number) => void;
   onDropOsFilesOnTrack?: (
     files: File[],
@@ -220,6 +221,7 @@ export function TimelinePanel({
   onAutoFixLint,
   busyAgent,
   onResizeHeight,
+  onClampMaxHeight,
   onDropAssetOnTrack,
   onDropOsFilesOnTrack,
   defaultSnapEnabled = true,
@@ -275,6 +277,55 @@ export function TimelinePanel({
   }, [onScrubbingChange]);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const timelineBodyRef = useRef<HTMLDivElement | null>(null);
+  const timelineZoneRef = useRef<HTMLElement | null>(null);
+
+  const computeMaxTimelineHeight = useCallback((): number => {
+    const viewportCap =
+      typeof window !== "undefined"
+        ? Math.max(220, Math.min(480, Math.floor(window.innerHeight * 0.52)))
+        : 440;
+    if (viewModeRef.current === "transcript") return viewportCap;
+    const zone = timelineZoneRef.current;
+    if (!zone) return Math.min(340, viewportCap);
+    const toolbarH = zone.querySelector<HTMLElement>(".timeline-toolbar")?.offsetHeight ?? 36;
+    const inspectorH = zone.querySelector<HTMLElement>(".inspector-bar")?.offsetHeight ?? 0;
+    const body = timelineBodyRef.current;
+    if (!body) return Math.min(340, viewportCap);
+    const rulerH = body.querySelector<HTMLElement>(".timeline-ruler-row")?.offsetHeight ?? 26;
+    let tracksH = 0;
+    body.querySelectorAll<HTMLElement>(".track-row").forEach((el) => {
+      tracksH += el.offsetHeight;
+    });
+    // Exact fit for toolbar + inspector + ruler + visible tracks + modest 16px bottom cushion
+    const natural = toolbarH + inspectorH + rulerH + tracksH + 16;
+    return Math.max(200, Math.min(viewportCap, natural));
+  }, []);
+
+  useEffect(() => {
+    if (!onClampMaxHeight) return;
+    const clampNow = () => onClampMaxHeight(computeMaxTimelineHeight());
+    const raf = requestAnimationFrame(clampNow);
+    const body = timelineBodyRef.current;
+    if (!body || typeof ResizeObserver === "undefined") {
+      return () => cancelAnimationFrame(raf);
+    }
+    const ro = new ResizeObserver(clampNow);
+    ro.observe(body);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [
+    onClampMaxHeight,
+    computeMaxTimelineHeight,
+    viewMode,
+    audioSelected,
+    selectedClipId,
+    selectedOverlayId,
+    timeline?.video_clips.length,
+    timeline?.overlays.length,
+    timeline?.audio_clips.length,
+  ]);
   const [viewportLaneWidth, setViewportLaneWidth] = useState<number>(1200);
   useEffect(() => {
     const el = timelineBodyRef.current;
@@ -1058,6 +1109,7 @@ export function TimelinePanel({
 
   return (
     <section
+      ref={timelineZoneRef}
       className="timeline-zone"
       aria-label="Interactive Timeline"
       onDragEnter={(e) => {
@@ -1080,8 +1132,12 @@ export function TimelinePanel({
       {onResizeHeight && (
         <div
           className="timeline-resize-handle"
-          title="Drag up or down to resize timeline height"
+          title="Drag up or down to resize timeline (double-click to fit tracks)"
           data-testid="timeline-resize-handle"
+          onDoubleClick={() => {
+            const fit = computeMaxTimelineHeight();
+            onResizeHeight(fit, fit);
+          }}
           onPointerDown={(e) => {
             e.preventDefault();
             resizeDragYRef.current = e.clientY;
@@ -1091,7 +1147,7 @@ export function TimelinePanel({
             if (resizeDragYRef.current === null) return;
             const dy = resizeDragYRef.current - e.clientY;
             resizeDragYRef.current = e.clientY;
-            if (Math.abs(dy) > 0) onResizeHeight(dy);
+            if (Math.abs(dy) > 0) onResizeHeight(dy, computeMaxTimelineHeight());
           }}
           onPointerUp={() => {
             resizeDragYRef.current = null;

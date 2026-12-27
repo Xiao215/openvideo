@@ -5189,9 +5189,13 @@ export default function App() {
       onToggleCmdK={setCmdKOpen}
       onSubmitInlineEdit={handleSubmitInlineEdit}
       busyAgent={busy}
-      onResizeHeight={(deltaY) =>
-        setTimelineHeight((h) => Math.max(190, Math.min(440, h + deltaY)))
-      }
+      onResizeHeight={(deltaY, maxH) => {
+        const cap = maxH ?? 440;
+        setTimelineHeight((h) => Math.max(190, Math.min(cap, h + deltaY)));
+      }}
+      onClampMaxHeight={(maxH) => {
+        setTimelineHeight((h) => (h > maxH ? Math.max(190, maxH) : h));
+      }}
       onDropAssetOnTrack={(assetId, track, atTime) =>
         void handleDropAssetOnTrack(assetId, track, atTime)
       }
