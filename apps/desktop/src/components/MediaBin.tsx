@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   Database,
@@ -7,7 +8,9 @@ import {
   Globe,
   Image as ImageIcon,
   Loader2,
+  Mic,
   Music,
+  Pause,
   Play,
   Plus,
   Search,
@@ -21,6 +24,7 @@ import {
   type ResourceCandidate,
 } from "@video-editor/shared";
 import { mediaUrl, searchOnlineResources } from "../api/studioApi";
+import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
 
 export interface PendingMediaUpload {
   id: string;
@@ -63,7 +67,6 @@ function looksLikeMediaUrl(raw: string): boolean {
 export const MediaBin = memo(function MediaBin({
   assets,
   pendingUploads = [],
-  onAddAssetToTimeline,
   onAddAudioUrl,
   onImportOnlineResource,
   onRestoreCulled,
@@ -97,6 +100,8 @@ export const MediaBin = memo(function MediaBin({
   const [osDragActive, setOsDragActive] = useState(false);
   const prevPendingCountRef = useRef(0);
   const [playingPreviewId, setPlayingPreviewId] = useState<string | null>(null);
+  const [audioPlayProgress, setAudioPlayProgress] = useState<{ id: string; cur: number; dur: number } | null>(null);
+  const [previewAsset, setPreviewAsset] = useState<MediaAsset | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +117,7 @@ export const MediaBin = memo(function MediaBin({
       previewAudioRef.current = null;
     }
     setPlayingPreviewId(null);
+    setAudioPlayProgress(null);
   };
 
   const toggleAudioPreview = (cand: ResourceCandidate) => {
@@ -123,12 +129,59 @@ export const MediaBin = memo(function MediaBin({
     stopAudioPreview();
     const audio = new Audio(cand.previewUrl);
     audio.volume = 0.7;
-    audio.onended = () => setPlayingPreviewId(null);
-    audio.onerror = () => setPlayingPreviewId(null);
+    audio.onended = () => stopAudioPreview();
+    audio.onerror = () => stopAudioPreview();
     previewAudioRef.current = audio;
     setPlayingPreviewId(cand.id);
-    void audio.play().catch(() => setPlayingPreviewId(null));
+    void audio.play().catch(() => stopAudioPreview());
   };
+
+  const toggleLocalAudioPreview = (asset: MediaAsset, seekFrac?: number) => {
+    const isSame = playingPreviewId === asset.id && previewAudioRef.current;
+    if (isSame && seekFrac !== undefined) {
+      const dur = previewAudioRef.current!.duration || asset.duration_sec || 1;
+      previewAudioRef.current!.currentTime = Math.max(0, Math.min(dur, seekFrac * dur));
+      setAudioPlayProgress({ id: asset.id, cur: previewAudioRef.current!.currentTime, dur });
+      return;
+    }
+    if (isSame) {
+      stopAudioPreview();
+      return;
+    }
+    stopAudioPreview();
+    const audio = new Audio(mediaUrl(asset.path));
+    audio.volume = 0.8;
+    const syncProgress = () => {
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : asset.duration_sec || 1;
+      setAudioPlayProgress({ id: asset.id, cur: audio.currentTime, dur });
+    };
+    audio.ontimeupdate = syncProgress;
+    audio.onloadedmetadata = () => {
+      if (seekFrac !== undefined && Number.isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = Math.max(0, Math.min(audio.duration, seekFrac * audio.duration));
+      }
+      syncProgress();
+    };
+    audio.onended = () => stopAudioPreview();
+    audio.onerror = () => stopAudioPreview();
+    previewAudioRef.current = audio;
+    setPlayingPreviewId(asset.id);
+    setAudioPlayProgress({ id: asset.id, cur: 0, dur: asset.duration_sec || 1 });
+    void audio.play().catch(() => stopAudioPreview());
+  };
+
+  useEffect(() => {
+    if (!previewAsset) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPreviewAsset(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [previewAsset]);
 
   useEffect(() => () => stopAudioPreview(), []);
 
@@ -427,9 +480,14 @@ export const MediaBin = memo(function MediaBin({
       title={
         a.signals.culled
           ? a.filename
-          : `${a.filename} — drag onto V1/V2 timeline, preview, or chat`
+          : `${a.filename} — click to preview · drag onto timeline or chat`
       }
       data-testid={`media-card-${a.id}`}
+      onClick={() => {
+        if (a.kind === "scene_3d") return;
+        stopAudioPreview();
+        setPreviewAsset(a);
+      }}
       onDragStart={(e) => {
         if (a.signals.culled) return;
         e.dataTransfer.setData(
@@ -484,7 +542,10 @@ export const MediaBin = memo(function MediaBin({
         {a.signals.culled && (
           <button
             className="media-add-btn"
-            onClick={() => onRestoreCulled(a.id)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRestoreCulled(a.id);
+            }}
           >
             Restore
           </button>
@@ -924,97 +985,127 @@ export const MediaBin = memo(function MediaBin({
                   </div>
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="media-grid">
                   {pendingAudio.map((p) => (
                     <div
                       key={p.id}
-                      className="artifact-card pending-upload"
+                      className="media-card pending-upload"
                       data-testid={`media-card-pending-${p.id}`}
-                      style={{
-                        marginBottom: 0,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 5,
-                      }}
+                      title={`Loading ${p.filename}…`}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Loader2 size={13} className="spin-live" color="var(--text-3)" />
-                        <span className="media-title" style={{ flex: 1 }}>
-                          {p.filename}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-3)" }}>
-                        Adding audio…
-                      </div>
-                    </div>
-                  ))}
-                  {filteredAudio.map((a) => (
-                    <div
-                      key={a.id}
-                      className="artifact-card"
-                      draggable
-                      title="Drag onto A2 ♪ track, into chat, or click Use as Soundtrack"
-                      data-testid={`media-card-${a.id}`}
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData(
-                          "application/x-cutgraph-asset",
-                          JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
-                        );
-                        e.dataTransfer.setData("text/plain", a.id);
-                        e.dataTransfer.effectAllowed = "copy";
-                        window.dispatchEvent(
-                          new CustomEvent("cutgraph:bin-drag", { detail: { kind: a.kind } })
-                        );
-                      }}
-                      onDragEnd={() => {
-                        window.dispatchEvent(
-                          new CustomEvent("cutgraph:bin-drag", { detail: null })
-                        );
-                      }}
-                      style={{
-                        marginBottom: 0,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 5,
-                        cursor: "grab",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Music size={14} color="var(--accent)" />
-                        <span className="media-title" style={{ flex: 1 }}>
-                          {a.filename}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-                        {a.duration_sec.toFixed(0)}s
-                        {a.signals.bpm ? ` · ${Math.round(a.signals.bpm)} BPM` : ""}
-                        {a.signals.beats.length > 0
-                          ? ` · ${a.signals.beats.length} beats`
-                          : ""}
-                      </div>
-                      {a.attribution && (
-                        <div
-                          style={{
-                            fontSize: 10,
-                            color: "var(--text-3)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={`${a.attribution.creator ? `${a.attribution.creator} · ` : ""}${a.attribution.source}${a.attribution.license ? ` (${a.attribution.license})` : ""}`}
-                        >
-                          Source: {a.attribution.source}
-                          {a.attribution.license ? ` · ${a.attribution.license}` : ""}
+                      <div className="media-thumb-wrap">
+                        <div className="media-pending-placeholder" />
+                        <div className="media-pending-veil">
+                          <Loader2 size={15} className="spin-live" />
+                          <span>Loading…</span>
                         </div>
-                      )}
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => onAddAssetToTimeline(a)}
-                      >
-                        <Plus size={12} /> Use as Soundtrack
-                      </button>
+                        <span className="media-badge">Audio</span>
+                      </div>
+                      <div className="media-meta">
+                        <div className="media-title" title={p.filename}>
+                          {p.filename}
+                        </div>
+                        <div className="media-caption">Adding audio…</div>
+                      </div>
                     </div>
                   ))}
+                  {filteredAudio.map((a) => {
+                    const isPlayingThis = playingPreviewId === a.id;
+                    const prog = isPlayingThis && audioPlayProgress?.id === a.id ? audioPlayProgress : null;
+                    const pct = prog && prog.dur > 0 ? Math.min(100, (prog.cur / prog.dur) * 100) : 0;
+                    const isVoiceover = /^a_vo_|voiceover/i.test(`${a.id} ${a.filename}`);
+                    const fmtSec = (s: number) => {
+                      const m = Math.floor(s / 60);
+                      const rem = Math.floor(s % 60);
+                      return m > 0 ? `${m}:${String(rem).padStart(2, "0")}` : `${Math.round(s)}s`;
+                    };
+                    return (
+                      <div
+                        key={a.id}
+                        className={`media-card audio-media-card ${isPlayingThis ? "playing" : ""}`}
+                        draggable
+                        title={`${a.filename} — click to preview · drag onto A2/A1 track or chat`}
+                        data-testid={`media-card-${a.id}`}
+                        onClick={() => toggleLocalAudioPreview(a)}
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData(
+                            "application/x-cutgraph-asset",
+                            JSON.stringify({ id: a.id, kind: a.kind, filename: a.filename })
+                          );
+                          e.dataTransfer.setData("text/plain", a.id);
+                          e.dataTransfer.effectAllowed = "copy";
+                          window.dispatchEvent(
+                            new CustomEvent("cutgraph:bin-drag", { detail: { kind: a.kind } })
+                          );
+                        }}
+                        onDragEnd={() => {
+                          window.dispatchEvent(
+                            new CustomEvent("cutgraph:bin-drag", { detail: null })
+                          );
+                        }}
+                        style={{ cursor: "grab" }}
+                      >
+                        <div
+                          className={`media-thumb-wrap audio-card-stage ${isVoiceover ? "voice" : ""}`}
+                          onClick={(e) => {
+                            if (!isPlayingThis) return;
+                            e.stopPropagation();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                            toggleLocalAudioPreview(a, frac);
+                          }}
+                        >
+                          <AudioWaveformCanvas
+                            audioUrl={mediaUrl(a.path)}
+                            widthPx={156}
+                            heightPx={84}
+                            sourceIn={0}
+                            duration={Math.max(1, a.duration_sec || 30)}
+                            volume={0.9}
+                            variant={isVoiceover ? "speech" : "music"}
+                            fallbackEnergy={a.signals.energy_curve}
+                          />
+                          <button
+                            type="button"
+                            className={`audio-card-play-btn ${isPlayingThis ? "playing" : ""}`}
+                            aria-label={isPlayingThis ? `Pause ${a.filename}` : `Preview ${a.filename}`}
+                            data-testid={`audio-preview-btn-${a.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleLocalAudioPreview(a);
+                            }}
+                          >
+                            {isPlayingThis ? (
+                              <Pause size={13} fill="currentColor" />
+                            ) : (
+                              <Play size={13} fill="currentColor" style={{ marginLeft: 1.5 }} />
+                            )}
+                          </button>
+                          <span className="media-badge" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                            {isVoiceover ? <Mic size={9} color="#38bdf8" /> : <Music size={9} color="#34d399" />}
+                            {isVoiceover ? "VO" : a.id}
+                          </span>
+                          <span className="media-badge-right" style={{ color: isVoiceover ? "#7dd3fc" : "#6ee7b7" }}>
+                            {prog ? fmtSec(prog.cur) : fmtSec(a.duration_sec)}
+                          </span>
+                          {isPlayingThis && (
+                            <div className="audio-card-progress">
+                              <div className="audio-card-progress-fill" style={{ width: `${pct}%` }} />
+                            </div>
+                          )}
+                        </div>
+                        <div className="media-meta">
+                          <div className="media-title" title={a.filename}>
+                            {a.filename}
+                          </div>
+                          <div className="media-caption">
+                            {a.signals.bpm ? `${Math.round(a.signals.bpm)} BPM` : fmtSec(a.duration_sec)}
+                            {a.attribution ? ` · ${a.attribution.source}` : ""}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )
             ) : filteredVisual.length === 0 &&
@@ -1142,6 +1233,79 @@ export const MediaBin = memo(function MediaBin({
           </div>
         </div>
       )}
+
+      {previewAsset &&
+        createPortal(
+          <div
+            className="media-preview-backdrop"
+            data-testid="media-preview-modal"
+            onClick={() => setPreviewAsset(null)}
+          >
+            <div
+              className="media-preview-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Preview ${previewAsset.filename}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="media-preview-header">
+                <div className="media-preview-title-wrap">
+                  {previewAsset.kind === "video" ? (
+                    <Film size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ImageIcon size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span className="media-preview-name" title={previewAsset.filename}>
+                    {previewAsset.filename}
+                  </span>
+                  <span className="media-preview-meta">
+                    {previewAsset.width > 0 && previewAsset.height > 0
+                      ? `${previewAsset.width}×${previewAsset.height}`
+                      : ""}
+                    {previewAsset.kind === "video" && previewAsset.duration_sec > 0
+                      ? ` · ${previewAsset.duration_sec.toFixed(1)}s`
+                      : ""}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setPreviewAsset(null)}
+                  aria-label="Close preview"
+                  data-testid="media-preview-close-btn"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="media-preview-body">
+                {previewAsset.kind === "video" ? (
+                  <video
+                    key={previewAsset.id}
+                    src={mediaUrl(previewAsset.proxy_path || previewAsset.path)}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="media-preview-video"
+                  />
+                ) : (
+                  <img
+                    src={mediaUrl(previewAsset.proxy_path || previewAsset.path)}
+                    alt={previewAsset.filename}
+                    className="media-preview-img"
+                  />
+                )}
+              </div>
+              {(previewAsset.attribution || previewAsset.signals.visual_caption) && (
+                <div className="media-preview-footer">
+                  {previewAsset.attribution
+                    ? `Source: ${previewAsset.attribution.creator ? `${previewAsset.attribution.creator} · ` : ""}${previewAsset.attribution.source}${previewAsset.attribution.license ? ` (${previewAsset.attribution.license})` : ""}`
+                    : previewAsset.signals.visual_caption}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </aside>
   );
 });
