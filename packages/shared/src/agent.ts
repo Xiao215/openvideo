@@ -250,7 +250,7 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
       id: a.id,
       file: a.filename,
       caption: a.signals.visual_caption || undefined,
-      preview: a.data_preview ? a.data_preview.slice(0, 900) : undefined,
+      preview: a.data_preview ? a.data_preview.slice(0, 300) : undefined,
     }));
 
   const audio = assets
@@ -263,23 +263,19 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
         dur: Number(a.duration_sec.toFixed(1)),
         bpm: a.signals.bpm,
         beat_count: a.signals.beats.length,
-        sample_beats: a.signals.beats.slice(0, 24),
+        sample_beats: a.signals.beats.slice(0, 8),
         music_drops_sec: drops.length > 0 ? drops : undefined,
         energy_peaks_sec: findEnergyPeaks(a.signals.energy_curve),
-        transcript: a.signals.transcript ? a.signals.transcript.slice(0, 240) : undefined,
+        transcript: a.signals.transcript ? a.signals.transcript.slice(0, 200) : undefined,
         credit: formatAssetAttribution(a) || undefined,
       };
     });
 
-  return JSON.stringify(
-    {
-      visual_assets: visual,
-      data_assets: data.length > 0 ? data : undefined,
-      audio_assets: audio,
-    },
-    null,
-    2
-  );
+  return JSON.stringify({
+    visual_assets: visual,
+    data_assets: data.length > 0 ? data : undefined,
+    audio_assets: audio,
+  });
 }
 
 /**

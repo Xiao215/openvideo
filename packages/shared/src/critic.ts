@@ -647,7 +647,7 @@ export async function critiqueRenderedFrames(
   // Use the flagship Director model (e.g. Claude Sonnet) for high-craft visual judgment & reliable JSON!
   const criticCfg: OpenAiConfig = {
     ...cfg,
-    model: cfg.model || cfg.visionModel || "sonnet",
+    model: cfg.model || cfg.visionModel || "",
   };
 
   const activeSubtitleAt = (ts: number): string => {

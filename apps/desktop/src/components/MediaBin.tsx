@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   Database,
   Download,
+  Eye,
   Film,
   Globe,
   GripVertical,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Mic,
   Music,
@@ -14,7 +16,9 @@ import {
   Play,
   Plus,
   Search,
+  Sparkles,
   Square,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -39,6 +43,7 @@ interface MediaBinProps {
   pendingUploads?: PendingMediaUpload[];
   onAddAssetToTimeline: (asset: MediaAsset) => void;
   onAddAssetAsPip?: (asset: MediaAsset) => void;
+  onDeleteAsset?: (asset: MediaAsset) => void | Promise<void>;
   onAddAudioUrl: (url: string) => Promise<void>;
   onImportOnlineResource?: (params: {
     url: string;
@@ -53,7 +58,24 @@ interface MediaBinProps {
   }) => Promise<MediaAsset | null>;
   onRestoreCulled: (assetId: string) => void;
   onUploadFiles?: (files: File[]) => Promise<void>;
+  pexelsApiKey?: string;
+  pixabayApiKey?: string;
   busyAudio: boolean;
+}
+
+function formatSourceLabel(raw?: string | null): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower === "youtube") return "YouTube";
+  if (lower === "bilibili") return "Bilibili";
+  if (lower === "pexels") return "Pexels";
+  if (lower === "pixabay") return "Pixabay";
+  if (lower === "wikimedia" || lower === "wikimedia_commons") return "Wikimedia";
+  if (lower === "freesound") return "Freesound";
+  if (lower === "internet_archive" || lower === "archive") return "Archive";
+  if (lower === "openverse") return "Openverse";
+  return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 function looksLikeMediaUrl(raw: string): boolean {
@@ -68,10 +90,15 @@ function looksLikeMediaUrl(raw: string): boolean {
 export const MediaBin = memo(function MediaBin({
   assets,
   pendingUploads = [],
+  onAddAssetToTimeline,
+  onAddAssetAsPip,
+  onDeleteAsset,
   onAddAudioUrl,
   onImportOnlineResource,
   onRestoreCulled,
   onUploadFiles,
+  pexelsApiKey = "",
+  pixabayApiKey = "",
   busyAudio,
 }: MediaBinProps) {
   const [query, setQuery] = useState("");
@@ -105,6 +132,7 @@ export const MediaBin = memo(function MediaBin({
   const [scrubbingAudioId, setScrubbingAudioId] = useState<string | null>(null);
   const [scrubHover, setScrubHover] = useState<{ id: string; frac: number } | null>(null);
   const [previewAsset, setPreviewAsset] = useState<MediaAsset | null>(null);
+  const [cardCtxMenu, setCardCtxMenu] = useState<{ asset: MediaAsset; x: number; y: number } | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const pausedAudioPosRef = useRef<Record<string, number>>({});
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -194,6 +222,20 @@ export const MediaBin = memo(function MediaBin({
     setAudioPlayProgress({ id: asset.id, cur: resumeSec, dur: estDur });
     void audio.play().catch(() => stopAudioPreview(asset.id));
   };
+
+  useEffect(() => {
+    if (!cardCtxMenu) return;
+    const close = () => setCardCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [cardCtxMenu]);
 
   useEffect(() => () => stopAudioPreview(), []);
 
@@ -378,27 +420,13 @@ export const MediaBin = memo(function MediaBin({
 
     setSearchingWeb(true);
     try {
-      const pexelsKey = (() => {
-        try {
-          return localStorage.getItem("openvideo.pexelsKey") || "";
-        } catch {
-          return "";
-        }
-      })();
-      const pixabayKey = (() => {
-        try {
-          return localStorage.getItem("openvideo.pixabayKey") || "";
-        } catch {
-          return "";
-        }
-      })();
       const res = await searchOnlineResources({
         kind: webKind,
         query: q,
         orientation: "landscape",
         limit: 8,
-        pexelsKey,
-        pixabayKey,
+        pexelsKey: pexelsApiKey || "",
+        pixabayKey: pixabayApiKey || "",
       });
       setWebResults(res.candidates);
       if (res.candidates.length === 0) {
@@ -492,13 +520,22 @@ export const MediaBin = memo(function MediaBin({
       title={
         a.signals.culled
           ? a.filename
-          : `${a.filename} — click to preview · drag onto timeline or chat`
+          : `${a.filename}${
+              a.attribution
+                ? ` · ${formatSourceLabel(a.attribution.source)}${a.attribution.license ? ` (${a.attribution.license})` : ""}`
+                : ""
+            } — click to preview · drag to timeline · right-click for actions`
       }
       data-testid={`media-card-${a.id}`}
       onClick={() => {
         if (a.kind === "scene_3d") return;
         stopAudioPreview();
         setPreviewAsset(a);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setCardCtxMenu({ asset: a, x: e.clientX, y: e.clientY });
       }}
       onDragStart={(e) => {
         if (a.signals.culled) return;
@@ -571,9 +608,14 @@ export const MediaBin = memo(function MediaBin({
           {a.signals.culled
             ? a.signals.cull_reason || "Culled"
             : a.attribution
-            ? `${a.attribution.source}${a.attribution.license ? ` · ${a.attribution.license}` : ""}`
+            ? [
+                a.duration_sec > 0 ? `${Math.round(a.duration_sec)}s` : null,
+                formatSourceLabel(a.attribution.source),
+              ]
+                .filter(Boolean)
+                .join(" · ")
             : a.signals.visual_caption ||
-              `${a.signals.orientation} · sharp ${Math.round(a.signals.sharpness)}`}
+              `${a.duration_sec > 0 ? `${Math.round(a.duration_sec)}s · ` : ""}${a.signals.orientation}`}
         </div>
       </div>
     </div>
@@ -1042,9 +1084,14 @@ export const MediaBin = memo(function MediaBin({
                         key={a.id}
                         className={`media-card audio-media-card ${isPlayingThis ? "playing" : ""} ${isScrubbingThis ? "scrubbing" : ""}`}
                         draggable={!isScrubbingThis}
-                        title={`${a.filename} — drag scrub bar to seek · drag card onto A1/A2 timeline`}
+                        title={`${a.filename} — click to preview · drag to timeline · right-click for actions`}
                         data-testid={`media-card-${a.id}`}
                         onClick={() => toggleLocalAudioPreview(a)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCardCtxMenu({ asset: a, x: e.clientX, y: e.clientY });
+                        }}
                         onDragStart={(e) => {
                           if (isScrubbingThis) {
                             e.preventDefault();
@@ -1330,6 +1377,110 @@ export const MediaBin = memo(function MediaBin({
             )}
             </div>
           </div>
+        </div>
+      )}
+
+      {cardCtxMenu && (
+        <div
+          className="clip-context-menu"
+          style={{
+            left: Math.min(
+              typeof window !== "undefined" ? window.innerWidth - 210 : cardCtxMenu.x,
+              Math.max(8, cardCtxMenu.x)
+            ),
+            top: Math.min(
+              typeof window !== "undefined" ? window.innerHeight - 210 : cardCtxMenu.y,
+              Math.max(8, cardCtxMenu.y)
+            ),
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          data-testid="mediabin-context-menu"
+        >
+          {cardCtxMenu.asset.kind !== "data" && cardCtxMenu.asset.kind !== "scene_3d" && (
+            <button
+              type="button"
+              className="clip-context-item"
+              onClick={() => {
+                const target = cardCtxMenu.asset;
+                setCardCtxMenu(null);
+                if (target.kind === "audio") {
+                  toggleLocalAudioPreview(target);
+                } else {
+                  stopAudioPreview();
+                  setPreviewAsset(target);
+                }
+              }}
+            >
+              <Eye size={12} />
+              <span>{cardCtxMenu.asset.kind === "audio" ? "Play / Pause Preview" : "Preview"}</span>
+            </button>
+          )}
+          {cardCtxMenu.asset.kind !== "data" && !cardCtxMenu.asset.signals.culled && (
+            <button
+              type="button"
+              className="clip-context-item"
+              onClick={() => {
+                const target = cardCtxMenu.asset;
+                setCardCtxMenu(null);
+                onAddAssetToTimeline(target);
+              }}
+            >
+              <Plus size={12} />
+              <span>
+                {cardCtxMenu.asset.kind === "audio" ? "Add to Soundtrack" : "Add to Timeline"}
+              </span>
+            </button>
+          )}
+          {onAddAssetAsPip &&
+            (cardCtxMenu.asset.kind === "video" || cardCtxMenu.asset.kind === "photo") &&
+            !cardCtxMenu.asset.signals.culled && (
+              <button
+                type="button"
+                className="clip-context-item"
+                onClick={() => {
+                  const target = cardCtxMenu.asset;
+                  setCardCtxMenu(null);
+                  onAddAssetAsPip(target);
+                }}
+              >
+                <Layers size={12} />
+                <span>Add as V2 PiP</span>
+              </button>
+            )}
+          <button
+            type="button"
+            className="clip-context-item"
+            onClick={() => {
+              const target = cardCtxMenu.asset;
+              setCardCtxMenu(null);
+              window.dispatchEvent(
+                new CustomEvent("openvideo:focus-composer", {
+                  detail: { mention: `@${target.id}` },
+                })
+              );
+            }}
+          >
+            <Sparkles size={12} />
+            <span>Mention @{cardCtxMenu.asset.id} in Agent</span>
+          </button>
+          {onDeleteAsset && (
+            <>
+              <div className="add-context-divider" />
+              <button
+                type="button"
+                className="clip-context-item danger"
+                onClick={() => {
+                  const target = cardCtxMenu.asset;
+                  setCardCtxMenu(null);
+                  if (playingPreviewId === target.id) stopAudioPreview(target.id);
+                  void onDeleteAsset(target);
+                }}
+              >
+                <Trash2 size={12} />
+                <span>Remove from Project</span>
+              </button>
+            </>
+          )}
         </div>
       )}
 

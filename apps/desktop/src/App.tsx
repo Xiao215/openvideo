@@ -4498,6 +4498,21 @@ export default function App() {
     flashToast(`Added ${addedCount} subtle corner source credit${addedCount === 1 ? "" : "s"}`);
   });
 
+  const stableDeleteAsset = useStableCallback(async (asset: MediaAsset) => {
+    const curProj = projectRef.current;
+    if (!curProj) return;
+    try {
+      const cleaned = await removeProjectAsset({
+        projectDir: curProj.project_dir,
+        assetId: asset.id,
+      });
+      await persistProject(cleaned.project);
+      flashToast(`Removed ${asset.filename} from project`);
+    } catch (err) {
+      flashToast(`Could not remove asset: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   const projectAssets = project?.assets ?? EMPTY_ASSETS;
   const projectDuels = project?.duel_cards ?? EMPTY_DUELS;
 
@@ -4507,10 +4522,13 @@ export default function App() {
       pendingUploads={pendingMediaUploads}
       onAddAssetToTimeline={stableAddAssetToTimeline}
       onAddAssetAsPip={stableAddAssetAsPip}
+      onDeleteAsset={stableDeleteAsset}
       onAddAudioUrl={stableAddAudioUrl}
       onImportOnlineResource={stableImportOnlineResource}
       onRestoreCulled={stableRestoreCulled}
       onUploadFiles={stableUploadFilesToBin}
+      pexelsApiKey={effectiveSettings.integrations.pexelsApiKey}
+      pixabayApiKey={effectiveSettings.integrations.pixabayApiKey}
       busyAudio={busyAudio}
     />
   );
@@ -5136,6 +5154,20 @@ export default function App() {
           };
         })
       }
+      onToggleTrackLock={(trackKey: string) =>
+        void updateActiveTimeline((tl) => {
+          const cur = tl.track_states?.[trackKey] ?? {};
+          const nextLocked = !cur.locked;
+          flashToast(`${nextLocked ? "Locked" : "Unlocked"} track ${trackKey}`);
+          return {
+            ...tl,
+            track_states: {
+              ...(tl.track_states ?? {}),
+              [trackKey]: { ...cur, locked: nextLocked },
+            },
+          };
+        })
+      }
       onToggleLetterbox={() =>
         void updateActiveTimeline((tl) => ({ ...tl, letterbox: !tl.letterbox }))
       }
@@ -5497,10 +5529,6 @@ export default function App() {
         onOpenExport={stableOpenExport}
         aiConnected={aiConnected}
         aiModel={activeModelInfo.name || aiConfig.model}
-        canUndo={undoStack.length > 0}
-        onUndo={handleUndo}
-        canRedo={redoStack.length > 0}
-        onRedo={handleRedo}
         onOpenShortcuts={stableOpenShortcuts}
         updateState={updateState}
         onClickUpdate={stableOpenUpdateModal}
@@ -5544,7 +5572,7 @@ export default function App() {
         <>
           <main
             className="studio-main layout-medium"
-            style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+            style={{ "--right-panel-width": `min(${rightPanelWidth}px, 50vw)` } as React.CSSProperties}
           >
             {previewEl}
             <div
@@ -5610,7 +5638,7 @@ export default function App() {
         <>
           <main
             className="studio-main"
-            style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
+            style={{ "--right-panel-width": `min(${rightPanelWidth}px, 42vw)` } as React.CSSProperties}
           >
             {mediaBinEl}
             {previewEl}
@@ -5633,7 +5661,7 @@ export default function App() {
                 const dx = rightResizeDragXRef.current - e.clientX;
                 rightResizeDragXRef.current = e.clientX;
                 if (dx !== 0) {
-                  const maxW = Math.min(720, Math.max(360, Math.floor(window.innerWidth * 0.56)));
+                  const maxW = Math.min(640, Math.max(320, Math.floor(window.innerWidth * 0.42)));
                   setRightPanelWidth((w) => Math.max(280, Math.min(maxW, w + dx)));
                 }
               }}

@@ -28,10 +28,6 @@ interface TopBarProps {
   onOpenExport: () => void;
   aiConnected: boolean;
   aiModel: string;
-  canUndo?: boolean;
-  onUndo?: () => void;
-  canRedo?: boolean;
-  onRedo?: () => void;
   onOpenShortcuts: () => void;
   updateState?: AppUpdateState;
   onClickUpdate?: () => void;

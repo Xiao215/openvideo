@@ -15,6 +15,7 @@ import {
 } from "./motionTemplates";
 import {
   assetById,
+  createTimelineBranch,
   detachAudioFromClip,
   duplicateClipInTimeline,
   repackV1Timeline,
@@ -259,6 +260,33 @@ function sanitizeBlendMode(b: unknown): BlendMode {
 function sanitizeMaskShape(m: unknown): MaskShape {
   if (m === "rounded_rect" || m === "circle" || m === "split_feather") return m;
   return "none";
+}
+
+function coerceFiniteNum(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim().length > 0) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function coerceBool(v: unknown): boolean | undefined {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "string") {
+    const low = v.trim().toLowerCase();
+    if (low === "true" || low === "1" || low === "yes") return true;
+    if (low === "false" || low === "0" || low === "no") return false;
+  }
+  return undefined;
+}
+
+function normalizeCrudOp(raw: unknown): string {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "delete" || s === "del" || s === "drop") return "remove";
+  if (s === "modify" || s === "edit" || s === "patch" || s === "trim" || s === "set") return "update";
+  if (s === "insert" || s === "create" || s === "append") return "add";
+  return s;
 }
 
 function sanitizeKeyframeList(
@@ -1049,9 +1077,19 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 properties: {
                   op: {
                     type: "string",
-                    enum: ["add", "update", "remove", "split", "reorder", "duplicate", "detach_audio", "replace_all_v1"],
+                    enum: ["add", "update", "batch_update", "remove", "split", "reorder", "duplicate", "detach_audio", "replace_all_v1"],
                   },
-                  id: { type: "string", description: "Clip ID (required for update/remove/duplicate/detach_audio; optional for add)." },
+                  id: { type: "string", description: "Clip ID (required for update/remove/duplicate/detach_audio; optional for add/split)." },
+                  clip_ids: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "For op='batch_update': optional explicit clip IDs to patch.",
+                  },
+                  filter: {
+                    type: "string",
+                    enum: ["all", "sourced_broll", "non_speech"],
+                    description: "For op='batch_update': target all clips on track, only sourced stock/YouTube B-roll, or all non-speech clips (e.g. mute all B-roll in 1 call).",
+                  },
                   asset_id: { type: "string", description: "Valid Media Bin asset_id (required for add)." },
                   track: { type: "number", description: "Track number: 1 for main V1, 2+ for upper V2/V3/V4 B-roll, PiP, split-screen, or adjustment layers." },
                   timeline_start: { type: "number", description: "Start time in seconds (required for V2+ or split time)." },
@@ -1169,7 +1207,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               items: {
                 type: "object",
                 properties: {
-                  op: { type: "string", enum: ["add", "update", "remove"] },
+                  op: { type: "string", enum: ["add", "update", "remove", "duplicate", "clear"] },
                   id: { type: "string" },
                   kind: {
                     type: "string",
@@ -1462,11 +1500,12 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               items: {
                 type: "object",
                 properties: {
-                  op: { type: "string", enum: ["add", "update", "remove"] },
+                  op: { type: "string", enum: ["add", "update", "remove", "split", "duplicate"] },
                   id: { type: "string" },
                   asset_id: { type: "string" },
                   track: { type: "number", description: "1 = Voiceover/Dialogue, 2 = Music/BGM, 3+ = SFX/Ambience." },
                   timeline_start: { type: "number" },
+                  split_at_sec: { type: "number", description: "For op='split': timeline timestamp in seconds." },
                   duration: { type: "number" },
                   source_in: { type: "number" },
                   volume: { type: "number" },
@@ -1482,7 +1521,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               items: {
                 type: "object",
                 properties: {
-                  op: { type: "string", enum: ["add", "remove"] },
+                  op: { type: "string", enum: ["add", "update", "remove"] },
                   id: { type: "string" },
                   time: { type: "number" },
                   label: { type: "string" },
@@ -1497,6 +1536,23 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 "Optional map of track keys (e.g. 'V1', 'V2', 'V3', 'A1', 'A2', 'A3') to { muted?: boolean, locked?: boolean } to mute/unmute or lock tracks.",
             },
           },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "manage_branches",
+        description:
+          "List timeline branches, create a named alternate cut branch (e.g. 'director-cut', 'short-teaser'), or switch the active branch without overwriting 'main'.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["list", "create", "switch"] },
+            branch_name: { type: "string", description: "Target branch name (required for create/switch)." },
+          },
+          required: ["action"],
+          additionalProperties: false,
         },
       },
     },
@@ -1999,6 +2055,10 @@ export async function executeDirectorTool(
             bpm: a.signals.bpm,
             beats: a.signals.beats.slice(0, 240),
             music_drops_sec: a.kind === "audio" ? detectMusicDrops(a) : [],
+            energy_curve:
+              a.kind === "audio" && a.signals.energy_curve.length > 0
+                ? a.signals.energy_curve.slice(0, 120).map((v) => round2(v))
+                : undefined,
             speech_segments: a.signals.speech_segments.slice(0, 80),
             transcript: a.signals.transcript,
             transcript_words_count: a.signals.transcript_words?.length ?? 0,
@@ -2590,7 +2650,7 @@ export async function executeDirectorTool(
         const isVideoTrackLocked = (trackNum: number) =>
           Boolean(tl.track_states?.[`V${trackNum}`]?.locked);
         for (const opObj of ops) {
-          const op = String(opObj.op || "");
+          const op = normalizeCrudOp(opObj.op);
           if (op === "replace_all_v1" && Array.isArray(opObj.clips)) {
             if (isVideoTrackLocked(1)) {
               warnings.push("Track V1 is locked; unlock it via edit_audio_and_style before replacing V1 clips.");
@@ -2650,9 +2710,10 @@ export async function executeDirectorTool(
             if (built.track === 1) {
               const v1 = tl.video_clips.filter((c) => c.track === 1).sort((a, b) => a.timeline_start - b.timeline_start);
               const other = tl.video_clips.filter((c) => c.track !== 1);
+              const insertIdx = coerceFiniteNum(opObj.insert_index);
               const idx =
-                typeof opObj.insert_index === "number"
-                  ? clamp(Math.floor(opObj.insert_index), 0, v1.length)
+                insertIdx !== undefined
+                  ? clamp(Math.floor(insertIdx), 0, v1.length)
                   : v1.length;
               v1.splice(idx, 0, built);
               tl.video_clips = [...v1, ...other];
@@ -2709,32 +2770,132 @@ export async function executeDirectorTool(
               preserveV1Order = true;
             }
             changedIds.push(id);
-          } else if (op === "split") {
-            const splitSec = Number(opObj.split_at_sec ?? opObj.timeline_start);
-            const splitTl = Number.isFinite(splitSec)
-              ? splitClipAtTime(tl, splitSec, ctx.project.assets)
+          } else if (op === "batch_update") {
+            const targetTrack = coerceFiniteNum(opObj.track);
+            const explicitIds = Array.isArray(opObj.clip_ids)
+              ? new Set(opObj.clip_ids.map(String))
               : null;
-            if (splitTl) {
-              tl = splitTl;
-              v1Touched = true;
-              preserveV1Order = true;
-              changedIds.push(`split@${round2(splitSec)}s`);
+            const filterMode = String(opObj.filter || "all").toLowerCase();
+            let matchedCount = 0;
+            tl.video_clips = tl.video_clips.map((cur) => {
+              if (explicitIds && !explicitIds.has(cur.id)) return cur;
+              if (targetTrack !== undefined && cur.track !== Math.round(targetTrack)) return cur;
+              const asset = assetById(ctx.project.assets, cur.asset_id);
+              if (filterMode === "sourced_broll" && !isSourcedBrollAsset(asset)) return cur;
+              if (filterMode === "non_speech" && hasDetectedSpeech(asset)) return cur;
+              if (isVideoTrackLocked(cur.track)) {
+                warnings.push(`Track V${cur.track} is locked; skipped batch_update on '${cur.id}'.`);
+                return cur;
+              }
+              const patch: Record<string, unknown> = { ...opObj };
+              delete patch.op;
+              delete patch.clip_ids;
+              delete patch.filter;
+              delete patch.id;
+              delete patch.track;
+              const updated = buildClipFromInput(
+                patch,
+                cur.id,
+                validVisual,
+                cur,
+                ctx.project.assets,
+                hasActiveAudioTrack
+              );
+              if (!updated) return cur;
+              matchedCount++;
+              changedIds.push(updated.id);
+              if (cur.track === 1) {
+                v1Touched = true;
+                preserveV1Order = true;
+              }
+              return updated;
+            });
+            if (matchedCount === 0) {
+              warnings.push(`batch_update matched 0 clips (filter='${filterMode}').`);
+            }
+          } else if (op === "split") {
+            const splitSec = coerceFiniteNum(
+              opObj.split_at_sec ?? opObj.split_time ?? opObj.at_sec ?? opObj.time_sec ?? opObj.timeline_start
+            );
+            const explicitId = typeof opObj.id === "string" && opObj.id.trim() ? opObj.id.trim() : null;
+            const explicitClip = explicitId ? tl.video_clips.find((c) => c.id === explicitId) : undefined;
+            if (explicitClip && explicitClip.track >= 2) {
+              if (isVideoTrackLocked(explicitClip.track)) {
+                warnings.push(`Track V${explicitClip.track} is locked; skipped splitting '${explicitClip.id}'.`);
+                continue;
+              }
+              if (
+                splitSec !== undefined &&
+                splitSec > explicitClip.timeline_start + 0.4 &&
+                splitSec < explicitClip.timeline_start + explicitClip.duration - 0.4
+              ) {
+                const leftDur = round2(splitSec - explicitClip.timeline_start);
+                const rightDur = round2(explicitClip.duration - leftDur);
+                const spd = explicitClip.speed || 1;
+                const ids = new Set(tl.video_clips.map((c) => c.id));
+                const rightId = nextUniqueId(ids, `${explicitClip.id}_b`);
+                const leftClip = { ...explicitClip, duration: leftDur };
+                const rightClip = {
+                  ...explicitClip,
+                  id: rightId,
+                  timeline_start: round2(splitSec),
+                  duration: rightDur,
+                  source_in: round2(explicitClip.source_in + leftDur * spd),
+                  transition_in: "cut" as const,
+                  transition_sec: 0,
+                };
+                tl.video_clips = tl.video_clips.flatMap((c) =>
+                  c.id === explicitClip.id ? [leftClip, rightClip] : [c]
+                );
+                changedIds.push(leftClip.id, rightClip.id);
+              } else {
+                warnings.push(`Could not split V${explicitClip.track} clip '${explicitClip.id}' at ${splitSec}s.`);
+              }
             } else {
-              warnings.push(`Could not split V1 clip at ${splitSec}s (must be >0.45s inside a clip).`);
+              if (isVideoTrackLocked(1)) {
+                warnings.push("Track V1 is locked; skipped splitting V1 clip.");
+                continue;
+              }
+              const splitTl =
+                splitSec !== undefined ? splitClipAtTime(tl, splitSec, ctx.project.assets) : null;
+              if (splitTl) {
+                tl = splitTl;
+                v1Touched = true;
+                preserveV1Order = true;
+                changedIds.push(`split@${round2(splitSec!)}s`);
+              } else {
+                warnings.push(`Could not split V1 clip at ${splitSec}s (must be >0.45s inside a clip).`);
+              }
             }
           } else if (op === "duplicate") {
             const id = String(opObj.id || "");
+            const target = tl.video_clips.find((c) => c.id === id);
+            if (!target) {
+              warnings.push(`Clip '${id}' not found to duplicate.`);
+              continue;
+            }
+            if (isVideoTrackLocked(target.track)) {
+              warnings.push(`Track V${target.track} is locked; skipped duplicating '${id}'.`);
+              continue;
+            }
             const beforeLen = tl.video_clips.length;
             tl = duplicateClipInTimeline(tl, id);
             if (tl.video_clips.length > beforeLen) {
-              v1Touched = true;
-              preserveV1Order = true;
+              if (target.track === 1) {
+                v1Touched = true;
+                preserveV1Order = true;
+              }
               changedIds.push(id);
             } else {
               warnings.push(`Clip '${id}' not found to duplicate.`);
             }
           } else if (op === "detach_audio") {
             const id = String(opObj.id || "");
+            const target = tl.video_clips.find((c) => c.id === id);
+            if (target && isVideoTrackLocked(target.track)) {
+              warnings.push(`Track V${target.track} is locked; skipped detaching audio from '${id}'.`);
+              continue;
+            }
             const det = detachAudioFromClip(tl, id, ctx.project.assets);
             if (det) {
               tl = det.timeline;
@@ -2743,6 +2904,10 @@ export async function executeDirectorTool(
               warnings.push(`Could not detach audio from clip '${id}' (no embedded audio or clip missing).`);
             }
           } else if (op === "reorder" && Array.isArray(opObj.order_ids)) {
+            if (isVideoTrackLocked(1)) {
+              warnings.push("Track V1 is locked; skipped reordering V1 clips.");
+              continue;
+            }
             const order = opObj.order_ids.map(String);
             const v1Map = new Map(tl.video_clips.filter((c) => c.track === 1).map((c) => [c.id, c]));
             const other = tl.video_clips.filter((c) => c.track !== 1);
@@ -2761,6 +2926,10 @@ export async function executeDirectorTool(
             v1Touched = true;
             preserveV1Order = true;
             changedIds.push(...ordered.map((c) => c.id));
+          } else {
+            warnings.push(
+              `Unknown clip op '${String(opObj.op)}'. Supported ops: add, update, batch_update, remove, split, reorder, duplicate, detach_audio, replace_all_v1.`
+            );
           }
         }
 
@@ -2769,12 +2938,13 @@ export async function executeDirectorTool(
         }
         ctx.timeline = tl;
 
+        const opSucceeded = changedIds.length > 0 || warnings.length === 0;
         return finish({
-          ok: changedIds.length > 0 || warnings.length === 0,
+          ok: opSucceeded,
           label: `Edited ${changedIds.length} clip${changedIds.length === 1 ? "" : "s"}`,
           summary: `${changedIds.slice(0, 5).join(", ")}${changedIds.length > 5 ? ` +${changedIds.length - 5} more` : ""}`,
           data: {
-            ok: true,
+            ok: opSucceeded,
             changed_ids: changedIds,
             warnings: warnings.length > 0 ? warnings : undefined,
             total_duration_sec: round2(timelineDuration(ctx.timeline)),
@@ -2800,8 +2970,25 @@ export async function executeDirectorTool(
         const warnings: string[] = [];
 
         for (const opObj of ops) {
-          const op = String(opObj.op || "");
-          if (op === "remove") {
+          const op = normalizeCrudOp(opObj.op);
+          if (op === "clear") {
+            const count = overlays.length;
+            overlays.length = 0;
+            ids.clear();
+            if (count > 0) changedIds.push(`cleared:${count}`);
+          } else if (op === "duplicate") {
+            const id = String(opObj.id || "");
+            const src = overlays.find((o) => o.id === id);
+            if (!src) {
+              warnings.push(`Overlay '${id}' not found to duplicate.`);
+              continue;
+            }
+            const dupId = nextUniqueId(ids, "ov");
+            ids.add(dupId);
+            const start = coerceFiniteNum(opObj.timeline_start) ?? round2(src.timeline_start + Math.min(1.5, src.duration));
+            overlays.push({ ...src, id: dupId, timeline_start: Math.max(0, round2(start)) });
+            changedIds.push(dupId);
+          } else if (op === "remove") {
             const id = String(opObj.id || "");
             const idx = overlays.findIndex((o) => o.id === id);
             if (idx >= 0) {
@@ -2898,6 +3085,10 @@ export async function executeDirectorTool(
             if (existingIdx >= 0) overlays[existingIdx] = ov;
             else overlays.push(ov);
             changedIds.push(ov.id);
+          } else {
+            warnings.push(
+              `Unknown overlay op '${String(opObj.op)}'. Supported ops: add, update, remove, duplicate, clear.`
+            );
           }
         }
 
@@ -2909,12 +3100,13 @@ export async function executeDirectorTool(
           .filter((a) => changedIds.some((id) => a.observation.includes(id)))
           .map((a) => `[${a.severity.toUpperCase()}] ${a.observation} -> ${a.fix_directive}`);
 
+        const ovOk = changedIds.length > 0 || warnings.length === 0;
         return finish({
-          ok: true,
+          ok: ovOk,
           label: `Updated ${changedIds.length} overlay${changedIds.length === 1 ? "" : "s"}`,
           summary: changedIds.slice(0, 5).join(", "),
           data: {
-            ok: true,
+            ok: ovOk,
             changed_ids: changedIds,
             overlay_count: overlays.length,
             warnings: [...warnings, ...auditAlerts].length > 0 ? [...warnings, ...auditAlerts] : undefined,
@@ -3210,29 +3402,35 @@ export async function executeDirectorTool(
             tl.lut_path = st.lut_path ? String(st.lut_path) : null;
             changes.push(`lut_path:${tl.lut_path ? "set" : "cleared"}`);
           }
-          if (typeof st.letterbox === "boolean") {
-            tl.letterbox = st.letterbox;
-            changes.push(`letterbox:${st.letterbox}`);
+          const letterboxB = coerceBool(st.letterbox);
+          if (letterboxB !== undefined) {
+            tl.letterbox = letterboxB;
+            changes.push(`letterbox:${tl.letterbox}`);
           }
-          if (typeof st.vignette === "boolean") {
-            tl.vignette = st.vignette;
-            changes.push(`vignette:${st.vignette}`);
+          const vignetteB = coerceBool(st.vignette);
+          if (vignetteB !== undefined) {
+            tl.vignette = vignetteB;
+            changes.push(`vignette:${tl.vignette}`);
           }
-          if (typeof st.film_grain === "number") {
-            tl.film_grain = clamp(round2(st.film_grain), 0, 1);
+          const grainN = coerceFiniteNum(st.film_grain);
+          if (grainN !== undefined) {
+            tl.film_grain = clamp(round2(grainN), 0, 1);
             changes.push(`grain:${tl.film_grain}`);
           }
-          if (typeof st.chapter_bar === "boolean") {
-            tl.chapter_bar = st.chapter_bar;
-            changes.push(`chapter_bar:${st.chapter_bar}`);
+          const chapterBarB = coerceBool(st.chapter_bar);
+          if (chapterBarB !== undefined) {
+            tl.chapter_bar = chapterBarB;
+            changes.push(`chapter_bar:${tl.chapter_bar}`);
           }
-          if (typeof st.sound_fx === "boolean") {
-            tl.sound_fx = st.sound_fx;
-            changes.push(`sound_fx:${st.sound_fx}`);
+          const soundFxB = coerceBool(st.sound_fx);
+          if (soundFxB !== undefined) {
+            tl.sound_fx = soundFxB;
+            changes.push(`sound_fx:${tl.sound_fx}`);
           }
-          if (typeof st.voice_enhance === "boolean") {
-            tl.voice_enhance = st.voice_enhance;
-            changes.push(`voice_enhance:${st.voice_enhance}`);
+          const voiceEnhB = coerceBool(st.voice_enhance);
+          if (voiceEnhB !== undefined) {
+            tl.voice_enhance = voiceEnhB;
+            changes.push(`voice_enhance:${tl.voice_enhance}`);
           }
         }
 
@@ -3246,22 +3444,83 @@ export async function executeDirectorTool(
           const isAudioTrackLocked = (trackNum: number) =>
             Boolean(tl.track_states?.[`A${trackNum}`]?.locked);
           for (const rawOp of rawArgs.audio_ops as Array<Record<string, unknown>>) {
-            const op = String(rawOp.op || "");
+            const op = normalizeCrudOp(rawOp.op);
             if (op === "remove") {
               const id = String(rawOp.id || "");
               const existingAu = tl.audio_clips.find((a) => a.id === id);
-              if (existingAu && isAudioTrackLocked(existingAu.track)) {
+              if (!existingAu) {
+                warnings.push(`Audio clip '${id}' not found to remove.`);
+                continue;
+              }
+              if (isAudioTrackLocked(existingAu.track)) {
                 warnings.push(`Track A${existingAu.track} is locked; skipped removing audio '${id}'.`);
                 continue;
               }
               tl.audio_clips = tl.audio_clips.filter((a) => a.id !== id);
               changes.push(`-audio:${id}`);
+            } else if (op === "split") {
+              const id = String(rawOp.id || "");
+              const splitSec = coerceFiniteNum(
+                rawOp.split_at_sec ?? rawOp.split_time ?? rawOp.at_sec ?? rawOp.time_sec ?? rawOp.timeline_start
+              );
+              const cur = tl.audio_clips.find((a) => a.id === id);
+              if (!cur) {
+                warnings.push(`Audio clip '${id}' not found to split.`);
+                continue;
+              }
+              if (isAudioTrackLocked(cur.track)) {
+                warnings.push(`Track A${cur.track} is locked; skipped splitting audio '${id}'.`);
+                continue;
+              }
+              if (
+                splitSec === undefined ||
+                splitSec <= cur.timeline_start + 0.3 ||
+                splitSec >= cur.timeline_start + cur.duration - 0.3
+              ) {
+                warnings.push(`Cannot split audio '${id}' at ${splitSec}s (must be >0.3s inside clip).`);
+                continue;
+              }
+              const leftDur = round2(splitSec - cur.timeline_start);
+              const rightDur = round2(cur.duration - leftDur);
+              const rightId = nextUniqueId(ids, `${cur.id}_b`);
+              ids.add(rightId);
+              const leftAu: AudioClip = { ...cur, duration: leftDur, fade_out: Math.min(cur.fade_out, 0.15) };
+              const rightAu: AudioClip = {
+                ...cur,
+                id: rightId,
+                timeline_start: round2(splitSec),
+                duration: rightDur,
+                source_in: round2(cur.source_in + leftDur),
+                fade_in: Math.min(cur.fade_in, 0.15),
+              };
+              tl.audio_clips = tl.audio_clips.flatMap((a) => (a.id === cur.id ? [leftAu, rightAu] : [a]));
+              changes.push(`split:${cur.id}->${rightId}`);
+            } else if (op === "duplicate") {
+              const id = String(rawOp.id || "");
+              const cur = tl.audio_clips.find((a) => a.id === id);
+              if (!cur) {
+                warnings.push(`Audio clip '${id}' not found to duplicate.`);
+                continue;
+              }
+              if (isAudioTrackLocked(cur.track)) {
+                warnings.push(`Track A${cur.track} is locked; skipped duplicating audio '${id}'.`);
+                continue;
+              }
+              const dupId = nextUniqueId(ids, "au");
+              ids.add(dupId);
+              const dupStart = coerceFiniteNum(rawOp.timeline_start) ?? round2(cur.timeline_start + cur.duration);
+              tl.audio_clips.push({ ...cur, id: dupId, timeline_start: Math.max(0, round2(dupStart)) });
+              changes.push(`+audio:${dupId}`);
             } else if (op === "add" || op === "update") {
               const idx =
                 typeof rawOp.id === "string"
                   ? tl.audio_clips.findIndex((a) => a.id === rawOp.id)
                   : -1;
               const cur = idx >= 0 ? tl.audio_clips[idx] : undefined;
+              if (op === "update" && !cur) {
+                warnings.push(`Audio clip '${String(rawOp.id || "")}' not found to update.`);
+                continue;
+              }
               const targetTrack =
                 rawOp.track !== undefined
                   ? clamp(Math.round(Number(rawOp.track) || 2), 1, 6)
@@ -3322,6 +3581,8 @@ export async function executeDirectorTool(
               if (idx >= 0) tl.audio_clips[idx] = nextAu;
               else tl.audio_clips.push(nextAu);
               changes.push(`audio:${nextAu.id}`);
+            } else {
+              warnings.push(`Unknown audio op '${String(rawOp.op)}'. Supported ops: add, update, remove, split, duplicate.`);
             }
           }
         }
@@ -3334,9 +3595,11 @@ export async function executeDirectorTool(
             const key = `${match[1]!.toUpperCase()}${match[2]}`;
             const curSt = nextStates[key] ?? { muted: false, locked: false };
             const patchObj = rawVal as Record<string, unknown>;
+            const mutedB = coerceBool(patchObj.muted);
+            const lockedB = coerceBool(patchObj.locked);
             nextStates[key] = {
-              muted: typeof patchObj.muted === "boolean" ? patchObj.muted : curSt.muted,
-              locked: typeof patchObj.locked === "boolean" ? patchObj.locked : curSt.locked,
+              muted: mutedB !== undefined ? mutedB : curSt.muted,
+              locked: lockedB !== undefined ? lockedB : curSt.locked,
             };
             changes.push(
               `track:${key}(${nextStates[key]!.muted ? "muted" : "active"}${nextStates[key]!.locked ? ",locked" : ""})`
@@ -3348,11 +3611,27 @@ export async function executeDirectorTool(
         if (Array.isArray(rawArgs.marker_ops)) {
           const mIds = new Set(tl.markers.map((m) => m.id));
           for (const rawM of rawArgs.marker_ops as Array<Record<string, unknown>>) {
-            const op = String(rawM.op || "");
+            const op = normalizeCrudOp(rawM.op);
             if (op === "remove") {
               const id = String(rawM.id || "");
               tl.markers = tl.markers.filter((m) => m.id !== id);
               changes.push(`-marker:${id}`);
+            } else if (op === "update") {
+              const id = String(rawM.id || "");
+              const idx = tl.markers.findIndex((m) => m.id === id);
+              if (idx < 0) {
+                warnings.push(`Marker '${id}' not found to update.`);
+                continue;
+              }
+              const curM = tl.markers[idx]!;
+              const nextTime = coerceFiniteNum(rawM.time);
+              tl.markers[idx] = {
+                ...curM,
+                time: nextTime !== undefined ? Math.max(0, round2(nextTime)) : curM.time,
+                label: typeof rawM.label === "string" ? rawM.label.slice(0, 60) : curM.label,
+                kind: typeof rawM.kind === "string" ? rawM.kind.slice(0, 24) : curM.kind,
+              };
+              changes.push(`~marker:${id}`);
             } else if (op === "add") {
               const id =
                 typeof rawM.id === "string" && rawM.id.trim() && !mIds.has(rawM.id.trim())
@@ -3366,21 +3645,100 @@ export async function executeDirectorTool(
               };
               tl.markers.push(mk);
               changes.push(`+marker:${mk.label}`);
+            } else {
+              warnings.push(`Unknown marker op '${String(rawM.op)}'. Supported ops: add, update, remove.`);
             }
           }
           tl.markers.sort((a, b) => a.time - b.time);
         }
 
         ctx.timeline = tl;
+        const audioOk = changes.length > 0 || warnings.length === 0;
         return finish({
-          ok: true,
+          ok: audioOk,
           label: "Updated audio & finishing",
           summary: changes.join(", ") || "No changes",
           data: {
-            ok: true,
+            ok: audioOk,
             changes,
             warnings: warnings.length > 0 ? warnings : undefined,
           },
+        });
+      }
+
+      case "manage_branches": {
+        const action = String(rawArgs.action || "list").toLowerCase();
+        const branchNames = Object.keys(ctx.project.branches);
+        if (action === "list") {
+          return finish({
+            ok: true,
+            label: `Listed ${branchNames.length} branch${branchNames.length === 1 ? "" : "es"}`,
+            summary: `Active: ${ctx.project.active_branch}`,
+            data: {
+              ok: true,
+              active_branch: ctx.project.active_branch,
+              branches: branchNames.map((name) => {
+                const b = ctx.project.branches[name]!;
+                return {
+                  name,
+                  duration_sec: round2(timelineDuration(b)),
+                  resolution: `${b.width}x${b.height}`,
+                  clips: b.video_clips.length,
+                };
+              }),
+            },
+          });
+        }
+        const rawName = String(rawArgs.branch_name || "").trim();
+        const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40);
+        if (!safeName) {
+          return finish({
+            ok: false,
+            label: "Invalid branch name",
+            summary: "Provide a non-empty branch_name",
+            data: { ok: false, error: "Provide a valid branch_name (letters, numbers, -, _)." },
+          });
+        }
+        if (action === "create") {
+          const baseProj = {
+            ...ctx.project,
+            branches: { ...ctx.project.branches, [ctx.project.active_branch]: ctx.timeline },
+          };
+          const created = createTimelineBranch(baseProj, safeName);
+          ctx.project = created;
+          ctx.timeline = JSON.parse(JSON.stringify(created.branches[safeName]!)) as Timeline;
+          ctx.branchForked = safeName;
+          return finish({
+            ok: true,
+            label: `Created branch '${safeName}'`,
+            summary: `Switched active branch to ${safeName}`,
+            data: { ok: true, active_branch: safeName, branches: Object.keys(created.branches) },
+          });
+        }
+        if (action === "switch") {
+          if (!ctx.project.branches[safeName]) {
+            return finish({
+              ok: false,
+              label: `Branch '${safeName}' not found`,
+              summary: `Available: ${branchNames.join(", ")}`,
+              data: { ok: false, error: `Branch '${safeName}' does not exist.`, branches: branchNames },
+            });
+          }
+          ctx.project = { ...ctx.project, active_branch: safeName };
+          ctx.timeline = JSON.parse(JSON.stringify(ctx.project.branches[safeName]!)) as Timeline;
+          ctx.branchForked = safeName;
+          return finish({
+            ok: true,
+            label: `Switched to branch '${safeName}'`,
+            summary: `${round2(timelineDuration(ctx.timeline))}s timeline`,
+            data: { ok: true, active_branch: safeName },
+          });
+        }
+        return finish({
+          ok: false,
+          label: `Unknown branch action '${action}'`,
+          summary: "Use list, create, or switch",
+          data: { ok: false, error: "Supported actions: list, create, switch." },
         });
       }
 

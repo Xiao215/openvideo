@@ -166,6 +166,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: #0d0d10;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .topbar-left,
@@ -590,14 +592,14 @@ input[type="range"]::-webkit-slider-thumb:hover {
 /* Main 3-Column Studio Middle Row (with draggable right chat panel) */
 .studio-main {
   display: grid;
-  grid-template-columns: minmax(210px, 256px) minmax(280px, 1fr) 5px var(--right-panel-width, 356px);
+  grid-template-columns: minmax(210px, 248px) minmax(360px, 1fr) 5px var(--right-panel-width, 356px);
   min-height: 0;
   min-width: 0;
   overflow: hidden;
 }
 
 .studio-main.layout-medium {
-  grid-template-columns: minmax(280px, 1fr) 5px var(--right-panel-width, 356px);
+  grid-template-columns: minmax(320px, 1fr) 5px var(--right-panel-width, 356px);
 }
 
 .right-panel-resizer {
@@ -1569,6 +1571,22 @@ input[type="range"]::-webkit-slider-thumb:hover {
   overflow: visible;
   position: relative;
   z-index: 30;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.timeline-zone input,
+.timeline-zone textarea,
+.mediabin-drop-root input,
+.mediabin-drop-root textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.mediabin-drop-root,
+.canvas-zone {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .timeline-toolbar {
@@ -1684,6 +1702,20 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .track-label.track-accent-a2 {
   box-shadow: inset 2.5px 0 0 rgba(52, 211, 153, 0.85);
+}
+
+.track-label:hover {
+  background: #171920;
+  color: var(--text-1);
+}
+
+.track-label.track-muted {
+  color: var(--red) !important;
+  opacity: 0.92;
+}
+
+.track-label.track-locked {
+  background: rgba(251, 191, 36, 0.08);
 }
 
 .track-collapse-btn {

@@ -299,9 +299,13 @@ export async function chatCompletionText(
   if (!cfg.baseUrl.trim()) {
     throw new Error("OpenAI-compatible API Base URL is not configured.");
   }
+  const model = (opts?.modelOverride || cfg.model || "").trim();
+  if (!model) {
+    throw new Error("AI model is not configured. Pick a model in Settings.");
+  }
   const url = `${normalizeBaseUrl(cfg.baseUrl)}/chat/completions`;
   const payload = {
-    model: opts?.modelOverride || cfg.model || "sonnet",
+    model,
     messages,
     max_tokens: opts?.maxTokens ?? 3200,
   };
@@ -478,9 +482,13 @@ export async function chatCompletionWithTools(
   if (!cfg.baseUrl.trim()) {
     throw new Error("OpenAI-compatible API Base URL is not configured.");
   }
+  const model = (opts?.modelOverride || cfg.model || "").trim();
+  if (!model) {
+    throw new Error("AI model is not configured. Pick a model in Settings.");
+  }
   const url = `${normalizeBaseUrl(cfg.baseUrl)}/chat/completions`;
   const payload: Record<string, unknown> = {
-    model: opts?.modelOverride || cfg.model || "sonnet",
+    model,
     messages,
     max_tokens: opts?.maxTokens ?? 4096,
   };

@@ -1024,4 +1024,150 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(ctx.timeline.video_clips.some((c) => c.id === origClipId)).toBe(true);
     expect(JSON.stringify(lockedRes.data)).toContain("Track V1 is locked");
   });
+
+  it("supports batch_update, op aliases, V2 split, full track lock guards, and honest data.ok on edit_video_clips", async () => {
+    const proj = makeTestProject();
+    proj.assets.push({
+      ...proj.assets[0]!,
+      id: "v_broll",
+      filename: "Stock_City.mp4",
+      attribution: {
+        source: "pexels",
+        title: "Stock City",
+        creator: "StockCam",
+        license: "Pexels",
+        url: "https://example.com",
+      },
+      signals: { ...proj.assets[0]!.signals, speech_segments: [], transcript: null, transcript_words: [] },
+    });
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    // Add a sourced B-roll clip with audible volume, plus a V2 PiP clip
+    await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [
+        { op: "add", id: "c_broll", asset_id: "v_broll", duration: 4, volume: 0.7 },
+        { op: "add", id: "c_v2", asset_id: "v01", track: 2, timeline_start: 1, duration: 4 },
+      ],
+    });
+
+    // batch_update with filter="sourced_broll" mutes only sourced B-roll
+    const batchRes = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "batch_update", filter: "sourced_broll", volume: 0 }],
+    });
+    expect(batchRes.ok).toBe(true);
+    expect(ctx.timeline.video_clips.find((c) => c.id === "c_broll")?.volume).toBe(0);
+
+    // Split V2 clip directly by id
+    const splitV2 = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "split", id: "c_v2", split_time: 3 }],
+    });
+    expect(splitV2.ok).toBe(true);
+    expect(ctx.timeline.video_clips.filter((c) => c.track === 2).length).toBe(2);
+
+    // Locked V1 blocks split, duplicate, detach_audio, and reorder
+    ctx.timeline.track_states = { V1: { locked: true } };
+    const origV1Count = ctx.timeline.video_clips.filter((c) => c.track === 1).length;
+    const lockedOps = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [
+        { op: "split", split_time: 2 },
+        { op: "duplicate", id: ctx.timeline.video_clips[0]!.id },
+        { op: "detach_audio", id: ctx.timeline.video_clips[0]!.id },
+        { op: "reorder", order: ["c_broll", ctx.timeline.video_clips[0]!.id] },
+      ],
+    });
+    expect(ctx.timeline.video_clips.filter((c) => c.track === 1).length).toBe(origV1Count);
+    expect((lockedOps.data as { ok: boolean }).ok).toBe(false);
+
+    // Unlock and verify op alias "delete" + unknown op reporting
+    ctx.timeline.track_states = {};
+    const aliasAndBad = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [
+        { op: "delete", id: "c_broll" },
+        { op: "frobnicate", id: "c_v2" },
+      ],
+    });
+    expect(ctx.timeline.video_clips.some((c) => c.id === "c_broll")).toBe(false);
+    expect((aliasAndBad.data as { warnings?: string[] }).warnings?.some((w) => w.includes("frobnicate"))).toBe(true);
+  });
+
+  it("hardens edit_audio_and_style (missing update id, split/duplicate, stringified coercion, marker update) and manage_branches", async () => {
+    const proj = makeTestProject();
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+    ctx.timeline.audio_clips = [
+      {
+        id: "au01",
+        asset_id: "a01",
+        track: 2,
+        timeline_start: 0,
+        duration: 10,
+        source_in: 0,
+        volume: 0.5,
+        fade_in: 0.5,
+        fade_out: 0.5,
+        duck_under_speech: true,
+      },
+    ];
+
+    // Update with non-existent ID must warn and NOT duplicate
+    const badUpd = await executeDirectorTool(ctx, "edit_audio_and_style", {
+      audio_ops: [{ op: "update", id: "missing_audio", volume: 0.2 }],
+    });
+    expect(ctx.timeline.audio_clips.length).toBe(1);
+    expect((badUpd.data as { warnings?: string[] }).warnings?.some((w) => w.includes("missing_audio"))).toBe(true);
+
+    // Split + duplicate audio, coerce stringified style values, add & update marker
+    const res = await executeDirectorTool(ctx, "edit_audio_and_style", {
+      audio_ops: [
+        { op: "split", id: "au01", split_time: 4 },
+        { op: "duplicate", id: "au01", timeline_start: 10 },
+      ],
+      style: { letterbox: "true", film_grain: "0.25", sound_fx: "false" },
+      marker_ops: [
+        { op: "add", id: "m1", time: 2, label: "Intro", kind: "chapter" },
+        { op: "update", id: "m1", label: "Cold Open", time: 2.5 },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    expect(ctx.timeline.audio_clips.length).toBe(3);
+    expect(ctx.timeline.letterbox).toBe(true);
+    expect(ctx.timeline.film_grain).toBe(0.25);
+    expect(ctx.timeline.sound_fx).toBe(false);
+    expect(ctx.timeline.markers[0]?.label).toBe("Cold Open");
+    expect(ctx.timeline.markers[0]?.time).toBe(2.5);
+
+    // manage_branches: create, list, switch
+    const created = await executeDirectorTool(ctx, "manage_branches", {
+      action: "create",
+      branch_name: "alt_cut",
+    });
+    expect(created.ok).toBe(true);
+    expect(ctx.project.active_branch).toBe("alt_cut");
+    expect(ctx.project.branches.alt_cut).toBeDefined();
+
+    const listed = await executeDirectorTool(ctx, "manage_branches", { action: "list" });
+    expect((listed.data as { branches: Array<{ name: string }> }).branches.map((b) => b.name)).toContain("alt_cut");
+
+    const switched = await executeDirectorTool(ctx, "manage_branches", {
+      action: "switch",
+      branch_name: "main",
+    });
+    expect(switched.ok).toBe(true);
+    expect(ctx.project.active_branch).toBe("main");
+  });
 });

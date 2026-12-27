@@ -1,4 +1,4 @@
-import { applyInlineRangeEdit, summarizeMediaForPrompt, type InlineEditOptions } from "./agent";
+import { summarizeMediaForPrompt, type InlineEditOptions } from "./agent";
 import {
   buildCompactTimelineOverview,
   buildDirectorToolDefinitions,
@@ -171,6 +171,30 @@ TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
 ${COMPACT_FX_GUIDE}${jsonModeBlock}`;
 }
 
+/**
+ * Prune earlier mid-loop preview frame captures from conversation history before attaching
+ * fresh frames so multi-step loops don't compound base64 image tokens across steps.
+ */
+function pruneStalePreviewFrameMessages(messages: ChatMessage[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role !== "user" || !Array.isArray(m.content)) continue;
+    const firstText = m.content.find((p) => p.type === "text")?.text ?? "";
+    if (
+      firstText.startsWith("Here are the live rendered preview frames you requested.") ||
+      firstText.includes("Inspect rendered frames below:")
+    ) {
+      const timestamps = m.content
+        .filter((p) => p.type === "text" && /^Frame @ /.test(p.text))
+        .map((p) => (p.type === "text" ? p.text.replace(/:$/, "") : ""))
+        .join(", ");
+      messages[i] = {
+        role: "user",
+        content: `[Earlier preview frames pruned (${timestamps || "superseded"}) — see latest rendered frames below.]`,
+      };
+    }
+  }
+}
 function parseToolArgs(raw: string): Record<string, unknown> {
   const trimmed = (raw || "").trim();
   if (!trimmed) return {};
@@ -385,6 +409,11 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
 
       if (resp.toolCalls.length === 0) {
         finalReply = resp.content.trim();
+        if (!finalReply && step === 0 && ctx.toolLog.length === 0) {
+          // Proxy returned empty text with 0 tool calls on pass 1 -> seamlessly retry via modern JSON-tool loop!
+          useJsonMode = true;
+          usedFallbackMode = "json_tools";
+        }
         break;
       }
 
@@ -434,6 +463,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
               .join(", ")}), omitted because this model is text-only. Continue using timeline metadata & linter output, or finish with your concise reply.`,
           });
         } else {
+          pruneStalePreviewFrameMessages(messages);
           const frameParts: ChatContentPart[] = [
             {
               type: "text",
@@ -555,6 +585,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       }
 
       if (stepFrames.length > 0 && !shouldStop && visionSupportCache.get(cacheKey) !== false) {
+        pruneStalePreviewFrameMessages(messages);
         const parts: ChatContentPart[] = [
           { type: "text", text: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nInspect rendered frames below:` },
           ...stepFrames.flatMap((fr): ChatContentPart[] => [
@@ -638,29 +669,6 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       thought: reasoningParts.join("\n\n").trim() || undefined,
       toolLog: ctx.toolLog,
       usedFallbackMode,
-    };
-  }
-
-  // Only fall back to legacy single-shot applyInlineRangeEdit if the provider returned an empty reply with 0 tools!
-  if (
-    diff.hunks.length === 0 &&
-    ctx.toolLog.length === 0 &&
-    !ctx.branchForked &&
-    !ctx.highlights?.length &&
-    !finalReply.trim()
-  ) {
-    const legacy = await applyInlineRangeEdit(cfg, ctx.project, instruction, range, pin, options);
-    return {
-      mode: legacy.mode,
-      project: ctx.project,
-      proposed: legacy.proposed,
-      diff: legacy.diff,
-      reply: legacy.reply,
-      thought: [reasoningParts.join("\n\n"), legacy.thought || ""].filter(Boolean).join("\n\n").trim() || undefined,
-      clarify: legacy.clarify,
-      proposal: legacy.proposal,
-      toolLog: ctx.toolLog,
-      usedFallbackMode: "legacy_single_shot",
     };
   }
 

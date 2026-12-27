@@ -128,6 +128,7 @@ interface TimelinePanelProps {
   onLutPresetChange?: (lut: LutPreset) => void;
   onAddAdjustmentLayer?: (atTime: number) => void;
   onToggleTrackMute?: (trackKey: string) => void;
+  onToggleTrackLock?: (trackKey: string) => void;
   onToggleLetterbox: () => void;
   onToggleVignette: () => void;
   onToggleGrain: () => void;
@@ -202,6 +203,7 @@ export function TimelinePanel({
   onLutPresetChange,
   onAddAdjustmentLayer,
   onToggleTrackMute,
+  onToggleTrackLock,
   onToggleLetterbox,
   onToggleVignette,
   onToggleGrain,
@@ -770,18 +772,37 @@ export function TimelinePanel({
           setSelectedOverlayId(null);
           window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Deleted graphic" }));
         } else if (audioSelected) {
-          const targetId =
-            (selectedAudioId && timeline?.audio_clips.some((a) => a.id === selectedAudioId)
-              ? selectedAudioId
+          const targetClip =
+            (selectedAudioId
+              ? timeline?.audio_clips.find((a) => a.id === selectedAudioId)
               : undefined) ??
-            timeline?.audio_clips.find((a) => a.track === 2)?.id ??
-            timeline?.audio_clips[0]?.id;
-          if (targetId) {
+            timeline?.audio_clips.find((a) => a.track === 2) ??
+            timeline?.audio_clips[0];
+          if (targetClip) {
+            const aKey = `A${targetClip.track}`;
+            if (timeline?.track_states?.[aKey]?.locked) {
+              e.preventDefault();
+              window.dispatchEvent(
+                new CustomEvent("cutgraph:toast", {
+                  detail: `Track ${aKey} is locked — right-click ${aKey} header to unlock`,
+                })
+              );
+              return;
+            }
             e.preventDefault();
-            onDeleteAudio(targetId);
+            onDeleteAudio(targetClip.id);
             setAudioSelected(false);
             setSelectedAudioId(null);
-            window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Removed soundtrack clip" }));
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail:
+                  targetClip.track === 1
+                    ? "Removed voiceover clip"
+                    : targetClip.track >= 3
+                    ? "Removed audio clip"
+                    : "Removed soundtrack clip",
+              })
+            );
           }
         }
       }
@@ -917,11 +938,49 @@ export function TimelinePanel({
         : timeline?.audio_clips.slice(0, 1) ?? [],
     [resolvedAudioLanes.a2, a1AudioClips.length, extraAudioTracks.length, timeline?.audio_clips]
   );
+  const isTrackLocked = (trackKey: string): boolean =>
+    Boolean(timeline?.track_states?.[trackKey]?.locked);
+
+  const guardTrackLock = (trackKey: string): boolean => {
+    if (!isTrackLocked(trackKey)) return false;
+    window.dispatchEvent(
+      new CustomEvent("cutgraph:toast", {
+        detail: `Track ${trackKey} is locked — right-click ${trackKey} header to unlock`,
+      })
+    );
+    return true;
+  };
+
+  const handleTrackHeaderClick = (trackKey: string, e: React.MouseEvent) => {
+    if (e.shiftKey && onToggleTrackLock) {
+      onToggleTrackLock(trackKey);
+      return;
+    }
+    onToggleTrackMute?.(trackKey);
+  };
+
+  const handleTrackHeaderContextMenu = (trackKey: string, e: React.MouseEvent) => {
+    if (!onToggleTrackLock) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onToggleTrackLock(trackKey);
+  };
+
+  const trackHeaderTooltip = (label: string, muted: boolean, locked: boolean): string => {
+    const parts: string[] = [];
+    if (onToggleTrackMute) parts.push(`Click to ${muted ? "unmute" : "mute"} ${label}`);
+    if (onToggleTrackLock) parts.push(`Right-click to ${locked ? "unlock" : "lock"}`);
+    return parts.length > 0 ? parts.join(" · ") : label;
+  };
+
   const primaryAudio = useMemo(
     () =>
-      (selectedAudioId ? a2AudioClips.find((a) => a.id === selectedAudioId) : undefined) ??
-      a2AudioClips[0],
-    [a2AudioClips, selectedAudioId]
+      (selectedAudioId
+        ? (timeline?.audio_clips ?? []).find((a) => a.id === selectedAudioId)
+        : undefined) ??
+      a2AudioClips[0] ??
+      timeline?.audio_clips[0],
+    [timeline?.audio_clips, a2AudioClips, selectedAudioId]
   );
   const audioAsset = useMemo(
     () => (primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined),
@@ -2537,13 +2596,25 @@ export function TimelinePanel({
         </div>
       )}
 
-      {audioSelected && primaryAudio && !selectedClip && !selectedOverlay && (
+      {audioSelected && primaryAudio && !selectedClip && !selectedOverlay && (() => {
+        const isDetachedOrExtra =
+          audioAsset?.kind === "video" ||
+          primaryAudio.track >= 3 ||
+          extraAudioTracks.some((t) => t.clips.some((c) => c.id === primaryAudio.id));
+        const isVoClip = !isDetachedOrExtra && primaryAudio.track === 1;
+        return (
         <div className="inspector-bar" data-testid="audio-inspector-bar">
-          <span style={{ fontWeight: 600, color: "var(--green)" }}>
-            ♪ {audioAsset?.filename ?? primaryAudio.asset_id}
+          <span
+            style={{
+              fontWeight: 600,
+              color: isVoClip ? "#38bdf8" : "var(--green)",
+            }}
+          >
+            {isVoClip ? "🎙 " : isDetachedOrExtra ? "🔊 " : "♪ "}
+            {audioAsset?.filename ?? primaryAudio.asset_id}
           </span>
           <StudioSelect
-            ariaLabel="Music volume"
+            ariaLabel={isVoClip ? "Voiceover volume" : isDetachedOrExtra ? "Clip audio volume" : "Music volume"}
             prefix="Vol:"
             direction="up"
             minMenuWidth={110}
@@ -2692,10 +2763,22 @@ export function TimelinePanel({
           <button
             className="btn btn-red btn-sm"
             onClick={() => {
+              const resolvedTrackKey =
+                extraAudioTracks.find((t) => t.clips.some((c) => c.id === primaryAudio.id))
+                  ? `A${extraAudioTracks.find((t) => t.clips.some((c) => c.id === primaryAudio.id))!.track}`
+                  : `A${primaryAudio.track}`;
+              if (guardTrackLock(resolvedTrackKey)) return;
               onDeleteAudio(primaryAudio.id);
               setAudioSelected(false);
+              setSelectedAudioId(null);
             }}
-            title="Remove music track"
+            title={
+              isVoClip
+                ? "Remove voiceover clip"
+                : isDetachedOrExtra
+                ? "Remove audio clip"
+                : "Remove music track"
+            }
           >
             <Trash2 size={11} />
           </button>
@@ -2708,7 +2791,8 @@ export function TimelinePanel({
             <X size={11} />
           </button>
         </div>
-      )}
+        );
+      })()}
 
       <div
         ref={timelineBodyRef}
@@ -3098,15 +3182,17 @@ export function TimelinePanel({
             {extraVideoTracks.map(({ track, clips: tClips }) => {
               const tKey = `V${track}`;
               const isMuted = Boolean(timeline?.track_states?.[tKey]?.muted);
+              const isLocked = Boolean(timeline?.track_states?.[tKey]?.locked);
               return (
                 <div className="track-row" key={tKey} style={{ height: 34, opacity: isMuted ? 0.45 : 1 }}>
                   <div
-                    className="track-label track-accent-v2"
-                    style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
-                    title={onToggleTrackMute ? `Click to ${isMuted ? "unmute" : "mute"} ${tKey}` : tKey}
-                    onClick={() => onToggleTrackMute?.(tKey)}
+                    className={`track-label track-accent-v2${isMuted ? " track-muted" : ""}${isLocked ? " track-locked" : ""}`}
+                    style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                    title={trackHeaderTooltip(tKey, isMuted, isLocked)}
+                    onClick={(e) => handleTrackHeaderClick(tKey, e)}
+                    onContextMenu={(e) => handleTrackHeaderContextMenu(tKey, e)}
                   >
-                    {tKey}{isMuted ? " ×" : ""}
+                    {tKey}{isMuted ? " ×" : ""}{isLocked ? " 🔒" : ""}
                   </div>
                   <div
                     className="track-lane"
@@ -3115,26 +3201,82 @@ export function TimelinePanel({
                     onPointerMove={handleEmptyLanePointerMove}
                     onPointerUp={handleEmptyLanePointerUp}
                   >
-                    {tClips.map((clip) => (
+                    {tClips.map((clip) => {
+                      const isLiveExtra = liveV2?.id === clip.id;
+                      const dispStart = isLiveExtra ? liveV2.start : clip.timeline_start;
+                      const dispDur = isLiveExtra ? liveV2.duration : clip.duration;
+                      return (
                       <div
                         key={clip.id}
                         className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
                         style={{
-                          left: clip.timeline_start * pxPerSec,
-                          width: Math.max(14, clip.duration * pxPerSec - 2),
+                          left: dispStart * pxPerSec,
+                          width: Math.max(14, dispDur * pxPerSec - 2),
                           background: clip.is_adjustment_layer
-                            ? "linear-gradient(180deg, rgba(168, 85, 247, 0.24), rgba(126, 34, 206, 0.14))"
+                            ? isLiveExtra
+                              ? "linear-gradient(180deg, rgba(168, 85, 247, 0.36), rgba(126, 34, 206, 0.24))"
+                              : "linear-gradient(180deg, rgba(168, 85, 247, 0.24), rgba(126, 34, 206, 0.14))"
+                            : isLiveExtra
+                            ? "rgba(245, 182, 66, 0.28)"
                             : "rgba(245, 182, 66, 0.16)",
                           borderColor: clip.is_adjustment_layer
                             ? "rgba(192, 132, 252, 0.55)"
                             : "rgba(245, 182, 66, 0.42)",
+                          cursor: isLocked ? "not-allowed" : isLiveExtra ? "grabbing" : "grab",
+                          zIndex: isLiveExtra ? 10 : undefined,
                         }}
+                        title="Click to inspect · Drag horizontally to reposition · Drag right edge to resize · Right-click for options"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (v2DidDragRef.current) {
+                            v2DidDragRef.current = false;
+                            return;
+                          }
                           setSelectedOverlayId(null);
                           setAudioSelected(false);
                           onSelectClip(clip.id);
                           onSeek(clip.timeline_start + 0.05);
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSelectedOverlayId(null);
+                          setAudioSelected(false);
+                          onSelectClip(clip.id);
+                          setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
+                        }}
+                        onPointerDown={(e) => {
+                          if ((e.target as HTMLElement).dataset.resize === "1") return;
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          if (guardTrackLock(tKey)) return;
+                          v2DidDragRef.current = false;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          v2DragRef.current = { clip, mode: "move", startX: e.clientX };
+                        }}
+                        onPointerMove={(e) => {
+                          const drag = v2DragRef.current;
+                          if (!drag || drag.mode !== "move" || drag.clip.id !== clip.id) return;
+                          if (Math.abs(e.clientX - drag.startX) > 4) v2DidDragRef.current = true;
+                          const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                          const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.clip.timeline_start + deltaSec));
+                          const snap = snapTime(rawStart);
+                          setSnapGuideTime(snap.snapped ? snap.time : null);
+                          setLiveV2({ id: clip.id, start: snap.time, duration: drag.clip.duration });
+                        }}
+                        onPointerUp={(e) => {
+                          const drag = v2DragRef.current;
+                          v2DragRef.current = null;
+                          setLiveV2(null);
+                          setSnapGuideTime(null);
+                          if (!drag || drag.mode !== "move") return;
+                          const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                          if (Math.abs(deltaSec) > 0.08) {
+                            v2DidDragRef.current = true;
+                            const rawStart = Math.max(0, Math.min(totalDur - 0.5, drag.clip.timeline_start + deltaSec));
+                            const snap = snapTime(rawStart);
+                            onUpdateClip({ ...drag.clip, timeline_start: Math.round(snap.time * 10) / 10 });
+                          }
                         }}
                       >
                         <span
@@ -3142,9 +3284,49 @@ export function TimelinePanel({
                           style={{ color: clip.is_adjustment_layer ? "#d8b4fe" : "var(--amber)" }}
                         >
                           {clip.is_adjustment_layer ? `ADJ · ${clip.label || "Grade"}` : clip.label || clip.asset_id}
+                          {isLiveExtra ? ` (${dispStart.toFixed(1)}s · ${dispDur.toFixed(1)}s)` : ""}
                         </span>
+                        <div
+                          data-resize="1"
+                          className="v2-resize-handle"
+                          title={`Drag right edge to resize ${tKey} clip duration`}
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (guardTrackLock(tKey)) return;
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            v2DragRef.current = { clip, mode: "resize", startX: e.clientX };
+                          }}
+                          onPointerMove={(e) => {
+                            const drag = v2DragRef.current;
+                            if (!drag || drag.mode !== "resize" || drag.clip.id !== clip.id) return;
+                            e.stopPropagation();
+                            const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                            const rawEnd = drag.clip.timeline_start + Math.max(0.6, drag.clip.duration + deltaSec);
+                            const snap = snapTime(rawEnd, drag.clip.timeline_start + drag.clip.duration);
+                            setSnapGuideTime(snap.snapped ? snap.time : null);
+                            const nextDur = Math.max(0.6, Math.round((snap.time - drag.clip.timeline_start) * 10) / 10);
+                            setLiveV2({ id: clip.id, start: drag.clip.timeline_start, duration: nextDur });
+                          }}
+                          onPointerUp={(e) => {
+                            e.stopPropagation();
+                            const drag = v2DragRef.current;
+                            v2DragRef.current = null;
+                            setLiveV2(null);
+                            setSnapGuideTime(null);
+                            if (!drag || drag.mode !== "resize") return;
+                            const deltaSec = (e.clientX - drag.startX) / pxPerSec;
+                            if (Math.abs(deltaSec) > 0.08) {
+                              const rawEnd = drag.clip.timeline_start + Math.max(0.6, drag.clip.duration + deltaSec);
+                              const snap = snapTime(rawEnd, drag.clip.timeline_start + drag.clip.duration);
+                              const nextDur = Math.max(0.6, Math.round((snap.time - drag.clip.timeline_start) * 10) / 10);
+                              onUpdateClip({ ...drag.clip, duration: nextDur });
+                            }
+                          }}
+                        />
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -3156,10 +3338,11 @@ export function TimelinePanel({
               return (
             <div className="track-row" style={{ height: v2.length > 0 ? 38 : 28, opacity: v2Muted ? 0.45 : 1 }}>
               <div
-                className="track-label track-accent-v2"
-                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
-                title={onToggleTrackMute ? `Click to ${v2Muted ? "unmute" : "mute"} V2${v2Locked ? " (Locked)" : ""}` : "V2"}
-                onClick={() => onToggleTrackMute?.("V2")}
+                className={`track-label track-accent-v2${v2Muted ? " track-muted" : ""}${v2Locked ? " track-locked" : ""}`}
+                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                title={trackHeaderTooltip("V2", v2Muted, v2Locked)}
+                onClick={(e) => handleTrackHeaderClick("V2", e)}
+                onContextMenu={(e) => handleTrackHeaderContextMenu("V2", e)}
               >
                 V2{v2Muted ? " ×" : ""}{v2Locked ? " 🔒" : ""}
               </div>
@@ -3244,7 +3427,9 @@ export function TimelinePanel({
                         }}
                         onPointerDown={(e) => {
                           if ((e.target as HTMLElement).dataset.resize === "1") return;
+                          if (e.button !== 0) return;
                           e.stopPropagation();
+                          if (guardTrackLock("V2")) return;
                           v2DidDragRef.current = false;
                           e.currentTarget.setPointerCapture(e.pointerId);
                           v2DragRef.current = { clip, mode: "move", startX: e.clientX };
@@ -3337,6 +3522,7 @@ export function TimelinePanel({
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
                             e.stopPropagation();
+                            if (guardTrackLock("V2")) return;
                             e.currentTarget.setPointerCapture(e.pointerId);
                             v2DragRef.current = { clip, mode: "resize", startX: e.clientX };
                           }}
@@ -3381,10 +3567,11 @@ export function TimelinePanel({
               return (
             <div className="track-row" style={{ height: 66, opacity: v1Muted ? 0.45 : 1 }}>
               <div
-                className="track-label track-accent-v1"
-                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
-                title={onToggleTrackMute ? `Click to ${v1Muted ? "unmute" : "mute"} V1${v1Locked ? " (Locked)" : ""}` : "V1"}
-                onClick={() => onToggleTrackMute?.("V1")}
+                className={`track-label track-accent-v1${v1Muted ? " track-muted" : ""}${v1Locked ? " track-locked" : ""}`}
+                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                title={trackHeaderTooltip("V1", v1Muted, v1Locked)}
+                onClick={(e) => handleTrackHeaderClick("V1", e)}
+                onContextMenu={(e) => handleTrackHeaderContextMenu("V1", e)}
               >
                 V1{v1Muted ? " ×" : ""}{v1Locked ? " 🔒" : ""}
               </div>
@@ -3470,13 +3657,15 @@ export function TimelinePanel({
                         zIndex: isTrimmingThis ? 9 : undefined,
                       }}
                       title={`${clip.label || asset?.filename || clip.asset_id} · ${dispDuration.toFixed(1)}s`}
-                      draggable={!hunk && !liveTrim}
+                      draggable={!hunk && !liveTrim && !v1Locked}
                       onDragStart={(e) => {
                         if (
                           hunk ||
+                          v1Locked ||
                           trimDragRef.current ||
                           (e.target as HTMLElement).closest("[data-trim-handle='1']")
                         ) {
+                          if (v1Locked) guardTrackLock("V1");
                           e.preventDefault();
                           return;
                         }
@@ -3712,6 +3901,7 @@ export function TimelinePanel({
                           onPointerDown={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            if (guardTrackLock("V1")) return;
                             e.currentTarget.setPointerCapture(e.pointerId);
                             trimDragRef.current = {
                               clipId: clip.id,
@@ -3775,6 +3965,7 @@ export function TimelinePanel({
                           onPointerDown={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            if (guardTrackLock("V1")) return;
                             e.currentTarget.setPointerCapture(e.pointerId);
                             trimDragRef.current = {
                               clipId: clip.id,
@@ -3941,10 +4132,11 @@ export function TimelinePanel({
               return (
               <div className="track-row" style={{ height: 42, opacity: a1Muted ? 0.45 : 1 }}>
                 <div
-                  className="track-label track-accent-a1"
-                  style={{ color: "#38bdf8", cursor: onToggleTrackMute ? "pointer" : undefined }}
-                  title={onToggleTrackMute ? `Click to ${a1Muted ? "unmute" : "mute"} A1 VO${a1Locked ? " (Locked)" : ""}` : "A1 VO"}
-                  onClick={() => onToggleTrackMute?.("A1")}
+                  className={`track-label track-accent-a1${a1Muted ? " track-muted" : ""}${a1Locked ? " track-locked" : ""}`}
+                  style={{ color: "#38bdf8", cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                  title={trackHeaderTooltip("A1 VO", a1Muted, a1Locked)}
+                  onClick={(e) => handleTrackHeaderClick("A1", e)}
+                  onContextMenu={(e) => handleTrackHeaderContextMenu("A1", e)}
                 >
                   A1 VO{a1Muted ? " ×" : ""}{a1Locked ? " 🔒" : ""}
                 </div>
@@ -3960,34 +4152,47 @@ export function TimelinePanel({
                     const a1Asset = assetById(assets, a1Clip.asset_id);
                     if (!a1Asset) return null;
                     const isDetachedVideo = a1Asset.kind === "video";
+                    const isSelectedA1 = audioSelected && primaryAudio?.id === a1Clip.id;
                     const effStart =
                       liveA1Move && liveA1Move.id === a1Clip.id
                         ? liveA1Move.start
                         : a1Clip.timeline_start;
+                    const clipWidthPx = Math.max(48, a1Clip.duration * pxPerSec);
+                    const isNarrowAudio = clipWidthPx < 92;
                     return (
                       <div
                         key={a1Clip.id}
-                        className="clip-block"
+                        className={`clip-block${isSelectedA1 ? " selected" : ""}`}
                         data-testid={`a1-audio-clip-${a1Clip.id}`}
                         style={{
                           left: effStart * pxPerSec,
-                          width: Math.max(48, a1Clip.duration * pxPerSec),
+                          width: clipWidthPx,
                           top: 2,
                           bottom: 2,
                           background: isDetachedVideo
                             ? "linear-gradient(180deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.16))"
                             : "linear-gradient(180deg, rgba(56, 189, 248, 0.2), rgba(14, 116, 144, 0.14))",
-                          borderColor: isDetachedVideo
+                          borderColor: isSelectedA1
+                            ? "#38bdf8"
+                            : isDetachedVideo
                             ? "rgba(52, 211, 153, 0.48)"
                             : "rgba(56, 189, 248, 0.45)",
                           padding: 0,
                           overflow: "hidden",
-                          cursor: "grab",
+                          cursor: a1Locked ? "not-allowed" : "grab",
                         }}
-                        title={`${isDetachedVideo ? "Detached Audio" : "Voiceover"}: ${a1Asset.filename} (${a1Clip.duration.toFixed(1)}s) · Drag to slip · Right-click for options`}
+                        title={`${isDetachedVideo ? "Detached Audio" : "Voiceover"}: ${a1Asset.filename} (${a1Clip.duration.toFixed(1)}s) · Click to inspect · Drag to slip · Right-click for options`}
                         onPointerDown={(e) => {
                           if (e.button !== 0) return;
                           e.stopPropagation();
+                          if (a1Locked) {
+                            onSelectClip(null);
+                            setSelectedOverlayId(null);
+                            setSelectedAudioId(a1Clip.id);
+                            setAudioSelected(true);
+                            guardTrackLock("A1");
+                            return;
+                          }
                           a1DragRef.current = {
                             clip: a1Clip,
                             startX: e.clientX,
@@ -4019,17 +4224,27 @@ export function TimelinePanel({
                               ...a1Clip,
                               timeline_start: Math.max(0, Math.round(snap.time * 100) / 100),
                             });
+                          } else {
+                            onSelectClip(null);
+                            setSelectedOverlayId(null);
+                            setSelectedAudioId(a1Clip.id);
+                            setAudioSelected(true);
+                            onSeek(a1Clip.timeline_start + 0.05);
                           }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          onSelectClip(null);
+                          setSelectedOverlayId(null);
+                          setSelectedAudioId(a1Clip.id);
+                          setAudioSelected(true);
                           setCtxMenu({ kind: "audio", audio: a1Clip, x: e.clientX, y: e.clientY });
                         }}
                       >
                         <AudioWaveformCanvas
                           audioUrl={mediaUrl(a1Asset.path)}
-                          widthPx={Math.max(48, a1Clip.duration * pxPerSec)}
+                          widthPx={clipWidthPx}
                           heightPx={36}
                           sourceIn={a1Clip.source_in}
                           duration={a1Clip.duration}
@@ -4039,7 +4254,7 @@ export function TimelinePanel({
                         <span
                           style={{
                             position: "absolute",
-                            left: 6,
+                            left: isNarrowAudio ? 4 : 6,
                             bottom: 3,
                             display: "inline-flex",
                             alignItems: "center",
@@ -4048,10 +4263,10 @@ export function TimelinePanel({
                             fontWeight: 600,
                             color: isDetachedVideo ? "#d1fae5" : "#e0f2fe",
                             background: "rgba(7, 13, 24, 0.78)",
-                            padding: "2px 6px",
+                            padding: isNarrowAudio ? "1px 4px" : "2px 6px",
                             borderRadius: 4,
                             pointerEvents: "none",
-                            maxWidth: "calc(100% - 12px)",
+                            maxWidth: "calc(100% - 8px)",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
@@ -4063,7 +4278,9 @@ export function TimelinePanel({
                             <Mic size={10} strokeWidth={2.2} style={{ color: "#38bdf8", flexShrink: 0 }} />
                           )}
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {a1Asset.filename} · {a1Clip.duration.toFixed(1)}s
+                            {isNarrowAudio
+                              ? `${a1Clip.duration.toFixed(1)}s`
+                              : `${a1Asset.filename} · ${a1Clip.duration.toFixed(1)}s`}
                           </span>
                         </span>
                       </div>
@@ -4080,10 +4297,11 @@ export function TimelinePanel({
               return (
             <div className="track-row" style={{ height: 54, opacity: a2Muted ? 0.45 : 1 }}>
               <div
-                className="track-label track-accent-a2"
-                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
-                title={onToggleTrackMute ? `Click to ${a2Muted ? "unmute" : "mute"} A2 ♪${a2Locked ? " (Locked)" : ""}` : "A2 ♪"}
-                onClick={() => onToggleTrackMute?.("A2")}
+                className={`track-label track-accent-a2${a2Muted ? " track-muted" : ""}${a2Locked ? " track-locked" : ""}`}
+                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                title={trackHeaderTooltip("A2 ♪", a2Muted, a2Locked)}
+                onClick={(e) => handleTrackHeaderClick("A2", e)}
+                onContextMenu={(e) => handleTrackHeaderContextMenu("A2", e)}
               >
                 A2 ♪{a2Muted ? " ×" : ""}{a2Locked ? " 🔒" : ""}
               </div>
@@ -4133,6 +4351,7 @@ export function TimelinePanel({
                   ) => {
                     e.stopPropagation();
                     e.preventDefault();
+                    if (guardTrackLock("A2")) return;
                     e.currentTarget.setPointerCapture(e.pointerId);
                     a2ControlDragRef.current = {
                       id: a2Clip.id,
@@ -4401,6 +4620,7 @@ export function TimelinePanel({
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           e.preventDefault();
+                          if (guardTrackLock("A2")) return;
                           e.currentTarget.setPointerCapture(e.pointerId);
                           const maxDur =
                             a2Asset && a2Asset.duration_sec > 0
@@ -4472,10 +4692,11 @@ export function TimelinePanel({
               return (
               <div key={`a-track-${aTrack}`} className="track-row" style={{ height: 42, opacity: aMuted ? 0.45 : 1 }}>
                 <div
-                  className="track-label track-accent-a2"
-                  style={{ color: "#34d399", cursor: onToggleTrackMute ? "pointer" : undefined }}
-                  title={onToggleTrackMute ? `Click to ${aMuted ? "unmute" : "mute"} ${tKey}${aLocked ? " (Locked)" : ""}` : tKey}
-                  onClick={() => onToggleTrackMute?.(tKey)}
+                  className={`track-label track-accent-a2${aMuted ? " track-muted" : ""}${aLocked ? " track-locked" : ""}`}
+                  style={{ color: "#34d399", cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
+                  title={trackHeaderTooltip(tKey, aMuted, aLocked)}
+                  onClick={(e) => handleTrackHeaderClick(tKey, e)}
+                  onContextMenu={(e) => handleTrackHeaderContextMenu(tKey, e)}
                 >
                   {tKey}{aMuted ? " ×" : ""}{aLocked ? " 🔒" : ""}
                 </div>
@@ -4490,31 +4711,42 @@ export function TimelinePanel({
                   {extraClips.map((aClip) => {
                     const aAsset = assetById(assets, aClip.asset_id);
                     if (!aAsset) return null;
+                    const isSelectedExtra = audioSelected && primaryAudio?.id === aClip.id;
                     const effStart =
                       liveA1Move && liveA1Move.id === aClip.id
                         ? liveA1Move.start
                         : aClip.timeline_start;
+                    const clipWidthPx = Math.max(48, aClip.duration * pxPerSec);
+                    const isNarrowAudio = clipWidthPx < 92;
                     return (
                       <div
                         key={aClip.id}
-                        className="clip-block"
+                        className={`clip-block${isSelectedExtra ? " selected" : ""}`}
                         data-testid={`a${aTrack}-audio-clip-${aClip.id}`}
                         style={{
                           left: effStart * pxPerSec,
-                          width: Math.max(48, aClip.duration * pxPerSec),
+                          width: clipWidthPx,
                           top: 2,
                           bottom: 2,
                           background:
                             "linear-gradient(180deg, rgba(16, 185, 129, 0.22), rgba(6, 95, 70, 0.16))",
-                          borderColor: "rgba(52, 211, 153, 0.48)",
+                          borderColor: isSelectedExtra ? "#34d399" : "rgba(52, 211, 153, 0.48)",
                           padding: 0,
                           overflow: "hidden",
-                          cursor: "grab",
+                          cursor: aLocked ? "not-allowed" : "grab",
                         }}
-                        title={`Detached Audio: ${aAsset.filename} (${aClip.duration.toFixed(1)}s) · Drag to slip · Right-click for options`}
+                        title={`Detached Audio: ${aAsset.filename} (${aClip.duration.toFixed(1)}s) · Click to inspect · Drag to slip · Right-click for options`}
                         onPointerDown={(e) => {
                           if (e.button !== 0) return;
                           e.stopPropagation();
+                          if (aLocked) {
+                            onSelectClip(null);
+                            setSelectedOverlayId(null);
+                            setSelectedAudioId(aClip.id);
+                            setAudioSelected(true);
+                            guardTrackLock(tKey);
+                            return;
+                          }
                           a1DragRef.current = {
                             clip: aClip,
                             startX: e.clientX,
@@ -4547,17 +4779,27 @@ export function TimelinePanel({
                               track: aTrack,
                               timeline_start: Math.max(0, Math.round(snap.time * 100) / 100),
                             });
+                          } else {
+                            onSelectClip(null);
+                            setSelectedOverlayId(null);
+                            setSelectedAudioId(aClip.id);
+                            setAudioSelected(true);
+                            onSeek(aClip.timeline_start + 0.05);
                           }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          onSelectClip(null);
+                          setSelectedOverlayId(null);
+                          setSelectedAudioId(aClip.id);
+                          setAudioSelected(true);
                           setCtxMenu({ kind: "audio", audio: aClip, x: e.clientX, y: e.clientY });
                         }}
                       >
                         <AudioWaveformCanvas
                           audioUrl={mediaUrl(aAsset.path)}
-                          widthPx={Math.max(48, aClip.duration * pxPerSec)}
+                          widthPx={clipWidthPx}
                           heightPx={36}
                           sourceIn={aClip.source_in}
                           duration={aClip.duration}
@@ -4567,7 +4809,7 @@ export function TimelinePanel({
                         <span
                           style={{
                             position: "absolute",
-                            left: 6,
+                            left: isNarrowAudio ? 4 : 6,
                             bottom: 3,
                             display: "inline-flex",
                             alignItems: "center",
@@ -4576,10 +4818,10 @@ export function TimelinePanel({
                             fontWeight: 600,
                             color: "#d1fae5",
                             background: "rgba(7, 13, 24, 0.78)",
-                            padding: "2px 6px",
+                            padding: isNarrowAudio ? "1px 4px" : "2px 6px",
                             borderRadius: 4,
                             pointerEvents: "none",
-                            maxWidth: "calc(100% - 12px)",
+                            maxWidth: "calc(100% - 8px)",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
@@ -4587,7 +4829,9 @@ export function TimelinePanel({
                         >
                           <Volume2 size={10} strokeWidth={2.2} style={{ color: "#34d399", flexShrink: 0 }} />
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {aAsset.filename} · {aClip.duration.toFixed(1)}s
+                            {isNarrowAudio
+                              ? `${aClip.duration.toFixed(1)}s`
+                              : `${aAsset.filename} · ${aClip.duration.toFixed(1)}s`}
                           </span>
                         </span>
                       </div>
@@ -4713,6 +4957,11 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
+                  const tKey = `V${ctxMenu.clip.track}`;
+                  if (guardTrackLock(tKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   onSplitAtPlayhead();
                   setCtxMenu(null);
                 }}
@@ -4725,6 +4974,11 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
+                  const tKey = `V${ctxMenu.clip.track}`;
+                  if (guardTrackLock(tKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   onDuplicateClip(ctxMenu.clip.id);
                   setCtxMenu(null);
                 }}
@@ -4782,6 +5036,11 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item danger"
                 onClick={() => {
+                  const tKey = `V${ctxMenu.clip.track}`;
+                  if (guardTrackLock(tKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   onDeleteClip(ctxMenu.clip.id);
                   onSelectClip(null);
                   setCtxMenu(null);
@@ -4845,6 +5104,11 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
+                  const aKey = `A${ctxMenu.audio.track}`;
+                  if (guardTrackLock(aKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   onUpdateAudio({
                     ...ctxMenu.audio,
                     duck_under_speech: !ctxMenu.audio.duck_under_speech,
@@ -4861,10 +5125,16 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
+                  const aKey = `A${ctxMenu.audio.track}`;
+                  if (guardTrackLock(aKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   const v1End = v1.reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 10);
+                  const targetAsset = assetById(assets, ctxMenu.audio.asset_id);
                   const maxA =
-                    audioAsset && audioAsset.duration_sec > 0
-                      ? Math.max(1, audioAsset.duration_sec - ctxMenu.audio.source_in)
+                    targetAsset && targetAsset.duration_sec > 0
+                      ? Math.max(1, targetAsset.duration_sec - ctxMenu.audio.source_in)
                       : v1End;
                   onUpdateAudio({
                     ...ctxMenu.audio,
@@ -4881,13 +5151,25 @@ export function TimelinePanel({
                 type="button"
                 className="clip-context-item danger"
                 onClick={() => {
+                  const aKey = `A${ctxMenu.audio.track}`;
+                  if (guardTrackLock(aKey)) {
+                    setCtxMenu(null);
+                    return;
+                  }
                   onDeleteAudio(ctxMenu.audio.id);
                   setAudioSelected(false);
+                  setSelectedAudioId(null);
                   setCtxMenu(null);
                 }}
               >
                 <Trash2 size={12} />
-                <span>Remove Soundtrack</span>
+                <span>
+                  {ctxMenu.audio.track === 1
+                    ? "Remove Voiceover"
+                    : ctxMenu.audio.track >= 3
+                    ? "Remove Audio Clip"
+                    : "Remove Soundtrack"}
+                </span>
                 <kbd>⌫</kbd>
               </button>
             </>
