@@ -14,16 +14,20 @@ import { detectMusicDrops, formatAssetAttribution } from "./studioFeatures";
 import type {
   AudioClip,
   AutonomyMode,
+  CameraMotion,
   ChatAttachment,
   ClarifyQuestion,
   DirectionProposal,
   DuelCard,
+  EditorialRole,
   MediaAsset,
   MotionSpec,
   OpenAiConfig,
   OverlayClip,
   OverlayKind,
   Project,
+  RecommendedSubclip,
+  ShotScale,
   SkillId,
   SpatialPin,
   StoryPlan,
@@ -31,6 +35,7 @@ import type {
   Timeline,
   TimelineDiff,
   TransitionKind,
+  UsabilityVerdict,
   VideoClip,
 } from "./types";
 
@@ -42,6 +47,13 @@ export interface VisualCaptionResult {
   lighting?: "dark" | "balanced" | "bright";
   safeZone?: "top" | "bottom" | "left" | "right" | "center" | "full";
   focalPoint?: { x: number; y: number };
+  usability?: UsabilityVerdict;
+  usabilityReason?: string;
+  editorialRole?: EditorialRole;
+  shotScale?: ShotScale;
+  cameraMotion?: CameraMotion;
+  recommendedSubclips?: RecommendedSubclip[];
+  frameCaptions?: Array<{ time: number; caption: string }>;
 }
 
 export interface VideoKeyframeCaptionResult {
@@ -49,10 +61,221 @@ export interface VideoKeyframeCaptionResult {
   captions: Array<{ time: number; caption: string }>;
 }
 
+const VALID_USABILITY = new Set<UsabilityVerdict>(["hero", "usable", "marginal", "reject"]);
+const VALID_ROLES = new Set<EditorialRole>([
+  "establishing",
+  "a_roll",
+  "action",
+  "detail",
+  "screen",
+  "cutaway",
+  "title_plate",
+  "junk",
+]);
+const VALID_SCALES = new Set<ShotScale>(["wide", "medium", "close_up", "aerial", "screen", "mixed"]);
+const VALID_MOTIONS = new Set<CameraMotion>(["static", "smooth", "handheld", "shaky", "mixed"]);
+
 /**
- * Pass 0: Multimodal VLM inspection of kept thumbnails in compact batches.
- * Extracts rich dailies metadata (caption, tags, lighting mood, safe text zone & focal point)
- * in a single pass so the Director understands where graphics & cuts fit best.
+ * Detects legacy synthetic captions written by older upload/import stubs so old projects
+ * are STILL recognized as needing real visual dailies inspection!
+ */
+export function isPlaceholderVisualCaption(caption?: string | null): boolean {
+  const s = (caption ?? "").trim();
+  if (!s) return true;
+  return /^(?:Uploaded (?:video|image|photo|audio)|Sourced (?:video|photo)|AI Voiceover)\s*\(/i.test(s) ||
+    /^Sourced photo from /i.test(s) ||
+    /\(\d+(?:\.\d+)?s\s*·\s*(?:youtube|pexels|pixabay|wikimedia|bilibili|flickr)/i.test(s);
+}
+
+/** True when a visual asset (photo/video) has not yet been visually logged by the VLM dailies engine. */
+export function needsVisualDailiesIndex(a: MediaAsset): boolean {
+  if (a.kind !== "photo" && a.kind !== "video") return false;
+  if (a.signals.culled) return false;
+  if (a.signals.visual_indexed === true) return false;
+  if (a.signals.usability && a.signals.editorial_role && !isPlaceholderVisualCaption(a.signals.visual_caption)) {
+    return false;
+  }
+  return isPlaceholderVisualCaption(a.signals.visual_caption) || !a.signals.visual_indexed;
+}
+
+/**
+ * Zero-LLM cross-take transcript similarity detector:
+ * groups multiple A-roll clips where the speaker repeats the same talking point (>52% token overlap)
+ * so the Director picks the cleanest take instead of repeating lines!
+ */
+export function detectRepeatedTakeGroups(assets: MediaAsset[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const tokenize = (text: string): Set<string> => {
+    const clean = text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+    return new Set(clean);
+  };
+  const spoken = assets
+    .filter((a) => (a.kind === "video" || a.kind === "audio") && (a.signals.transcript ?? "").trim().length >= 20)
+    .map((a) => ({ id: a.id, tokens: tokenize(a.signals.transcript!) }))
+    .filter((x) => x.tokens.size >= 4);
+
+  let groupIdx = 0;
+  const assigned = new Map<string, string>();
+  for (let i = 0; i < spoken.length; i++) {
+    for (let j = i + 1; j < spoken.length; j++) {
+      const a = spoken[i]!;
+      const b = spoken[j]!;
+      let inter = 0;
+      for (const tok of a.tokens) {
+        if (b.tokens.has(tok)) inter++;
+      }
+      const minSize = Math.min(a.tokens.size, b.tokens.size);
+      const overlap = minSize > 0 ? inter / minSize : 0;
+      if (overlap >= 0.52) {
+        const g = assigned.get(a.id) ?? assigned.get(b.id) ?? `take_${++groupIdx}`;
+        assigned.set(a.id, g);
+        assigned.set(b.id, g);
+      }
+    }
+  }
+  for (const [id, g] of assigned) result.set(id, g);
+  return result;
+}
+
+/** Merge a VisualCaptionResult cleanly into a MediaAsset without losing existing audio/speech/attribution metadata. */
+export function applyVisualDailiesToAsset(asset: MediaAsset, hit: VisualCaptionResult): MediaAsset {
+  const nextKeyframes =
+    asset.keyframes && hit.frameCaptions && hit.frameCaptions.length > 0
+      ? asset.keyframes.map((kf, idx) => ({
+          ...kf,
+          caption:
+            hit.frameCaptions!.find((c) => Math.abs(c.time - kf.time) < 1.2)?.caption ??
+            hit.frameCaptions![idx]?.caption ??
+            kf.caption,
+        }))
+      : asset.keyframes;
+  const mergedTags = Array.from(
+    new Set([
+      ...(asset.signals.tags ?? []).filter((t) => t === "sourced" || t === "youtube" || t === "pexels" || t === "pixabay"),
+      ...hit.tags,
+    ])
+  ).slice(0, 8);
+  return {
+    ...asset,
+    keyframes: nextKeyframes,
+    signals: {
+      ...asset.signals,
+      visual_caption: hit.caption || asset.signals.visual_caption,
+      tags: mergedTags.length > 0 ? mergedTags : asset.signals.tags,
+      lighting: hit.lighting ?? asset.signals.lighting ?? null,
+      safe_zone: hit.safeZone ?? asset.signals.safe_zone ?? null,
+      focal_point:
+        asset.signals.focal_point ??
+        (hit.focalPoint ? { x: hit.focalPoint.x, y: hit.focalPoint.y } : null),
+      visual_indexed: true,
+      hook_score: hit.hookScore,
+      usability: hit.usability ?? asset.signals.usability ?? "usable",
+      usability_reason: hit.usabilityReason ?? asset.signals.usability_reason ?? null,
+      editorial_role: hit.editorialRole ?? asset.signals.editorial_role ?? null,
+      shot_scale: hit.shotScale ?? asset.signals.shot_scale ?? null,
+      camera_motion: hit.cameraMotion ?? asset.signals.camera_motion ?? null,
+      recommended_subclips:
+        hit.recommendedSubclips && hit.recommendedSubclips.length > 0
+          ? hit.recommendedSubclips
+          : asset.signals.recommended_subclips,
+    },
+  };
+}
+
+function parseEditorialFields(
+  raw: Record<string, unknown>,
+  durationSec?: number
+): Pick<
+  VisualCaptionResult,
+  | "lighting"
+  | "safeZone"
+  | "focalPoint"
+  | "usability"
+  | "usabilityReason"
+  | "editorialRole"
+  | "shotScale"
+  | "cameraMotion"
+  | "recommendedSubclips"
+> {
+  const lit =
+    raw.lighting === "dark" || raw.lighting === "balanced" || raw.lighting === "bright"
+      ? raw.lighting
+      : undefined;
+  const sz =
+    raw.safeZone === "top" ||
+    raw.safeZone === "bottom" ||
+    raw.safeZone === "left" ||
+    raw.safeZone === "right" ||
+    raw.safeZone === "center" ||
+    raw.safeZone === "full"
+      ? raw.safeZone
+      : undefined;
+  const focalArr = Array.isArray(raw.focal) && raw.focal.length >= 2 ? raw.focal : null;
+  const focalPoint =
+    focalArr && Number.isFinite(Number(focalArr[0])) && Number.isFinite(Number(focalArr[1]))
+      ? {
+          x: Math.round(clamp(Number(focalArr[0]), 0.05, 0.95) * 100) / 100,
+          y: Math.round(clamp(Number(focalArr[1]), 0.05, 0.95) * 100) / 100,
+        }
+      : undefined;
+  const usability = VALID_USABILITY.has(raw.usability as UsabilityVerdict)
+    ? (raw.usability as UsabilityVerdict)
+    : undefined;
+  const usabilityReason =
+    typeof raw.usabilityReason === "string" && raw.usabilityReason.trim()
+      ? raw.usabilityReason.trim().slice(0, 140)
+      : undefined;
+  const editorialRole = VALID_ROLES.has(raw.editorialRole as EditorialRole)
+    ? (raw.editorialRole as EditorialRole)
+    : undefined;
+  const shotScale = VALID_SCALES.has(raw.shotScale as ShotScale)
+    ? (raw.shotScale as ShotScale)
+    : undefined;
+  const cameraMotion = VALID_MOTIONS.has(raw.cameraMotion as CameraMotion)
+    ? (raw.cameraMotion as CameraMotion)
+    : undefined;
+  const maxDur = durationSec && durationSec > 0 ? durationSec : 600;
+  const recommendedSubclips: RecommendedSubclip[] | undefined = Array.isArray(raw.bestSubclips)
+    ? (raw.bestSubclips as Array<Record<string, unknown>>)
+        .map((sc) => {
+          const s = Math.max(0, Math.min(maxDur - 0.5, Number(sc.start)));
+          const e = Math.max(s + 0.5, Math.min(maxDur, Number(sc.end)));
+          if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s + 0.3) return null;
+          return {
+            start: Math.round(s * 10) / 10,
+            end: Math.round(e * 10) / 10,
+            score: Math.round(clamp(Number(sc.score) || 7, 1, 10)),
+            label: String(sc.label || "Best moment").trim().slice(0, 60),
+            reason:
+              typeof sc.reason === "string" && sc.reason.trim()
+                ? sc.reason.trim().slice(0, 100)
+                : undefined,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .slice(0, 3)
+    : undefined;
+  return {
+    lighting: lit,
+    safeZone: sz,
+    focalPoint,
+    usability,
+    usabilityReason,
+    editorialRole,
+    shotScale,
+    cameraMotion,
+    recommendedSubclips,
+  };
+}
+
+/**
+ * Pass 0 (Photos / Single-Frame Shots): Multimodal VLM Film-Grammar Dailies Logger.
+ * Evaluates visual content, usability verdict (hero/usable/marginal/reject), editorial role,
+ * shot scale, hook impact, lighting mood, safe text zone, and subject focal point.
  */
 export async function captionMediaBatch(
   cfg: OpenAiConfig,
@@ -65,14 +288,20 @@ export async function captionMediaBatch(
     const parts: ChatContentPart[] = [
       {
         type: "text",
-        text: `You are an assistant film editor logging visual dailies. For each numbered shot below, return:
-- "caption": concise, vivid 1-sentence visual description
-- "tags": 2-4 lowercase tags (subject, setting, mood)
+        text: `You are a seasoned assistant film editor screening raw dailies (some shots are great, some may be blurry, awkward, watermarked, accidental, or redundant).
+For each numbered shot below, return:
+- "id": exact shot ID
+- "caption": concise, vivid 1-sentence visual description (subject, setting, lighting, composition)
+- "tags": 2-4 lowercase tags
 - "hookScore": 1-10 opening visual impact
-- "lighting": "dark" | "balanced" | "bright" (overall luminance/mood for overlay contrast)
-- "safeZone": "top" | "bottom" | "left" | "right" | "center" | "full" (clearest open negative-space region where text/titles won't collide with the main subject)
-- "focal": [x, y] normalized 0..1 coordinates of the main subject/face (e.g. [0.5, 0.42])
-Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["..."], "hookScore": 8, "lighting": "dark", "safeZone": "top", "focal": [0.5, 0.45]}]}`,
+- "usability": "hero" | "usable" | "marginal" | "reject" ("reject" if watermarked stock, pocket/ground accidental, severely blurry/obstructed, or dead unusable frame)
+- "usabilityReason": brief reason if hero or marginal/reject (optional for normal usable)
+- "editorialRole": "establishing" | "a_roll" | "action" | "detail" | "screen" | "cutaway" | "title_plate" | "junk"
+- "shotScale": "wide" | "medium" | "close_up" | "aerial" | "screen" | "mixed"
+- "lighting": "dark" | "balanced" | "bright"
+- "safeZone": "top" | "bottom" | "left" | "right" | "center" | "full" (clearest open region for titles)
+- "focal": [x, y] normalized 0..1 subject/face center
+Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["..."], "hookScore": 8, "usability": "hero", "usabilityReason": "Crisp golden-hour landmark framing", "editorialRole": "establishing", "shotScale": "wide", "lighting": "balanced", "safeZone": "top", "focal": [0.5, 0.45]}]}`,
       },
     ];
     for (const item of chunk) {
@@ -90,48 +319,125 @@ Return ONLY valid JSON: {"shots": [{"id": "p01", "caption": "...", "tags": ["...
     }
 
     const parsed = await chatCompletionJson<{
-      shots?: Array<
-        VisualCaptionResult & { focal?: [number, number] | number[] }
-      >;
+      shots?: Array<Record<string, unknown>>;
     }>(cfg, [{ role: "user", content: parts }], {
       modelOverride: cfg.visionModel || cfg.model,
-      maxTokens: 1800,
+      maxTokens: 2200,
     });
     if (Array.isArray(parsed.shots)) {
       for (const s of parsed.shots) {
         if (s && typeof s.id === "string") {
-          const lit =
-            s.lighting === "dark" || s.lighting === "balanced" || s.lighting === "bright"
-              ? s.lighting
-              : undefined;
-          const sz =
-            s.safeZone === "top" ||
-            s.safeZone === "bottom" ||
-            s.safeZone === "left" ||
-            s.safeZone === "right" ||
-            s.safeZone === "center" ||
-            s.safeZone === "full"
-              ? s.safeZone
-              : undefined;
-          const focalArr = Array.isArray(s.focal) && s.focal.length >= 2 ? s.focal : null;
-          const focalPoint =
-            focalArr && Number.isFinite(Number(focalArr[0])) && Number.isFinite(Number(focalArr[1]))
-              ? {
-                  x: Math.round(clamp(Number(focalArr[0]), 0.05, 0.95) * 100) / 100,
-                  y: Math.round(clamp(Number(focalArr[1]), 0.05, 0.95) * 100) / 100,
-                }
-              : undefined;
+          const ed = parseEditorialFields(s);
           results.push({
             id: s.id,
             caption: String(s.caption || ""),
             tags: Array.isArray(s.tags) ? s.tags.map(String).slice(0, 5) : [],
-            hookScore: Number(s.hookScore) || 5,
-            lighting: lit,
-            safeZone: sz,
-            focalPoint,
+            hookScore: Math.round(clamp(Number(s.hookScore) || 5, 1, 10)),
+            ...ed,
           });
         }
       }
+    }
+  }
+  return results;
+}
+
+/**
+ * Contact-Sheet Video Dailies Logger (~6x fewer VLM image calls, sharp 1280px tiles):
+ * Logs a video's entire temporal arc, usability verdict, editorial role, shot scale,
+ * camera motion, grounded best sub-clips, and per-tile captions in ONE multimodal call per video!
+ */
+export async function logVideoDailiesContactSheet(
+  cfg: OpenAiConfig,
+  items: Array<{
+    asset: MediaAsset;
+    contactSheetBase64: string;
+    timestamps: number[];
+  }>,
+  concurrency = 3
+): Promise<VisualCaptionResult[]> {
+  const results: VisualCaptionResult[] = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    const batch = items.slice(i, i + concurrency);
+    const settled = await Promise.all(
+      batch.map(async (item): Promise<VisualCaptionResult | null> => {
+        const tsList = item.timestamps.map((t, idx) => `#${idx + 1}@${t.toFixed(1)}s`).join(", ");
+        const audioHint = item.asset.signals.audio_class
+          ? `, audio_class=${item.asset.signals.audio_class}`
+          : "";
+        const transcriptHint = item.asset.signals.transcript
+          ? `\nTranscript excerpt: "${item.asset.signals.transcript.slice(0, 220)}"`
+          : "";
+        const parts: ChatContentPart[] = [
+          {
+            type: "text",
+            text: `You are an assistant film editor screening raw video clip "${item.asset.filename}" (id=${item.asset.id}, duration=${item.asset.duration_sec.toFixed(1)}s, ${item.asset.width}x${item.asset.height}, quality=${item.asset.signals.quality_score.toFixed(0)}/100${audioHint}).${transcriptHint}
+
+Below is a timestamped contact sheet showing frames [${tsList}] in chronological order (top-left to bottom-right).
+Evaluate the clip honestly — flag watermarks, shaky/accidental camera-raise intros, dead idle screens, or unusable takes!
+Anchor every "bestSubclips" window strictly to the observed timestamps above (never invent action you didn't see).
+
+Return ONLY valid JSON:
+{
+  "caption": "1-sentence vivid summary of what happens across this clip",
+  "tags": ["subject", "setting", "mood"],
+  "hookScore": 8,
+  "usability": "hero" | "usable" | "marginal" | "reject",
+  "usabilityReason": "why it is hero, marginal, or reject (e.g. 'Clean steady reveal after 2s', 'Stock watermark across center', 'Shaky ground walk')",
+  "editorialRole": "establishing" | "a_roll" | "action" | "detail" | "screen" | "cutaway" | "title_plate" | "junk",
+  "shotScale": "wide" | "medium" | "close_up" | "aerial" | "screen" | "mixed",
+  "cameraMotion": "static" | "smooth" | "handheld" | "shaky" | "mixed",
+  "lighting": "dark" | "balanced" | "bright",
+  "safeZone": "top" | "bottom" | "left" | "right" | "center" | "full",
+  "focal": [0.5, 0.45],
+  "frames": [{"time": 1.2, "caption": "5-10 word description of tile #1"}],
+  "bestSubclips": [{"start": 2.4, "end": 8.0, "score": 9, "label": "Steady landmark reveal", "reason": "Skips shaky opening"}]
+}`,
+          },
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:image/jpeg;base64,${item.contactSheetBase64}`,
+              detail: cfg.visionDetail === "low" ? "auto" : cfg.visionDetail ?? "auto",
+            },
+          },
+        ];
+
+        try {
+          const parsed = await chatCompletionJson<Record<string, unknown>>(
+            cfg,
+            [{ role: "user", content: parts }],
+            {
+              modelOverride: cfg.visionModel || cfg.model,
+              maxTokens: 1400,
+            }
+          );
+          const ed = parseEditorialFields(parsed, item.asset.duration_sec);
+          const frameCaptions = Array.isArray(parsed.frames)
+            ? (parsed.frames as Array<{ time?: number; caption?: string }>)
+                .map((f, idx) => ({
+                  time: Number.isFinite(Number(f.time))
+                    ? Number(f.time)
+                    : item.timestamps[idx] ?? 0,
+                  caption: String(f.caption || "").trim(),
+                }))
+                .filter((f) => f.caption.length > 0)
+            : [];
+          return {
+            id: item.asset.id,
+            caption: String(parsed.caption || ""),
+            tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 5) : [],
+            hookScore: Math.round(clamp(Number(parsed.hookScore) || 5, 1, 10)),
+            ...ed,
+            frameCaptions,
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const r of settled) {
+      if (r) results.push(r);
     }
   }
   return results;
@@ -201,48 +507,74 @@ function inferLightingTag(a: MediaAsset): "dark" | "balanced" | "bright" {
 }
 
 export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
-  const visual = assets
-    .filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled)
-    .map((a) => {
-      const kfs =
-        a.kind === "video" && Array.isArray(a.keyframes) && a.keyframes.length > 0
-          ? a.keyframes
-              .filter((k) => Boolean(k.caption) || a.duration_sec >= 4)
-              .map((k) => ({
-                t: Number(k.time.toFixed(1)),
-                desc: k.caption || undefined,
-              }))
-          : undefined;
-      const speechSegs =
-        a.signals.speech_segments.length > 0
-          ? a.signals.speech_segments.slice(0, 8).map((s) => [s.start, s.end])
-          : undefined;
-      return {
-        id: a.id,
-        file: a.filename,
-        kind: a.kind,
-        res: a.width > 0 && a.height > 0 ? `${a.width}x${a.height}` : undefined,
-        dur: a.kind === "video" || a.kind === "scene_3d" ? Number(a.duration_sec.toFixed(1)) : undefined,
-        orient: a.signals.orientation,
-        qual: Math.round(a.signals.quality_score),
-        scene: a.signals.scene_group,
-        color: a.signals.dominant_hex,
-        lighting: inferLightingTag(a),
-        safe_zone: a.signals.safe_zone || undefined,
-        focal: a.signals.focal_point
-          ? [
-              Math.round(a.signals.focal_point.x * 100) / 100,
-              Math.round(a.signals.focal_point.y * 100) / 100,
-            ]
+  const takeGroups = detectRepeatedTakeGroups(assets);
+  const visualRaw = assets.filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled);
+  const unindexedCount = visualRaw.filter((a) => needsVisualDailiesIndex(a)).length;
+
+  const visual = visualRaw.map((a) => {
+    const isUnindexed = needsVisualDailiesIndex(a);
+    const hasSubclips =
+      Array.isArray(a.signals.recommended_subclips) && a.signals.recommended_subclips.length > 0;
+    const kfs =
+      !hasSubclips && a.kind === "video" && Array.isArray(a.keyframes) && a.keyframes.length > 0
+        ? a.keyframes
+            .filter((k) => Boolean(k.caption))
+            .slice(0, 6)
+            .map((k) => ({
+              t: Number(k.time.toFixed(1)),
+              desc: k.caption || undefined,
+            }))
+        : undefined;
+    const bestWindows = hasSubclips
+      ? a.signals.recommended_subclips!.slice(0, 3).map((sc) => [sc.start, sc.end, sc.label])
+      : undefined;
+    const speechSegs =
+      a.signals.speech_segments.length > 0
+        ? a.signals.speech_segments.slice(0, 6).map((s) => [s.start, s.end])
+        : undefined;
+    const cleanCaption =
+      a.signals.visual_caption && !isPlaceholderVisualCaption(a.signals.visual_caption)
+        ? a.signals.visual_caption
+        : undefined;
+    return {
+      id: a.id,
+      file: a.filename,
+      kind: a.kind,
+      dur: a.kind === "video" || a.kind === "scene_3d" ? Number(a.duration_sec.toFixed(1)) : undefined,
+      orient: a.signals.orientation,
+      captured_at: a.captured_at ? a.captured_at.slice(0, 19) : undefined,
+      qual: Math.round(a.signals.quality_score),
+      scene: a.signals.scene_group,
+      verdict: a.signals.usability || undefined,
+      verdict_note:
+        a.signals.usability && a.signals.usability !== "usable"
+          ? a.signals.usability_reason || undefined
           : undefined,
-        caption: a.signals.visual_caption || undefined,
-        tags: a.signals.tags.length > 0 ? a.signals.tags : undefined,
-        keyframes: kfs && kfs.length > 0 ? kfs : undefined,
-        speech_sec: speechSegs,
-        transcript: a.signals.transcript ? a.signals.transcript.slice(0, 260) : undefined,
-        credit: formatAssetAttribution(a) || undefined,
-      };
-    });
+      role: a.signals.editorial_role || undefined,
+      scale: a.signals.shot_scale || undefined,
+      motion: a.signals.camera_motion || undefined,
+      hook: a.signals.hook_score ?? undefined,
+      color: a.signals.dominant_hex,
+      lighting: inferLightingTag(a),
+      safe_zone: a.signals.safe_zone || undefined,
+      focal: a.signals.focal_point
+        ? [
+            Math.round(a.signals.focal_point.x * 100) / 100,
+            Math.round(a.signals.focal_point.y * 100) / 100,
+          ]
+        : undefined,
+      caption: cleanCaption,
+      unindexed: isUnindexed ? true : undefined,
+      tags: a.signals.tags.length > 0 ? a.signals.tags.slice(0, 5) : undefined,
+      best_windows: bestWindows,
+      keyframes: kfs && kfs.length > 0 ? kfs : undefined,
+      audio_class: a.signals.audio_class || undefined,
+      speech_sec: speechSegs,
+      take_group: a.signals.take_group || takeGroups.get(a.id) || undefined,
+      transcript: a.signals.transcript ? a.signals.transcript.slice(0, 200) : undefined,
+      credit: formatAssetAttribution(a) || undefined,
+    };
+  });
 
   const data = assets
     .filter((a) => a.kind === "data")
@@ -261,17 +593,20 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
         id: a.id,
         file: a.filename,
         dur: Number(a.duration_sec.toFixed(1)),
+        audio_class: a.signals.audio_class || undefined,
         bpm: a.signals.bpm,
         beat_count: a.signals.beats.length,
         sample_beats: a.signals.beats.slice(0, 8),
         music_drops_sec: drops.length > 0 ? drops : undefined,
         energy_peaks_sec: findEnergyPeaks(a.signals.energy_curve),
+        take_group: a.signals.take_group || takeGroups.get(a.id) || undefined,
         transcript: a.signals.transcript ? a.signals.transcript.slice(0, 200) : undefined,
         credit: formatAssetAttribution(a) || undefined,
       };
     });
 
   return JSON.stringify({
+    unindexed_visual_count: unindexedCount > 0 ? unindexedCount : undefined,
     visual_assets: visual,
     data_assets: data.length > 0 ? data : undefined,
     audio_assets: audio,

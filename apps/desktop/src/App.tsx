@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Upload } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  applyVisualDailiesToAsset,
   assembleTimelineFromPlan,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
@@ -15,6 +16,7 @@ import {
   captionMediaBatch,
   captionVideoKeyframes,
   DEFAULT_APP_SETTINGS,
+  detectRepeatedTakeGroups,
   duckingMultiplierForStrength,
   commitDiffToProject,
   compactSessionMemory,
@@ -37,9 +39,11 @@ import {
   getActiveConversationHistory,
   inspectSourcedAssetQuality,
   listOpenAiModels,
+  logVideoDailiesContactSheet,
   materializeDiff,
   mergeSessionMemoryDeterministic,
   MOTION_TEMPLATES,
+  needsVisualDailiesIndex,
   normalizeBaseUrl,
   pickInspectionTimestamps,
   polishPacingWithDropsAndJLCuts,
@@ -104,6 +108,7 @@ import {
 import {
   addAudioUrl,
   analyzeReferenceVideo,
+  buildAssetContactSheet,
   callMcpToolApi,
   createBlankProject,
   exportFcpxml,
@@ -1600,59 +1605,162 @@ export default function App() {
     }
   };
 
-  const handleVisualIndex = async () => {
-    if (!project || !aiConnected) return;
-    const targets = project.assets.filter(
-      (a) => a.kind !== "audio" && !a.signals.culled && !a.signals.visual_caption && a.thumb_path
+  /**
+   * Unified Contact-Sheet Film Dailies Indexer:
+   * - Videos: stitches 4–9 scene-cut keyframes into ONE crisp 1280px contact sheet per video (~6x cheaper & faster)
+   *   and logs full Film Grammar (usability, editorial_role, shot_scale, camera_motion, hook_score, best_windows).
+   * - Photos: batches thumbnails through captionMediaBatch with Film Grammar.
+   * - Persists after each batch so large dumps (20–50+ files) are resumable and cached forever.
+   */
+  const runVisualDailiesIndexing = async (opts: {
+    baseProject: Project;
+    assetIds?: string[];
+    includeKeyframes?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (label: string) => void;
+  }): Promise<{
+    project: Project;
+    captionedCount: number;
+    keyframedVideosCount: number;
+    summary: string;
+  }> => {
+    let latestProj = opts.baseProject;
+    const allowed = opts.assetIds && opts.assetIds.length > 0 ? new Set(opts.assetIds) : null;
+    const includeKeyframes = opts.includeKeyframes !== false;
+
+    const unindexedVideos = latestProj.assets.filter(
+      (a) =>
+        a.kind === "video" &&
+        !a.signals.culled &&
+        needsVisualDailiesIndex(a) &&
+        (!allowed || allowed.has(a.id))
     );
-    if (targets.length === 0) {
-      pushMsg("assistant", "All kept visual shots are already visually captioned!");
-      return;
+    const unindexedPhotos = latestProj.assets.filter(
+      (a) =>
+        a.kind === "photo" &&
+        !a.signals.culled &&
+        Boolean(a.thumb_path) &&
+        needsVisualDailiesIndex(a) &&
+        (!allowed || allowed.has(a.id))
+    );
+
+    let captionedCount = 0;
+    let keyframedVideosCount = 0;
+
+    // 1. Videos via labeled 1280px Contact Sheets (batched & persisted incrementally — zero 4-video cap!)
+    const fallbackThumbVideos: MediaAsset[] = [];
+    if (unindexedVideos.length > 0 && !opts.signal?.aborted) {
+      const batchSize = 3;
+      for (let i = 0; i < unindexedVideos.length; i += batchSize) {
+        if (opts.signal?.aborted) break;
+        const slice = unindexedVideos.slice(i, i + batchSize);
+        opts.onProgress?.(
+          `Screening video dailies ${i + 1}–${Math.min(i + slice.length, unindexedVideos.length)} of ${unindexedVideos.length}...`
+        );
+        const sheetInputs: Array<{
+          asset: MediaAsset;
+          contactSheetBase64: string;
+          timestamps: number[];
+        }> = [];
+        for (const v of slice) {
+          if (includeKeyframes) {
+            try {
+              const targetCount = v.duration_sec >= 40 ? 9 : v.duration_sec >= 12 ? 6 : 4;
+              const cs = await buildAssetContactSheet({
+                projectDir: latestProj.project_dir,
+                assetId: v.id,
+                count: targetCount,
+              });
+              if (cs.ok && cs.base64) {
+                sheetInputs.push({
+                  asset: v,
+                  contactSheetBase64: cs.base64,
+                  timestamps: cs.timestamps,
+                });
+                continue;
+              }
+            } catch {
+              // fall back to thumbnail captioning below
+            }
+          }
+          if (v.thumb_path) fallbackThumbVideos.push(v);
+        }
+        if (sheetInputs.length > 0 && !opts.signal?.aborted) {
+          const results = await logVideoDailiesContactSheet(aiConfig, sheetInputs, 3);
+          if (results.length > 0) {
+            const resMap = new Map(results.map((r) => [r.id, r]));
+            latestProj = {
+              ...latestProj,
+              assets: latestProj.assets.map((a) => {
+                const hit = resMap.get(a.id);
+                return hit ? applyVisualDailiesToAsset(a, hit) : a;
+              }),
+            };
+            captionedCount += results.length;
+            keyframedVideosCount += results.length;
+            await persistProject(latestProj, false);
+          }
+        }
+      }
     }
-    setBusy(true);
-    setBusyLabel(`Visually inspecting ${targets.length} shots...`);
-    try {
-      const payloads = await Promise.all(
-        targets.slice(0, 24).map(async (asset) => ({
-          asset,
-          thumbBase64: await readThumbBase64(asset.thumb_path),
-        }))
-      );
-      const captions = await captionMediaBatch(aiConfig, payloads, 6);
-      const map = new Map(captions.map((c) => [c.id, c]));
-      let next: Project = {
-        ...project,
-        assets: project.assets.map((a) => {
-          const hit = map.get(a.id);
-          if (!hit) return a;
-          return {
-            ...a,
-            signals: {
-              ...a.signals,
-              visual_caption: hit.caption,
-              tags: hit.tags,
-              lighting: hit.lighting ?? a.signals.lighting ?? null,
-              safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
-              focal_point:
-                a.signals.focal_point ??
-                (hit.focalPoint ? { x: hit.focalPoint.x, y: hit.focalPoint.y } : null),
-            },
-          };
-        }),
-      };
-      // Also log temporal keyframes for video clips so the Director can mine exact source_in sub-clips!
-      const unloggedVideos = next.assets.filter(
+
+    // 2. Photos + any fallback videos via Film-Grammar thumbnail batches (persisted per batch — zero 24-asset cap!)
+    const thumbTargets = [...unindexedPhotos, ...fallbackThumbVideos];
+    if (thumbTargets.length > 0 && !opts.signal?.aborted) {
+      const batchSize = 6;
+      for (let i = 0; i < thumbTargets.length; i += batchSize) {
+        if (opts.signal?.aborted) break;
+        const slice = thumbTargets.slice(i, i + batchSize);
+        opts.onProgress?.(
+          `Screening shot dailies ${i + 1}–${Math.min(i + slice.length, thumbTargets.length)} of ${thumbTargets.length}...`
+        );
+        const payloads = (
+          await Promise.all(
+            slice.map(async (asset) => {
+              try {
+                const thumbBase64 = await readThumbBase64(asset.thumb_path);
+                return thumbBase64 ? { asset, thumbBase64 } : null;
+              } catch {
+                return null;
+              }
+            })
+          )
+        ).filter((x): x is { asset: MediaAsset; thumbBase64: string } => x !== null);
+        if (payloads.length > 0 && !opts.signal?.aborted) {
+          const captions = await captionMediaBatch(aiConfig, payloads, 6);
+          if (captions.length > 0) {
+            const capMap = new Map(captions.map((c) => [c.id, c]));
+            latestProj = {
+              ...latestProj,
+              assets: latestProj.assets.map((a) => {
+                const hit = capMap.get(a.id);
+                return hit ? applyVisualDailiesToAsset(a, hit) : a;
+              }),
+            };
+            captionedCount += captions.length;
+            await persistProject(latestProj, false);
+          }
+        }
+      }
+    }
+
+    // 3. Legacy videos already marked visually indexed but missing per-keyframe captions
+    if (includeKeyframes && !opts.signal?.aborted) {
+      const unloggedKeyframes = latestProj.assets.filter(
         (a) =>
           a.kind === "video" &&
           !a.signals.culled &&
+          a.signals.visual_indexed === true &&
           Array.isArray(a.keyframes) &&
           a.keyframes.length > 0 &&
-          a.keyframes.some((kf) => !kf.caption && kf.thumb_path)
+          a.keyframes.every((kf) => !kf.caption) &&
+          (!a.signals.recommended_subclips || a.signals.recommended_subclips.length === 0) &&
+          (!allowed || allowed.has(a.id))
       );
-      if (unloggedVideos.length > 0) {
-        setBusyLabel(`Logging temporal keyframes for ${unloggedVideos.length} video tape(s)...`);
+      if (unloggedKeyframes.length > 0) {
+        opts.onProgress?.(`Logging keyframes across ${unloggedKeyframes.length} video(s)...`);
         const kfInputs = await Promise.all(
-          unloggedVideos.slice(0, 6).map(async (v) => ({
+          unloggedKeyframes.slice(0, 6).map(async (v) => ({
             assetId: v.id,
             filename: v.filename,
             durationSec: v.duration_sec,
@@ -1668,11 +1776,12 @@ export default function App() {
           }))
         );
         const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
-        if (kfResults.length > 0) {
+        if (kfResults.length > 0 && !opts.signal?.aborted) {
+          keyframedVideosCount += kfResults.length;
           const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
-          next = {
-            ...next,
-            assets: next.assets.map((a) => {
+          latestProj = {
+            ...latestProj,
+            assets: latestProj.assets.map((a) => {
               const caps = kfMap.get(a.id);
               if (!caps || !a.keyframes) return a;
               return {
@@ -1687,13 +1796,40 @@ export default function App() {
               };
             }),
           };
+          await persistProject(latestProj, false);
         }
       }
-      await persistProject(next);
-      pushMsg(
-        "assistant",
-        `Visually logged ${captions.length} shots with scene captions & tags. Now I can pick the strongest narrative hook and visual flow.`
-      );
+    }
+
+    const heroCount = latestProj.assets.filter((a) => a.signals.usability === "hero").length;
+    const rejectCount = latestProj.assets.filter((a) => a.signals.usability === "reject").length;
+    return {
+      project: latestProj,
+      captionedCount,
+      keyframedVideosCount,
+      summary:
+        captionedCount === 0 && keyframedVideosCount === 0
+          ? "All requested media assets were already visually indexed."
+          : `Logged film dailies for ${captionedCount} shot(s) (${keyframedVideosCount} video contact sheet(s)${heroCount ? `, ${heroCount} hero` : ""}${rejectCount ? `, ${rejectCount} reject flagged` : ""}).`,
+    };
+  };
+
+  const handleVisualIndex = async () => {
+    if (!project || !aiConnected) return;
+    const targets = project.assets.filter((a) => needsVisualDailiesIndex(a));
+    if (targets.length === 0) {
+      pushMsg("assistant", "All kept visual shots already have full film dailies!");
+      return;
+    }
+    setBusy(true);
+    setBusyLabel(`Screening ${targets.length} shots...`);
+    try {
+      const res = await runVisualDailiesIndexing({
+        baseProject: project,
+        includeKeyframes: true,
+        onProgress: (lbl) => setBusyLabel(lbl),
+      });
+      pushMsg("assistant", `${res.summary} Ready to cut with full scene, shot-scale, and sub-clip awareness.`);
     } catch (e) {
       pushMsg(
         "assistant",
@@ -2263,128 +2399,100 @@ export default function App() {
                 }
               : undefined,
             indexProjectMedia: aiConnected
-              ? async ({ assetIds, includeKeyframes = true }) => {
-                  let latestProj = projectRef.current ?? projForHost;
-                  let captionedCount = 0;
-                  let keyframedVideosCount = 0;
-                  const allowed = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
-
-                  const uncaptioned = latestProj.assets.filter(
-                    (a) =>
-                      (a.kind === "photo" || a.kind === "video") &&
-                      !a.signals.culled &&
-                      !a.signals.visual_caption &&
-                      Boolean(a.thumb_path) &&
-                      (!allowed || allowed.has(a.id))
-                  );
-                  if (uncaptioned.length > 0 && !controller.signal.aborted) {
-                    stepThinking(
-                      `Scanning ${uncaptioned.length} unindexed shot${uncaptioned.length === 1 ? "" : "s"} visually...`
-                    );
-                    const payloads = await Promise.all(
-                      uncaptioned.slice(0, 24).map(async (asset) => ({
-                        asset,
-                        thumbBase64: await readThumbBase64(asset.thumb_path),
-                      }))
-                    );
-                    const captions = await captionMediaBatch(aiConfig, payloads, 6);
-                    if (captions.length > 0 && !controller.signal.aborted) {
-                      captionedCount = captions.length;
-                      const capMap = new Map(captions.map((c) => [c.id, c]));
-                      latestProj = {
-                        ...latestProj,
-                        assets: latestProj.assets.map((a) => {
-                          const hit = capMap.get(a.id);
-                          return hit
-                            ? {
-                                ...a,
-                                signals: {
-                                  ...a.signals,
-                                  visual_caption: hit.caption,
-                                  tags: hit.tags,
-                                  lighting: hit.lighting ?? a.signals.lighting ?? null,
-                                  safe_zone: hit.safeZone ?? a.signals.safe_zone ?? null,
-                                  focal_point:
-                                    a.signals.focal_point ??
-                                    (hit.focalPoint
-                                      ? { x: hit.focalPoint.x, y: hit.focalPoint.y }
-                                      : null),
-                                },
-                              }
-                            : a;
-                        }),
-                      };
-                      await persistProject(latestProj, false);
-                    }
-                  }
-
-                  if (includeKeyframes && !controller.signal.aborted) {
-                    const unloggedVideos = latestProj.assets.filter(
-                      (a) =>
-                        a.kind === "video" &&
-                        !a.signals.culled &&
-                        Array.isArray(a.keyframes) &&
-                        a.keyframes.length > 0 &&
-                        a.keyframes.some((kf) => !kf.caption && kf.thumb_path) &&
-                        (!allowed || allowed.has(a.id))
-                    );
-                    if (unloggedVideos.length > 0) {
-                      stepThinking(
-                        `Logging keyframes across ${unloggedVideos.length} video tape(s)...`
-                      );
-                      const kfInputs = await Promise.all(
-                        unloggedVideos.slice(0, 4).map(async (v) => ({
-                          assetId: v.id,
-                          filename: v.filename,
-                          durationSec: v.duration_sec,
-                          frames: await Promise.all(
-                            (v.keyframes ?? [])
-                              .filter((kf) => Boolean(kf.thumb_path))
-                              .slice(0, 6)
-                              .map(async (kf) => ({
-                                time: kf.time,
-                                thumbBase64: await readThumbBase64(kf.thumb_path),
-                              }))
-                          ),
-                        }))
-                      );
-                      const kfResults = await captionVideoKeyframes(aiConfig, kfInputs);
-                      if (kfResults.length > 0 && !controller.signal.aborted) {
-                        keyframedVideosCount = kfResults.length;
-                        const kfMap = new Map(kfResults.map((r) => [r.assetId, r.captions]));
-                        latestProj = {
-                          ...latestProj,
-                          assets: latestProj.assets.map((a) => {
-                            const caps = kfMap.get(a.id);
-                            if (!caps || !a.keyframes) return a;
-                            return {
-                              ...a,
-                              keyframes: a.keyframes.map((kf, idx) => ({
-                                ...kf,
-                                caption:
-                                  caps.find((c) => Math.abs(c.time - kf.time) < 0.8)?.caption ??
-                                  caps[idx]?.caption ??
-                                  kf.caption,
-                              })),
-                            };
-                          }),
-                        };
-                        await persistProject(latestProj, false);
-                      }
-                    }
-                  }
-
-                  return {
-                    project: latestProj,
-                    captionedCount,
-                    keyframedVideosCount,
-                    summary:
-                      captionedCount === 0 && keyframedVideosCount === 0
-                        ? "All requested media assets were already visually indexed."
-                        : `Captioned ${captionedCount} shot(s) and logged keyframes for ${keyframedVideosCount} video(s).`,
-                  };
-                }
+              ? async ({ assetIds, includeKeyframes = true }) =>
+                  runVisualDailiesIndexing({
+                    baseProject: projectRef.current ?? projForHost,
+                    assetIds,
+                    includeKeyframes,
+                    signal: controller.signal,
+                    onProgress: (lbl) => stepThinking(lbl),
+                  })
               : undefined,
+            inspectAssetFrames: async ({ assetId, startSec = 0, endSec = 0, count = 6 }) => {
+              const curProj = projectRef.current ?? projForHost;
+              const asset = curProj.assets.find((a) => a.id === assetId);
+              if (!asset) return null;
+              stepThinking(
+                `Source Monitor: inspecting ${asset.id}${endSec > startSec ? ` (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s)` : ""}...`
+              );
+              if (asset.kind === "photo") {
+                const srcThumb = asset.thumb_path || asset.proxy_path;
+                if (!srcThumb) return null;
+                const b64 = await readThumbBase64(srcThumb);
+                return {
+                  dataUrl: `data:image/jpeg;base64,${b64}`,
+                  timestamps: [0],
+                  label: `Source Monitor: ${asset.id} (${asset.filename})`,
+                };
+              }
+              const cs = await buildAssetContactSheet({
+                projectDir: curProj.project_dir,
+                assetId: asset.id,
+                startSec,
+                endSec,
+                count,
+              });
+              if (!cs.ok || !cs.base64) return null;
+              return {
+                dataUrl: `data:image/jpeg;base64,${cs.base64}`,
+                timestamps: cs.timestamps,
+                label: `Source Monitor: ${asset.id} (${asset.filename}) [${cs.timestamps.map((t) => `${t.toFixed(1)}s`).join(", ")}]`,
+              };
+            },
+            transcribeAssets: async ({ assetIds }) => {
+              let curProj = projectRef.current ?? projForHost;
+              const allowed = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
+              const candidates = curProj.assets.filter((a) => {
+                if (a.kind !== "video" && a.kind !== "audio") return false;
+                if (!a.has_audio || a.signals.culled) return false;
+                if (allowed) return allowed.has(a.id);
+                if (a.signals.transcript && a.signals.transcript.trim().length > 0) return false;
+                if (a.attribution && a.kind === "video") return false;
+                return a.signals.audio_class === "speech" || a.signals.speech_segments.length > 0;
+              });
+              let transcribedCount = 0;
+              for (let i = 0; i < candidates.length; i++) {
+                if (controller.signal.aborted) break;
+                const target = candidates[i]!;
+                stepThinking(`Transcribing ${target.id} (${i + 1}/${candidates.length})...`);
+                try {
+                  const tr = await transcribeAsset({
+                    projectDir: curProj.project_dir,
+                    assetId: target.id,
+                    openaiBaseUrl: aiConfig.baseUrl,
+                    openaiApiKey: aiConfig.apiKey,
+                  });
+                  if (tr.project) {
+                    curProj = tr.project;
+                    transcribedCount += 1;
+                  }
+                } catch {
+                  // skip clips that fail transcription cleanly
+                }
+              }
+              // Automatically detect repeated spoken takes across all transcribed clips
+              const takeGroups = detectRepeatedTakeGroups(curProj.assets);
+              if (takeGroups.size > 0) {
+                curProj = {
+                  ...curProj,
+                  assets: curProj.assets.map((a) => {
+                    const tg = takeGroups.get(a.id);
+                    return tg ? { ...a, signals: { ...a.signals, take_group: tg } } : a;
+                  }),
+                };
+              }
+              if (transcribedCount > 0 || takeGroups.size > 0) {
+                await persistProject(curProj, false);
+              }
+              return {
+                project: curProj,
+                transcribedCount,
+                summary:
+                  transcribedCount === 0
+                    ? "No untranscribed speech clips found."
+                    : `Transcribed ${transcribedCount} clip(s)${takeGroups.size > 0 ? ` and grouped ${takeGroups.size} repeated takes` : ""}.`,
+              };
+            },
             synthesizeVoiceover: async (voReq) => {
               const ttsCfg = getActiveTtsConfig(effectiveSettingsRef.current.audio);
               const resolvedVoice =

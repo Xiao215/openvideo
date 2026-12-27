@@ -297,6 +297,31 @@ export async function readThumbBase64(thumbPath: string): Promise<string> {
   return data.base64;
 }
 
+export async function buildAssetContactSheet(params: {
+  projectDir: string;
+  assetId: string;
+  startSec?: number;
+  endSec?: number;
+  count?: number;
+}): Promise<{ ok: boolean; base64: string; timestamps: number[]; width?: number; height?: number }> {
+  if (isTauri()) {
+    return invoke<{
+      ok: boolean;
+      base64: string;
+      timestamps: number[];
+      width?: number;
+      height?: number;
+    }>("build_asset_contact_sheet", {
+      projectDir: params.projectDir,
+      assetId: params.assetId,
+      startSec: params.startSec ?? 0,
+      endSec: params.endSec ?? 0,
+      count: params.count ?? 6,
+    });
+  }
+  return postJson("/api/media/contact-sheet", params);
+}
+
 export async function uploadProjectFile(params: {
   projectDir: string;
   filename: string;

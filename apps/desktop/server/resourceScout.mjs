@@ -1168,14 +1168,39 @@ export async function importOnlineResource({
         energy_curve: [],
         speech_segments: [],
         transcript: null,
-        visual_caption: title
-          ? `${title} (${source}${license ? ` · ${license}` : ""})`
-          : `Sourced photo from ${source}`,
+        visual_caption: null,
+        visual_indexed: false,
         tags: ["sourced", source, "photo"],
       },
     };
+    // Upgrade sourced photo with real Rust visual signal analysis when video-cli is available
+    if (typeof runCli === "function") try {
+      const ingested = await runCli([
+        "ingest-media",
+        "--file",
+        proxyPath,
+        "--project",
+        projectDir,
+        "--filename",
+        `${slug}.jpg`,
+        "--kind",
+        "photo",
+      ]);
+      if (ingested?.asset && ingested?.project) {
+        const pNext = ingested.project;
+        const hit = pNext.assets.find((a) => a.id === ingested.asset.id);
+        if (hit) {
+          hit.attribution = buildAttribution(title || slug);
+          hit.signals.tags = Array.from(new Set([...(hit.signals.tags || []), "sourced", source, "photo"]));
+          fs.writeFileSync(pfile, JSON.stringify(pNext, null, 2));
+          return { ok: true, asset: hit, project: pNext };
+        }
+      }
+    } catch {
+      // fall back to inline record below
+    }
     project.assets.push(asset);
-    fs.writeFileSync(pfile, safeJsonStringify(project, 2));
+    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
     return { ok: true, asset, project };
   }
 
@@ -1284,6 +1309,35 @@ export async function importOnlineResource({
     throw new Error("Video clip could not be saved locally.");
   }
 
+  // Primary path: unified Rust scene-cut keyframes, multi-frame sharpness & audio-class DSP!
+  if (typeof runCli === "function") {
+    try {
+      const ingested = await runCli([
+        "ingest-media",
+        "--file",
+        localVideoPath,
+        "--project",
+        projectDir,
+        "--filename",
+        `${slug}.mp4`,
+        "--kind",
+        "video",
+      ]);
+      if (ingested?.asset && ingested?.project) {
+        const pNext = ingested.project;
+        const hit = pNext.assets.find((a) => a.id === ingested.asset.id);
+        if (hit) {
+          hit.attribution = buildAttribution(finalTitle || slug);
+          hit.signals.tags = Array.from(new Set([...(hit.signals.tags || []), "sourced", source, "video", "broll"]));
+          fs.writeFileSync(pfile, JSON.stringify(pNext, null, 2));
+          return { ok: true, asset: hit, project: pNext };
+        }
+      }
+    } catch {
+      // fall back to inline JS extraction below
+    }
+  }
+
   const meta = await probeMediaFile(localVideoPath);
   const w = meta.width || 1280;
   const h = meta.height || 720;
@@ -1311,11 +1365,11 @@ export async function importOnlineResource({
     scene_config: null,
     attribution: buildAttribution(finalTitle || slug),
     signals: {
-      sharpness: 84,
-      brightness: 0.42,
+      sharpness: 50,
+      brightness: 0.5,
       contrast: 0.5,
       saturation: 0.5,
-      quality_score: 89,
+      quality_score: 50,
       orientation: h > w ? "portrait" : "landscape",
       scene_group: sceneNum,
       culled: false,
@@ -1326,9 +1380,8 @@ export async function importOnlineResource({
       energy_curve: [],
       speech_segments: [],
       transcript: null,
-      visual_caption: finalTitle
-        ? `${finalTitle} (${dur.toFixed(1)}s · ${source}${license ? ` · ${license}` : ""})`
-        : `Sourced video (${dur.toFixed(1)}s, ${w}×${h} · ${source})`,
+      visual_caption: null,
+      visual_indexed: false,
       tags: ["sourced", source, "video", "broll"],
     },
   };

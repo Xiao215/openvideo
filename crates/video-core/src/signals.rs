@@ -10,114 +10,21 @@ struct VisualFeature {
     rgb_mean: [f64; 3],
 }
 
-/// Analyze visual quality, near-duplicate scene clusters, and audio beat/energy signals.
-pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
-    // 1. Parallel per-asset visual & audio signal extraction
-    let features: Vec<Option<VisualFeature>> = assets
-        .par_iter_mut()
-        .map(|asset| match asset.kind {
-            MediaKind::Photo | MediaKind::Video => {
-                let visual = analyze_visual_asset(asset);
-                if asset.kind == MediaKind::Video && asset.has_audio {
-                    let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, false);
-                }
-                visual
-            }
-            MediaKind::Audio => {
-                let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, true);
-                None
-            }
-            MediaKind::Data | MediaKind::Scene3d => None,
-        })
-        .collect();
-
-    // 2. Union-Find scene clustering over visual assets (dHash + color similarity)
-    let n = assets.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
-    fn union(p: &mut [usize], a: usize, b: usize) {
-        let ra = find(p, a);
-        let rb = find(p, b);
-        if ra != rb {
-            p[rb] = ra;
-        }
-    }
-
-    for (i, fi_opt) in features.iter().enumerate() {
-        let Some(fi) = fi_opt else { continue };
-        for (j, fj_opt) in features.iter().enumerate().skip(i + 1) {
-            // Only cluster reasonably close sequential shots or very close visual matches
-            let Some(fj) = fj_opt else { continue };
-            let hamming = (fi.dhash ^ fj.dhash).count_ones();
-            let color_dist = ((fi.rgb_mean[0] - fj.rgb_mean[0]).powi(2)
-                + (fi.rgb_mean[1] - fj.rgb_mean[1]).powi(2)
-                + (fi.rgb_mean[2] - fj.rgb_mean[2]).powi(2))
-            .sqrt();
-            let close_seq = j.saturating_sub(i) <= 4;
-            if hamming <= 10 || (close_seq && hamming <= 16 && color_dist < 0.14) {
-                union(&mut parent, i, j);
-            }
-        }
-    }
-
-    // Remap root IDs to dense group numbers 1..K
-    let mut root_to_group = std::collections::HashMap::<usize, u32>::new();
-    let mut next_group = 1u32;
-    for (i, asset) in assets.iter_mut().enumerate() {
-        if matches!(asset.kind, MediaKind::Audio | MediaKind::Data | MediaKind::Scene3d) {
-            asset.signals.scene_group = 0;
-            continue;
-        }
-        let r = find(&mut parent, i);
-        let gid = *root_to_group.entry(r).or_insert_with(|| {
-            let g = next_group;
-            next_group += 1;
-            g
-        });
-        asset.signals.scene_group = gid;
-    }
-
-    // 3. Within very large burst clusters (>3), mark lowest-scoring redundant duplicates as culled
-    let mut groups: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-    for (idx, a) in assets.iter().enumerate() {
-        if a.signals.scene_group > 0 && !a.signals.culled {
-            groups.entry(a.signals.scene_group).or_default().push(idx);
-        }
-    }
-    for (_, mut indices) in groups {
-        if indices.len() > 2 {
-            indices.sort_by(|&a, &b| {
-                assets[b]
-                    .signals
-                    .quality_score
-                    .total_cmp(&assets[a].signals.quality_score)
-            });
-            // Keep top 2 (winner + close-call runner-up!), soft-cull extras beyond top 2
-            for &drop_idx in &indices[2..] {
-                assets[drop_idx].signals.culled = true;
-                assets[drop_idx].signals.cull_reason =
-                    Some("Redundant burst duplicate (sharper take kept)".to_string());
-            }
-        }
-    }
-
-    Ok(())
+#[derive(Debug, Clone)]
+struct FrameMetrics {
+    sharpness: f64,
+    brightness: f64,
+    contrast: f64,
+    saturation: f64,
+    quality: f64,
+    rgb_mean: [f64; 3],
+    dhash: u64,
+    severely_bad: bool,
+    bad_reason: Option<String>,
 }
 
-fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
-    let img_path = if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
-        &asset.thumb_path
-    } else {
-        &asset.proxy_path
-    };
-    let img = image::open(img_path).ok()?;
+fn measure_image_frame(path: &Path) -> Option<FrameMetrics> {
+    let img = image::open(path).ok()?;
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     if w < 4 || h < 4 {
@@ -179,10 +86,8 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
         }
     }
     let lap_rms = (lap_sq_sum / lap_n.max(1.0)).sqrt();
-    // Map lap_rms (~0.01 blurry .. ~0.16 very sharp) to 0..100
     let sharpness = ((lap_rms / 0.14) * 100.0).clamp(0.0, 100.0);
 
-    // Exposure balance penalty (sweet spot 0.18..0.82)
     let exposure_score = if mean_luma < 0.12 {
         (mean_luma / 0.12) * 50.0
     } else if mean_luma > 0.88 {
@@ -194,40 +99,21 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
 
     let contrast_score = ((std_luma / 0.25) * 100.0).clamp(0.0, 100.0);
     let sat_score = ((mean_sat / 0.45) * 100.0).clamp(20.0, 100.0);
-
     let quality = (0.50 * sharpness
         + 0.25 * exposure_score
         + 0.15 * contrast_score
         + 0.10 * sat_score)
         .clamp(0.0, 100.0);
 
-    let r_avg = r_sum / count;
-    let g_avg = g_sum / count;
-    let b_avg = b_sum / count;
-    let dominant_hex = format!(
-        "#{:02x}{:02x}{:02x}",
-        (r_avg * 255.0).round() as u8,
-        (g_avg * 255.0).round() as u8,
-        (b_avg * 255.0).round() as u8
-    );
-
-    asset.signals.sharpness = round2(sharpness);
-    asset.signals.brightness = round3(mean_luma);
-    asset.signals.contrast = round3(std_luma);
-    asset.signals.saturation = round3(mean_sat);
-    asset.signals.quality_score = round2(quality);
-    asset.signals.dominant_hex = dominant_hex;
-
-    if sharpness < 6.5 || (sharpness < 11.0 && std_luma > 0.14) {
-        asset.signals.culled = true;
-        asset.signals.cull_reason = Some(format!("Severe blur (sharpness {:.0})", sharpness));
-    } else if mean_luma < 0.05 {
-        asset.signals.culled = true;
-        asset.signals.cull_reason = Some("Underexposed / pocket dark frame".to_string());
-    } else if mean_luma > 0.95 && std_luma < 0.04 {
-        asset.signals.culled = true;
-        asset.signals.cull_reason = Some("Overexposed / blank frame".to_string());
-    }
+    let (severely_bad, bad_reason) = if sharpness < 6.5 || (sharpness < 11.0 && std_luma > 0.14) {
+        (true, Some(format!("Severe blur (sharpness {:.0})", sharpness)))
+    } else if mean_luma < 0.04 {
+        (true, Some("Underexposed / pocket dark frame".to_string()))
+    } else if mean_luma > 0.96 && std_luma < 0.035 {
+        (true, Some("Overexposed / blank frame".to_string()))
+    } else {
+        (false, None)
+    };
 
     // 9x8 grayscale dHash (64 bits)
     let small = img.resize_exact(9, 8, image::imageops::FilterType::Triangle).to_luma8();
@@ -244,9 +130,241 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
         }
     }
 
-    Some(VisualFeature {
+    Some(FrameMetrics {
+        sharpness,
+        brightness: mean_luma,
+        contrast: std_luma,
+        saturation: mean_sat,
+        quality,
+        rgb_mean: [r_sum / count, g_sum / count, b_sum / count],
         dhash,
-        rgb_mean: [r_avg, g_avg, b_avg],
+        severely_bad,
+        bad_reason,
+    })
+}
+
+/// Analyze visual quality, near-duplicate scene clusters, and audio beat/energy signals.
+pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
+    // 1. Parallel per-asset visual & audio signal extraction
+    let features: Vec<Option<VisualFeature>> = assets
+        .par_iter_mut()
+        .map(|asset| match asset.kind {
+            MediaKind::Photo | MediaKind::Video => {
+                let visual = analyze_visual_asset(asset);
+                if asset.kind == MediaKind::Video {
+                    if asset.has_audio {
+                        if asset.signals.audio_class.is_none() || asset.signals.energy_curve.is_empty() {
+                            let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, false);
+                        }
+                    } else {
+                        asset.signals.audio_class = Some("silent".to_string());
+                    }
+                }
+                visual
+            }
+            MediaKind::Audio => {
+                if asset.signals.audio_class.is_none() || asset.signals.beats.is_empty() {
+                    let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, true);
+                }
+                None
+            }
+            MediaKind::Data | MediaKind::Scene3d => None,
+        })
+        .collect();
+
+    // 2. Union-Find scene clustering over visual assets (dHash + color similarity)
+    let n = assets.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn union(p: &mut [usize], a: usize, b: usize) {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb {
+            p[rb] = ra;
+        }
+    }
+
+    for (i, fi_opt) in features.iter().enumerate() {
+        let Some(fi) = fi_opt else { continue };
+        for (j, fj_opt) in features.iter().enumerate().skip(i + 1) {
+            // Only cluster reasonably close sequential shots or very close visual matches
+            let Some(fj) = fj_opt else { continue };
+            let hamming = (fi.dhash ^ fj.dhash).count_ones();
+            let color_dist = ((fi.rgb_mean[0] - fj.rgb_mean[0]).powi(2)
+                + (fi.rgb_mean[1] - fj.rgb_mean[1]).powi(2)
+                + (fi.rgb_mean[2] - fj.rgb_mean[2]).powi(2))
+            .sqrt();
+            let close_seq = j.saturating_sub(i) <= 4;
+            if hamming <= 10 || (close_seq && hamming <= 16 && color_dist < 0.14) {
+                union(&mut parent, i, j);
+            }
+        }
+    }
+
+    // Remap root IDs to dense group numbers 1..K
+    let mut root_to_group = std::collections::HashMap::<usize, u32>::new();
+    let mut next_group = 1u32;
+    for (i, asset) in assets.iter_mut().enumerate() {
+        if matches!(asset.kind, MediaKind::Audio | MediaKind::Data | MediaKind::Scene3d) {
+            asset.signals.scene_group = 0;
+            continue;
+        }
+        let r = find(&mut parent, i);
+        let gid = *root_to_group.entry(r).or_insert_with(|| {
+            let g = next_group;
+            next_group += 1;
+            g
+        });
+        asset.signals.scene_group = gid;
+    }
+
+    // 3. Within burst clusters (>2), mark lowest-scoring redundant duplicates as culled (never override already visually-indexed keepers)
+    let mut groups: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (idx, a) in assets.iter().enumerate() {
+        if a.signals.scene_group > 0 && !a.signals.culled {
+            groups.entry(a.signals.scene_group).or_default().push(idx);
+        }
+    }
+    for (_, mut indices) in groups {
+        if indices.len() > 2 {
+            indices.sort_by(|&a, &b| {
+                assets[b]
+                    .signals
+                    .quality_score
+                    .total_cmp(&assets[a].signals.quality_score)
+            });
+            for &drop_idx in &indices[2..] {
+                if !assets[drop_idx].signals.visual_indexed {
+                    assets[drop_idx].signals.culled = true;
+                    assets[drop_idx].signals.cull_reason =
+                        Some("Redundant burst duplicate (sharper take kept)".to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
+    // Multi-frame analysis for videos with keyframes: score EVERY keyframe, promote the sharpest
+    // well-exposed frame as thumbnail, and only auto-cull when >80% of frames are severely bad!
+    if asset.kind == MediaKind::Video && !asset.keyframes.is_empty() {
+        let mut measured: Vec<(usize, FrameMetrics)> = Vec::new();
+        for (idx, kf) in asset.keyframes.iter().enumerate() {
+            let p = Path::new(&kf.thumb_path);
+            if p.exists() {
+                if let Some(m) = measure_image_frame(p) {
+                    measured.push((idx, m));
+                }
+            }
+        }
+        if !measured.is_empty() {
+            let mut prev_hash: Option<u64> = None;
+            for (idx, m) in &measured {
+                if let Some(kf) = asset.keyframes.get_mut(*idx) {
+                    kf.sharpness = Some(round2(m.sharpness));
+                    kf.brightness = Some(round3(m.brightness));
+                    kf.motion_delta = prev_hash.map(|ph| round3((ph ^ m.dhash).count_ones() as f64 / 64.0));
+                }
+                prev_hash = Some(m.dhash);
+            }
+
+            // Pick sharpest well-exposed keyframe as representative frame & thumbnail
+            let best_idx_in_measured = measured
+                .iter()
+                .enumerate()
+                .max_by(|(_, (_, a)), (_, (_, b))| a.quality.total_cmp(&b.quality))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let (best_kf_idx, best_m) = &measured[best_idx_in_measured];
+
+            // Promote sharpest keyframe to asset.thumb_path if thumb_path is configured
+            if !asset.thumb_path.is_empty() {
+                if let Some(best_kf) = asset.keyframes.get(*best_kf_idx) {
+                    let src_kf = Path::new(&best_kf.thumb_path);
+                    let dst_thumb = Path::new(&asset.thumb_path);
+                    if src_kf.exists() && src_kf != dst_thumb {
+                        let _ = std::fs::copy(src_kf, dst_thumb);
+                    }
+                }
+            }
+
+            // 75th-percentile quality score across keyframes so a shaky 1s camera-raise never ruins a good clip
+            let mut sorted_q: Vec<f64> = measured.iter().map(|(_, m)| m.quality).collect();
+            sorted_q.sort_by(|a, b| a.total_cmp(b));
+            let p75_idx = ((sorted_q.len() as f64 - 1.0) * 0.75).round() as usize;
+            let agg_quality = sorted_q[p75_idx.min(sorted_q.len() - 1)];
+
+            let n = measured.len() as f64;
+            let avg_r = measured.iter().map(|(_, m)| m.rgb_mean[0]).sum::<f64>() / n;
+            let avg_g = measured.iter().map(|(_, m)| m.rgb_mean[1]).sum::<f64>() / n;
+            let avg_b = measured.iter().map(|(_, m)| m.rgb_mean[2]).sum::<f64>() / n;
+            let dominant_hex = format!(
+                "#{:02x}{:02x}{:02x}",
+                (avg_r * 255.0).round() as u8,
+                (avg_g * 255.0).round() as u8,
+                (avg_b * 255.0).round() as u8
+            );
+
+            asset.signals.sharpness = round2(best_m.sharpness);
+            asset.signals.brightness = round3(best_m.brightness);
+            asset.signals.contrast = round3(best_m.contrast);
+            asset.signals.saturation = round3(best_m.saturation);
+            asset.signals.quality_score = round2(agg_quality);
+            asset.signals.dominant_hex = dominant_hex;
+
+            let bad_count = measured.iter().filter(|(_, m)| m.severely_bad).count();
+            if !asset.signals.visual_indexed && (bad_count as f64 / n) > 0.80 {
+                asset.signals.culled = true;
+                asset.signals.cull_reason = measured
+                    .iter()
+                    .find_map(|(_, m)| m.bad_reason.clone())
+                    .or_else(|| Some("Unusable blurry/dark video across >80% of frames".to_string()));
+            }
+
+            return Some(VisualFeature {
+                dhash: best_m.dhash,
+                rgb_mean: [avg_r, avg_g, avg_b],
+            });
+        }
+    }
+
+    let img_path = if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
+        &asset.thumb_path
+    } else {
+        &asset.proxy_path
+    };
+    let m = measure_image_frame(Path::new(img_path))?;
+    let dominant_hex = format!(
+        "#{:02x}{:02x}{:02x}",
+        (m.rgb_mean[0] * 255.0).round() as u8,
+        (m.rgb_mean[1] * 255.0).round() as u8,
+        (m.rgb_mean[2] * 255.0).round() as u8
+    );
+
+    asset.signals.sharpness = round2(m.sharpness);
+    asset.signals.brightness = round3(m.brightness);
+    asset.signals.contrast = round3(m.contrast);
+    asset.signals.saturation = round3(m.saturation);
+    asset.signals.quality_score = round2(m.quality);
+    asset.signals.dominant_hex = dominant_hex;
+
+    if !asset.signals.visual_indexed && m.severely_bad {
+        asset.signals.culled = true;
+        asset.signals.cull_reason = m.bad_reason;
+    }
+
+    Some(VisualFeature {
+        dhash: m.dhash,
+        rgb_mean: m.rgb_mean,
     })
 }
 
@@ -291,7 +409,7 @@ pub fn analyze_audio_signals(
     let sr = 16_000usize;
     let hop = 640usize; // 40ms frame -> 25 frames/sec
     let frame_rate = sr as f64 / hop as f64;
-    let mut env: Vec<f64> = samples
+    let mut raw_env: Vec<f64> = samples
         .chunks(hop)
         .map(|ch| {
             let sq = ch.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
@@ -299,10 +417,39 @@ pub fn analyze_audio_signals(
         })
         .collect();
 
-    let max_env = env.iter().copied().fold(1e-6_f64, f64::max);
-    for v in &mut env {
+    let abs_max_env = raw_env.iter().copied().fold(0.0_f64, f64::max);
+    if abs_max_env < 0.008 {
+        signals.energy_curve = vec![0.0; (raw_env.len() / 25).max(1)];
+        signals.speech_segments = Vec::new();
+        signals.audio_class = Some("silent".to_string());
+        return Ok(());
+    }
+
+    // Lightweight DSP speech-vs-ambient-vs-music classifier (zero ML deps):
+    // Speech has strong syllable modulation (high coefficient of variation + distinct pauses + moderate ZCR),
+    // whereas steady wind/traffic has flat modulation and produced music has continuous high fill/periodicity.
+    let mut zcr_sum = 0.0f64;
+    let mut zcr_frames = 0.0f64;
+    for ch in samples.chunks(hop) {
+        if ch.len() < 16 {
+            continue;
+        }
+        let mut crossings = 0usize;
+        for w in ch.windows(2) {
+            if (w[0] >= 0.0) != (w[1] >= 0.0) {
+                crossings += 1;
+            }
+        }
+        zcr_sum += crossings as f64 / ch.len() as f64;
+        zcr_frames += 1.0;
+    }
+    let mean_zcr = zcr_sum / zcr_frames.max(1.0);
+
+    let max_env = abs_max_env.max(1e-6);
+    for v in &mut raw_env {
         *v /= max_env;
     }
+    let env = raw_env;
 
     // 1. Per-second energy curve (rounded)
     let frames_per_sec = frame_rate.round() as usize;
@@ -313,7 +460,11 @@ pub fn analyze_audio_signals(
 
     // 2. Adaptive VAD speech / active audio intervals with 0.36s hangover (prevents chopping mid-word!)
     let mean_env = env.iter().sum::<f64>() / env.len().max(1) as f64;
-    let active_thresh = (mean_env * 0.72).clamp(0.05, 0.12);
+    let var_env = env.iter().map(|&v| (v - mean_env).powi(2)).sum::<f64>() / env.len().max(1) as f64;
+    let env_cv = var_env.sqrt() / mean_env.max(1e-4);
+    let quiet_frac = env.iter().filter(|&&v| v < (mean_env * 0.45).max(0.04)).count() as f64
+        / env.len().max(1) as f64;
+    let active_thresh = (mean_env * 0.72).clamp(0.05, 0.14);
     let hangover_frames = (frame_rate * 0.36).round() as usize;
     let mut segs: Vec<TimeRange> = Vec::new();
     let mut in_seg = false;
@@ -353,7 +504,28 @@ pub fn analyze_audio_signals(
             });
         }
     }
-    signals.speech_segments = segs;
+
+    let total_dur = env.len() as f64 / frame_rate;
+    let active_dur: f64 = segs.iter().map(|s| (s.end - s.start).max(0.0)).sum();
+    let active_ratio = active_dur / total_dur.max(0.1);
+
+    let audio_class = if detect_beats {
+        if quiet_frac > 0.24 && env_cv > 0.55 && mean_zcr < 0.22 {
+            "speech"
+        } else {
+            "music"
+        }
+    } else if env_cv >= 0.42 && quiet_frac >= 0.10 && active_ratio >= 0.10 && mean_zcr >= 0.02 && mean_zcr <= 0.28 {
+        "speech"
+    } else if env_cv < 0.32 && active_ratio > 0.78 && mean_env > 0.32 {
+        // Steady loud background bed (either baked-in music or heavy wind/traffic)
+        if mean_zcr < 0.14 { "music" } else { "ambient" }
+    } else {
+        "ambient"
+    };
+    signals.audio_class = Some(audio_class.to_string());
+    // Only populate speech_segments when audio actually resembles speech (prevents wind/traffic false positives)
+    signals.speech_segments = if audio_class == "speech" { segs } else { Vec::new() };
 
     // 3. Onset / Beat grid + BPM estimation for music tracks
     if detect_beats && env.len() > 25 {
@@ -484,5 +656,98 @@ mod tests {
         assert!(assets[0].signals.quality_score > 70.0);
         assert!(!assets[0].signals.culled);
         assert!(assets[1].signals.culled);
+    }
+
+    #[test]
+    fn multi_frame_video_does_not_cull_on_single_dark_intro_and_promotes_sharpest_thumb() {
+        let dir = tempdir().unwrap();
+        let dark_kf = dir.path().join("v01_kf0.png");
+        let sharp_kf = dir.path().join("v01_kf1.png");
+        let sharp_kf2 = dir.path().join("v01_kf2.png");
+        let thumb_out = dir.path().join("v01.png");
+
+        image::RgbImage::from_pixel(128, 128, image::Rgb([2, 2, 2]))
+            .save(&dark_kf)
+            .unwrap();
+        let mut sharp = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 { 225 } else { 35 };
+                sharp.put_pixel(x, y, image::Rgb([v, v, (v as u16 * 4 / 5) as u8]));
+            }
+        }
+        sharp.save(&sharp_kf).unwrap();
+        sharp.save(&sharp_kf2).unwrap();
+        // Start with the dark frame as thumb_path (the old buggy default!)
+        std::fs::copy(&dark_kf, &thumb_out).unwrap();
+
+        let mut assets = vec![MediaAsset {
+            id: "v01".to_string(),
+            path: dir.path().join("v01.mp4").to_string_lossy().to_string(),
+            filename: "v01.mp4".to_string(),
+            kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            duration_sec: 12.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: String::new(),
+            thumb_path: thumb_out.to_string_lossy().to_string(),
+            keyframes: vec![
+                crate::schema::VideoKeyframe {
+                    time: 0.5,
+                    thumb_path: dark_kf.to_string_lossy().to_string(),
+                    caption: None,
+                    sharpness: None,
+                    brightness: None,
+                    motion_delta: None,
+                },
+                crate::schema::VideoKeyframe {
+                    time: 4.5,
+                    thumb_path: sharp_kf.to_string_lossy().to_string(),
+                    caption: None,
+                    sharpness: None,
+                    brightness: None,
+                    motion_delta: None,
+                },
+                crate::schema::VideoKeyframe {
+                    time: 9.0,
+                    thumb_path: sharp_kf2.to_string_lossy().to_string(),
+                    caption: None,
+                    sharpness: None,
+                    brightness: None,
+                    motion_delta: None,
+                },
+            ],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                orientation: Orientation::Landscape,
+                ..Default::default()
+            },
+        }];
+
+        analyze_all_signals(&mut assets).unwrap();
+        let v = &assets[0];
+        assert!(!v.signals.culled, "1 dark intro frame out of 3 must NOT cull a sharp video");
+        assert!(v.signals.quality_score > 70.0);
+        assert!(v.keyframes[0].sharpness.is_some());
+        assert!(v.keyframes[1].motion_delta.is_some());
+
+        // Verify contact sheet builder stitches crisp tiled JPEG
+        let cs_out = dir.path().join("sheet.jpg");
+        let (sw, sh) = crate::media::build_contact_sheet_jpeg(
+            &[
+                (0.5, dark_kf.clone()),
+                (4.5, sharp_kf.clone()),
+                (9.0, sharp_kf2.clone()),
+            ],
+            &cs_out,
+        )
+        .unwrap();
+        assert!(cs_out.exists());
+        assert!(sw >= 600 && sh >= 300);
     }
 }

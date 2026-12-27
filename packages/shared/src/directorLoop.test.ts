@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  applyVisualDailiesToAsset,
+  detectRepeatedTakeGroups,
+  isPlaceholderVisualCaption,
+  needsVisualDailiesIndex,
+  summarizeMediaForPrompt,
+} from "./agent";
+import {
   buildCompactTimelineOverview,
   buildDirectorToolDefinitions,
   executeDirectorTool,
@@ -1169,5 +1176,119 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     });
     expect(switched.ok).toBe(true);
     expect(ctx.project.active_branch).toBe("main");
+  });
+
+  it("recognizes legacy placeholder captions as unindexed, logs film dailies, detects repeated takes, and exposes Source Monitor & transcribe_assets tools", async () => {
+    const proj = makeTestProject();
+    // Simulate a legacy uploaded video with fake placeholder caption + two repeated spoken takes
+    proj.assets[0] = {
+      ...proj.assets[0]!,
+      captured_at: "2026-12-27T10:15:00Z",
+      signals: {
+        ...proj.assets[0]!.signals,
+        visual_caption: "Uploaded video (talk.mp4, 12.0s, 1920x1080)",
+        visual_indexed: false,
+        audio_class: "speech",
+        transcript: "Welcome back to our Berlin architectural walkthrough starting at Brandenburg Gate today.",
+      },
+    };
+    proj.assets.push({
+      ...proj.assets[0]!,
+      id: "v02",
+      filename: "talk_take2.mp4",
+      captured_at: "2026-12-27T10:17:00Z",
+      signals: {
+        ...proj.assets[0]!.signals,
+        visual_caption: "Sourced video (14.0s, 1920x1080 · youtube)",
+        visual_indexed: false,
+        audio_class: "speech",
+        transcript: "Welcome back to our Berlin architectural walkthrough starting right at Brandenburg Gate.",
+      },
+    });
+
+    expect(isPlaceholderVisualCaption(proj.assets[0]!.signals.visual_caption)).toBe(true);
+    expect(needsVisualDailiesIndex(proj.assets[0]!)).toBe(true);
+    expect(needsVisualDailiesIndex(proj.assets[proj.assets.length - 1]!)).toBe(true);
+
+    // Zero-LLM repeated take grouping
+    const takes = detectRepeatedTakeGroups(proj.assets);
+    expect(takes.get("v01")).toBeTruthy();
+    expect(takes.get("v02")).toBe(takes.get("v01"));
+
+    // Apply Film Dailies to v01 and verify Two-Tier summarizeMediaForPrompt output
+    proj.assets[0] = applyVisualDailiesToAsset(proj.assets[0]!, {
+      id: "v01",
+      caption: "Golden-hour host speaking in front of Brandenburg Gate with clear sky above.",
+      tags: ["berlin", "host", "golden_hour"],
+      hookScore: 9,
+      lighting: "balanced",
+      safeZone: "top",
+      focalPoint: { x: 0.5, y: 0.55 },
+      usability: "hero",
+      usabilityReason: "Sharp steady talking-head opener",
+      editorialRole: "a_roll",
+      shotScale: "medium",
+      cameraMotion: "static",
+      recommendedSubclips: [{ start: 1.5, end: 8.5, score: 9, label: "Clean intro delivery" }],
+    });
+    expect(needsVisualDailiesIndex(proj.assets[0]!)).toBe(false);
+
+    const summary = JSON.parse(summarizeMediaForPrompt(proj.assets)) as {
+      unindexed_visual_count?: number;
+      visual_assets: Array<Record<string, unknown>>;
+    };
+    expect(summary.unindexed_visual_count).toBeGreaterThanOrEqual(1);
+    const v01Sum = summary.visual_assets.find((a) => a.id === "v01")!;
+    expect(v01Sum.verdict).toBe("hero");
+    expect(v01Sum.role).toBe("a_roll");
+    expect(v01Sum.scale).toBe("medium");
+    expect(v01Sum.hook).toBe(9);
+    expect(v01Sum.take_group).toBe("take_1");
+    expect(v01Sum.captured_at).toBe("2026-12-27T10:15:00");
+    expect(v01Sum.best_windows).toEqual([[1.5, 8.5, "Clean intro delivery"]]);
+    // v02 still unindexed -> placeholder caption must NOT leak into prompt!
+    const v02Sum = summary.visual_assets.find((a) => a.id === "v02")!;
+    expect(v02Sum.unindexed).toBe(true);
+    expect(v02Sum.caption).toBeUndefined();
+
+    // Verify Source Monitor (inspect_asset_frames) and transcribe_assets tools execute cleanly
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+      hosts: {
+        inspectAssetFrames: async ({ assetId, startSec, endSec }) => ({
+          dataUrl: "data:image/jpeg;base64,SHEET_BYTES",
+          timestamps: [startSec ?? 0, endSec ?? 6],
+          label: `Source Monitor: ${assetId}`,
+        }),
+        transcribeAssets: async () => ({
+          project: proj,
+          transcribedCount: 2,
+          summary: "Transcribed 2 clip(s) and grouped 2 repeated takes.",
+        }),
+      },
+    };
+    const toolNames = buildDirectorToolDefinitions(ctx).map((t) => t.function.name);
+    expect(toolNames).toContain("inspect_asset_frames");
+    expect(toolNames).toContain("transcribe_assets");
+
+    const smRes = await executeDirectorTool(ctx, "inspect_asset_frames", {
+      asset_id: "v01",
+      start_sec: 1.5,
+      end_sec: 8.5,
+      count: 4,
+    });
+    expect(smRes.ok).toBe(true);
+    expect(smRes.frames?.length).toBe(1);
+    expect(smRes.frames?.[0]?.label).toContain("Source Monitor:");
+
+    const trRes = await executeDirectorTool(ctx, "transcribe_assets", {});
+    expect(trRes.ok).toBe(true);
+    expect((trRes.data as { transcribed_count: number }).transcribed_count).toBe(2);
   });
 });

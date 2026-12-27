@@ -13,10 +13,12 @@ use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(desktop)]
 use tauri_plugin_updater::UpdaterExt;
 use video_core::linter::{auto_fix_timeline, lint_timeline};
-use video_core::media::{fetch_audio_from_url, prepare_assets, IndexOptions};
+use video_core::media::{
+    build_contact_sheet_jpeg, extract_video_contact_sheet, fetch_audio_from_url,
+    ingest_media_batch, IndexOptions,
+};
 use video_core::render::{export_fcpxml, render_timeline_to_mp4, RenderOptions};
 use video_core::schema::{AssetSignals, LintReport, MediaAsset, MediaKind, Project};
-use video_core::signals::analyze_all_signals;
 use video_core::{index_project_folder, load_project, save_project};
 
 #[derive(Debug, Clone, Serialize)]
@@ -347,21 +349,98 @@ fn read_file_base64(path: String) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContactSheetResponse {
+    ok: bool,
+    base64: String,
+    timestamps: Vec<f64>,
+    width: u32,
+    height: u32,
+}
+
+#[tauri::command]
+fn build_asset_contact_sheet(
+    project_dir: String,
+    asset_id: String,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+    count: Option<usize>,
+) -> Result<ContactSheetResponse, String> {
+    let pdir = PathBuf::from(&project_dir);
+    let proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    let asset = proj
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| format!("Asset '{asset_id}' not found"))?;
+    let out_dir = pdir.join("thumbs").join("contact_sheets");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let s = start_sec.unwrap_or(0.0).max(0.0);
+    let e = end_sec.unwrap_or(0.0).max(0.0);
+    let n = count.unwrap_or(6).clamp(1, 9);
+    let has_window = s > 0.0 || e > 0.0;
+    let safe_id: String = asset_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let out_path = out_dir.join(format!(
+        "{}_{}_{}_{}.jpg",
+        if safe_id.is_empty() { "asset" } else { &safe_id },
+        (s * 10.0).round() as u64,
+        (e * 10.0).round() as u64,
+        n
+    ));
+
+    let (timestamps, w, h) = if !has_window && !asset.keyframes.is_empty() {
+        let pairs: Vec<(f64, PathBuf)> = asset
+            .keyframes
+            .iter()
+            .filter(|k| !k.thumb_path.is_empty() && PathBuf::from(&k.thumb_path).exists())
+            .take(n)
+            .map(|k| (k.time, PathBuf::from(&k.thumb_path)))
+            .collect();
+        if !pairs.is_empty() {
+            let (cw, ch) = build_contact_sheet_jpeg(&pairs, &out_path).map_err(|err| err.to_string())?;
+            (pairs.into_iter().map(|(t, _)| t).collect(), cw, ch)
+        } else {
+            extract_video_contact_sheet(Path::new(&asset.path), s, e, n, &out_path)
+                .map_err(|err| err.to_string())?
+        }
+    } else if asset.kind == MediaKind::Photo {
+        let src = if !asset.proxy_path.is_empty() && Path::new(&asset.proxy_path).exists() {
+            PathBuf::from(&asset.proxy_path)
+        } else {
+            PathBuf::from(&asset.path)
+        };
+        let (cw, ch) = build_contact_sheet_jpeg(&[(0.0, src)], &out_path).map_err(|err| err.to_string())?;
+        (vec![0.0], cw, ch)
+    } else {
+        extract_video_contact_sheet(Path::new(&asset.path), s, e, n, &out_path)
+            .map_err(|err| err.to_string())?
+    };
+
+    let bytes = fs::read(&out_path).map_err(|err| err.to_string())?;
+    Ok(ContactSheetResponse {
+        ok: true,
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        timestamps,
+        width: w,
+        height: h,
+    })
+}
+
 #[tauri::command]
 fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, String> {
     let pdir = PathBuf::from(&project_dir);
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let downloaded =
         fetch_audio_from_url(&url, &pdir.join("audio")).map_err(|e| e.to_string())?;
-    let mut new_assets =
-        prepare_assets(&[(downloaded, MediaKind::Audio)], &pdir).map_err(|e| e.to_string())?;
-    if new_assets.is_empty() {
-        return Err("Failed to prepare downloaded audio".to_string());
-    }
-    new_assets[0].id = next_unique_asset_id(&proj.assets, "a");
-    analyze_all_signals(&mut new_assets).map_err(|e| e.to_string())?;
-    let added = new_assets.remove(0);
-    proj.assets.push(added.clone());
+    let added = ingest_media_batch(&mut proj, &[(downloaded, MediaKind::Audio, None)])
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Failed to prepare downloaded audio".to_string())?;
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(added)
 }
@@ -374,15 +453,11 @@ fn add_audio_file(project_dir: String, file_path: String) -> Result<MediaAsset, 
     if !src.exists() {
         return Err(format!("Audio file not found: {file_path}"));
     }
-    let mut new_assets =
-        prepare_assets(&[(src, MediaKind::Audio)], &pdir).map_err(|e| e.to_string())?;
-    if new_assets.is_empty() {
-        return Err("Failed to prepare audio file".to_string());
-    }
-    new_assets[0].id = next_unique_asset_id(&proj.assets, "a");
-    analyze_all_signals(&mut new_assets).map_err(|e| e.to_string())?;
-    let added = new_assets.remove(0);
-    proj.assets.push(added.clone());
+    let added = ingest_media_batch(&mut proj, &[(src, MediaKind::Audio, None)])
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Failed to prepare audio file".to_string())?;
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(added)
 }
@@ -449,21 +524,12 @@ fn upload_project_file(
 
     let (asset, text_excerpt) = match kind {
         MediaKind::Video | MediaKind::Photo | MediaKind::Audio => {
-            let mut prepared = prepare_assets(&[(dest.clone(), kind)], &pdir)
-                .map_err(|e| e.to_string())?;
-            if prepared.is_empty() {
-                return Err("Failed to index uploaded media".to_string());
-            }
-            let prefix = match kind {
-                MediaKind::Video => "v",
-                MediaKind::Photo => "p",
-                MediaKind::Audio => "a",
-                _ => "d",
-            };
-            prepared[0].id = next_unique_asset_id(&proj.assets, prefix);
-            prepared[0].filename = raw_name;
-            analyze_all_signals(&mut prepared).map_err(|e| e.to_string())?;
-            (prepared.remove(0), None)
+            let added = ingest_media_batch(&mut proj, &[(dest.clone(), kind, Some(raw_name))])
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Failed to index uploaded media".to_string())?;
+            (added, None)
         }
         MediaKind::Data | MediaKind::Scene3d => {
             let text = String::from_utf8_lossy(&bytes);
@@ -488,11 +554,11 @@ fn upload_project_file(
                 attribution: None,
                 signals: AssetSignals::default(),
             };
+            proj.assets.push(asset.clone());
             (asset, Some(excerpt))
         }
     };
 
-    proj.assets.push(asset.clone());
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(UploadFileResponse {
         ok: true,
@@ -617,32 +683,12 @@ fn import_project_paths_blocking(
     }
 
     if !media_batch.is_empty() {
-        let prep_input: Vec<(PathBuf, MediaKind)> = media_batch
-            .iter()
-            .map(|(p, k, _)| (p.clone(), *k))
+        let batch_items: Vec<(PathBuf, MediaKind, Option<String>)> = media_batch
+            .into_iter()
+            .map(|(p, k, name)| (p, k, Some(name)))
             .collect();
-        let mut prepared = prepare_assets(&prep_input, &pdir).map_err(|e| e.to_string())?;
-        for (i, asset) in prepared.iter_mut().enumerate() {
-            let prefix = match asset.kind {
-                MediaKind::Video => "v",
-                MediaKind::Photo => "p",
-                MediaKind::Audio => "a",
-                _ => "d",
-            };
-            asset.id = next_unique_asset_id(&proj.assets, prefix);
-            if let Some((_, _, orig_name)) = media_batch.get(i) {
-                asset.filename = orig_name.clone();
-            }
-            proj.assets.push(asset.clone());
-        }
-        // Run signal analysis on the newly added batch and sync back into proj.assets
-        analyze_all_signals(&mut prepared).map_err(|e| e.to_string())?;
-        for analyzed in prepared {
-            if let Some(slot) = proj.assets.iter_mut().find(|a| a.id == analyzed.id) {
-                *slot = analyzed.clone();
-            }
-            added_assets.push(analyzed);
-        }
+        let added = ingest_media_batch(&mut proj, &batch_items).map_err(|e| e.to_string())?;
+        added_assets.extend(added);
     }
 
     if added_assets.is_empty() {
@@ -1486,6 +1532,7 @@ pub fn run() {
             open_project,
             write_project,
             read_file_base64,
+            build_asset_contact_sheet,
             add_audio_url,
             add_audio_file,
             upload_project_file,

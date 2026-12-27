@@ -1167,6 +1167,25 @@ const server = http.createServer(async (req, res) => {
       let textExcerpt = "";
 
       if (isImage) {
+        // Unified single-source-of-truth Rust ingestion (real sharpness, brightness, color, HEIC proxy, scene_group!)
+        try {
+          const ingested = await runCli([
+            "ingest-media",
+            "--file",
+            filePath,
+            "--project",
+            projectDir,
+            "--filename",
+            rawName,
+            "--kind",
+            "photo",
+          ]);
+          if (ingested?.asset && ingested?.project) {
+            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+          }
+        } catch {
+          // fallback if video-cli is not built yet
+        }
         const id = nextUniqueAssetId("p");
         let proxyPath = filePath;
         let thumbPath = filePath;
@@ -1211,11 +1230,11 @@ const server = http.createServer(async (req, res) => {
           data_preview: null,
           scene_config: null,
           signals: {
-            sharpness: 88,
+            sharpness: 50,
             brightness: 0.5,
             contrast: 0.5,
             saturation: 0.5,
-            quality_score: 90,
+            quality_score: 50,
             orientation: h > w ? "portrait" : "landscape",
             scene_group: sceneNum,
             culled: false,
@@ -1226,22 +1245,28 @@ const server = http.createServer(async (req, res) => {
             energy_curve: [],
             speech_segments: [],
             transcript: null,
-            visual_caption: `Uploaded image (${rawName}, ${w}×${h})`,
-            tags: ["uploaded", "image", "reference"],
+            visual_caption: null,
+            visual_indexed: false,
+            tags: ["uploaded", "image"],
           },
         };
       } else if (isAudio) {
-        // Use Rust video-cli add-audio when available to get real duration, BPM, beats & energy curve!
+        // Unified Rust ingestion for real duration, BPM, beats, energy curve & speech/music classification!
         try {
-          const analyzed = await runCli([
-            "add-audio",
+          const ingested = await runCli([
+            "ingest-media",
             "--file",
             filePath,
             "--project",
             projectDir,
+            "--filename",
+            rawName,
+            "--kind",
+            "audio",
           ]);
-          const updatedProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-          return sendJson(res, 200, { asset: analyzed, project: updatedProj, textExcerpt: "" }, req);
+          if (ingested?.asset && ingested?.project) {
+            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+          }
         } catch {
           const meta = await probeMedia(filePath);
           const id = nextUniqueAssetId("a");
@@ -1277,12 +1302,32 @@ const server = http.createServer(async (req, res) => {
               energy_curve: [],
               speech_segments: [],
               transcript: null,
-              visual_caption: `Uploaded audio (${rawName}, ${(meta.duration || 30).toFixed(0)}s)`,
+              visual_caption: null,
+              visual_indexed: false,
               tags: ["uploaded", "audio"],
             },
           };
         }
       } else if (isVideo) {
+        // Unified Rust ingestion: fast scene-cut keyframes, multi-frame sharpness/exposure/motion & speech/ambient DSP!
+        try {
+          const ingested = await runCli([
+            "ingest-media",
+            "--file",
+            filePath,
+            "--project",
+            projectDir,
+            "--filename",
+            rawName,
+            "--kind",
+            "video",
+          ]);
+          if (ingested?.asset && ingested?.project) {
+            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+          }
+        } catch {
+          // fallback if video-cli is not built yet
+        }
         const id = nextUniqueAssetId("v");
         const meta = await probeMedia(filePath);
         const w = meta.width || 1920;
@@ -1332,11 +1377,11 @@ const server = http.createServer(async (req, res) => {
           data_preview: null,
           scene_config: null,
           signals: {
-            sharpness: 85,
+            sharpness: 50,
             brightness: 0.5,
             contrast: 0.5,
             saturation: 0.5,
-            quality_score: 88,
+            quality_score: 50,
             orientation: h > w ? "portrait" : "landscape",
             scene_group: sceneNum,
             culled: false,
@@ -1347,7 +1392,8 @@ const server = http.createServer(async (req, res) => {
             energy_curve: [],
             speech_segments: [],
             transcript: null,
-            visual_caption: `Uploaded video (${rawName}, ${dur.toFixed(1)}s, ${w}×${h})`,
+            visual_caption: null,
+            visual_indexed: false,
             tags: ["uploaded", "video"],
           },
         };
@@ -1802,6 +1848,54 @@ const server = http.createServer(async (req, res) => {
         pixabayKey: body.pixabayKey || "",
       });
       return sendJson(res, 200, { ok: true, ...resSearch }, req);
+    }
+
+    if (req.method === "POST" && pathname === "/api/media/contact-sheet") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const assetId = String(body.assetId || "");
+      const startSec = Number(body.startSec) || 0;
+      const endSec = Number(body.endSec) || 0;
+      const count = Math.max(1, Math.min(9, Number(body.count) || 6));
+      const pfile = path.join(projectDir, "project.json");
+      const safeAssetId = assetId.replace(/[^a-zA-Z0-9_-]/g, "");
+      if (!projectDir || !safeAssetId || !fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Missing projectDir or valid assetId" }, req);
+      }
+      const outDir = path.join(projectDir, "thumbs", "contact_sheets");
+      fs.mkdirSync(outDir, { recursive: true });
+      const outPath = path.join(
+        outDir,
+        `${safeAssetId}_${Math.round(startSec * 10)}_${Math.round(endSec * 10)}_${count}.jpg`
+      );
+      const csRes = await runCli([
+        "contact-sheet",
+        "--project",
+        projectDir,
+        "--asset-id",
+        assetId,
+        "--out",
+        outPath,
+        "--start",
+        String(startSec),
+        "--end",
+        String(endSec),
+        "--count",
+        String(count),
+      ]);
+      const base64 = fs.existsSync(outPath) ? fs.readFileSync(outPath).toString("base64") : "";
+      return sendJson(
+        res,
+        200,
+        {
+          ok: Boolean(base64),
+          base64,
+          timestamps: Array.isArray(csRes?.timestamps) ? csRes.timestamps : [],
+          width: csRes?.width || 1280,
+          height: csRes?.height || 720,
+        },
+        req
+      );
     }
 
     if (req.method === "POST" && pathname === "/api/resources/import") {

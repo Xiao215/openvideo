@@ -152,6 +152,28 @@ export interface TimelineTranscriptSegment {
   words: TimelineTranscriptWord[];
 }
 
+export type UsabilityVerdict = "hero" | "usable" | "marginal" | "reject";
+export type EditorialRole =
+  | "establishing"
+  | "a_roll"
+  | "action"
+  | "detail"
+  | "screen"
+  | "cutaway"
+  | "title_plate"
+  | "junk";
+export type ShotScale = "wide" | "medium" | "close_up" | "aerial" | "screen" | "mixed";
+export type CameraMotion = "static" | "smooth" | "handheld" | "shaky" | "mixed";
+export type AudioClass = "speech" | "music" | "ambient" | "silent";
+
+export interface RecommendedSubclip {
+  start: number;
+  end: number;
+  score: number;
+  label: string;
+  reason?: string | null;
+}
+
 export interface AssetSignals {
   sharpness: number;
   brightness: number;
@@ -174,12 +196,25 @@ export interface AssetSignals {
   tags: string[];
   lighting?: "dark" | "balanced" | "bright" | null;
   safe_zone?: "top" | "bottom" | "left" | "right" | "center" | "full" | null;
+  visual_indexed?: boolean;
+  hook_score?: number | null;
+  usability?: UsabilityVerdict | null;
+  usability_reason?: string | null;
+  editorial_role?: EditorialRole | null;
+  shot_scale?: ShotScale | null;
+  camera_motion?: CameraMotion | null;
+  audio_class?: AudioClass | null;
+  take_group?: string | null;
+  recommended_subclips?: RecommendedSubclip[];
 }
 
 export interface VideoKeyframe {
   time: number;
   thumb_path: string;
   caption?: string | null;
+  sharpness?: number | null;
+  brightness?: number | null;
+  motion_delta?: number | null;
 }
 
 export interface MediaAttribution {

@@ -2,10 +2,12 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use video_core::linter::{auto_fix_timeline, lint_timeline};
-use video_core::media::{fetch_audio_from_url, prepare_assets, IndexOptions};
+use video_core::media::{
+    build_contact_sheet_jpeg, classify_extension, extract_video_contact_sheet, fetch_audio_from_url,
+    ingest_media_batch, IndexOptions,
+};
 use video_core::render::{export_fcpxml, render_timeline_to_mp4, RenderOptions};
 use video_core::schema::MediaKind;
-use video_core::signals::analyze_all_signals;
 use video_core::{index_project_folder, load_project, save_project};
 
 #[derive(Parser)]
@@ -65,6 +67,34 @@ enum Commands {
         /// Skip built-in Rust overlays when an external Canvas2D compositor handles all overlays in unified Z-order
         #[arg(long, default_value_t = false)]
         skip_overlays: bool,
+    },
+    /// Ingest a local video, photo, or audio file into an existing project with full multi-frame & audio signal analysis
+    IngestMedia {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Build a crisp timestamped contact-sheet JPEG from a video window (or an asset's existing keyframes)
+    ContactSheet {
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        asset_id: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+        #[arg(long, default_value_t = 0.0)]
+        end: f64,
+        #[arg(long, default_value_t = 6)]
+        count: usize,
     },
     /// Export the active branch timeline as Final Cut Pro XML (.fcpxml)
     ExportFcpxml {
@@ -161,6 +191,104 @@ fn main() -> Result<()> {
                 })
             );
         }
+        Commands::IngestMedia {
+            file,
+            project,
+            filename,
+            kind,
+        } => {
+            let mut proj = load_project(&project)?;
+            let resolved_kind = match kind.as_deref() {
+                Some("video") => MediaKind::Video,
+                Some("photo") => MediaKind::Photo,
+                Some("audio") => MediaKind::Audio,
+                Some("data") => MediaKind::Data,
+                _ => classify_extension(&file).unwrap_or(MediaKind::Video),
+            };
+            let added = ingest_media_batch(&mut proj, &[(file, resolved_kind, filename)])?;
+            let asset = added
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("Failed to ingest media file"))?;
+            save_project(&proj)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "asset": asset,
+                    "project": proj,
+                })
+            );
+        }
+        Commands::ContactSheet {
+            file,
+            project,
+            asset_id,
+            out,
+            start,
+            end,
+            count,
+        } => {
+            // Fast path: if project + asset_id provided without an explicit time window, reuse existing keyframe JPEGs!
+            if let (Some(pdir), Some(aid)) = (&project, &asset_id) {
+                let proj = load_project(pdir)?;
+                let asset = proj
+                    .assets
+                    .iter()
+                    .find(|a| a.id == *aid)
+                    .ok_or_else(|| anyhow!("Asset '{aid}' not found"))?;
+                let has_window = start > 0.0 || end > 0.0;
+                if !has_window && !asset.keyframes.is_empty() {
+                    let pairs: Vec<(f64, PathBuf)> = asset
+                        .keyframes
+                        .iter()
+                        .filter(|k| !k.thumb_path.is_empty() && PathBuf::from(&k.thumb_path).exists())
+                        .take(count.clamp(1, 9))
+                        .map(|k| (k.time, PathBuf::from(&k.thumb_path)))
+                        .collect();
+                    if !pairs.is_empty() {
+                        let (w, h) = build_contact_sheet_jpeg(&pairs, &out)?;
+                        let timestamps: Vec<f64> = pairs.iter().map(|(t, _)| *t).collect();
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "output": out.to_string_lossy(),
+                                "width": w,
+                                "height": h,
+                                "timestamps": timestamps,
+                            })
+                        );
+                        return Ok(());
+                    }
+                }
+                let media_src = PathBuf::from(&asset.path);
+                let (timestamps, w, h) = extract_video_contact_sheet(&media_src, start, end, count, &out)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "output": out.to_string_lossy(),
+                        "width": w,
+                        "height": h,
+                        "timestamps": timestamps,
+                    })
+                );
+                return Ok(());
+            }
+            let src = file.ok_or_else(|| anyhow!("Provide --file or (--project and --asset-id)"))?;
+            let (timestamps, w, h) = extract_video_contact_sheet(&src, start, end, count, &out)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "output": out.to_string_lossy(),
+                    "width": w,
+                    "height": h,
+                    "timestamps": timestamps,
+                })
+            );
+        }
         Commands::ExportFcpxml { project, out } => {
             let proj = load_project(&project)?;
             let tl = proj
@@ -184,20 +312,9 @@ fn attach_audio_to_project(
     proj: &mut video_core::schema::Project,
     audio_path: PathBuf,
 ) -> Result<video_core::schema::MediaAsset> {
-    let pdir = PathBuf::from(&proj.project_dir);
-    let mut new_assets = prepare_assets(&[(audio_path, MediaKind::Audio)], &pdir)?;
-    if new_assets.is_empty() {
-        return Err(anyhow!("Failed to probe audio file"));
-    }
-    let next_num = proj
-        .assets
-        .iter()
-        .filter(|a| a.kind == MediaKind::Audio)
-        .count()
-        + 1;
-    new_assets[0].id = format!("a{next_num:02}");
-    analyze_all_signals(&mut new_assets)?;
-    let added = new_assets.remove(0);
-    proj.assets.push(added.clone());
-    Ok(added)
+    let added = ingest_media_batch(proj, &[(audio_path, MediaKind::Audio, None)])?;
+    added
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("Failed to probe audio file"))
 }

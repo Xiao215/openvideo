@@ -146,9 +146,13 @@ ${scopeLine}${pinLine}
 ${dialogueGuide}
 
 TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
-0. Inspecting current visual state or unindexed raw footage:
-   - Call \`inspect_preview_frames\` whenever you need to see rendered pixels at any timestamp (including answering visual questions when no frame was attached!).
-   - Call \`index_project_media\` ON DEMAND when Media Bin photos/videos lack \`visual_caption\` or \`keyframes\` and you need to browse, select, or mine exact \`source_in\` sub-clips for an edit (skip for questions about already-attached frames or simple timeline tweaks!).
+0. Film Understanding, Bin Screening & Source Monitor (CRITICAL when user uploads raw/mixed footage):
+   - When \`MEDIA BIN\` shows \`unindexed_visual_count > 0\` (or raw clips have \`unindexed: true\`) AND the user asks to assemble, select, design, or edit a video from their footage, call \`index_project_media\` FIRST so you actually see every clip's Film Dailies (\`verdict\`, \`role\`, \`scale\`, \`motion\`, \`hook\`, \`safe_zone\`, \`best_windows\`) instead of guessing from filenames!
+   - When raw clips have \`audio_class: "speech"\` without a transcript and the edit uses dialogue/vlog/talking-head, call \`transcribe_assets\` to read what is spoken and identify repeated takes (\`take_group\`) so you choose the cleanest take instead of repeating lines.
+   - Screen the bin like a real editor: prioritize \`verdict: "hero"\` and \`"usable"\` clips; SKIP \`"reject"\` clips (watermarked, shaky ground/pocket shots, dead screens, redundant flub takes) unless the user explicitly asks for them, and briefly note what you skipped.
+   - Design deliberate shot progression using \`captured_at\` chronology, \`role\` (\`establishing\` -> \`a_roll\`/\`action\` -> \`detail\`/\`cutaway\`), \`scale\` variety (\`wide\` / \`medium\` / \`close_up\`), and lighting/color continuity. Pick \`source_in\` & \`duration\` from \`best_windows\` (NEVER blindly default every long clip to \`source_in: 0\`), and place text/titles in each clip's open \`safe_zone\`.
+   - Call \`inspect_asset_frames\` (Source Monitor) whenever you want to visually inspect a raw Media Bin clip or zoom into a specific \`[start_sec..end_sec]\` window BEFORE placing or trimming it.
+   - Call \`inspect_preview_frames\` whenever you need to inspect the rendered timeline at any timestamp (including answering visual questions when no frame was attached).
 1. Remove filler words ("um", "uh", "嗯", "呃") -> call \`remove_filler_words\`.
 2. Remove dead silences / tighten talking-head OR cut a spoken sentence -> call \`cut_transcript_or_silences\` (inspect transcript first via \`inspect_asset_details\` if cutting a specific sentence).
 3. Word-synced animated captions / karaoke subtitles -> call \`generate_word_captions\` (NEVER hand-roll raw caption overlays when a transcript exists).
@@ -182,7 +186,9 @@ function pruneStalePreviewFrameMessages(messages: ChatMessage[]): void {
     const firstText = m.content.find((p) => p.type === "text")?.text ?? "";
     if (
       firstText.startsWith("Here are the live rendered preview frames you requested.") ||
-      firstText.includes("Inspect rendered frames below:")
+      firstText.startsWith("Here are the visual frames you requested") ||
+      firstText.includes("Inspect rendered frames below:") ||
+      firstText.includes("Inspect visual frames below:")
     ) {
       const timestamps = m.content
         .filter((p) => p.type === "text" && /^Frame @ /.test(p.text))
@@ -464,16 +470,25 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           });
         } else {
           pruneStalePreviewFrameMessages(messages);
+          const isSourceMonitor = stepFrames.some((fr) => fr.label.startsWith("Source Monitor:"));
           const frameParts: ChatContentPart[] = [
             {
               type: "text",
-              text: "Here are the live rendered preview frames you requested. Inspect typography, framing, alignment, and polish — fix any issues via tools or finish with your concise reply:",
+              text: isSourceMonitor
+                ? "Here are the visual frames you requested (Source Monitor contact sheet / preview). Inspect focus, watermarks, exact action timestamps (#N badges), and framing — then proceed with tools or finish your concise reply:"
+                : "Here are the live rendered preview frames you requested. Inspect typography, framing, alignment, and polish — fix any issues via tools or finish with your concise reply:",
             },
             ...stepFrames.flatMap((fr): ChatContentPart[] => [
               { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s (${fr.label}):` },
               {
                 type: "image_url",
-                image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" },
+                image_url: {
+                  url: fr.data_url,
+                  detail:
+                    fr.label.startsWith("Source Monitor:") && cfg.visionDetail === "low"
+                      ? "auto"
+                      : cfg.visionDetail ?? "high",
+                },
               },
             ]),
           ];
@@ -587,10 +602,19 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       if (stepFrames.length > 0 && !shouldStop && visionSupportCache.get(cacheKey) !== false) {
         pruneStalePreviewFrameMessages(messages);
         const parts: ChatContentPart[] = [
-          { type: "text", text: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nInspect rendered frames below:` },
+          { type: "text", text: `TOOL RESULTS:\n${resultsText.join("\n")}\n\nInspect visual frames below:` },
           ...stepFrames.flatMap((fr): ChatContentPart[] => [
-            { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s:` },
-            { type: "image_url", image_url: { url: fr.data_url, detail: cfg.visionDetail ?? "high" } },
+            { type: "text", text: `Frame @ ${fr.timestamp_sec.toFixed(1)}s (${fr.label}):` },
+            {
+              type: "image_url",
+              image_url: {
+                url: fr.data_url,
+                detail:
+                  fr.label.startsWith("Source Monitor:") && cfg.visionDetail === "low"
+                    ? "auto"
+                    : cfg.visionDetail ?? "high",
+              },
+            },
           ]),
         ];
         messages.push({ role: "user", content: parts });

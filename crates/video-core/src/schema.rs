@@ -48,6 +48,22 @@ pub struct VideoKeyframe {
     pub thumb_path: String,
     #[serde(default)]
     pub caption: Option<String>,
+    #[serde(default)]
+    pub sharpness: Option<f64>,
+    #[serde(default)]
+    pub brightness: Option<f64>,
+    #[serde(default)]
+    pub motion_delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecommendedSubclip {
+    pub start: f64,
+    pub end: f64,
+    pub score: f64,
+    pub label: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +100,26 @@ pub struct AssetSignals {
     pub lighting: Option<String>,
     #[serde(default)]
     pub safe_zone: Option<String>,
+    #[serde(default)]
+    pub visual_indexed: bool,
+    #[serde(default)]
+    pub hook_score: Option<f64>,
+    #[serde(default)]
+    pub usability: Option<String>,
+    #[serde(default)]
+    pub usability_reason: Option<String>,
+    #[serde(default)]
+    pub editorial_role: Option<String>,
+    #[serde(default)]
+    pub shot_scale: Option<String>,
+    #[serde(default)]
+    pub camera_motion: Option<String>,
+    #[serde(default)]
+    pub audio_class: Option<String>,
+    #[serde(default)]
+    pub take_group: Option<String>,
+    #[serde(default)]
+    pub recommended_subclips: Vec<RecommendedSubclip>,
 }
 
 impl Default for AssetSignals {
@@ -110,6 +146,16 @@ impl Default for AssetSignals {
             tags: Vec::new(),
             lighting: None,
             safe_zone: None,
+            visual_indexed: false,
+            hook_score: None,
+            usability: None,
+            usability_reason: None,
+            editorial_role: None,
+            shot_scale: None,
+            camera_motion: None,
+            audio_class: None,
+            take_group: None,
+            recommended_subclips: Vec::new(),
         }
     }
 }

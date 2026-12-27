@@ -103,7 +103,7 @@ export interface DirectorHostHooks {
     cues: Array<{ text: string; start_sec: number; end_sec: number; duration_sec?: number }>;
     total_duration_sec: number;
   } | null>;
-  /** On-demand visual indexing of uncaptioned photos/videos and temporal video keyframe logging. */
+  /** On-demand visual dailies indexing of unindexed photos/videos via contact sheets & film grammar. */
   indexProjectMedia?: (opts: {
     assetIds?: string[];
     includeKeyframes?: boolean;
@@ -111,6 +111,25 @@ export interface DirectorHostHooks {
     project: Project;
     captionedCount: number;
     keyframedVideosCount: number;
+    summary: string;
+  }>;
+  /** Source Monitor: capture a crisp timestamped contact sheet (or full photo) of a raw Media Bin asset BEFORE placing it. */
+  inspectAssetFrames?: (opts: {
+    assetId: string;
+    startSec?: number;
+    endSec?: number;
+    count?: number;
+  }) => Promise<{
+    dataUrl: string;
+    timestamps: number[];
+    label: string;
+  } | null>;
+  /** Batch speech transcription on speech-bearing raw clips + automatic repeated-take grouping. */
+  transcribeAssets?: (opts: {
+    assetIds?: string[];
+  }) => Promise<{
+    project: Project;
+    transcribedCount: number;
     summary: string;
   }>;
   /** Search and import verified royalty-free online media into the project's Media Bin. */
@@ -1620,7 +1639,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "index_project_media",
         description:
-          "Visually scan uncaptioned Media Bin photos/videos and log multi-timestamp video keyframes so you can see what is inside raw footage and pick exact source_in highlight windows. Call this ON DEMAND only when you need to browse, select, or mine unindexed footage (skip when answering questions about already-attached frames or doing quick edits).",
+          "Visually screen unindexed Media Bin photos & videos using timestamped contact sheets to log Film Dailies (usability verdict: hero/usable/marginal/reject, editorial_role, shot_scale, camera_motion, hook_score, safe_zone, and grounded best_windows sub-clips). ALWAYS call this first whenever unindexed_visual_count > 0 and you are selecting, assembling, or designing cuts from raw media.",
         parameters: {
           type: "object",
           properties: {
@@ -1631,7 +1650,63 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             },
             include_keyframes: {
               type: "boolean",
-              description: "Whether to also log multi-timestamp keyframes inside video clips (default true).",
+              description: "Whether to log temporal contact-sheet frames & best sub-clips for videos (default true).",
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.inspectAssetFrames) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "inspect_asset_frames",
+        description:
+          "Source Monitor: visually inspect a raw Media Bin video or photo BEFORE placing it on the timeline. Extracts a crisp labeled contact sheet (2–9 frames) across the full clip or zoomed into a specific [start_sec .. end_sec] window so you can verify focus, watermarks, exact action beats, and precision source_in cut points.",
+        parameters: {
+          type: "object",
+          properties: {
+            asset_id: {
+              type: "string",
+              description: "Media Bin asset ID (e.g. 'v03' or 'p01').",
+            },
+            start_sec: {
+              type: "number",
+              description: "Optional start of time window inside the raw video (default 0).",
+            },
+            end_sec: {
+              type: "number",
+              description: "Optional end of time window inside the raw video (omit or 0 for full duration).",
+            },
+            count: {
+              type: "integer",
+              description: "Number of frames in the contact sheet (2–9, default 6).",
+            },
+          },
+          required: ["asset_id"],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.transcribeAssets) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "transcribe_assets",
+        description:
+          "Transcribe spoken dialogue/narration on raw Media Bin clips (auto-targets speech-bearing clips when asset_ids is omitted) and detect repeated takes (take_group) so you know what is said in each take and can pick the cleanest delivery.",
+        parameters: {
+          type: "object",
+          properties: {
+            asset_ids: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional subset of video/audio asset_ids to transcribe; omit to transcribe all untranstcribed speech clips.",
             },
           },
           additionalProperties: false,
@@ -2035,10 +2110,22 @@ export async function executeDirectorTool(
             duration_sec: round2(a.duration_sec),
             fps: round2(a.fps),
             has_audio: a.has_audio,
+            captured_at: a.captured_at ?? null,
             orientation: a.signals.orientation,
             quality_score: Math.round(a.signals.quality_score),
             scene_group: a.signals.scene_group,
             culled: a.signals.culled,
+            cull_reason: a.signals.cull_reason ?? null,
+            visual_indexed: Boolean(a.signals.visual_indexed),
+            usability: a.signals.usability ?? null,
+            usability_reason: a.signals.usability_reason ?? null,
+            editorial_role: a.signals.editorial_role ?? null,
+            shot_scale: a.signals.shot_scale ?? null,
+            camera_motion: a.signals.camera_motion ?? null,
+            hook_score: a.signals.hook_score ?? null,
+            audio_class: a.signals.audio_class ?? null,
+            take_group: a.signals.take_group ?? null,
+            recommended_subclips: a.signals.recommended_subclips ?? [],
             photometry: {
               brightness: round2(a.signals.brightness),
               contrast: round2(a.signals.contrast),
@@ -2051,7 +2138,13 @@ export async function executeDirectorTool(
             safe_zone: a.signals.safe_zone,
             caption: a.signals.visual_caption,
             tags: a.signals.tags,
-            keyframes: (a.keyframes ?? []).map((k) => ({ time: round2(k.time), caption: k.caption })),
+            keyframes: (a.keyframes ?? []).map((k) => ({
+              time: round2(k.time),
+              caption: k.caption,
+              sharpness: k.sharpness ?? undefined,
+              brightness: k.brightness ?? undefined,
+              motion_delta: k.motion_delta ?? undefined,
+            })),
             bpm: a.signals.bpm,
             beats: a.signals.beats.slice(0, 240),
             music_drops_sec: a.kind === "audio" ? detectMusicDrops(a) : [],
@@ -2233,10 +2326,23 @@ export async function executeDirectorTool(
             filename: a.filename,
             kind: a.kind,
             duration_sec: round2(a.duration_sec),
+            captured_at: a.captured_at ?? null,
+            usability: a.signals.usability ?? null,
+            usability_reason: a.signals.usability_reason ?? null,
+            editorial_role: a.signals.editorial_role ?? null,
+            shot_scale: a.signals.shot_scale ?? null,
+            camera_motion: a.signals.camera_motion ?? null,
+            hook_score: a.signals.hook_score ?? null,
             visual_caption: a.signals.visual_caption ?? null,
             tags: a.signals.tags ?? [],
             lighting: a.signals.lighting ?? null,
             safe_zone: a.signals.safe_zone ?? null,
+            best_windows: (a.signals.recommended_subclips ?? []).map((sc) => ({
+              start: sc.start,
+              end: sc.end,
+              score: sc.score,
+              label: sc.label,
+            })),
             keyframes: (a.keyframes ?? [])
               .filter((k) => Boolean(k.caption))
               .map((k) => ({ t: round2(k.time), caption: k.caption })),
@@ -2251,6 +2357,106 @@ export async function executeDirectorTool(
             keyframed_videos_count: idxRes.keyframedVideosCount,
             summary: idxRes.summary,
             assets: indexedAssets,
+          },
+        });
+      }
+
+      case "inspect_asset_frames": {
+        if (!ctx.hosts?.inspectAssetFrames) {
+          return finish({
+            ok: false,
+            label: "Source Monitor unavailable",
+            summary: "Raw asset frame inspection is unavailable in this environment",
+            data: { ok: false, error: "inspect_asset_frames host hook unavailable." },
+          });
+        }
+        const assetId = String(rawArgs.asset_id || "").trim();
+        const asset = assetById(ctx.project.assets, assetId);
+        if (!asset) {
+          return finish({
+            ok: false,
+            label: `Asset ${assetId} not found`,
+            summary: "Unknown asset_id",
+            data: { ok: false, error: `Asset '${assetId}' not found in Media Bin.` },
+          });
+        }
+        const startSec = coerceFiniteNum(rawArgs.start_sec) ?? 0;
+        const endSec = coerceFiniteNum(rawArgs.end_sec) ?? 0;
+        const count = Math.max(1, Math.min(9, Math.round(coerceFiniteNum(rawArgs.count) ?? 6)));
+        const shot = await ctx.hosts.inspectAssetFrames({
+          assetId: asset.id,
+          startSec: Math.max(0, startSec),
+          endSec: Math.max(0, endSec),
+          count,
+        });
+        if (!shot || !shot.dataUrl) {
+          return finish({
+            ok: false,
+            label: `Could not inspect ${asset.id}`,
+            summary: "Frame extraction returned no image",
+            data: { ok: false, error: `Failed to capture frames for ${asset.id}.` },
+          });
+        }
+        const sample: RenderedFrameSample = {
+          timestamp_sec: shot.timestamps[0] ?? startSec,
+          label: shot.label,
+          data_url: shot.dataUrl,
+        };
+        ctx.pendingVisualFrames.push(sample);
+        return finish({
+          ok: true,
+          label: `Source Monitor: ${asset.id} (${shot.timestamps.length} frame${shot.timestamps.length === 1 ? "" : "s"})`,
+          summary: shot.timestamps.map((t) => `${t.toFixed(1)}s`).join(", "),
+          data: {
+            ok: true,
+            asset_id: asset.id,
+            filename: asset.filename,
+            duration_sec: round2(asset.duration_sec),
+            timestamps: shot.timestamps,
+            note: "Contact sheet attached in the next message with burned-in #N timestamp badges.",
+          },
+          frames: [sample],
+        });
+      }
+
+      case "transcribe_assets": {
+        if (!ctx.hosts?.transcribeAssets) {
+          return finish({
+            ok: false,
+            label: "Batch transcription unavailable",
+            summary: "Transcription host hook unavailable",
+            data: { ok: false, error: "transcribe_assets is unavailable in this environment." },
+          });
+        }
+        const assetIds = Array.isArray(rawArgs.asset_ids)
+          ? rawArgs.asset_ids.map(String).filter(Boolean)
+          : undefined;
+        const trRes = await ctx.hosts.transcribeAssets({ assetIds });
+        ctx.project = trRes.project;
+        const transcripts = ctx.project.assets
+          .filter(
+            (a) =>
+              Boolean(a.signals.transcript) &&
+              (!assetIds || assetIds.includes(a.id))
+          )
+          .map((a) => ({
+            id: a.id,
+            filename: a.filename,
+            duration_sec: round2(a.duration_sec),
+            take_group: a.signals.take_group ?? null,
+            transcript: a.signals.transcript!.slice(0, 600),
+            word_count: a.signals.transcript_words?.length ?? 0,
+            filler_count: (a.signals.transcript_words ?? []).filter((w) => w.filler).length,
+          }));
+        return finish({
+          ok: true,
+          label: `Transcribed ${trRes.transcribedCount} clip${trRes.transcribedCount === 1 ? "" : "s"}`,
+          summary: trRes.summary,
+          data: {
+            ok: true,
+            transcribed_count: trRes.transcribedCount,
+            summary: trRes.summary,
+            transcripts,
           },
         });
       }

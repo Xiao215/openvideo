@@ -1,7 +1,10 @@
-use crate::schema::{AssetSignals, MediaAsset, MediaKind, Orientation, VideoKeyframe};
+use crate::graphics::find_system_font_for;
+use crate::schema::{AssetSignals, MediaAsset, MediaKind, Orientation, Project, VideoKeyframe};
+use crate::signals::analyze_all_signals;
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,6 +96,7 @@ struct FfprobeOutput {
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
@@ -117,7 +121,17 @@ fn parse_fps(rate: Option<&str>) -> f64 {
     r.parse::<f64>().unwrap_or(30.0).clamp(1.0, 240.0)
 }
 
-pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<String>)> {
+pub struct MediaProbeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f64,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub captured_at: Option<String>,
+    pub video_codec: Option<String>,
+}
+
+pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -141,6 +155,7 @@ pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<Stri
     let mut fps = 30.0;
     let mut has_audio = false;
     let mut stream_dur = 0.0f64;
+    let mut video_codec: Option<String> = None;
 
     if let Some(streams) = parsed.streams {
         for s in streams {
@@ -149,6 +164,7 @@ pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<Stri
                     width = s.width.unwrap_or(0);
                     height = s.height.unwrap_or(0);
                     fps = parse_fps(s.r_frame_rate.as_deref());
+                    video_codec = s.codec_name.clone();
                     if let Some(d) = s.duration.and_then(|v| v.parse::<f64>().ok()) {
                         stream_dur = stream_dur.max(d);
                     }
@@ -183,7 +199,27 @@ pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<Stri
                 .map(|s| s.to_string())
         });
 
-    Ok((width, height, duration, fps, has_audio, captured_at))
+    Ok(MediaProbeInfo {
+        width,
+        height,
+        duration_sec: duration,
+        fps,
+        has_audio,
+        captured_at,
+        video_codec,
+    })
+}
+
+pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<String>)> {
+    let info = probe_media_detailed(path)?;
+    Ok((
+        info.width,
+        info.height,
+        info.duration_sec,
+        info.fps,
+        info.has_audio,
+        info.captured_at,
+    ))
 }
 
 /// Convert a photo (including macOS HEIC/HEIF) to an upright-baked JPEG proxy + 360px thumbnail.
@@ -258,33 +294,142 @@ pub fn generate_photo_proxies(
     Ok(dims)
 }
 
-/// Generate multi-keyframe thumbnails (4 timed moments) and lightweight scrub proxy for a video clip.
-pub fn generate_video_proxies(
+/// Fast decimated scene-cut detector: runs on 2fps @ 320px (~30x faster than full-res 60fps).
+/// Returns timestamps offset +0.25s past each detected visual boundary so we land on crisp post-cut frames.
+fn detect_scene_cuts_fast(src: &Path, duration_sec: f64, max_cuts: usize) -> Vec<f64> {
+    if duration_sec < 4.0 || max_cuts == 0 {
+        return Vec::new();
+    }
+    let scan_cap = duration_sec.min(600.0);
+    let out = Command::new("ffmpeg")
+        .args(["-v", "info", "-t", &format!("{scan_cap:.2}"), "-i"])
+        .arg(src)
+        .args([
+            "-vf",
+            "fps=2,scale=320:-2,select='gt(scene,0.28)',showinfo",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output();
+    let Ok(output) = out else {
+        return Vec::new();
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut cuts: Vec<f64> = Vec::new();
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("pts_time:") {
+            let tail = &line[pos + 9..];
+            let token = tail
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .next()
+                .unwrap_or("");
+            if let Ok(t) = token.parse::<f64>() {
+                if t.is_finite() && t > 0.3 && t < duration_sec - 0.3 {
+                    let landed = (t + 0.25).min((duration_sec - 0.2).max(0.0));
+                    if cuts.last().map(|&prev| landed - prev >= 1.2).unwrap_or(true) {
+                        cuts.push((landed * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+    }
+    if cuts.len() > max_cuts {
+        // Subsample evenly across detected cuts to preserve full-video coverage
+        let step = cuts.len() as f64 / max_cuts as f64;
+        cuts = (0..max_cuts)
+            .map(|i| cuts[((i as f64 * step).floor() as usize).min(cuts.len() - 1)])
+            .collect();
+    }
+    cuts
+}
+
+/// Merge detected scene cuts with evenly spaced temporal anchors into 4..9 representative timestamps.
+fn pick_keyframe_timestamps(src: &Path, duration_sec: f64) -> Vec<f64> {
+    let target_count: usize = if duration_sec >= 40.0 {
+        9
+    } else if duration_sec >= 12.0 {
+        6
+    } else {
+        4
+    };
+    let safe_max = (duration_sec - 0.2).max(0.0);
+    let min_gap = (duration_sec / (target_count as f64 * 1.4)).clamp(0.8, 3.0);
+
+    let mut chosen: Vec<f64> = Vec::new();
+    // Always include an early anchor near the start so the opening frame is observed
+    let start_t = (duration_sec * 0.06).clamp(0.15, 1.2).min(safe_max);
+    chosen.push((start_t * 10.0).round() / 10.0);
+
+    // Add real detected scene cuts first (up to target_count - 2 so we still cover opening + tail)
+    let cuts = detect_scene_cuts_fast(src, duration_sec, target_count.saturating_sub(2));
+    for c in cuts {
+        if chosen.len() >= target_count {
+            break;
+        }
+        if chosen.iter().all(|&ex| (ex - c).abs() >= min_gap) {
+            chosen.push(c);
+        }
+    }
+
+    // Fill remaining slots with evenly spaced anchors across the full clip duration
+    for i in 0..target_count {
+        if chosen.len() >= target_count {
+            break;
+        }
+        let frac = if target_count <= 1 {
+            0.2
+        } else {
+            0.08 + (0.84 * i as f64) / (target_count - 1) as f64
+        };
+        let t = ((duration_sec * frac).clamp(0.0, safe_max) * 10.0).round() / 10.0;
+        if chosen.iter().all(|&ex| (ex - t).abs() >= min_gap * 0.7) {
+            chosen.push(t);
+        }
+    }
+
+    chosen.sort_by(|a, b| a.total_cmp(b));
+    chosen.truncate(target_count);
+    chosen
+}
+
+fn is_browser_playable_mp4(src: &Path, width: u32, height: u32, codec: Option<&str>) -> bool {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_mp4 = matches!(ext.as_str(), "mp4" | "m4v");
+    let is_h264 = matches!(codec, Some("h264") | Some("avc1"));
+    is_mp4 && is_h264 && width <= 1920 && height <= 1920
+}
+
+/// Generate scene-aware multi-keyframe thumbnails (4–9 timed moments) and lightweight scrub proxy for a video clip.
+/// Returns `(keyframes, effective_proxy_path)` — skips redundant transcoding when source is already browser-playable H.264 MP4 <= 1080p.
+pub fn generate_video_proxies_smart(
     src: &Path,
     proxy_path: &Path,
     thumb_path: &Path,
     duration_sec: f64,
-) -> Result<Vec<VideoKeyframe>> {
+    width: u32,
+    height: u32,
+    video_codec: Option<&str>,
+) -> Result<(Vec<VideoKeyframe>, PathBuf)> {
     let thumb_dir = thumb_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = thumb_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("vid");
-    let fractions: &[f64] = if duration_sec >= 25.0 {
-        &[0.08, 0.24, 0.42, 0.58, 0.76, 0.90]
-    } else {
-        &[0.12, 0.36, 0.62, 0.85]
-    };
+    let timestamps = pick_keyframe_timestamps(src, duration_sec);
     let mut keyframes = Vec::new();
 
-    for (idx, frac) in fractions.iter().enumerate() {
-        let t = (duration_sec * frac).clamp(0.0, (duration_sec - 0.2).max(0.0));
+    for (idx, t) in timestamps.iter().enumerate() {
         let kf_path = thumb_dir.join(format!("{stem}_kf{idx}.jpg"));
         if !kf_path.exists() {
             let _ = Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "error", "-ss", &format!("{t:.2}"), "-i"])
                 .arg(src)
-                .args(["-vf", "scale='min(360,iw)':-2", "-frames:v", "1", "-q:v", "4"])
+                .args(["-vf", "scale='min(480,iw)':-2", "-frames:v", "1", "-q:v", "3"])
                 .arg(&kf_path)
                 .status();
         }
@@ -293,6 +438,9 @@ pub fn generate_video_proxies(
                 time: (t * 10.0).round() / 10.0,
                 thumb_path: kf_path.to_string_lossy().to_string(),
                 caption: None,
+                sharpness: None,
+                brightness: None,
+                motion_delta: None,
             });
         }
     }
@@ -304,10 +452,14 @@ pub fn generate_video_proxies(
             let _ = Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(src)
-                .args(["-vf", "scale='min(360,iw)':-2", "-frames:v", "1", "-q:v", "4"])
+                .args(["-vf", "scale='min(480,iw)':-2", "-frames:v", "1", "-q:v", "3"])
                 .arg(thumb_path)
                 .status();
         }
+    }
+
+    if is_browser_playable_mp4(src, width, height, video_codec) {
+        return Ok((keyframes, src.to_path_buf()));
     }
 
     if !proxy_path.exists() {
@@ -339,7 +491,208 @@ pub fn generate_video_proxies(
             return Err(anyhow!("Video proxy build failed for {}", src.display()));
         }
     }
-    Ok(keyframes)
+    Ok((keyframes, proxy_path.to_path_buf()))
+}
+
+pub fn generate_video_proxies(
+    src: &Path,
+    proxy_path: &Path,
+    thumb_path: &Path,
+    duration_sec: f64,
+) -> Result<Vec<VideoKeyframe>> {
+    let (kfs, _) = generate_video_proxies_smart(src, proxy_path, thumb_path, duration_sec, 0, 0, None)?;
+    Ok(kfs)
+}
+
+fn format_timestamp_badge(sec: f64) -> String {
+    let s = sec.max(0.0);
+    let mins = (s / 60.0).floor() as u32;
+    let rem = s - (mins as f64) * 60.0;
+    format!("{mins}:{rem:04.1}")
+}
+
+fn draw_badge_text(
+    canvas: &mut image::RgbImage,
+    font: Option<&fontdue::Font>,
+    text: &str,
+    x0: u32,
+    y0: u32,
+) {
+    let (cw, ch) = canvas.dimensions();
+    let pad_x = 8u32;
+    let pad_y = 4u32;
+    let font_px = 18.0f32;
+
+    if let Some(f) = font {
+        let mut glyphs = Vec::new();
+        let mut total_w = 0u32;
+        let mut max_h = 14u32;
+        for ch_c in text.chars() {
+            let (metrics, bitmap) = f.rasterize(ch_c, font_px);
+            total_w += (metrics.advance_width.ceil() as u32).max(1);
+            max_h = max_h.max(metrics.height as u32);
+            glyphs.push((metrics, bitmap));
+        }
+        let pill_w = (total_w + pad_x * 2).min(cw.saturating_sub(x0));
+        let pill_h = (max_h + pad_y * 2 + 2).min(ch.saturating_sub(y0));
+        for py in y0..(y0 + pill_h).min(ch) {
+            for px in x0..(x0 + pill_w).min(cw) {
+                let p = canvas.get_pixel_mut(px, py);
+                p[0] = (p[0] as f32 * 0.22) as u8;
+                p[1] = (p[1] as f32 * 0.22) as u8;
+                p[2] = (p[2] as f32 * 0.26) as u8;
+            }
+        }
+        let baseline = y0 + pad_y + max_h;
+        let mut pen_x = (x0 + pad_x) as i32;
+        for (metrics, bitmap) in glyphs {
+            let gx = pen_x + metrics.xmin;
+            let gy = baseline as i32 - metrics.height as i32 - metrics.ymin;
+            for row in 0..metrics.height {
+                for col in 0..metrics.width {
+                    let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
+                    if alpha <= 0.02 {
+                        continue;
+                    }
+                    let tx = gx + col as i32;
+                    let ty = gy + row as i32;
+                    if tx >= 0 && ty >= 0 && (tx as u32) < cw && (ty as u32) < ch {
+                        let p = canvas.get_pixel_mut(tx as u32, ty as u32);
+                        p[0] = ((1.0 - alpha) * p[0] as f32 + alpha * 255.0) as u8;
+                        p[1] = ((1.0 - alpha) * p[1] as f32 + alpha * 245.0) as u8;
+                        p[2] = ((1.0 - alpha) * p[2] as f32 + alpha * 180.0) as u8;
+                    }
+                }
+            }
+            pen_x += metrics.advance_width.round() as i32;
+        }
+    }
+}
+
+/// Stitch 1..9 timestamped frames into one crisp ~1280px-wide contact-sheet JPEG with burned-in timestamp badges.
+pub fn build_contact_sheet_jpeg(
+    frames: &[(f64, PathBuf)],
+    out_path: &Path,
+) -> Result<(u32, u32)> {
+    if frames.is_empty() {
+        return Err(anyhow!("No frames provided for contact sheet"));
+    }
+    let count = frames.len().min(9);
+    let cols: u32 = if count <= 1 {
+        1
+    } else if count <= 4 {
+        2
+    } else {
+        3
+    };
+    let rows: u32 = ((count as u32) + cols - 1) / cols;
+    let gap: u32 = 4;
+    let tile_w: u32 = if cols == 1 {
+        640
+    } else if cols == 2 {
+        620
+    } else {
+        420
+    };
+    let tile_h: u32 = (tile_w * 9) / 16;
+    let total_w = cols * tile_w + (cols + 1) * gap;
+    let total_h = rows * tile_h + (rows + 1) * gap;
+
+    let mut sheet = image::RgbImage::from_pixel(total_w, total_h, image::Rgb([12, 13, 18]));
+    let font = find_system_font_for(false)
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|bytes| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok());
+
+    for (idx, (time_sec, path)) in frames.iter().take(count).enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = gap + col * (tile_w + gap);
+        let oy = gap + row * (tile_h + gap);
+
+        if let Ok(img) = image::open(path) {
+            let resized = img.resize(tile_w, tile_h, image::imageops::FilterType::Triangle).to_rgb8();
+            let (rw, rh) = resized.dimensions();
+            let dx = ox + (tile_w.saturating_sub(rw)) / 2;
+            let dy = oy + (tile_h.saturating_sub(rh)) / 2;
+            for y in 0..rh {
+                for x in 0..rw {
+                    sheet.put_pixel(dx + x, dy + y, *resized.get_pixel(x, y));
+                }
+            }
+        }
+        let badge = format!("#{} {}", idx + 1, format_timestamp_badge(*time_sec));
+        draw_badge_text(&mut sheet, font.as_ref(), &badge, ox + 6, oy + 6);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    sheet.save(out_path)?;
+    Ok((total_w, total_h))
+}
+
+/// Source Monitor helper: extract `count` frames (2..9) from `src` across `[start_sec..end_sec]`
+/// and stitch them into a single labeled contact-sheet JPEG. Returns `(timestamps, width, height)`.
+pub fn extract_video_contact_sheet(
+    src: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    count: usize,
+    out_path: &Path,
+) -> Result<(Vec<f64>, u32, u32)> {
+    let info = probe_media_detailed(src)?;
+    let dur = info.duration_sec.max(0.5);
+    let s = start_sec.clamp(0.0, (dur - 0.1).max(0.0));
+    let e = if end_sec > s + 0.1 {
+        end_sec.min(dur)
+    } else {
+        dur
+    };
+    let n = count.clamp(1, 9);
+    let stem = out_path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or("cs");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = out_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("_cs_tmp_{stem}_{}_{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let mut timestamps = Vec::with_capacity(n);
+    let mut pairs: Vec<(f64, PathBuf)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let frac = if n == 1 {
+            0.5
+        } else {
+            (i as f64) / ((n - 1) as f64)
+        };
+        let t = (s + (e - s) * frac).clamp(0.0, (dur - 0.15).max(0.0));
+        let t_round = (t * 100.0).round() / 100.0;
+        let frame_path = tmp_dir.join(format!("f_{i}.jpg"));
+        let _ = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-ss", &format!("{t_round:.2}"), "-i"])
+            .arg(src)
+            .args(["-vf", "scale='min(480,iw)':-2", "-frames:v", "1", "-q:v", "3"])
+            .arg(&frame_path)
+            .status();
+        if frame_path.exists() {
+            timestamps.push(t_round);
+            pairs.push((t_round, frame_path));
+        }
+    }
+
+    let res = if pairs.is_empty() {
+        Err(anyhow!("Failed to extract frames from {}", src.display()))
+    } else {
+        build_contact_sheet_jpeg(&pairs, out_path).map(|(w, h)| (timestamps, w, h))
+    };
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 /// Download an audio track from a URL (e.g. YouTube) using locally installed yt-dlp.
@@ -377,22 +730,78 @@ pub fn fetch_audio_from_url(url: &str, out_dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(file_line.trim()))
 }
 
+/// Allocate unique asset IDs (`v01`, `p01`, `a01`, `d01`) that never collide with existing project assets.
+pub fn next_unique_asset_id(existing: &[MediaAsset], prefix: &str) -> String {
+    let taken: HashSet<&str> = existing.iter().map(|a| a.id.as_str()).collect();
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{prefix}{n:02}");
+        if !taken.contains(cand.as_str()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Unified single-source-of-truth ingestion for uploads, drag-drops, and web imports:
+/// assigns unique IDs BEFORE generating proxies/thumbs (zero file collisions) and runs
+/// cross-asset signal & scene-group analysis across the full project.
+pub fn ingest_media_batch(
+    proj: &mut Project,
+    items: &[(PathBuf, MediaKind, Option<String>)],
+) -> Result<Vec<MediaAsset>> {
+    let project_dir = PathBuf::from(&proj.project_dir);
+    let mut existing_ids: HashSet<String> = proj.assets.iter().map(|a| a.id.clone()).collect();
+    let mut assigned: Vec<(String, PathBuf, MediaKind, Option<String>)> =
+        Vec::with_capacity(items.len());
+
+    for (path, kind, display_name) in items {
+        let prefix = match kind {
+            MediaKind::Photo => "p",
+            MediaKind::Video => "v",
+            MediaKind::Audio => "a",
+            MediaKind::Data => "d",
+            MediaKind::Scene3d => "s",
+        };
+        let mut n = 1usize;
+        let id = loop {
+            let cand = format!("{prefix}{n:02}");
+            if !existing_ids.contains(&cand) {
+                existing_ids.insert(cand.clone());
+                break cand;
+            }
+            n += 1;
+        };
+        assigned.push((id, path.clone(), *kind, display_name.clone()));
+    }
+
+    let prepared = prepare_assets_with_ids(&assigned, &project_dir)?;
+    let added_ids: Vec<String> = prepared.iter().map(|a| a.id.clone()).collect();
+    proj.assets.extend(prepared);
+    analyze_all_signals(&mut proj.assets)?;
+
+    let added_set: HashSet<&str> = added_ids.iter().map(|s| s.as_str()).collect();
+    let added_assets = proj
+        .assets
+        .iter()
+        .filter(|a| added_set.contains(a.id.as_str()))
+        .cloned()
+        .collect();
+    Ok(added_assets)
+}
+
 /// Index all discovered media assets in parallel (proxies, thumbs, and base metadata).
 pub fn prepare_assets(
     files: &[(PathBuf, MediaKind)],
     project_dir: &Path,
 ) -> Result<Vec<MediaAsset>> {
-    let proxy_dir = project_dir.join("proxies");
-    let thumb_dir = project_dir.join("thumbs");
-    fs::create_dir_all(&proxy_dir)?;
-    fs::create_dir_all(&thumb_dir)?;
-
     let mut photo_idx = 0usize;
     let mut video_idx = 0usize;
     let mut audio_idx = 0usize;
     let mut data_idx = 0usize;
     let mut scene_idx = 0usize;
-    let mut assigned: Vec<(String, PathBuf, MediaKind)> = Vec::with_capacity(files.len());
+    let mut assigned: Vec<(String, PathBuf, MediaKind, Option<String>)> =
+        Vec::with_capacity(files.len());
     for (p, kind) in files {
         let id = match kind {
             MediaKind::Photo => {
@@ -416,16 +825,31 @@ pub fn prepare_assets(
                 format!("s{scene_idx:02}")
             }
         };
-        assigned.push((id, p.clone(), *kind));
+        assigned.push((id, p.clone(), *kind, None));
     }
+    prepare_assets_with_ids(&assigned, project_dir)
+}
+
+pub fn prepare_assets_with_ids(
+    assigned: &[(String, PathBuf, MediaKind, Option<String>)],
+    project_dir: &Path,
+) -> Result<Vec<MediaAsset>> {
+    let proxy_dir = project_dir.join("proxies");
+    let thumb_dir = project_dir.join("thumbs");
+    fs::create_dir_all(&proxy_dir)?;
+    fs::create_dir_all(&thumb_dir)?;
 
     let results: Vec<Result<MediaAsset>> = assigned
         .par_iter()
-        .map(|(id, path, kind)| {
-            let filename = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| id.clone());
+        .map(|(id, path, kind, display_name)| {
+            let filename = display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| id.clone())
+                });
 
             match kind {
                 MediaKind::Photo => {
@@ -458,11 +882,24 @@ pub fn prepare_assets(
                     })
                 }
                 MediaKind::Video => {
-                    let (w, h, dur, fps, has_audio, captured_at) = probe_media(path)?;
+                    let info = probe_media_detailed(path)?;
+                    let w = info.width;
+                    let h = info.height;
+                    let dur = info.duration_sec;
+                    let fps = info.fps;
+                    let has_audio = info.has_audio;
+                    let captured_at = info.captured_at;
                     let proxy_path = proxy_dir.join(format!("{id}.mp4"));
                     let thumb_path = thumb_dir.join(format!("{id}.jpg"));
-                    let keyframes =
-                        generate_video_proxies(path, &proxy_path, &thumb_path, dur)?;
+                    let (keyframes, effective_proxy) = generate_video_proxies_smart(
+                        path,
+                        &proxy_path,
+                        &thumb_path,
+                        dur,
+                        w,
+                        h,
+                        info.video_codec.as_deref(),
+                    )?;
                     let signals = AssetSignals {
                         orientation: orientation_from_dims(w, h),
                         ..Default::default()
@@ -477,7 +914,7 @@ pub fn prepare_assets(
                         duration_sec: dur.max(0.5),
                         fps,
                         has_audio,
-                        proxy_path: proxy_path.to_string_lossy().to_string(),
+                        proxy_path: effective_proxy.to_string_lossy().to_string(),
                         thumb_path: thumb_path.to_string_lossy().to_string(),
                         keyframes,
                         captured_at: captured_at.or_else(|| file_mtime_iso(path)),
@@ -622,6 +1059,22 @@ fn file_mtime_iso(path: &Path) -> Option<String> {
     let secs = modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .as_secs();
-    Some(format!("{secs}"))
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC YYYY-MM-DDTHH:MM:SSZ, zero external crate deps)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some(format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
