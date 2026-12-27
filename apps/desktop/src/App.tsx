@@ -12,7 +12,6 @@ import {
   buildDeterministicCut,
   buildDeterministicStoryPlan,
   buildRefinementInstruction,
-  BUILTIN_SKILLS,
   CANVAS_PRESETS,
   canvasDimensionsForPreset,
   captionMediaBatch,
@@ -21,7 +20,9 @@ import {
   duckingMultiplierForStrength,
   shouldUseStoryPlanFlow,
   commitDiffToProject,
+  compactSessionMemory,
   computeTimelineDiff,
+  createEmptySessionMemory,
   createTimelineBranch,
   critiqueRenderedFrames,
   critiqueTimelineWithVlm,
@@ -32,18 +33,22 @@ import {
   findHighlightMoments,
   forkHighlightBranch,
   formatAssetAttribution,
+  formatSessionMemoryForPrompt,
   generateSourceCreditOverlays,
   generateStoryPlan,
   generateWordCaptions,
+  getActiveConversationHistory,
   inspectSourcedAssetQuality,
   listOpenAiModels,
   materializeDiff,
+  mergeSessionMemoryDeterministic,
   needsResourceScout,
   normalizeBaseUrl,
   pickInspectionTimestamps,
   planResourceScoutTasks,
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
+  renderSessionMemoryMarkdown,
   repackV1Timeline,
   resolveActiveModelName,
   resolveAllHunks,
@@ -51,6 +56,7 @@ import {
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
   selectBestResourceCandidate,
+  selectMessagesForCompaction,
   setHunkStatus,
   settingsToOpenAiConfig,
   smartAutoReframeTimeline,
@@ -82,6 +88,7 @@ import {
   type ResourceCandidate,
   type ResourcePickerGroup,
   type ResourcePickerPayload,
+  type SessionMemory,
   type SettingsTabId,
   type SkillId,
   type SourcedResourceSummary,
@@ -614,10 +621,9 @@ export default function App() {
 
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [pendingMediaUploads, setPendingMediaUploads] = useState<PendingMediaUpload[]>([]);
-  const [projectMemory, setProjectMemory] = useState<string>("");
-  const [projectMemoryPath, setProjectMemoryPath] = useState<string>("");
-  const projectMemoryRef = useRef<string>("");
-  projectMemoryRef.current = projectMemory;
+  const [sessionMemory, setSessionMemory] = useState<SessionMemory>(() => createEmptySessionMemory());
+  const sessionMemoryRef = useRef<SessionMemory>(sessionMemory);
+  sessionMemoryRef.current = sessionMemory;
   const chatHydratedDirRef = useRef<string>("");
 
   projectRef.current = project;
@@ -720,25 +726,23 @@ export default function App() {
       });
   }, [project?.project_dir]);
 
-  // Load per-project persistent chat history (chat_history.json) & agentic memory (OPENVIDEO.md)
+  // Load per-project persistent chat history (chat_history.json) & auto-compacted SessionMemory (session_memory.json)
   useEffect(() => {
     const pdir = project?.project_dir;
     chatHydratedDirRef.current = "";
     if (!pdir) {
       setMessages([]);
-      setProjectMemory("");
-      setProjectMemoryPath("");
+      setSessionMemory(createEmptySessionMemory());
       return;
     }
     let cancelled = false;
     setMessages([]);
-    setProjectMemory("");
-    setProjectMemoryPath(`${pdir.replace(/\/+$/, "")}/OPENVIDEO.md`);
+    setSessionMemory(createEmptySessionMemory());
     void loadProjectWorkspaceState(pdir).then((state) => {
       if (cancelled) return;
       setMessages(state.messages);
-      setProjectMemory(state.memory);
-      setProjectMemoryPath(state.memoryPath);
+      setSessionMemory(state.sessionMemory);
+      sessionMemoryRef.current = state.sessionMemory;
       chatHydratedDirRef.current = pdir;
     });
     return () => {
@@ -758,27 +762,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [messages, project?.project_dir]);
 
-  const handleUpdateProjectMemory = useCallback((nextMemory: string) => {
-    const trimmed = nextMemory.slice(0, 6000);
-    setProjectMemory(trimmed);
-    projectMemoryRef.current = trimmed;
-    const pdir = projectRef.current?.project_dir;
-    if (pdir) {
-      void saveProjectWorkspaceState(pdir, { memory: trimmed });
+  const persistSessionMemory = useCallback((nextMem: SessionMemory) => {
+    setSessionMemory(nextMem);
+    sessionMemoryRef.current = nextMem;
+    const curProj = projectRef.current;
+    if (curProj?.project_dir) {
+      void saveProjectWorkspaceState(curProj.project_dir, {
+        sessionMemory: nextMem,
+        memory: renderSessionMemoryMarkdown(nextMem, curProj.name),
+      });
     }
   }, []);
-
-  const handleAppendProjectMemory = useCallback((note: string) => {
-    const clean = note.trim().replace(/\s+/g, " ");
-    if (!clean) return;
-    const cur = projectMemoryRef.current.trim();
-    const bullet = `- ${clean}`;
-    if (cur.toLowerCase().includes(clean.toLowerCase())) return;
-    const next = cur
-      ? `${cur}\n${bullet}`
-      : `# Project Memory (${projectRef.current?.name || "OpenVideo"})\n\n## Creative Direction & Rules\n${bullet}`;
-    handleUpdateProjectMemory(next.slice(-5500));
-  }, [handleUpdateProjectMemory]);
 
   useEffect(() => {
     void listConnectors().then(setConnectors).catch(() => {});
@@ -1461,7 +1455,7 @@ export default function App() {
           1,
           undefined,
           captured.contactSheetDataUrl,
-          projectMemoryRef.current
+          formatSessionMemoryForPrompt(sessionMemoryRef.current)
         );
         if (report.issues.length > 0) {
           addThinkingReasoning(
@@ -2424,18 +2418,43 @@ export default function App() {
             ? materializeDiff(workingBaseTl, workingProjInit.pending_diff, true)
             : workingBaseTl;
           const total = timelineDuration(workingTl);
-          const recentHistory = messagesRef.current
-            .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
-            .slice(-6)
-            .map((m) => ({
-              role: m.role as "user" | "assistant",
-              content:
-                m.proposal
-                  ? `${m.content}\nProposal: ${m.proposal.title} — ${m.proposal.animations.join("; ")}`
-                  : m.clarify
-                  ? `${m.content}\nQuestions: ${m.clarify.map((q) => q.question).join(" | ")}`
-                  : m.content,
-            }));
+
+          // Claude-Code-style Automatic Rolling Context Compaction:
+          // When the uncompacted conversation grows long, compress older turns into structured SessionMemory
+          // while keeping the latest verbatim turns intact!
+          let activeSessionMem = sessionMemoryRef.current;
+          const turnsToAutoCompact = selectMessagesForCompaction(
+            messagesRef.current,
+            activeSessionMem
+          );
+          if (turnsToAutoCompact.length > 0 && !controller.signal.aborted) {
+            stepThinking(
+              `Compacting ${turnsToAutoCompact.length} earlier turns into session memory...`
+            );
+            activeSessionMem = aiConnected
+              ? await compactSessionMemory(
+                  aiConfig,
+                  activeSessionMem,
+                  turnsToAutoCompact,
+                  workingProjInit,
+                  workingTl,
+                  controller.signal
+                )
+              : mergeSessionMemoryDeterministic(
+                  activeSessionMem,
+                  turnsToAutoCompact,
+                  workingProjInit,
+                  workingTl
+                );
+            persistSessionMemory(activeSessionMem);
+          }
+
+          const sessionMemBlock = formatSessionMemoryForPrompt(activeSessionMem);
+          const recentHistory = getActiveConversationHistory(
+            messagesRef.current,
+            activeSessionMem,
+            8
+          );
           const res = aiConnected
             ? await applyInlineRangeEdit(
                 aiConfig,
@@ -2447,9 +2466,7 @@ export default function App() {
                   skillId: skill,
                   styleRules: [
                     effectiveSettingsRef.current.effectiveStyleRules,
-                    projectMemoryRef.current.trim()
-                      ? `PROJECT MEMORY (OPENVIDEO.md — persistent rules & decisions for this project):\n${projectMemoryRef.current.trim()}`
-                      : "",
+                    sessionMemBlock,
                     sourcingPolicy === "local_only"
                       ? "MEDIA POLICY: Local media only — never expect or reference external stock downloads; work exclusively with existing project assets and programmatic graphics."
                       : "",
@@ -2608,7 +2625,7 @@ export default function App() {
                     1,
                     controller.signal,
                     cap1.contactSheetDataUrl,
-                    projectMemoryRef.current
+                    sessionMemBlock
                   );
                   finalReview = rev1;
                   passHistory.push({
@@ -2661,9 +2678,7 @@ export default function App() {
                           skillId: skill,
                           styleRules: [
                             effectiveSettingsRef.current.effectiveStyleRules,
-                            projectMemoryRef.current.trim()
-                              ? `PROJECT MEMORY (OPENVIDEO.md — persistent rules & decisions for this project):\n${projectMemoryRef.current.trim()}`
-                              : "",
+                            sessionMemBlock,
                           ]
                             .filter(Boolean)
                             .join("\n\n"),
@@ -2720,7 +2735,7 @@ export default function App() {
                         refPass,
                         controller.signal,
                         capNext.contactSheetDataUrl,
-                        projectMemoryRef.current
+                        sessionMemBlock
                       );
                       const regressed = revNext.overall_score < bestScore;
                       passHistory.push({
@@ -2780,25 +2795,6 @@ export default function App() {
               finalProj = committed;
               await persistProject(committed, true);
               autoAppliedEdits = true;
-            }
-
-            // Auto-maintain per-project Agentic Memory (OPENVIDEO.md)
-            if (finalRes.diff.hunks.length > 0 && prompt.trim().length > 0) {
-              const tlAfter = finalProj.branches[finalProj.active_branch];
-              const cleanBrief = prompt.trim().replace(/\s+/g, " ").slice(0, 180);
-              if (!projectMemoryRef.current.trim()) {
-                const dims = tlAfter ? `${tlAfter.width}×${tlAfter.height} @ ${tlAfter.fps}fps` : "1920×1080";
-                const look = tlAfter?.color_look && tlAfter.color_look !== "natural" ? ` · look: ${tlAfter.color_look}` : "";
-                handleUpdateProjectMemory(
-                  `# Project Memory (${finalProj.name})\n\n## Creative Brief\n- Format: ${dims}${look}\n- Core direction: ${cleanBrief}\n\n## Project Rules & Decisions\n`
-                );
-              } else if (
-                /\b(always|never|prefer|remember|keep all|don't use|do not use)\b|以后|始终|不要再|记住|统一/i.test(
-                  prompt
-                )
-              ) {
-                handleAppendProjectMemory(`User preference: ${cleanBrief}`);
-              }
             }
 
             const steps = [
@@ -2898,42 +2894,65 @@ export default function App() {
     [executePromptNow]
   );
 
-  const handleCompactChat = useCallback(() => {
-    const turns = messagesRef.current.filter((m) => m.id !== "welcome");
+  const handleCompactChat = useCallback(async () => {
+    const turns = messagesRef.current.filter(
+      (m) => m.id !== "welcome" && !m.id.startsWith("compact-")
+    );
     if (turns.length === 0) {
       window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat is already compact" }));
       return;
     }
-    const userTurns = turns.filter((m) => m.role === "user").slice(-4);
+    const curProj = projectRef.current;
     const tl = displayTimeline;
-    const stats = tl
-      ? `${tl.video_clips.length} clips · ${tl.overlays.length} FX · ${tl.audio_clips.length} audio · ${timelineDuration(tl).toFixed(1)}s`
-      : "Empty timeline";
-    const summarySteps = [
-      `Timeline state: ${stats} (skill: ${BUILTIN_SKILLS[skill].name})`,
-      ...(projectRef.current?.story_plan
-        ? [`Story Plan: ${projectRef.current.story_plan.title} (${projectRef.current.story_plan.beats.length} beats)`]
-        : []),
-      ...userTurns.map((u) => `Direction: ${u.content.slice(0, 110)}${u.content.length > 110 ? "…" : ""}`),
-    ];
-    setMessages([
-      {
+    const toFold = selectMessagesForCompaction(messagesRef.current, sessionMemoryRef.current, {
+      force: true,
+      keepRecent: 2,
+    });
+    setBusy(true);
+    setBusyLabel("Compacting conversation into session memory...");
+    try {
+      const nextMem =
+        toFold.length > 0
+          ? aiConnected
+            ? await compactSessionMemory(aiConfig, sessionMemoryRef.current, toFold, curProj, tl)
+            : mergeSessionMemoryDeterministic(sessionMemoryRef.current, toFold, curProj, tl)
+          : sessionMemoryRef.current;
+      persistSessionMemory(nextMem);
+
+      const summarySteps = [
+        ...(nextMem.creative_goal ? [`Goal: ${nextMem.creative_goal}`] : []),
+        ...nextMem.user_corrections.slice(0, 3).map((c) => `Constraint: ${c}`),
+        ...nextMem.key_decisions.slice(-3).map((d) => `Decision: ${d}`),
+      ];
+      const keptRecent = turns.slice(-2);
+      const checkpoint: AgentMessage = {
         id: `compact-${Date.now()}`,
         role: "assistant",
-        content: `Compacted ${turns.length} messages into a clean context checkpoint. Your timeline & assets are preserved.`,
-        steps: summarySteps,
+        content: `Compacted ${nextMem.compacted_count} earlier messages into structured session memory. Timeline, assets, and your last ${keptRecent.length} turns are preserved.`,
+        steps: summarySteps.length > 0 ? summarySteps : undefined,
         timestamp: Date.now(),
-      },
-    ]);
-    window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: `Compacted ${turns.length} messages` }));
-  }, [displayTimeline, skill]);
+      };
+      setMessages([checkpoint, ...keptRecent]);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: `Compacted ${toFold.length || turns.length} messages into session memory`,
+        })
+      );
+    } finally {
+      setBusy(false);
+      setBusyLabel("");
+    }
+  }, [aiConnected, aiConfig, displayTimeline, persistSessionMemory]);
 
   const handleClearChat = useCallback(() => {
+    const emptyMem = createEmptySessionMemory();
     setMessages([]);
+    setSessionMemory(emptyMem);
+    sessionMemoryRef.current = emptyMem;
     setVlmCritique(null);
     const pdir = projectRef.current?.project_dir;
     if (pdir) {
-      void saveProjectWorkspaceState(pdir, { messages: [] });
+      void saveProjectWorkspaceState(pdir, { messages: [], sessionMemory: emptyMem, memory: "" });
     }
     window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Chat cleared" }));
   }, []);
@@ -4427,10 +4446,6 @@ export default function App() {
       onFindHighlights={stableFindHighlights}
       onColorMatchClips={stableColorMatchClips}
       onAddSourceCredits={stableAddSourceCredits}
-      projectMemory={projectMemory}
-      projectMemoryPath={projectMemoryPath}
-      onUpdateProjectMemory={handleUpdateProjectMemory}
-      onAppendProjectMemory={handleAppendProjectMemory}
       onForkHighlight={stableForkHighlight}
       onSwapSourcedResource={stableSwapSourcedResource}
       onConfirmResourcePicker={stableConfirmResourcePicker}

@@ -138,14 +138,6 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     instant: true,
   },
   {
-    command: "/memory",
-    label: "Project Memory",
-    description: "View or save persistent creative rules in OPENVIDEO.md",
-    category: "studio",
-    instant: true,
-    argHint: "[note]",
-  },
-  {
     command: "/settings",
     label: "Studio Settings",
     description: "Open unified Studio Settings (⌘,)",

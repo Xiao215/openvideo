@@ -8,3 +8,4 @@ export * from "./travelData";
 export * from "./critic";
 export * from "./studioFeatures";
 export * from "./resourceScout";
+export * from "./sessionMemory";

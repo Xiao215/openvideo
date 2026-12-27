@@ -16,6 +16,7 @@ import {
   chatCompletionText,
   commitDiffToProject,
   computeTimelineDiff,
+  createEmptySessionMemory,
   createTimelineBranch,
   deleteTranscriptRange,
   detachAudioFromClip,
@@ -26,9 +27,12 @@ import {
   findHighlightMoments,
   forkHighlightBranch,
   formatAssetAttribution,
+  formatSessionMemoryForPrompt,
   generateSourceCreditOverlays,
   generateWordCaptions,
+  getActiveConversationHistory,
   materializeDiff,
+  mergeSessionMemoryDeterministic,
   needsResourceScout,
   normalizeBaseUrl,
   parseRelaxedJson,
@@ -39,6 +43,7 @@ import {
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveActiveModelName,
+  selectMessagesForCompaction,
   subscribeObservedModel,
   setHunkStatus,
   shouldUseStoryPlanFlow,
@@ -1533,5 +1538,41 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(detached!.audioClip.source_in).toBe(2.0);
     expect(detached!.audioClip.volume).toBe(0.85);
     expect(detached!.timeline.audio_clips.length).toBe(1);
+  });
+
+  it("auto-compacts older conversation turns into bounded SessionMemory while keeping recent turns verbatim", () => {
+    const empty = createEmptySessionMemory();
+    const msgs = Array.from({ length: 12 }, (_, idx) => ({
+      id: `m-${idx + 1}`,
+      role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content:
+        idx === 0
+          ? "Create a 35s Norway road trip documentary with cool slate grade."
+          : idx === 2
+          ? "Never use tiny step badges and keep subtitles synced with voiceover."
+          : `Turn ${idx + 1} editorial update and polish details.`,
+      timestamp: 1000 + idx,
+    }));
+
+    // 12 uncompacted messages exceeds threshold (10), folding oldest 6 while keeping latest 6 verbatim
+    const toFold = selectMessagesForCompaction(msgs, empty);
+    expect(toFold.map((m) => m.id)).toEqual(["m-1", "m-2", "m-3", "m-4", "m-5", "m-6"]);
+
+    const merged = mergeSessionMemoryDeterministic(empty, toFold);
+    expect(merged.compacted_through_id).toBe("m-6");
+    expect(merged.compacted_count).toBe(6);
+    expect(merged.creative_goal).toContain("Norway road trip");
+    expect(merged.user_corrections.some((c) => /tiny step badges/i.test(c))).toBe(true);
+
+    // After advancing watermark to m-6, only 6 uncompacted turns remain -> no redundant compaction!
+    expect(selectMessagesForCompaction(msgs, merged)).toEqual([]);
+    const activeWindow = getActiveConversationHistory(msgs, merged);
+    expect(activeWindow.length).toBe(6);
+    expect(activeWindow[0]!.content).toContain("Turn 7");
+
+    // Prompt block concisely injects constraints & goal
+    const promptBlock = formatSessionMemoryForPrompt(merged);
+    expect(promptBlock).toContain("User Corrections & Constraints");
+    expect(promptBlock).toContain("Norway road trip");
   });
 });

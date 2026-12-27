@@ -460,8 +460,10 @@ const server = http.createServer(async (req, res) => {
       }
       const chatPath = path.join(projectDir, "chat_history.json");
       const memoryPath = path.join(projectDir, "OPENVIDEO.md");
+      const sessionMemoryPath = path.join(projectDir, "session_memory.json");
       let messages = [];
       let memory = "";
+      let sessionMemory = null;
       try {
         if (fs.existsSync(chatPath)) {
           const parsed = JSON.parse(fs.readFileSync(chatPath, "utf8"));
@@ -477,7 +479,15 @@ const server = http.createServer(async (req, res) => {
       } catch {
         memory = "";
       }
-      return sendJson(res, 200, { messages, memory, memoryPath, chatPath });
+      try {
+        if (fs.existsSync(sessionMemoryPath)) {
+          const parsed = JSON.parse(fs.readFileSync(sessionMemoryPath, "utf8"));
+          if (parsed && typeof parsed === "object") sessionMemory = parsed;
+        }
+      } catch {
+        sessionMemory = null;
+      }
+      return sendJson(res, 200, { messages, memory, sessionMemory, memoryPath, chatPath });
     }
 
     if (req.method === "POST" && pathname === "/api/project/state") {
@@ -545,6 +555,10 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.memory === "string") {
         fs.writeFileSync(memoryPath, body.memory, "utf8");
+      }
+      if (body.sessionMemory && typeof body.sessionMemory === "object") {
+        const sessionMemoryPath = path.join(projectDir, "session_memory.json");
+        fs.writeFileSync(sessionMemoryPath, safeJsonStringify(body.sessionMemory, 2));
       }
       return sendJson(res, 200, { ok: true, memoryPath, chatPath });
     }

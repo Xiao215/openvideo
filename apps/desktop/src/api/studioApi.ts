@@ -1,14 +1,16 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type {
-  AgentMessage,
-  AppSettings,
-  ConnectorConfig,
-  LintReport,
-  MediaAsset,
-  Project,
-  ProjectSettingsOverride,
-  ResourceCandidate,
-  UpdateChannel,
+import {
+  sanitizeSessionMemory,
+  type AgentMessage,
+  type AppSettings,
+  type ConnectorConfig,
+  type LintReport,
+  type MediaAsset,
+  type Project,
+  type ProjectSettingsOverride,
+  type ResourceCandidate,
+  type SessionMemory,
+  type UpdateChannel,
 } from "@video-editor/shared";
 
 function isTauri(): boolean {
@@ -543,6 +545,7 @@ export async function saveStudioSettings(params: {
 export interface ProjectWorkspaceState {
   messages: AgentMessage[];
   memory: string;
+  sessionMemory: SessionMemory;
   memoryPath: string;
 }
 
@@ -574,6 +577,7 @@ export async function loadProjectWorkspaceState(
   const fallbackMemoryPath = `${projectDir.replace(/\/+$/, "")}/OPENVIDEO.md`;
   let localMessages: AgentMessage[] = [];
   let localMemory = "";
+  let localSessionMem = sanitizeSessionMemory(null);
   try {
     const rawChat = localStorage.getItem(projectStorageKey("chat", projectDir));
     if (rawChat) {
@@ -581,6 +585,10 @@ export async function loadProjectWorkspaceState(
       if (Array.isArray(parsed)) localMessages = parsed as AgentMessage[];
     }
     localMemory = localStorage.getItem(projectStorageKey("memory", projectDir)) || "";
+    const rawSm = localStorage.getItem(projectStorageKey("sessionMemory", projectDir));
+    if (rawSm) {
+      localSessionMem = sanitizeSessionMemory(JSON.parse(rawSm));
+    }
   } catch {
     // ignore storage read errors
   }
@@ -593,9 +601,11 @@ export async function loadProjectWorkspaceState(
       const data = (await res.json()) as Partial<ProjectWorkspaceState>;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
       const serverMem = typeof data.memory === "string" ? data.memory : "";
+      const serverSm = data.sessionMemory ? sanitizeSessionMemory(data.sessionMemory) : null;
       return {
         messages: serverMsgs.length > 0 ? serverMsgs : localMessages,
         memory: serverMem || localMemory,
+        sessionMemory: serverSm && serverSm.updated_at >= localSessionMem.updated_at ? serverSm : localSessionMem,
         memoryPath: data.memoryPath || fallbackMemoryPath,
       };
     }
@@ -605,13 +615,14 @@ export async function loadProjectWorkspaceState(
   return {
     messages: localMessages,
     memory: localMemory,
+    sessionMemory: localSessionMem,
     memoryPath: fallbackMemoryPath,
   };
 }
 
 export async function saveProjectWorkspaceState(
   projectDir: string,
-  patch: { messages?: AgentMessage[]; memory?: string }
+  patch: { messages?: AgentMessage[]; memory?: string; sessionMemory?: SessionMemory }
 ): Promise<void> {
   const localSanitized = patch.messages ? sanitizeMessagesForStorage(patch.messages) : undefined;
   try {
@@ -620,6 +631,12 @@ export async function saveProjectWorkspaceState(
     }
     if (patch.memory !== undefined) {
       localStorage.setItem(projectStorageKey("memory", projectDir), patch.memory);
+    }
+    if (patch.sessionMemory !== undefined) {
+      localStorage.setItem(
+        projectStorageKey("sessionMemory", projectDir),
+        JSON.stringify(patch.sessionMemory)
+      );
     }
   } catch {
     // ignore localStorage quota errors
@@ -653,6 +670,7 @@ export async function saveProjectWorkspaceState(
       projectDir,
       ...(serverMessages !== undefined ? { messages: serverMessages } : {}),
       ...(patch.memory !== undefined ? { memory: patch.memory } : {}),
+      ...(patch.sessionMemory !== undefined ? { sessionMemory: patch.sessionMemory } : {}),
     });
   } catch {
     // localStorage copy still preserved
