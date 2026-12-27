@@ -111,7 +111,8 @@ interface AgentPanelProps {
   onSendPrompt: (
     prompt: string,
     attachments?: ChatAttachment[],
-    autonomyOverride?: AutonomyMode
+    autonomyOverride?: AutonomyMode,
+    delivery?: "send" | "queue"
   ) => void;
   pinnedTargets?: PinnedTarget[];
   onRemovePin?: (id: string) => void;
@@ -259,6 +260,12 @@ function slashIcon(command: string) {
       return <MapPin size={13} />;
     case "/title":
       return <Type size={13} />;
+    case "/template":
+      return <Wand2 size={13} />;
+    case "/ramp":
+      return <Zap size={13} />;
+    case "/lut":
+      return <Palette size={13} />;
     case "/branch":
       return <GitBranch size={13} />;
     case "/export":
@@ -712,7 +719,7 @@ export const AgentPanel = memo(function AgentPanel({
     focusComposerWithCaret(nextValue, nextCaret);
   };
 
-  const handleSend = (override?: string) => {
+  const handleSend = (override?: string, delivery: "send" | "queue" = "send") => {
     const text = (override ?? prompt).trim();
     const curAtts = override ? [] : attachments;
     if (!text && curAtts.length === 0) return;
@@ -736,7 +743,7 @@ export const AgentPanel = memo(function AgentPanel({
     const finalPrompt =
       text ||
       `Analyze and use the attached ${curAtts.map((a) => a.name).join(", ")} for this video.`;
-    onSendPrompt(finalPrompt, curAtts.length > 0 ? curAtts : undefined);
+    onSendPrompt(finalPrompt, curAtts.length > 0 ? curAtts : undefined, undefined, delivery);
   };
 
   const gdriveConn = connectors.find((c) => c.kind === "gdrive");
@@ -2406,7 +2413,7 @@ export const AgentPanel = memo(function AgentPanel({
             rows={1}
             placeholder={
               busy
-                ? "Ask a follow-up to queue, or Esc to stop"
+                ? "Send now (↵), or ⌘↵ / ⌥↵ to queue"
                 : "Ask anything, @ to mention, / for actions"
             }
             value={prompt}
@@ -2516,10 +2523,11 @@ export const AgentPanel = memo(function AgentPanel({
                 return;
               }
 
-              // 5. Enter submits
+              // 5. Enter submits directly; Cmd/Ctrl+Enter or Opt/Alt+Enter adds to follow-up queue while busy
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                handleSend();
+                const wantsQueue = busy && (e.metaKey || e.ctrlKey || e.altKey);
+                handleSend(undefined, wantsQueue ? "queue" : "send");
               }
             }}
             data-testid="agent-prompt-input"
@@ -2814,7 +2822,9 @@ export const AgentPanel = memo(function AgentPanel({
               )}
 
               {busy && (
-                <span className="composer-status-hint">↵ queues</span>
+                <span className="composer-status-hint" title="Enter sends immediately · Cmd/Opt+Enter adds to follow-up queue">
+                  ↵ send · ⌘↵ queue
+                </span>
               )}
               {!busy && !aiConnected && (
                 <span className="composer-status-hint">Offline</span>
@@ -2839,10 +2849,15 @@ export const AgentPanel = memo(function AgentPanel({
                 className={`composer-send-btn ${
                   prompt.trim() || attachments.length > 0 ? "ready" : ""
                 }`}
-                onClick={() => handleSend()}
+                onClick={(e) =>
+                  handleSend(
+                    undefined,
+                    busy && (e.metaKey || e.ctrlKey || e.altKey) ? "queue" : "send"
+                  )
+                }
                 disabled={!prompt.trim() && attachments.length === 0}
-                title={busy ? "Queue follow-up (Enter)" : "Send direction (Enter)"}
-                aria-label={busy ? "Queue follow-up" : "Send direction"}
+                title={busy ? "Send now (Enter) · ⌘↵ / ⌥↵ to queue" : "Send direction (Enter)"}
+                aria-label={busy ? "Send now" : "Send direction"}
                 data-testid="agent-send-btn"
               >
                 <ArrowUp size={14} strokeWidth={2.4} />

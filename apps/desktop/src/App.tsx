@@ -458,6 +458,12 @@ export default function App() {
   >(null);
   const busyRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const interruptedForSteerRef = useRef(false);
+  const pendingImmediatePromptRef = useRef<{
+    text: string;
+    attachments?: ChatAttachment[];
+    autonomyOverride?: AutonomyMode;
+  } | null>(null);
   const projectRef = useRef<Project | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
   const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
@@ -2851,7 +2857,9 @@ export default function App() {
         }
       } catch (e) {
         if (controller.signal.aborted || (e instanceof Error && e.name === "AbortError")) {
-          pushMsg("assistant", "Stopped current generation.");
+          if (!interruptedForSteerRef.current) {
+            pushMsg("assistant", "Stopped current generation.");
+          }
         } else {
           pushMsg(
             "assistant",
@@ -2865,6 +2873,21 @@ export default function App() {
         setLiveThinking(null);
         setBusy(false);
         setBusyLabel("");
+        const nextImmediate = pendingImmediatePromptRef.current;
+        if (nextImmediate) {
+          pendingImmediatePromptRef.current = null;
+          interruptedForSteerRef.current = false;
+          queueMicrotask(() => {
+            void executePromptNow(
+              nextImmediate.text,
+              false,
+              nextImmediate.attachments,
+              nextImmediate.autonomyOverride
+            );
+          });
+        } else {
+          interruptedForSteerRef.current = false;
+        }
       }
     },
     [
@@ -2882,9 +2905,9 @@ export default function App() {
     ]
   );
 
-  // AGY-style queue runner: automatically runs the next queued follow-up on top of the latest state!
+  // Queue runner: automatically runs the next queued follow-up on top of the latest state!
   useEffect(() => {
-    if (busy || queuedPrompts.length === 0) return;
+    if (busy || pendingImmediatePromptRef.current || queuedPrompts.length === 0) return;
     const [nextItem, ...rest] = queuedPrompts;
     if (!nextItem) return;
     setQueuedPrompts(rest);
@@ -2892,7 +2915,12 @@ export default function App() {
   }, [busy, queuedPrompts, executePromptNow]);
 
   const handleSendPrompt = useCallback(
-    async (prompt: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) => {
+    async (
+      prompt: string,
+      attachments?: ChatAttachment[],
+      autonomyOverride?: AutonomyMode,
+      delivery: "send" | "queue" = "send"
+    ) => {
       if (!projectRef.current) {
         try {
           const preset = CANVAS_PRESETS[effectiveSettingsRef.current.studio.defaultCanvasPreset];
@@ -2916,10 +2944,21 @@ export default function App() {
         }
       }
       if (busyRef.current) {
-        setQueuedPrompts((q) => [
-          ...q,
-          { id: `q-${Date.now()}-${Math.random()}`, text: prompt, attachments },
-        ]);
+        if (delivery === "queue") {
+          setQueuedPrompts((q) => [
+            ...q,
+            { id: `q-${Date.now()}-${Math.random()}`, text: prompt, attachments },
+          ]);
+          return;
+        }
+        // Enter while busy: interrupt current in-flight generation and steer immediately!
+        pendingImmediatePromptRef.current = {
+          text: prompt,
+          attachments,
+          autonomyOverride,
+        };
+        interruptedForSteerRef.current = true;
+        abortRef.current?.abort();
         return;
       }
       void executePromptNow(prompt, false, attachments, autonomyOverride);
@@ -3061,6 +3100,8 @@ export default function App() {
   );
 
   const handleCancelCurrent = useCallback(() => {
+    pendingImmediatePromptRef.current = null;
+    interruptedForSteerRef.current = false;
     abortRef.current?.abort();
   }, []);
 
@@ -3735,8 +3776,12 @@ export default function App() {
   const stableAcceptAllDiff = useStableCallback(() => void handleAcceptAllDiff());
   const stableRejectAllDiff = useStableCallback(() => void handleRejectAllDiff());
   const stableSendPrompt = useStableCallback(
-    (text: string, attachments?: ChatAttachment[], autonomyOverride?: AutonomyMode) =>
-      void handleSendPrompt(text, attachments, autonomyOverride)
+    (
+      text: string,
+      attachments?: ChatAttachment[],
+      autonomyOverride?: AutonomyMode,
+      delivery?: "send" | "queue"
+    ) => void handleSendPrompt(text, attachments, autonomyOverride, delivery)
   );
   const stableCreateBranch = useStableCallback((name?: string) => handleCreateNamedBranch(name));
   const stableCompactChat = useStableCallback(() => handleCompactChat());
