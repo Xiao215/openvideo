@@ -802,9 +802,7 @@ export function SettingsModal({
                   </div>
 
                   <div className="field-row">
-                    <label className="field-label">
-                      API Key <span className="settings-label-muted">(optional for localhost)</span>
-                    </label>
+                    <label className="field-label">API Key</label>
                     <div className="settings-secret-wrap">
                       <input
                         type={showApiKey ? "text" : "password"}

@@ -263,11 +263,11 @@ export function AiSettingsModal({
         </div>
 
         <div className="field-row">
-          <label className="field-label">API Key (leave empty for local CLI bridge / Ollama)</label>
+          <label className="field-label">API Key</label>
           <input
             type="password"
             style={{ width: "100%" }}
-            placeholder="sk-... (optional for local bridge)"
+            placeholder="sk-..."
             value={draft.apiKey}
             onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
           />
