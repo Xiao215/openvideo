@@ -839,20 +839,6 @@ export const AgentPanel = memo(function AgentPanel({
             {aiConnected && aiModel ? aiModel : "No Model Connected"}
           </span>
         </button>
-        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-          {hasClips && (
-            <button
-              className="btn btn-ghost btn-sm"
-              disabled={busy || !aiConnected}
-              onClick={() => void onCritiqueCut()}
-              title="Inspect rendered frames across composition, typography, graphics, color & pacing"
-              data-testid="vlm-critique-btn"
-            >
-              <ScanEye size={12} />
-              Review
-            </button>
-          )}
-        </div>
       </div>
 
       <div className="panel-scroll">
