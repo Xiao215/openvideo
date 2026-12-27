@@ -1014,5 +1014,14 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     const report = (lintRes.data as { report: { score: number; issues: Array<{ code: string }> } }).report;
     expect(report.issues.some((i) => i.code === "SOURCE_EOF_OVERRUN")).toBe(true);
     expect(report.score).toBeLessThan(100);
+
+    // 3. Locking V1 prevents edit_video_clips from mutating or deleting V1 clips
+    ctx.timeline.track_states = { V1: { locked: true } };
+    const origClipId = ctx.timeline.video_clips[0]!.id;
+    const lockedRes = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "remove", id: origClipId }],
+    });
+    expect(ctx.timeline.video_clips.some((c) => c.id === origClipId)).toBe(true);
+    expect(JSON.stringify(lockedRes.data)).toContain("Track V1 is locked");
   });
 });

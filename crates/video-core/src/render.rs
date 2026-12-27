@@ -210,18 +210,25 @@ pub fn render_timeline_to_mp4(
     }
 
     // Collect speech/dialogue audio from V1 video clips with volume > 0 (supporting true J-cut audio pre-lap!)
+    let v1_muted = timeline
+        .track_states
+        .get("V1")
+        .map(|s| s.muted)
+        .unwrap_or(false);
     let mut dialogue_inputs: Vec<(usize, &VideoClip, f64)> = Vec::new();
-    for clip in &v1 {
-        if clip.volume > 0.02 {
-            if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
-                if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
-                    let speed = clip.speed.clamp(0.25, 4.0);
-                    let j_lead = effective_j_cut_lead(clip, speed);
-                    let seek_in = (clip.source_in - j_lead * speed).max(0.0);
-                    cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
-                        .arg(&asset.path);
-                    dialogue_inputs.push((next_input_idx, *clip, j_lead));
-                    next_input_idx += 1;
+    if !v1_muted {
+        for clip in &v1 {
+            if clip.volume > 0.02 {
+                if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
+                    if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
+                        let speed = clip.speed.clamp(0.25, 4.0);
+                        let j_lead = effective_j_cut_lead(clip, speed);
+                        let seek_in = (clip.source_in - j_lead * speed).max(0.0);
+                        cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
+                            .arg(&asset.path);
+                        dialogue_inputs.push((next_input_idx, *clip, j_lead));
+                        next_input_idx += 1;
+                    }
                 }
             }
         }
@@ -248,7 +255,12 @@ pub fn render_timeline_to_mp4(
     }
 
     let mut filter_parts: Vec<String> = Vec::new();
-    let mut current_v = "[0:v]".to_string();
+    let mut current_v = if v1_muted {
+        filter_parts.push("[0:v]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill[v1muted]".to_string());
+        "[v1muted]".to_string()
+    } else {
+        "[0:v]".to_string()
+    };
 
     // Composite V2..Vn tracks & Adjustment Layers in ascending track order (before global finishing!)
     for (i, entry) in upper_inputs.iter().enumerate() {
@@ -374,7 +386,11 @@ pub fn render_timeline_to_mp4(
                     prep_parts.push(format!("rotate={rad:.5}:fillcolor=none"));
                 }
                 let eff_op = clip.opacity.clamp(0.0, 1.0);
-                if eff_op < 0.99 {
+                let use_blend = !is_pip
+                    && clip.layout == ClipLayout::Full
+                    && prep_parts.is_empty()
+                    && clip.blend_mode != BlendMode::Normal;
+                if !use_blend && eff_op < 0.99 {
                     prep_parts.push(format!("colorchannelmixer=aa={eff_op:.3}"));
                 }
 
@@ -391,10 +407,6 @@ pub fn render_timeline_to_mp4(
 
                 let out_v = format!("[vv2_{i}]");
                 let extra = divider_box.unwrap_or_default();
-                let use_blend = !is_pip
-                    && clip.layout == ClipLayout::Full
-                    && prep_parts.is_empty()
-                    && clip.blend_mode != BlendMode::Normal;
                 if use_blend {
                     let bmode = match clip.blend_mode {
                         BlendMode::Screen => "screen",

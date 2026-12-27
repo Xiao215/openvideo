@@ -3150,8 +3150,19 @@ export function TimelinePanel({
               );
             })}
 
-            <div className="track-row" style={{ height: v2.length > 0 ? 38 : 28 }}>
-              <div className="track-label track-accent-v2">V2</div>
+            {(() => {
+              const v2Muted = Boolean(timeline?.track_states?.V2?.muted);
+              const v2Locked = Boolean(timeline?.track_states?.V2?.locked);
+              return (
+            <div className="track-row" style={{ height: v2.length > 0 ? 38 : 28, opacity: v2Muted ? 0.45 : 1 }}>
+              <div
+                className="track-label track-accent-v2"
+                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
+                title={onToggleTrackMute ? `Click to ${v2Muted ? "unmute" : "mute"} V2${v2Locked ? " (Locked)" : ""}` : "V2"}
+                onClick={() => onToggleTrackMute?.("V2")}
+              >
+                V2{v2Muted ? " ×" : ""}{v2Locked ? " 🔒" : ""}
+              </div>
               <div
                 className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
                 style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -3361,9 +3372,22 @@ export function TimelinePanel({
                   })}
                 </div>
               </div>
+              );
+            })()}
 
-            <div className="track-row" style={{ height: 66 }}>
-              <div className="track-label track-accent-v1">V1</div>
+            {(() => {
+              const v1Muted = Boolean(timeline?.track_states?.V1?.muted);
+              const v1Locked = Boolean(timeline?.track_states?.V1?.locked);
+              return (
+            <div className="track-row" style={{ height: 66, opacity: v1Muted ? 0.45 : 1 }}>
+              <div
+                className="track-label track-accent-v1"
+                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
+                title={onToggleTrackMute ? `Click to ${v1Muted ? "unmute" : "mute"} V1${v1Locked ? " (Locked)" : ""}` : "V1"}
+                onClick={() => onToggleTrackMute?.("V1")}
+              >
+                V1{v1Muted ? " ×" : ""}{v1Locked ? " 🔒" : ""}
+              </div>
               <div
                 ref={v1LaneRef}
                 className={`track-lane v1-filmstrip-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
@@ -3908,11 +3932,21 @@ export function TimelinePanel({
                 })}
               </div>
             </div>
+              );
+            })()}
 
-            {a1AudioClips.length > 0 && (
-              <div className="track-row" style={{ height: 42 }}>
-                <div className="track-label track-accent-a1" style={{ color: "#38bdf8" }}>
-                  A1 VO
+            {a1AudioClips.length > 0 && (() => {
+              const a1Muted = Boolean(timeline?.track_states?.A1?.muted);
+              const a1Locked = Boolean(timeline?.track_states?.A1?.locked);
+              return (
+              <div className="track-row" style={{ height: 42, opacity: a1Muted ? 0.45 : 1 }}>
+                <div
+                  className="track-label track-accent-a1"
+                  style={{ color: "#38bdf8", cursor: onToggleTrackMute ? "pointer" : undefined }}
+                  title={onToggleTrackMute ? `Click to ${a1Muted ? "unmute" : "mute"} A1 VO${a1Locked ? " (Locked)" : ""}` : "A1 VO"}
+                  onClick={() => onToggleTrackMute?.("A1")}
+                >
+                  A1 VO{a1Muted ? " ×" : ""}{a1Locked ? " 🔒" : ""}
                 </div>
                 <div
                   className="track-lane"
@@ -4037,10 +4071,22 @@ export function TimelinePanel({
                   })}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
-            <div className="track-row" style={{ height: 54 }}>
-              <div className="track-label track-accent-a2">A2 ♪</div>
+            {(() => {
+              const a2Muted = Boolean(timeline?.track_states?.A2?.muted);
+              const a2Locked = Boolean(timeline?.track_states?.A2?.locked);
+              return (
+            <div className="track-row" style={{ height: 54, opacity: a2Muted ? 0.45 : 1 }}>
+              <div
+                className="track-label track-accent-a2"
+                style={{ cursor: onToggleTrackMute ? "pointer" : undefined }}
+                title={onToggleTrackMute ? `Click to ${a2Muted ? "unmute" : "mute"} A2 ♪${a2Locked ? " (Locked)" : ""}` : "A2 ♪"}
+                onClick={() => onToggleTrackMute?.("A2")}
+              >
+                A2 ♪{a2Muted ? " ×" : ""}{a2Locked ? " 🔒" : ""}
+              </div>
               <div
                 className={`track-lane ${binDropTarget?.track === "a2" ? "drop-target-active drop-target-audio" : ""}`}
                 style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -4416,11 +4462,22 @@ export function TimelinePanel({
                 })}
               </div>
             </div>
+              );
+            })()}
 
-            {extraAudioTracks.map(({ track: aTrack, clips: extraClips }) => (
-              <div key={`a-track-${aTrack}`} className="track-row" style={{ height: 42 }}>
-                <div className="track-label track-accent-a2" style={{ color: "#34d399" }}>
-                  A{aTrack}
+            {extraAudioTracks.map(({ track: aTrack, clips: extraClips }) => {
+              const tKey = `A${aTrack}`;
+              const aMuted = Boolean(timeline?.track_states?.[tKey]?.muted);
+              const aLocked = Boolean(timeline?.track_states?.[tKey]?.locked);
+              return (
+              <div key={`a-track-${aTrack}`} className="track-row" style={{ height: 42, opacity: aMuted ? 0.45 : 1 }}>
+                <div
+                  className="track-label track-accent-a2"
+                  style={{ color: "#34d399", cursor: onToggleTrackMute ? "pointer" : undefined }}
+                  title={onToggleTrackMute ? `Click to ${aMuted ? "unmute" : "mute"} ${tKey}${aLocked ? " (Locked)" : ""}` : tKey}
+                  onClick={() => onToggleTrackMute?.(tKey)}
+                >
+                  {tKey}{aMuted ? " ×" : ""}{aLocked ? " 🔒" : ""}
                 </div>
                 <div
                   className="track-lane"
@@ -4538,7 +4595,8 @@ export function TimelinePanel({
                   })}
                 </div>
               </div>
-            ))}
+              );
+            })}
 
             </div>
 

@@ -539,54 +539,69 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const activeClipAsset = activeClipNow
     ? assetById(assets, activeClipNow.asset_id)
     : undefined;
+  const isTrackMuted = (key: string): boolean => Boolean(timeline?.track_states?.[key]?.muted);
+  const v1Muted = isTrackMuted("V1");
+  const a1Muted = isTrackMuted("A1");
+  const a2Muted = isTrackMuted("A2");
+  const extraAudioTrackMuted = extraAudio ? isTrackMuted(`A${extraAudio.track}`) : false;
+
   const v1HasLiveSpeech = Boolean(
-    activeClipNow &&
+    !v1Muted &&
+      activeClipNow &&
       activeClipAsset?.kind === "video" &&
       activeClipAsset.has_audio &&
       activeClipNow.volume > 0.05
   );
 
   const computeVoiceActive = (t: number): boolean => {
-    if (!voiceAudio || !voiceAudioAsset) return false;
+    if (a1Muted || !voiceAudio || !voiceAudioAsset) return false;
     const rel = t - voiceAudio.timeline_start;
     return rel >= 0 && rel <= voiceAudio.duration;
   };
 
-  const computeLiveAudioGain = (t: number): number => {
-    if (!primaryAudio) return 0;
-    const rel = t - primaryAudio.timeline_start;
-    if (rel < 0 || rel > primaryAudio.duration) return 0;
+  const computeEnvelopeGain = (
+    clip: NonNullable<typeof primaryAudio>,
+    t: number,
+    duckFactor = 1.0
+  ): number => {
+    const rel = t - clip.timeline_start;
+    if (rel < 0 || rel > clip.duration) return 0;
     let env = 1;
-    if (primaryAudio.fade_in > 0.02 && rel < primaryAudio.fade_in) {
-      env *= Math.max(0, rel / primaryAudio.fade_in);
+    if (clip.fade_in > 0.02 && rel < clip.fade_in) {
+      env *= Math.max(0, rel / clip.fade_in);
     }
-    const rem = primaryAudio.duration - rel;
-    if (primaryAudio.fade_out > 0.02 && rem < primaryAudio.fade_out) {
-      env *= Math.max(0, rem / primaryAudio.fade_out);
+    const rem = clip.duration - rel;
+    if (clip.fade_out > 0.02 && rem < clip.fade_out) {
+      env *= Math.max(0, rem / clip.fade_out);
     }
+    const baseGain = evaluateKeyframeTrack(clip.volume_keyframes, rel, clip.volume);
+    return Math.min(1, Math.max(0, baseGain * masterVol * duckFactor * env));
+  };
+
+  const computeLiveAudioGain = (t: number): number => {
+    if (!primaryAudio || a2Muted) return 0;
     const speechActive = v1HasLiveSpeech || computeVoiceActive(t);
     const duckFactor = speechActive && primaryAudio.duck_under_speech ? duckMultiplier : 1.0;
-    const baseGain = evaluateKeyframeTrack(primaryAudio.volume_keyframes, rel, primaryAudio.volume);
-    return Math.min(1, Math.max(0, baseGain * masterVol * duckFactor * env));
+    return computeEnvelopeGain(primaryAudio, t, duckFactor);
   };
 
   useEffect(() => {
     const el = audioRef.current;
     if (el && primaryAudio && primaryAudioAsset) {
-      el.muted = muted;
+      el.muted = muted || a2Muted;
       el.volume = computeLiveAudioGain(currentTime);
     }
     const vel = voiceAudioRef.current;
     if (vel && voiceAudio && voiceAudioAsset) {
-      vel.muted = muted;
-      vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
+      vel.muted = muted || a1Muted;
+      vel.volume = a1Muted ? 0 : computeEnvelopeGain(voiceAudio, currentTime, 1.0);
     }
     const eel = extraAudioRef.current;
     if (eel && extraAudio && extraAudioAsset) {
-      eel.muted = muted;
-      eel.volume = Math.min(1, Math.max(0, (extraAudio.volume ?? 1) * masterVol));
+      eel.muted = muted || extraAudioTrackMuted;
+      eel.volume = extraAudioTrackMuted ? 0 : computeEnvelopeGain(extraAudio, currentTime, 1.0);
     }
-  }, [muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
+  }, [muted, a1Muted, a2Muted, extraAudioTrackMuted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
 
   useEffect(() => {
     const syncTrackEl = (
@@ -623,17 +638,28 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     syncTrackEl(extraAudioRef.current, extraAudio, extraAudioAsset);
 
     // Pause any non-active cached <video> elements so audio never bleeds across cuts
-    const activeSrc =
-      activeClipAsset?.kind === "video"
-        ? mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path)
-        : "";
+    const activeVideoSrcs = new Set<string>();
+    if (!v1Muted && activeClipAsset?.kind === "video") {
+      const s = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);
+      if (s) activeVideoSrcs.add(s);
+    }
+    if (timeline) {
+      for (const ovClip of findActiveOverlayClipsAt(timeline, currentTime)) {
+        if (timeline.track_states?.[`V${ovClip.track}`]?.muted) continue;
+        const a = assetById(assets, ovClip.asset_id);
+        if (a?.kind === "video") {
+          const s = mediaUrl(a.proxy_path || a.path);
+          if (s) activeVideoSrcs.add(s);
+        }
+      }
+    }
     for (const [src, vid] of videoCacheRef.current.entries()) {
-      if (!isPlaying || src !== activeSrc) {
+      if (!isPlaying || !activeVideoSrcs.has(src)) {
         if (!vid.paused) vid.pause();
         vid.muted = true;
       }
     }
-  }, [isPlaying, isScrubbing, currentTime, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, activeClipAsset]);
+  }, [isPlaying, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, activeClipAsset]);
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
@@ -648,9 +674,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         } catch {
           // ignore
         }
-        el.muted = muted;
+        el.muted = muted || a2Muted;
         el.volume = computeLiveAudioGain(tPlay);
-        if (tPlay >= primaryAudio.timeline_start && tPlay <= primaryAudio.timeline_start + primaryAudio.duration) {
+        if (!a2Muted && tPlay >= primaryAudio.timeline_start && tPlay <= primaryAudio.timeline_start + primaryAudio.duration) {
           void el.play().catch(() => {});
         }
       }
@@ -662,9 +688,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         } catch {
           // ignore
         }
-        vel.muted = muted;
-        vel.volume = Math.min(1, Math.max(0, (voiceAudio.volume ?? 1) * masterVol));
-        if (tPlay >= voiceAudio.timeline_start && tPlay <= voiceAudio.timeline_start + voiceAudio.duration) {
+        vel.muted = muted || a1Muted;
+        vel.volume = a1Muted ? 0 : computeEnvelopeGain(voiceAudio, tPlay, 1.0);
+        if (!a1Muted && tPlay >= voiceAudio.timeline_start && tPlay <= voiceAudio.timeline_start + voiceAudio.duration) {
           void vel.play().catch(() => {});
         }
       }
@@ -676,13 +702,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         } catch {
           // ignore
         }
-        eel.muted = muted;
-        eel.volume = Math.min(1, Math.max(0, (extraAudio.volume ?? 1) * masterVol));
-        if (tPlay >= extraAudio.timeline_start && tPlay <= extraAudio.timeline_start + extraAudio.duration) {
+        eel.muted = muted || extraAudioTrackMuted;
+        eel.volume = extraAudioTrackMuted ? 0 : computeEnvelopeGain(extraAudio, tPlay, 1.0);
+        if (!extraAudioTrackMuted && tPlay >= extraAudio.timeline_start && tPlay <= extraAudio.timeline_start + extraAudio.duration) {
           void eel.play().catch(() => {});
         }
       }
-      if (activeClipNow && activeClipAsset?.kind === "video") {
+      if (!v1Muted && activeClipNow && activeClipAsset?.kind === "video") {
         const vSrc = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);
         const vid = videoCacheRef.current.get(vSrc);
         if (vid) {
@@ -1312,9 +1338,30 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           const v1Asset = clip ? assetById(assets, clip.asset_id) : undefined;
           const v1Src = v1Asset?.kind === "video" ? mediaUrl(v1Asset.proxy_path || v1Asset.path) : "";
           if (allowLive && vSrc !== v1Src && vid.readyState >= 1) {
-            const v2Target =
-              v2Clip.source_in + localT * (v2Clip.speed || 1);
+            const v2Spd = v2Clip.speed || 1;
+            const v2RampedOffset = evaluateSpeedRampSourceOffset(v2Clip.speed_ramp, localT, v2Spd);
+            const v2Target = v2Clip.freeze_frame
+              ? v2Clip.source_in
+              : v2Clip.reverse
+              ? Math.max(0, v2Clip.source_in + (v2Clip.duration - localT) * v2Spd)
+              : v2Clip.source_in + v2RampedOffset;
             scheduleVideoSeek(vSrc, vid, v2Target, isPlaying ? 0.28 : 0.04);
+            if (v2Clip.freeze_frame || v2Clip.reverse) {
+              if (!vid.paused) vid.pause();
+              vid.muted = true;
+            } else if (isPlaying) {
+              const v2InstSpeed = v2Clip.speed_ramp?.points?.length
+                ? Math.max(0.25, Math.min(4.0, evaluateKeyframeTrack(v2Clip.speed_ramp.points, localT, v2Spd)))
+                : v2Spd;
+              if (Math.abs(vid.playbackRate - v2InstSpeed) > 0.08) {
+                vid.playbackRate = v2InstSpeed;
+              }
+              vid.muted = muted || v2Clip.volume <= 0.05;
+              vid.volume = Math.min(1, Math.max(0, v2Clip.volume * masterVol));
+              if (vid.paused) void vid.play().catch(() => {});
+            } else if (!vid.paused) {
+              vid.pause();
+            }
           }
           if (vid.readyState >= 2 && vid.videoWidth > 0 && !vid.seeking) {
             v2Source = vid;

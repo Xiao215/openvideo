@@ -2587,9 +2587,15 @@ export async function executeDirectorTool(
         let preserveV1Order = false;
 
         const hasActiveAudioTrack = tl.audio_clips.some((a) => a.volume > 0.05);
+        const isVideoTrackLocked = (trackNum: number) =>
+          Boolean(tl.track_states?.[`V${trackNum}`]?.locked);
         for (const opObj of ops) {
           const op = String(opObj.op || "");
           if (op === "replace_all_v1" && Array.isArray(opObj.clips)) {
+            if (isVideoTrackLocked(1)) {
+              warnings.push("Track V1 is locked; unlock it via edit_audio_and_style before replacing V1 clips.");
+              continue;
+            }
             const other = tl.video_clips.filter((c) => c.track !== 1);
             const ids = new Set(other.map((c) => c.id));
             const nextV1: VideoClip[] = [];
@@ -2637,6 +2643,10 @@ export async function executeDirectorTool(
               warnings.push(`Cannot add clip: invalid or missing asset_id '${String(opObj.asset_id)}'.`);
               continue;
             }
+            if (isVideoTrackLocked(built.track)) {
+              warnings.push(`Track V${built.track} is locked; skipped adding clip '${built.id}'.`);
+              continue;
+            }
             if (built.track === 1) {
               const v1 = tl.video_clips.filter((c) => c.track === 1).sort((a, b) => a.timeline_start - b.timeline_start);
               const other = tl.video_clips.filter((c) => c.track !== 1);
@@ -2660,6 +2670,10 @@ export async function executeDirectorTool(
               continue;
             }
             const cur = tl.video_clips[idx]!;
+            if (isVideoTrackLocked(cur.track)) {
+              warnings.push(`Track V${cur.track} is locked; skipped updating clip '${cur.id}'.`);
+              continue;
+            }
             const updated = buildClipFromInput(
               opObj,
               cur.id,
@@ -2683,6 +2697,10 @@ export async function executeDirectorTool(
             const target = tl.video_clips.find((c) => c.id === id);
             if (!target) {
               warnings.push(`Clip '${id}' not found.`);
+              continue;
+            }
+            if (isVideoTrackLocked(target.track)) {
+              warnings.push(`Track V${target.track} is locked; skipped removing clip '${target.id}'.`);
               continue;
             }
             tl.video_clips = tl.video_clips.filter((c) => c.id !== id);
@@ -3225,10 +3243,17 @@ export async function executeDirectorTool(
               .map((a) => a.id)
           );
           const ids = new Set(tl.audio_clips.map((a) => a.id));
+          const isAudioTrackLocked = (trackNum: number) =>
+            Boolean(tl.track_states?.[`A${trackNum}`]?.locked);
           for (const rawOp of rawArgs.audio_ops as Array<Record<string, unknown>>) {
             const op = String(rawOp.op || "");
             if (op === "remove") {
               const id = String(rawOp.id || "");
+              const existingAu = tl.audio_clips.find((a) => a.id === id);
+              if (existingAu && isAudioTrackLocked(existingAu.track)) {
+                warnings.push(`Track A${existingAu.track} is locked; skipped removing audio '${id}'.`);
+                continue;
+              }
               tl.audio_clips = tl.audio_clips.filter((a) => a.id !== id);
               changes.push(`-audio:${id}`);
             } else if (op === "add" || op === "update") {
@@ -3237,6 +3262,14 @@ export async function executeDirectorTool(
                   ? tl.audio_clips.findIndex((a) => a.id === rawOp.id)
                   : -1;
               const cur = idx >= 0 ? tl.audio_clips[idx] : undefined;
+              const targetTrack =
+                rawOp.track !== undefined
+                  ? clamp(Math.round(Number(rawOp.track) || 2), 1, 6)
+                  : cur?.track ?? 2;
+              if (isAudioTrackLocked(cur?.track ?? targetTrack)) {
+                warnings.push(`Track A${cur?.track ?? targetTrack} is locked; skipped audio update.`);
+                continue;
+              }
               const assetId =
                 typeof rawOp.asset_id === "string" ? rawOp.asset_id : cur?.asset_id;
               if (!assetId || !validAudio.has(assetId)) {
