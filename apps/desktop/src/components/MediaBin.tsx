@@ -1,5 +1,4 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   Database,
@@ -26,6 +25,7 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl, searchOnlineResources } from "../api/studioApi";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
+import { MediaPreviewModal } from "./MediaPreviewModal";
 
 export interface PendingMediaUpload {
   id: string;
@@ -177,19 +177,6 @@ export const MediaBin = memo(function MediaBin({
     });
     void audio.play().catch(() => stopAudioPreview());
   };
-
-  useEffect(() => {
-    if (!previewAsset) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setPreviewAsset(null);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewAsset]);
 
   useEffect(() => () => stopAudioPreview(), []);
 
@@ -1329,78 +1316,12 @@ export const MediaBin = memo(function MediaBin({
         </div>
       )}
 
-      {previewAsset &&
-        createPortal(
-          <div
-            className="media-preview-backdrop"
-            data-testid="media-preview-modal"
-            onClick={() => setPreviewAsset(null)}
-          >
-            <div
-              className="media-preview-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-label={`Preview ${previewAsset.filename}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="media-preview-header">
-                <div className="media-preview-title-wrap">
-                  {previewAsset.kind === "video" ? (
-                    <Film size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
-                  ) : (
-                    <ImageIcon size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
-                  )}
-                  <span className="media-preview-name" title={previewAsset.filename}>
-                    {previewAsset.filename}
-                  </span>
-                  <span className="media-preview-meta">
-                    {previewAsset.width > 0 && previewAsset.height > 0
-                      ? `${previewAsset.width}×${previewAsset.height}`
-                      : ""}
-                    {previewAsset.kind === "video" && previewAsset.duration_sec > 0
-                      ? ` · ${previewAsset.duration_sec.toFixed(1)}s`
-                      : ""}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setPreviewAsset(null)}
-                  aria-label="Close preview"
-                  data-testid="media-preview-close-btn"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-              <div className="media-preview-body">
-                {previewAsset.kind === "video" ? (
-                  <video
-                    key={previewAsset.id}
-                    src={mediaUrl(previewAsset.proxy_path || previewAsset.path)}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="media-preview-video"
-                  />
-                ) : (
-                  <img
-                    src={mediaUrl(previewAsset.proxy_path || previewAsset.path)}
-                    alt={previewAsset.filename}
-                    className="media-preview-img"
-                  />
-                )}
-              </div>
-              {(previewAsset.attribution || previewAsset.signals.visual_caption) && (
-                <div className="media-preview-footer">
-                  {previewAsset.attribution
-                    ? `Source: ${previewAsset.attribution.creator ? `${previewAsset.attribution.creator} · ` : ""}${previewAsset.attribution.source}${previewAsset.attribution.license ? ` (${previewAsset.attribution.license})` : ""}`
-                    : previewAsset.signals.visual_caption}
-                </div>
-              )}
-            </div>
-          </div>,
-          document.body
-        )}
+      {previewAsset && (
+        <MediaPreviewModal
+          asset={previewAsset}
+          onClose={() => setPreviewAsset(null)}
+        />
+      )}
     </aside>
   );
 });

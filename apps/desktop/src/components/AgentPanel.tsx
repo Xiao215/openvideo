@@ -1,5 +1,4 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   ArrowUp,
   AtSign,
@@ -69,6 +68,7 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { MediaPreviewModal } from "./MediaPreviewModal";
 import {
   buildMentionItems,
   detectActiveTrigger,
@@ -392,18 +392,6 @@ export const AgentPanel = memo(function AgentPanel({
   };
 
   useEffect(() => () => stopPreviewAudio(), []);
-  useEffect(() => {
-    if (!previewSourced) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setPreviewSourced(null);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewSourced]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2864,73 +2852,15 @@ export const AgentPanel = memo(function AgentPanel({
         </div>
       </div>
 
-      {previewSourced &&
-        createPortal(
-          <div
-            className="media-preview-backdrop"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Preview ${previewSourced.title}`}
-            data-testid="chat-sourced-preview-modal"
-            onClick={() => setPreviewSourced(null)}
-          >
-            <div className="media-preview-modal" onClick={(e) => e.stopPropagation()}>
-              <div className="media-preview-head">
-                <div className="media-preview-title">
-                  {previewSourced.asset.kind === "video" ? (
-                    <Film size={13} color="var(--accent)" />
-                  ) : (
-                    <ImageIcon size={13} color="var(--accent)" />
-                  )}
-                  <span title={previewSourced.title}>{previewSourced.title}</span>
-                  <span className="media-preview-meta">
-                    {previewSourced.asset.id}
-                    {previewSourced.asset.width > 0 && previewSourced.asset.height > 0
-                      ? ` · ${previewSourced.asset.width}×${previewSourced.asset.height}`
-                      : ""}
-                    {previewSourced.asset.kind === "video" && previewSourced.asset.duration_sec > 0
-                      ? ` · ${previewSourced.asset.duration_sec.toFixed(1)}s`
-                      : ""}
-                    {previewSourced.subtitle ? ` · ${previewSourced.subtitle}` : ""}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn-icon-ghost"
-                  onClick={() => setPreviewSourced(null)}
-                  title="Close preview (Esc)"
-                  aria-label="Close preview"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-              <div className="media-preview-body">
-                {previewSourced.asset.kind === "video" ? (
-                  <video
-                    key={previewSourced.asset.id}
-                    src={mediaUrl(previewSourced.asset.proxy_path || previewSourced.asset.path)}
-                    poster={
-                      previewSourced.asset.thumb_path
-                        ? mediaUrl(previewSourced.asset.thumb_path)
-                        : undefined
-                    }
-                    controls
-                    autoPlay
-                    playsInline
-                    className="media-preview-video"
-                  />
-                ) : (
-                  <img
-                    src={mediaUrl(previewSourced.asset.path)}
-                    alt={previewSourced.title}
-                    className="media-preview-image"
-                  />
-                )}
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+      {previewSourced && (
+        <MediaPreviewModal
+          asset={previewSourced.asset}
+          title={previewSourced.title}
+          subtitle={previewSourced.subtitle}
+          onClose={() => setPreviewSourced(null)}
+          testId="chat-sourced-preview-modal"
+        />
+      )}
     </aside>
   );
 });
