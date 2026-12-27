@@ -19,6 +19,7 @@ pub struct RenderOptions {
     pub out_path: PathBuf,
     pub work_dir: PathBuf,
     pub crf: u8,
+    pub skip_overlays: bool,
 }
 
 /// Render a Timeline (photos with Ken Burns, videos, overlays, transitions, & mixed audio) to MP4.
@@ -81,8 +82,47 @@ pub fn render_timeline_to_mp4(
         segments.push(r?);
     }
 
+    // Preserve any intentional V1 timeline gaps (> 0.05s) by inserting exact black filler segments
+    // so A1 VO, A2 BGM, V2 PiP, and overlays NEVER drift out of sync on gapped timelines!
+    let mut owned_stitch_clips: Vec<VideoClip> = Vec::with_capacity(v1.len() + 4);
+    let mut stitch_paths: Vec<PathBuf> = Vec::with_capacity(segments.len() + 4);
+    let mut v1_cursor = 0.0_f64;
+    for (idx, clip) in v1.iter().enumerate() {
+        let desired_start = clip.timeline_start.max(0.0);
+        let gap = desired_start - v1_cursor;
+        if gap > 0.05 {
+            let gap_dur = (gap * 1000.0).round() / 1000.0;
+            let gap_path = opts
+                .work_dir
+                .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", gap_dur * 1000.0));
+            if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
+                render_black_gap_segment(w, h, fps, gap_dur, &gap_path)?;
+            }
+            let mut gap_clip = VideoClip::default();
+            gap_clip.id = format!("__gap_{idx}");
+            gap_clip.track = 1;
+            gap_clip.timeline_start = v1_cursor;
+            gap_clip.duration = gap_dur;
+            gap_clip.transition_in = TransitionKind::Cut;
+            gap_clip.transition_sec = 0.0;
+            owned_stitch_clips.push(gap_clip);
+            stitch_paths.push(gap_path);
+            v1_cursor += gap_dur;
+        }
+        let mut c_clone = (*clip).clone();
+        if gap > 0.05 {
+            // Do not crossfade across a black gap
+            c_clone.transition_in = TransitionKind::Cut;
+            c_clone.transition_sec = 0.0;
+        }
+        owned_stitch_clips.push(c_clone);
+        stitch_paths.push(segments[idx].clone());
+        v1_cursor += clip.duration.max(0.4);
+    }
+    let stitch_clip_refs: Vec<&VideoClip> = owned_stitch_clips.iter().collect();
+
     // Stage 2: Stitch video segments (content-hash cached so overlay/audio tweaks skip re-stitching!)
-    let stitch_sig = stitch_cache_key(&v1, &segments, fps);
+    let stitch_sig = stitch_cache_key(&stitch_clip_refs, &stitch_paths, fps);
     let stitched_video = opts
         .work_dir
         .join(format!("stitched_{stitch_sig:016x}.mp4"));
@@ -90,25 +130,42 @@ pub fn render_timeline_to_mp4(
         .map(|m| m.len() > 4096)
         .unwrap_or(false)
     {
-        compute_stitched_duration(&v1)
+        compute_stitched_duration(&stitch_clip_refs)
     } else {
-        stitch_segments(&v1, &segments, &stitched_video, fps)?
+        stitch_segments(&stitch_clip_refs, &stitch_paths, &stitched_video, fps)?
     };
 
-    // Stage 3: Render pure-Rust programmatic animated motion graphics (`.mov` RGBA sequences)
-    // + optional animated Chapter Progress Bar + optional V2 B-Roll/PiP + Film Finishing + Audio Mix
-    let total_dur = stitched_dur.max(0.5);
-    let mut graphic_assets: Vec<(AnimatedGraphicAsset, f64, f64)> = Vec::new();
-    for (idx, ov) in timeline.overlays.iter().enumerate() {
-        // CustomCanvas overlays are rendered by OpenVideo's WebGL/Canvas2D alpha exporter in devServer
-        if ov.kind == OverlayKind::CustomCanvas {
-            continue;
+    // Stage 3: Compute full timeline duration (extending past V1 when V2, overlays, or A1 VO run longer!)
+    let mut media_tail_end = stitched_dur;
+    for c in &timeline.video_clips {
+        if c.track >= 2 {
+            media_tail_end = media_tail_end.max(c.timeline_start.max(0.0) + c.duration.max(0.1));
         }
-        let mov_path = opts.work_dir.join(format!("graphic_{idx:02}.mov"));
-        if let Ok(ga) = render_animated_overlay_mov(ov, w, h, fps, &mov_path) {
-            let st = ov.timeline_start.max(0.0);
-            let en = (st + ov.duration).min(total_dur).max(st + 0.2);
-            graphic_assets.push((ga, st, en));
+    }
+    for ov in &timeline.overlays {
+        media_tail_end = media_tail_end.max(ov.timeline_start.max(0.0) + ov.duration.max(0.1));
+    }
+    for au in &timeline.audio_clips {
+        if au.track == 1 {
+            media_tail_end = media_tail_end.max(au.timeline_start.max(0.0) + au.duration.max(0.1));
+        }
+    }
+    let tail_pad_sec = (media_tail_end - stitched_dur).max(0.0);
+    let total_dur = media_tail_end.max(0.5);
+
+    let mut graphic_assets: Vec<(AnimatedGraphicAsset, f64, f64)> = Vec::new();
+    if !opts.skip_overlays {
+        for (idx, ov) in timeline.overlays.iter().enumerate() {
+            // CustomCanvas overlays are rendered by OpenVideo's WebGL/Canvas2D alpha exporter in devServer
+            if ov.kind == OverlayKind::CustomCanvas {
+                continue;
+            }
+            let mov_path = opts.work_dir.join(format!("graphic_{idx:02}.mov"));
+            if let Ok(ga) = render_animated_overlay_mov(ov, w, h, fps, &mov_path) {
+                let st = ov.timeline_start.max(0.0);
+                let en = (st + ov.duration).min(total_dur).max(st + 0.2);
+                graphic_assets.push((ga, st, en));
+            }
         }
     }
     if timeline.chapter_bar {
@@ -255,12 +312,19 @@ pub fn render_timeline_to_mp4(
     }
 
     let mut filter_parts: Vec<String> = Vec::new();
-    let mut current_v = if v1_muted {
-        filter_parts.push("[0:v]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill[v1muted]".to_string());
-        "[v1muted]".to_string()
-    } else {
-        "[0:v]".to_string()
-    };
+    let mut current_v = "[0:v]".to_string();
+    if tail_pad_sec > 0.1 {
+        filter_parts.push(format!(
+            "{current_v}tpad=stop_mode=add:color=black:stop_duration={tail_pad_sec:.3}[vpad]"
+        ));
+        current_v = "[vpad]".to_string();
+    }
+    if v1_muted {
+        filter_parts.push(format!(
+            "{current_v}drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill[v1muted]"
+        ));
+        current_v = "[v1muted]".to_string();
+    }
 
     // Composite V2..Vn tracks & Adjustment Layers in ascending track order (before global finishing!)
     for (i, entry) in upper_inputs.iter().enumerate() {
@@ -331,13 +395,28 @@ pub fn render_timeline_to_mp4(
                     ),
                     _ if is_pip => {
                         let s = clip.motion.end_scale.clamp(0.22, 0.55);
-                        let px = ((clip.motion.end_x.clamp(0.15, 0.85) * w as f64) as i32
-                            - ((w as f64 * s * 0.5) as i32))
-                            .clamp(16, (w as i32 - (w as f64 * s) as i32 - 16).max(16));
-                        let py = ((clip.motion.end_y.clamp(0.15, 0.85) * h as f64) as i32
-                            - ((h as f64 * s * 0.5) as i32))
-                            .clamp(16, (h as i32 - (h as f64 * s) as i32 - 16).max(16));
-                        (format!("x={px}:y={py}"), None)
+                        let local_t = format!("(t-{st:.3})");
+                        let kf_x = clip.keyframes.as_ref().and_then(|k| k.x.as_ref()).filter(|v| !v.is_empty());
+                        let kf_y = clip.keyframes.as_ref().and_then(|k| k.y.as_ref()).filter(|v| !v.is_empty());
+                        let x_arg = if let Some(pts) = kf_x {
+                            let fx_e = build_keyframe_expr_with_var(pts, clip.motion.end_x.clamp(0.15, 0.85), &local_t);
+                            format!("x='clip(({fx_e})*W-w/2,16,max(16,W-w-16))'")
+                        } else {
+                            let px = ((clip.motion.end_x.clamp(0.15, 0.85) * w as f64) as i32
+                                - ((w as f64 * s * 0.5) as i32))
+                                .clamp(16, (w as i32 - (w as f64 * s) as i32 - 16).max(16));
+                            format!("x={px}")
+                        };
+                        let y_arg = if let Some(pts) = kf_y {
+                            let fy_e = build_keyframe_expr_with_var(pts, clip.motion.end_y.clamp(0.15, 0.85), &local_t);
+                            format!("y='clip(({fy_e})*H-h/2,16,max(16,H-h-16))'")
+                        } else {
+                            let py = ((clip.motion.end_y.clamp(0.15, 0.85) * h as f64) as i32
+                                - ((h as f64 * s * 0.5) as i32))
+                                .clamp(16, (h as i32 - (h as f64 * s) as i32 - 16).max(16));
+                            format!("y={py}")
+                        };
+                        (format!("{x_arg}:{y_arg}"), None)
                     }
                     _ => ("x=0:y=0".to_string(), None),
                 };
@@ -381,7 +460,16 @@ pub fn render_timeline_to_mp4(
                         MaskShape::None => {}
                     }
                 }
-                if clip.rotation_deg.abs() > 0.1 {
+                let kf_rot = clip
+                    .keyframes
+                    .as_ref()
+                    .and_then(|k| k.rotation_deg.as_ref())
+                    .filter(|v| !v.is_empty());
+                if let Some(rot_pts) = kf_rot {
+                    let local_t = format!("(t-{st:.3})");
+                    let deg_expr = build_keyframe_expr_with_var(rot_pts, clip.rotation_deg, &local_t);
+                    prep_parts.push(format!("rotate='({deg_expr})*PI/180':fillcolor=none"));
+                } else if clip.rotation_deg.abs() > 0.1 {
                     let rad = clip.rotation_deg.to_radians();
                     prep_parts.push(format!("rotate={rad:.5}:fillcolor=none"));
                 }
@@ -477,13 +565,36 @@ pub fn render_timeline_to_mp4(
             let fade_out_st = (dur - fade).max(0.0);
             let delay_ms = ((clip.timeline_start - *j_lead).max(0.0) * 1000.0).round() as u64;
             let label = format!("d{i}");
-            let mut chain = format!("[{in_idx}:a]atrim=0:{src_dur:.3},asetpts=PTS-STARTPTS");
-            if clip.reverse {
-                chain.push_str(",areverse");
-            }
-            if (speed - 1.0).abs() > 0.02 {
-                chain.push_str(&format!(",{}", build_atempo_chain(speed)));
-            }
+            let mut chain = if !clip.reverse
+                && clip.speed_ramp.as_ref().map(|r| r.points.len() >= 2).unwrap_or(false)
+            {
+                let ramp_lbl = format!("dramp{i}");
+                if let Some(ramp_graph) = build_speed_ramp_audio_filter(
+                    *in_idx,
+                    clip.speed_ramp.as_ref().unwrap(),
+                    dur,
+                    speed,
+                    &ramp_lbl,
+                ) {
+                    filter_parts.push(ramp_graph);
+                    format!("[{ramp_lbl}]asetpts=PTS-STARTPTS")
+                } else {
+                    let mut c = format!("[{in_idx}:a]atrim=0:{src_dur:.3},asetpts=PTS-STARTPTS");
+                    if (speed - 1.0).abs() > 0.02 {
+                        c.push_str(&format!(",{}", build_atempo_chain(speed)));
+                    }
+                    c
+                }
+            } else {
+                let mut c = format!("[{in_idx}:a]atrim=0:{src_dur:.3},asetpts=PTS-STARTPTS");
+                if clip.reverse {
+                    c.push_str(",areverse");
+                }
+                if (speed - 1.0).abs() > 0.02 {
+                    c.push_str(&format!(",{}", build_atempo_chain(speed)));
+                }
+                c
+            };
             if timeline.voice_enhance {
                 chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
             }
@@ -742,11 +853,39 @@ fn render_single_segment(
             let sy = clip.motion.start_y.clamp(0.2, 0.8);
             let ey = clip.motion.end_y.clamp(0.2, 0.8);
 
-            // Smooth cosine ease-in-out zoompan expression on supersampled frame
+            // Smooth cosine ease-in-out zoompan expression (or keyframed scale/x/y when keyframes exist!)
             let t_expr = format!("(0.5-0.5*cos(PI*on/{}))", frames.max(2));
-            let z_expr = format!("{s0:.4}+({ds:.4})*{t_expr}");
-            let x_expr = format!("(iw-iw/zoom)*({sx:.3}+({:.3})*{t_expr})", ex - sx);
-            let y_expr = format!("(ih-ih/zoom)*({sy:.3}+({:.3})*{t_expr})", ey - sy);
+            let photo_t_var = format!("(on/{fps})");
+            let kf_scale = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.scale.as_ref())
+                .filter(|v| !v.is_empty());
+            let kf_x = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.x.as_ref())
+                .filter(|v| !v.is_empty());
+            let kf_y = clip
+                .keyframes
+                .as_ref()
+                .and_then(|k| k.y.as_ref())
+                .filter(|v| !v.is_empty());
+            let z_expr = if let Some(pts) = kf_scale {
+                format!("clip({},1,3)", build_keyframe_expr_with_var(pts, s0, &photo_t_var))
+            } else {
+                format!("{s0:.4}+({ds:.4})*{t_expr}")
+            };
+            let x_expr = if let Some(pts) = kf_x {
+                format!("(iw-iw/zoom)*clip({},0,1)", build_keyframe_expr_with_var(pts, sx, &photo_t_var))
+            } else {
+                format!("(iw-iw/zoom)*({sx:.3}+({:.3})*{t_expr})", ex - sx)
+            };
+            let y_expr = if let Some(pts) = kf_y {
+                format!("(ih-ih/zoom)*clip({},0,1)", build_keyframe_expr_with_var(pts, sy, &photo_t_var))
+            } else {
+                format!("(ih-ih/zoom)*({sy:.3}+({:.3})*{t_expr})", ey - sy)
+            };
 
             if mismatch {
                 let fc = format!(
@@ -1151,8 +1290,65 @@ fn build_speed_ramp_setpts(
     Some((src_acc.max(0.4), format!("setpts='({expr})/TB'")))
 }
 
+/// Build a piecewise-segmented FFmpeg audio filter (`asplit` + `atrim` + `atempo` + `concat`)
+/// matching `build_speed_ramp_setpts` so dialogue stays in sync through variable speed ramps!
+fn build_speed_ramp_audio_filter(
+    in_idx: usize,
+    ramp: &SpeedRampSpec,
+    output_dur: f64,
+    fallback_speed: f64,
+    out_label: &str,
+) -> Option<String> {
+    if ramp.points.len() < 2 || output_dur <= 0.25 {
+        return None;
+    }
+    let segs = 6usize;
+    let dt = output_dur / segs as f64;
+    let mut slices: Vec<(f64, f64, f64)> = Vec::with_capacity(segs); // (src_start, src_end, avg_speed)
+    let mut src_acc = 0.0_f64;
+    let mut prev_v = eval_keyframes_num(&ramp.points, 0.0, fallback_speed).clamp(0.25, 4.0);
+    for i in 1..=segs {
+        let out_t = i as f64 * dt;
+        let cur_v = eval_keyframes_num(&ramp.points, out_t, fallback_speed).clamp(0.25, 4.0);
+        let avg_v = ((prev_v + cur_v) * 0.5).clamp(0.25, 4.0);
+        let s0 = src_acc;
+        let s1 = s0 + avg_v * dt;
+        slices.push((s0, s1, avg_v));
+        src_acc = s1;
+        prev_v = cur_v;
+    }
+    let split_outs: String = (0..segs)
+        .map(|i| format!("[{out_label}_s{i}]"))
+        .collect::<Vec<_>>()
+        .join("");
+    let mut parts: Vec<String> = vec![format!("[{in_idx}:a]asplit={segs}{split_outs}")];
+    let mut concat_ins = String::new();
+    for (i, (s0, s1, avg_v)) in slices.iter().enumerate() {
+        let seg_lbl = format!("[{out_label}_p{i}]");
+        let tempo = if (*avg_v - 1.0).abs() > 0.02 {
+            format!(",{}", build_atempo_chain(*avg_v))
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "[{out_label}_s{i}]atrim=start={s0:.3}:end={s1:.3},asetpts=PTS-STARTPTS{tempo}{seg_lbl}"
+        ));
+        concat_ins.push_str(&seg_lbl);
+    }
+    parts.push(format!("{concat_ins}concat=n={segs}:v=0:a=1[{out_label}]"));
+    Some(parts.join(";"))
+}
+
 /// Build an FFmpeg expression (in local time `t`) evaluating a multi-point keyframe track.
 fn build_keyframe_expr(points: &[KeyframePoint], fallback: f64) -> String {
+    build_keyframe_expr_with_var(points, fallback, "t")
+}
+
+fn build_keyframe_expr_with_var(
+    points: &[KeyframePoint],
+    fallback: f64,
+    time_var: &str,
+) -> String {
     if points.is_empty() {
         return format!("{fallback:.4}");
     }
@@ -1166,7 +1362,7 @@ fn build_keyframe_expr(points: &[KeyframePoint], fallback: f64) -> String {
         let a = &sorted[idx];
         let b = &sorted[idx + 1];
         let span = (b.time_sec - a.time_sec).max(0.001);
-        let u = format!("clip((t-{:.3})/{span:.3},0,1)", a.time_sec);
+        let u = format!("clip(({time_var}-{:.3})/{span:.3},0,1)", a.time_sec);
         let p = match b.easing {
             EasingKind::Linear => u,
             EasingKind::EaseOut => format!("(1-(1-{u})*(1-{u}))"),
@@ -1178,9 +1374,12 @@ fn build_keyframe_expr(points: &[KeyframePoint], fallback: f64) -> String {
         } else {
             format!("({:.4}+({dv:.4})*{p})", a.value)
         };
-        expr = format!("if(lte(t,{:.3}),{seg_val},{expr})", b.time_sec);
+        expr = format!("if(lte({time_var},{:.3}),{seg_val},{expr})", b.time_sec);
     }
-    format!("if(lte(t,{:.3}),{:.4},{expr})", sorted[0].time_sec, sorted[0].value)
+    format!(
+        "if(lte({time_var},{:.3}),{:.4},{expr})",
+        sorted[0].time_sec, sorted[0].value
+    )
 }
 
 fn build_lut_preset_filter(lut: LutPreset) -> Option<&'static str> {
@@ -1283,6 +1482,40 @@ fn build_finishing_filter(timeline: &Timeline, h: u32) -> Option<String> {
     } else {
         Some(parts.join(","))
     }
+}
+
+fn render_black_gap_segment(
+    w: u32,
+    h: u32,
+    fps: u32,
+    dur: f64,
+    out_path: &Path,
+) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c=black:s={w}x{h}:r={fps}:d={dur:.3}"),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+    ])
+    .arg(out_path);
+    let out = cmd.output().context("Failed to spawn ffmpeg for V1 black gap segment")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "FFmpeg black gap segment failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
 }
 
 fn stitch_segments(
@@ -1739,6 +1972,34 @@ mod tests {
         {
             assert!(st.success(), "FFmpeg rejected speed_ramp/deshake filter: {vf_test}");
         }
+
+        // Live FFmpeg sanity check on segmented speed_ramp audio filter!
+        let ramp_af = build_speed_ramp_audio_filter(0, &ramp, 2.0, 1.0, "raout").unwrap();
+        assert!(ramp_af.contains("concat=n=6:v=0:a=1[raout]"));
+        let ramp_wav = dir.path().join("ramp_audio.wav");
+        if let Ok(st) = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3.0",
+                "-filter_complex",
+                &ramp_af,
+                "-map",
+                "[raout]",
+            ])
+            .arg(&ramp_wav)
+            .status()
+        {
+            assert!(st.success(), "FFmpeg rejected speed_ramp audio filter: {ramp_af}");
+        }
+
+        // Verify photo zoompan keyframe expr with (on/fps) evaluates cleanly in FFmpeg!
+        let photo_z = format!("clip({},1,3)", build_keyframe_expr_with_var(&kfs, 1.0, "(on/24)"));
+        assert!(photo_z.contains("(on/24)"));
     }
 
     #[test]

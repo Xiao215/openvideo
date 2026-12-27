@@ -62,6 +62,9 @@ enum Commands {
         out: PathBuf,
         #[arg(long, default_value_t = 19)]
         crf: u8,
+        /// Skip built-in Rust overlays when an external Canvas2D compositor handles all overlays in unified Z-order
+        #[arg(long, default_value_t = false)]
+        skip_overlays: bool,
     },
     /// Export the active branch timeline as Final Cut Pro XML (.fcpxml)
     ExportFcpxml {
@@ -128,7 +131,12 @@ fn main() -> Result<()> {
             save_project(&proj)?;
             println!("{}", serde_json::to_string(&report)?);
         }
-        Commands::Render { project, out, crf } => {
+        Commands::Render {
+            project,
+            out,
+            crf,
+            skip_overlays,
+        } => {
             let proj = load_project(&project)?;
             let tl = proj
                 .active_timeline()
@@ -141,6 +149,7 @@ fn main() -> Result<()> {
                     out_path: out,
                     work_dir,
                     crf,
+                    skip_overlays,
                 },
             )?;
             println!(

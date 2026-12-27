@@ -850,6 +850,7 @@ fn render_mp4(project_dir: String, out_path: String, crf: Option<u8>) -> Result<
             out_path: PathBuf::from(out_path),
             work_dir: pdir.join("render_cache").join(&tl.name),
             crf: crf.unwrap_or(19),
+            skip_overlays: false,
         },
     )
     .map_err(|e| e.to_string())?;

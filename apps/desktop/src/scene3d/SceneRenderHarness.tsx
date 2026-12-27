@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { OverlayClip, TravelGlobeSceneConfig } from "@video-editor/shared";
 import { TravelGlobeRenderer } from "./TravelGlobeRenderer";
-import { runCustomCanvasOverlay } from "./customCanvasRunner";
+import { renderOverlayOnCanvas } from "./renderOverlayOnCanvas";
 
 declare global {
   interface Window {
@@ -103,14 +103,16 @@ export function SceneRenderHarness() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return false;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return runCustomCanvasOverlay(
+      renderOverlayOnCanvas(
         ctx,
         ov,
         canvas.width,
         canvas.height,
         localTimeSec,
+        (ov.timeline_start || 0) + localTimeSec,
         overlayImagesRef.current
       );
+      return true;
     };
 
     window.__cutgraphHarnessMounted = true;

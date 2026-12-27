@@ -644,23 +644,38 @@ const server = http.createServer(async (req, res) => {
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];
       const v1Clips = (activeTl?.video_clips ?? []).filter((c) => c && c.track === 1);
-      const customOverlayZRank = (o) => {
+      const overlayZRank = (o) => {
+        if (o?.kind === "stinger_wipe") return 4;
+        if (o?.kind === "subtitle") return 3;
+        if (o?.kind === "viewfinder") return 2;
         const code = typeof o?.render_code === "string" ? o.render_code : "";
-        if (/fx\.stinger\s*\(/.test(code)) return 4;
-        if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(code)) return 3;
-        if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(code)) return 2;
-        if (/fx\.(paperBg|auroraBg)\s*\(/.test(code)) return 0;
+        if (o?.kind === "custom_canvas" && code) {
+          if (/fx\.stinger\s*\(/.test(code)) return 4;
+          if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(code)) return 3;
+          if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(code)) return 2;
+          if (/fx\.(paperBg|auroraBg)\s*\(/.test(code)) return 0;
+        }
         return 1;
       };
-      const customOverlays = (activeTl?.overlays ?? [])
-        .filter(
-          (o) => o && o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10
-        )
-        .sort((a, b) => customOverlayZRank(a) - customOverlayZRank(b));
+      const allValidOverlays = (activeTl?.overlays ?? []).filter((o) => {
+        if (!o) return false;
+        if (o.kind === "custom_canvas") {
+          return typeof o.render_code === "string" && o.render_code.trim().length > 10;
+        }
+        return true;
+      });
+      const hasCustomCanvas = allValidOverlays.some((o) => o.kind === "custom_canvas");
+      // Whenever custom_canvas layers exist OR the timeline is pure-motion (0 V1 clips),
+      // composite ALL overlays through the Canvas2D harness in exact PreviewCanvas Z-order
+      // (and pass --skip-overlays to Rust) so custom backdrops NEVER bury built-in titles/subtitles!
+      const customOverlays =
+        hasCustomCanvas || (v1Clips.length === 0 && allValidOverlays.length > 0)
+          ? [...allValidOverlays].sort((a, b) => overlayZRank(a) - overlayZRank(b))
+          : [];
       const estimatedTotalDur = Math.max(
         1,
         ...v1Clips.map((c) => (Number(c.timeline_start) || 0) + (Number(c.duration) || 0)),
-        ...customOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
+        ...allValidOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
       );
       const hasCustom = customOverlays.length > 0;
       updateRenderJob(renderId, {
@@ -867,6 +882,7 @@ const server = http.createServer(async (req, res) => {
           baseOut,
           "--crf",
           String(body.crf ?? 19),
+          ...(hasCustom ? ["--skip-overlays"] : []),
         ];
         result = await runCli(args);
         updateRenderJob(renderId, {
