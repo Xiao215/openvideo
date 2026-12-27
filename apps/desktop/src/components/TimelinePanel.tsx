@@ -118,6 +118,7 @@ interface TimelinePanelProps {
   onDetachAudio?: (clipId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onAddGraphic: (atTime: number) => void;
+  onAddMotionTemplate?: (templateId: MotionTemplateId, atTime: number) => void;
   onRecordVoiceover?: (blob: Blob, startSec: number, durationSec: number) => Promise<void>;
   onDuplicateOverlay?: (overlayId: string) => void;
   onUpdateOverlay: (ov: OverlayClip) => void;
@@ -191,6 +192,7 @@ export function TimelinePanel({
   onSplitAtPlayhead,
   onDetachAudio,
   onAddGraphic,
+  onAddMotionTemplate,
   onRecordVoiceover,
   onDuplicateOverlay,
   onUpdateOverlay,
@@ -262,9 +264,11 @@ export function TimelinePanel({
   const [clipColorOpen, setClipColorOpen] = useState(false);
   const [clipKfOpen, setClipKfOpen] = useState(false);
   const [tplPropsOpen, setTplPropsOpen] = useState(false);
+  const [addGraphicMenuOpen, setAddGraphicMenuOpen] = useState(false);
   const clipColorRef = useRef<HTMLDivElement | null>(null);
   const clipKfRef = useRef<HTMLDivElement | null>(null);
   const tplPropsRef = useRef<HTMLDivElement | null>(null);
+  const addGraphicMenuRef = useRef<HTMLDivElement | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
     onScrubbingChange?.(isScrubbing);
@@ -447,7 +451,7 @@ export function TimelinePanel({
   }, [clipMoreOpen]);
 
   useEffect(() => {
-    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen) return;
+    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen && !addGraphicMenuOpen) return;
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest?.("[data-studio-select-portal]")) return;
@@ -460,12 +464,16 @@ export function TimelinePanel({
       if (tplPropsOpen && tplPropsRef.current && !tplPropsRef.current.contains(target)) {
         setTplPropsOpen(false);
       }
+      if (addGraphicMenuOpen && addGraphicMenuRef.current && !addGraphicMenuRef.current.contains(target)) {
+        setAddGraphicMenuOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setClipColorOpen(false);
         setClipKfOpen(false);
         setTplPropsOpen(false);
+        setAddGraphicMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -474,7 +482,7 @@ export function TimelinePanel({
       document.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [clipColorOpen, clipKfOpen, tplPropsOpen]);
+  }, [clipColorOpen, clipKfOpen, tplPropsOpen, addGraphicMenuOpen]);
 
   // Clicking or double-clicking a graphic on the video preview opens (and optionally focuses) its Graphic Inspector!
   useEffect(() => {
@@ -1119,15 +1127,80 @@ export function TimelinePanel({
             </button>
           </div>
 
-          <button
-            className="btn btn-sm"
-            onClick={() => onAddGraphic(currentTime)}
-            disabled={!timeline}
-            title="Add programmatic animated graphic at playhead (T)"
-          >
-            <Plus size={12} />
-            Graphic
-          </button>
+          <div ref={addGraphicMenuRef} style={{ position: "relative" }}>
+            <button
+              className={`btn btn-sm ${addGraphicMenuOpen ? "toolbar-btn-active" : ""}`}
+              onClick={() => {
+                if (onAddMotionTemplate) {
+                  setAddGraphicMenuOpen((v) => !v);
+                } else {
+                  onAddGraphic(currentTime);
+                }
+              }}
+              disabled={!timeline}
+              title="Add Title, Motion Template, or Adjustment Layer at playhead (T for quick title)"
+              data-testid="add-graphic-menu-btn"
+            >
+              <Plus size={12} />
+              Graphic
+            </button>
+            {addGraphicMenuOpen && onAddMotionTemplate && (
+              <div
+                className="style-popover"
+                style={{ left: 0, right: "auto", minWidth: 278, padding: 10 }}
+                data-testid="add-graphic-popover"
+              >
+                <div className="popover-section-title">Quick Insert @ {currentTime.toFixed(1)}s</div>
+                <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={() => {
+                      onAddGraphic(currentTime);
+                      setAddGraphicMenuOpen(false);
+                    }}
+                  >
+                    <Type size={11} /> Simple Title
+                  </button>
+                  {onAddAdjustmentLayer && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ flex: 1, justifyContent: "center" }}
+                      onClick={() => {
+                        onAddAdjustmentLayer(currentTime);
+                        setAddGraphicMenuOpen(false);
+                      }}
+                    >
+                      <Layers size={11} /> Adj. Layer
+                    </button>
+                  )}
+                </div>
+                <div className="popover-section-title">Motion Templates (Editable)</div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+                  {Object.values(MOTION_TEMPLATES).map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ justifyContent: "flex-start", fontSize: 11, padding: "5px 8px" }}
+                      title={tpl.tagline}
+                      onClick={() => {
+                        onAddMotionTemplate(tpl.id, currentTime);
+                        setAddGraphicMenuOpen(false);
+                      }}
+                    >
+                      <Sparkles size={10} style={{ opacity: 0.75, flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {tpl.label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
 
           {onRecordVoiceover && (
             <button
@@ -3411,6 +3484,95 @@ export function TimelinePanel({
                           style={hunk ? { opacity: 0.78 } : undefined}
                         />
                       ) : null}
+
+                      {/* Clean compact top-right effect badges (only shown when active — zero clutter on normal clips!) */}
+                      {(() => {
+                        const badges: string[] = [];
+                        if (clip.speed_ramp?.points?.length) badges.push("RAMP");
+                        if (clip.color?.lut_preset && clip.color.lut_preset !== "none") badges.push("LUT");
+                        if (clip.stabilize) badges.push("STAB");
+                        if (clip.chroma_key?.enabled) badges.push("KEY");
+                        if (badges.length === 0) return null;
+                        return (
+                          <div
+                            style={{
+                              position: "absolute",
+                              top: 3,
+                              right: 4,
+                              display: "flex",
+                              gap: 3,
+                              pointerEvents: "none",
+                              zIndex: 3,
+                            }}
+                          >
+                            {badges.map((b) => (
+                              <span
+                                key={b}
+                                style={{
+                                  fontSize: 8.5,
+                                  fontWeight: 700,
+                                  letterSpacing: 0.3,
+                                  padding: "1px 4px",
+                                  borderRadius: 4,
+                                  background: "rgba(10, 14, 24, 0.78)",
+                                  border: "1px solid rgba(110, 168, 254, 0.45)",
+                                  color: "#93c5fd",
+                                }}
+                              >
+                                {b}
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })()}
+
+                      {/* Inline golden ◆ keyframe diamonds along clip bottom (only shown when clip has keyframes!) */}
+                      {clip.keyframes && (() => {
+                        const times = new Set<number>();
+                        for (const arr of Object.values(clip.keyframes)) {
+                          if (!Array.isArray(arr)) continue;
+                          for (const pt of arr) {
+                            if (pt && Number.isFinite(pt.time_sec)) {
+                              times.add(Math.round(pt.time_sec * 20) / 20);
+                            }
+                          }
+                        }
+                        if (times.size === 0) return null;
+                        return (
+                          <div
+                            style={{
+                              position: "absolute",
+                              left: 0,
+                              right: 0,
+                              bottom: hasVideoAudio ? 16 : 2,
+                              height: 10,
+                              pointerEvents: "none",
+                              zIndex: 4,
+                            }}
+                          >
+                            {Array.from(times).map((kt) => {
+                              const leftPx = Math.max(4, Math.min(clipWidthPx - 8, kt * pxPerSec));
+                              return (
+                                <span
+                                  key={kt}
+                                  style={{
+                                    position: "absolute",
+                                    left: leftPx,
+                                    top: 0,
+                                    fontSize: 9,
+                                    lineHeight: "10px",
+                                    color: "#fbbf24",
+                                    textShadow: "0 1px 3px rgba(0,0,0,0.9)",
+                                    transform: "translateX(-50%)",
+                                  }}
+                                >
+                                  ◆
+                                </span>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
 
                       {/* Subtle bottom scrim label (only when wide enough to read cleanly — zero ugly 1-letter "H..." truncation!) */}
                       {clipWidthPx >= 96 ? (

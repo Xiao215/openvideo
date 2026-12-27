@@ -72,6 +72,14 @@ describe("composerCommands", () => {
       "calm bilingual narrator"
     );
     expect(expandPromptSlashCommand("/map", "Tokyo to Kyoto")).toContain("Tokyo to Kyoto");
+    expect(filterSlashCommands("temp")[0]?.command).toBe("/template");
+    expect(filterSlashCommands("ramp")[0]?.command).toBe("/ramp");
+    expect(filterSlashCommands("lut")[0]?.command).toBe("/lut");
+    expect(expandPromptSlashCommand("/template", "chapter card Act 2")).toContain(
+      "add_or_update_motion_template"
+    );
+    expect(expandPromptSlashCommand("/ramp", "hero_slowmo")).toContain("apply_speed_ramp");
+    expect(expandPromptSlashCommand("/lut", "kodak_2383")).toContain("LUT");
     expect(expandPromptSlashCommand("/unknown", "")).toBeNull();
   });
 

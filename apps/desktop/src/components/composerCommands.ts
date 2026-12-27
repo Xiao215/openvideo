@@ -116,6 +116,27 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     argHint: "[headline]",
   },
   {
+    command: "/template",
+    label: "Motion Template",
+    description: "Insert an editable template (Chapter Card, Chart, Map, Bento, Vector)",
+    category: "video",
+    argHint: "[type & topic]",
+  },
+  {
+    command: "/ramp",
+    label: "Speed Ramp",
+    description: "Apply a smooth beat-drop or hero slow-mo speed ramp",
+    category: "video",
+    argHint: "[beat drop | hero slow-mo]",
+  },
+  {
+    command: "/lut",
+    label: "Film LUT / Grade",
+    description: "Apply a cinematic Film LUT or Adjustment Layer grade",
+    category: "video",
+    argHint: "[kodak | fuji | teal | bw]",
+  },
+  {
     command: "/branch",
     label: "New Branch",
     description: "Fork a new timeline version (e.g. vertical 9:16)",
@@ -367,6 +388,18 @@ export function expandPromptSlashCommand(command: string, args: string): string 
       return rest
         ? `Design a high-craft kinetic title / chapter motion graphic: ${rest}`
         : "Design a crisp, high-craft kinetic opening title animation that fits the mood and pacing of this video.";
+    case "/template":
+      return rest
+        ? `Insert an editable Motion Template using add_or_update_motion_template: ${rest}`
+        : "Insert a fitting editable Motion Template (such as a Chapter Card, Comparison Bars, Map Route, or Vector Trim-Path) using add_or_update_motion_template.";
+    case "/ramp":
+      return rest
+        ? `Apply a smooth variable speed ramp using apply_speed_ramp: ${rest}`
+        : "Apply a smooth beat-drop speed ramp to the most dynamic clip on the timeline using apply_speed_ramp.";
+    case "/lut":
+      return rest
+        ? `Apply a cinematic Film LUT or Adjustment Layer color grade: ${rest}`
+        : "Apply a cohesive Film LUT (such as Kodak 2383 or Fuji Eternal) that elevates the mood of this footage.";
     default:
       return null;
   }

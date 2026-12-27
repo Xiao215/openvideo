@@ -19,6 +19,7 @@ import {
   shouldUseStoryPlanFlow,
   commitDiffToProject,
   compactSessionMemory,
+  compileMotionTemplateToCode,
   computeTimelineDiff,
   createEmptySessionMemory,
   createTimelineBranch,
@@ -40,6 +41,7 @@ import {
   listOpenAiModels,
   materializeDiff,
   mergeSessionMemoryDeterministic,
+  MOTION_TEMPLATES,
   normalizeBaseUrl,
   pickInspectionTimestamps,
   polishPacingWithDropsAndJLCuts,
@@ -79,6 +81,7 @@ import {
   type HighlightCandidate,
   type LutPreset,
   type MediaAsset,
+  type MotionTemplateId,
   type OpenAiConfig,
   type OverlayClip,
   type Project,
@@ -4857,6 +4860,48 @@ export default function App() {
         // Nudge playhead +0.45s past entrance fade so the new title is immediately visible on canvas!
         handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
+      }}
+      onAddMotionTemplate={(templateId: MotionTemplateId, atTime: number) => {
+        const def = MOTION_TEMPLATES[templateId];
+        if (!def) return;
+        const newId = `tpl-${templateId}-${Date.now().toString(36).slice(-4)}`;
+        const tStart = Math.max(0, Math.round(atTime * 10) / 10);
+        const props = { ...def.defaultProps };
+        const renderCode = compileMotionTemplateToCode(templateId, props);
+        const accent =
+          typeof props.accentColor === "string"
+            ? props.accentColor
+            : typeof props.strokeColor === "string"
+            ? props.strokeColor
+            : "#6ea8fe";
+        const newOverlay: OverlayClip = {
+          id: newId,
+          kind: "custom_canvas",
+          animation: "fade",
+          timeline_start: tStart,
+          duration: def.defaultDuration,
+          text: def.label,
+          subtext: null,
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#FFFFFF",
+          bg_color: "rgba(10,12,18,0.58)",
+          accent_color: accent,
+          render_code: renderCode,
+          template_id: templateId,
+          template_props: props,
+        };
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: [...tl.overlays, newOverlay].sort(
+            (a, b) => a.timeline_start - b.timeline_start
+          ),
+        }));
+        // Nudge playhead slightly into the template so its animation is immediately visible
+        handleUserSeek(Math.round((tStart + Math.min(0.8, def.defaultDuration * 0.25)) * 100) / 100);
+        window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: newId }));
+        flashToast(`Added ${def.label} template — click Props to customize`);
       }}
       onRecordVoiceover={async (blob: Blob, startSec: number, durationSec: number) => {
         const curProj = projectRef.current;
