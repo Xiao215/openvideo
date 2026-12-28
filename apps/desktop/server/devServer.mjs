@@ -975,10 +975,14 @@ const server = http.createServer(async (req, res) => {
             mixLabels.push(`[am${inIdx}]`);
             inIdx++;
           }
+          const audioMasterStage =
+            body.audioMasterLoudnorm === false
+              ? "alimiter=limit=0.95"
+              : "loudnorm=I=-14:TP=-1.5:LRA=11";
           const mixComplex =
             mixLabels.length === 1
-              ? `${ffFilterParts[0]};${mixLabels[0]}alimiter=limit=0.95[aout]`
-              : `${ffFilterParts.join(";")};${mixLabels.join("")}amix=inputs=${mixLabels.length}:duration=longest:normalize=0,alimiter=limit=0.95[aout]`;
+              ? `${ffFilterParts[0]};${mixLabels[0]}${audioMasterStage}[aout]`
+              : `${ffFilterParts.join(";")};${mixLabels.join("")}amix=inputs=${mixLabels.length}:duration=longest:normalize=0,${audioMasterStage}[aout]`;
           baseArgs.push(
             "-filter_complex",
             mixComplex,
@@ -1040,6 +1044,7 @@ const server = http.createServer(async (req, res) => {
           "--crf",
           String(body.crf ?? 19),
           ...(hasCustom ? ["--skip-overlays"] : []),
+          ...(body.audioMasterLoudnorm === false ? ["--no-loudnorm"] : []),
         ];
         result = await runCli(args);
         updateRenderJob(renderId, {
@@ -1213,16 +1218,53 @@ const server = http.createServer(async (req, res) => {
       if (method === "POST") {
         headers["Content-Type"] = "application/json";
       }
+      const proxyAbort = new AbortController();
+      req.on("close", () => {
+        if (!res.writableEnded) proxyAbort.abort();
+      });
       const upstream = await fetch(targetUrl, {
         method,
         headers,
         body: method === "POST" ? JSON.stringify(body.payload ?? {}) : undefined,
+        signal: proxyAbort.signal,
       });
+      const contentType = upstream.headers.get("content-type") || "application/json";
+      const extraHeaders = {};
+      const openaiModel = upstream.headers.get("openai-model");
+      const xModel = upstream.headers.get("x-model");
+      if (openaiModel) extraHeaders["openai-model"] = openaiModel;
+      if (xModel) extraHeaders["x-model"] = xModel;
+
+      // Pass through Server-Sent Events (SSE) incrementally for live agent streaming
+      if (upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body) {
+        res.writeHead(upstream.status, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          "Connection": "keep-alive",
+          "X-Accel-Buffering": "no",
+          "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+          "Vary": "Origin",
+          ...extraHeaders,
+        });
+        try {
+          for await (const chunk of upstream.body) {
+            if (res.writableEnded) break;
+            res.write(chunk);
+          }
+        } catch {
+          // Client aborted or upstream closed cleanly
+        } finally {
+          if (!res.writableEnded) res.end();
+        }
+        return;
+      }
+
       const text = await upstream.text();
       res.writeHead(upstream.status, {
-        "Content-Type": upstream.headers.get("content-type") || "application/json",
+        "Content-Type": contentType,
         "Access-Control-Allow-Origin": resolveCorsOrigin(req),
         "Vary": "Origin",
+        ...extraHeaders,
       });
       res.end(text);
       return;

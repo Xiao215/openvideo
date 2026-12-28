@@ -193,6 +193,7 @@ export async function renderMp4(params: {
   exportDir?: string;
   crf?: number;
   duckMultiplier?: number;
+  audioMasterLoudnorm?: boolean;
   onProgress?: (ev: RenderProgressEvent) => void;
 }): Promise<{ ok: boolean; output: string; duration_sec?: number }> {
   const { onProgress, ...payload } = params;
@@ -225,6 +226,7 @@ export async function renderMp4(params: {
         projectDir: payload.projectDir,
         outPath: payload.outPath || `${resolvedDir}/cut.mp4`,
         crf: payload.crf ?? 19,
+        audioMasterLoudnorm: payload.audioMasterLoudnorm ?? true,
       });
       onProgress?.({ status: "done", percent: 100, stage: "Export complete", etaSec: 0 });
       return { ok: true, output };

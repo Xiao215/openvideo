@@ -67,6 +67,9 @@ enum Commands {
         /// Skip built-in Rust overlays when an external Canvas2D compositor handles all overlays in unified Z-order
         #[arg(long, default_value_t = false)]
         skip_overlays: bool,
+        /// Disable broadcast -14 LUFS audio loudness mastering (use gentle peak limiter only)
+        #[arg(long, default_value_t = false)]
+        no_loudnorm: bool,
     },
     /// Ingest a local video, photo, or audio file into an existing project with full multi-frame & audio signal analysis
     IngestMedia {
@@ -166,6 +169,7 @@ fn main() -> Result<()> {
             out,
             crf,
             skip_overlays,
+            no_loudnorm,
         } => {
             let proj = load_project(&project)?;
             let tl = proj
@@ -180,6 +184,7 @@ fn main() -> Result<()> {
                     work_dir,
                     crf,
                     skip_overlays,
+                    audio_master_loudnorm: !no_loudnorm,
                 },
             )?;
             println!(

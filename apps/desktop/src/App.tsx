@@ -15,7 +15,6 @@ import {
   canvasDimensionsForPreset,
   captionMediaBatch,
   captionVideoKeyframes,
-  DEFAULT_APP_SETTINGS,
   detectRepeatedTakeGroups,
   duckingMultiplierForStrength,
   commitDiffToProject,
@@ -85,7 +84,6 @@ import {
   type LutPreset,
   type MediaAsset,
   type MotionTemplateId,
-  type OpenAiConfig,
   type OverlayClip,
   type Project,
   type ProjectSettingsOverride,
@@ -151,93 +149,15 @@ import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
 import {
-  APP_VERSION,
   createAppUpdaterController,
-  defaultUpdateChannelForVersion,
   type AppUpdateState,
   type AppUpdaterController,
 } from "./utils/appUpdater";
-
-function loadInitialSettingsFromStorage(): AppSettings {
-  const defaultChannel = defaultUpdateChannelForVersion(APP_VERSION);
-  try {
-    const unifiedRaw = localStorage.getItem("openvideo.settings");
-    if (unifiedRaw) {
-      const parsed = JSON.parse(unifiedRaw) as Record<string, unknown>;
-      const hasExplicitChannel =
-        parsed &&
-        typeof parsed === "object" &&
-        parsed.updates &&
-        typeof parsed.updates === "object" &&
-        "channel" in (parsed.updates as Record<string, unknown>);
-      const clean = sanitizeAppSettings(parsed);
-      return hasExplicitChannel
-        ? clean
-        : { ...clean, updates: { ...clean.updates, channel: defaultChannel } };
-    }
-    // One-time migration from legacy individual localStorage keys
-    const legacyAiRaw = localStorage.getItem("cutgraph.aiConfig");
-    const legacyAi = legacyAiRaw ? (JSON.parse(legacyAiRaw) as Partial<OpenAiConfig>) : {};
-    const legacyRules = localStorage.getItem("openvideo.styleRules") ?? "";
-    const legacyAutoReview = localStorage.getItem("cutgraph.autoReview");
-    const legacyPexels = localStorage.getItem("openvideo.pexelsKey") ?? "";
-    const legacyPixabay = localStorage.getItem("openvideo.pixabayKey") ?? "";
-    const legacySnap = localStorage.getItem("cutgraph.snapEnabled");
-    return sanitizeAppSettings({
-      ...DEFAULT_APP_SETTINGS,
-      ai: {
-        ...DEFAULT_APP_SETTINGS.ai,
-        ...(legacyAi.baseUrl ? { baseUrl: legacyAi.baseUrl } : {}),
-        ...(typeof legacyAi.apiKey === "string" ? { apiKey: legacyAi.apiKey } : {}),
-        ...(legacyAi.model ? { model: legacyAi.model } : {}),
-        ...(typeof legacyAi.visionModel === "string" ? { visionModel: legacyAi.visionModel } : {}),
-      },
-      director: {
-        ...DEFAULT_APP_SETTINGS.director,
-        autoReview: legacyAutoReview === "0" ? "off" : DEFAULT_APP_SETTINGS.director.autoReview,
-        globalStyleRules: legacyRules,
-      },
-      studio: {
-        ...DEFAULT_APP_SETTINGS.studio,
-        snapByDefault: legacySnap === "0" ? false : DEFAULT_APP_SETTINGS.studio.snapByDefault,
-      },
-      integrations: {
-        pexelsApiKey: legacyPexels,
-        pixabayApiKey: legacyPixabay,
-      },
-      updates: {
-        ...DEFAULT_APP_SETTINGS.updates,
-        channel: defaultChannel,
-      },
-    });
-  } catch {
-    return {
-      ...DEFAULT_APP_SETTINGS,
-      updates: { ...DEFAULT_APP_SETTINGS.updates, channel: defaultChannel },
-    };
-  }
-}
-
-function syncSettingsToLocalStorage(next: AppSettings) {
-  try {
-    localStorage.setItem("openvideo.settings", JSON.stringify(next));
-    localStorage.setItem("cutgraph.aiConfig", JSON.stringify(settingsToOpenAiConfig(next)));
-    localStorage.setItem("openvideo.styleRules", next.director.globalStyleRules);
-    localStorage.setItem("cutgraph.autoReview", next.director.autoReview === "off" ? "0" : "1");
-    if (next.integrations.pexelsApiKey) {
-      localStorage.setItem("openvideo.pexelsKey", next.integrations.pexelsApiKey);
-    } else {
-      localStorage.removeItem("openvideo.pexelsKey");
-    }
-    if (next.integrations.pixabayApiKey) {
-      localStorage.setItem("openvideo.pixabayKey", next.integrations.pixabayApiKey);
-    } else {
-      localStorage.removeItem("openvideo.pixabayKey");
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
+import { stampPinsOnImageDataUrl } from "./utils/pinStamp";
+import {
+  loadInitialSettingsFromStorage,
+  syncSettingsToLocalStorage,
+} from "./utils/settingsStorage";
 
 const EMPTY_ASSETS: MediaAsset[] = [];
 const EMPTY_DUELS: DuelCard[] = [];
@@ -348,12 +268,14 @@ export default function App() {
     startedAt: number;
     steps: AgentThinkingStep[];
     reasoning: string;
+    streamText?: string;
   } | null>(null);
   const thinkingRef = useRef<{
     startedAt: number;
     stepStartedAt: number;
     steps: AgentThinkingStep[];
     reasoning: string;
+    streamText: string;
   } | null>(null);
 
   const startThinking = useCallback((initialLabel: string) => {
@@ -363,10 +285,11 @@ export default function App() {
       stepStartedAt: now,
       steps: [{ label: initialLabel, status: "running" as const }],
       reasoning: "",
+      streamText: "",
     };
     thinkingRef.current = next;
     setBusyLabel(initialLabel);
-    setLiveThinking({ startedAt: now, steps: next.steps, reasoning: "" });
+    setLiveThinking({ startedAt: now, steps: next.steps, reasoning: "", streamText: "" });
   }, []);
 
   const stepThinking = useCallback((nextLabel: string, prevDetail?: string) => {
@@ -390,6 +313,7 @@ export default function App() {
           startedAt: updatedSame.startedAt,
           steps: updatedSame.steps,
           reasoning: updatedSame.reasoning,
+          streamText: updatedSame.streamText,
         });
       }
       return;
@@ -408,6 +332,7 @@ export default function App() {
       ...cur,
       stepStartedAt: now,
       steps: [...doneSteps, { label: nextLabel, status: "running" as const }],
+      streamText: "",
     };
     thinkingRef.current = updated;
     setBusyLabel(nextLabel);
@@ -415,8 +340,22 @@ export default function App() {
       startedAt: updated.startedAt,
       steps: updated.steps,
       reasoning: updated.reasoning,
+      streamText: "",
     });
   }, [startThinking]);
+
+  const setThinkingStreamText = useCallback((textSoFar: string) => {
+    const cur = thinkingRef.current;
+    if (!cur) return;
+    if (cur.streamText === textSoFar) return;
+    cur.streamText = textSoFar;
+    setLiveThinking({
+      startedAt: cur.startedAt,
+      steps: cur.steps,
+      reasoning: cur.reasoning,
+      streamText: textSoFar,
+    });
+  }, []);
 
   const addThinkingReasoning = useCallback((text: string) => {
     const trimmed = text.trim();
@@ -433,31 +372,39 @@ export default function App() {
       startedAt: cur.startedAt,
       steps: cur.steps,
       reasoning: nextReasoning,
+      streamText: cur.streamText,
     });
   }, []);
 
-  const finalizeThinking = useCallback((finalDetail?: string): AgentThinkingTrace | undefined => {
-    const cur = thinkingRef.current;
-    thinkingRef.current = null;
-    setLiveThinking(null);
-    if (!cur) return undefined;
-    const now = Date.now();
-    const steps: AgentThinkingStep[] = cur.steps.map((s, idx) =>
-      idx === cur.steps.length - 1 && s.status === "running"
-        ? {
-            ...s,
-            status: "done" as const,
-            durationMs: Math.max(50, now - cur.stepStartedAt),
-            ...(finalDetail ? { detail: finalDetail } : {}),
-          }
-        : s
-    );
-    return {
-      durationMs: Math.max(100, now - cur.startedAt),
-      steps,
-      reasoning: cur.reasoning || undefined,
-    };
-  }, []);
+  const finalizeThinking = useCallback(
+    (
+      finalDetail?: string,
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+    ): AgentThinkingTrace | undefined => {
+      const cur = thinkingRef.current;
+      thinkingRef.current = null;
+      setLiveThinking(null);
+      if (!cur) return undefined;
+      const now = Date.now();
+      const steps: AgentThinkingStep[] = cur.steps.map((s, idx) =>
+        idx === cur.steps.length - 1 && s.status === "running"
+          ? {
+              ...s,
+              status: "done" as const,
+              durationMs: Math.max(50, now - cur.stepStartedAt),
+              ...(finalDetail ? { detail: finalDetail } : {}),
+            }
+          : s
+      );
+      return {
+        durationMs: Math.max(100, now - cur.startedAt),
+        steps,
+        reasoning: cur.reasoning || undefined,
+        usage: usage && usage.total_tokens > 0 ? usage : undefined,
+      };
+    },
+    []
+  );
   const [busyAudio, setBusyAudio] = useState(false);
   const [queuedPrompts, setQueuedPrompts] = useState<
     Array<{ id: string; text: string; attachments?: ChatAttachment[] }>
@@ -1692,9 +1639,13 @@ export default function App() {
           const results = await logVideoDailiesContactSheet(aiConfig, sheetInputs, 3);
           if (results.length > 0) {
             const resMap = new Map(results.map((r) => [r.id, r]));
+            const mergeBase =
+              projectRef.current?.project_dir === latestProj.project_dir
+                ? projectRef.current
+                : latestProj;
             latestProj = {
-              ...latestProj,
-              assets: latestProj.assets.map((a) => {
+              ...mergeBase,
+              assets: mergeBase.assets.map((a) => {
                 const hit = resMap.get(a.id);
                 return hit ? applyVisualDailiesToAsset(a, hit) : a;
               }),
@@ -2061,128 +2012,6 @@ export default function App() {
         }
       }
       return results;
-    },
-    []
-  );
-
-  const stampPinsOnImageDataUrl = useCallback(
-    async (dataUrl: string, pins: PinnedTarget[]): Promise<string> => {
-      if (!dataUrl || pins.length === 0) return dataUrl;
-      return new Promise<string>((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-          try {
-            const w = img.naturalWidth || 960;
-            const h = img.naturalHeight || 540;
-            const canvas = document.createElement("canvas");
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) {
-              resolve(dataUrl);
-              return;
-            }
-            ctx.drawImage(img, 0, 0, w, h);
-            const scale = Math.max(0.75, Math.min(1.6, w / 960));
-            for (const pin of pins) {
-              const px = Math.max(6, Math.min(w - 6, pin.x * w));
-              const py = Math.max(6, Math.min(h - 6, pin.y * h));
-              const ringR = Math.round(18 * scale);
-
-              ctx.save();
-              // Outer dark halo + crisp hollow target ring so exact pixels at (px, py) stay 100% visible
-              ctx.beginPath();
-              ctx.arc(px, py, ringR, 0, Math.PI * 2);
-              ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
-              ctx.lineWidth = Math.max(4, 5 * scale);
-              ctx.stroke();
-
-              ctx.beginPath();
-              ctx.arc(px, py, ringR, 0, Math.PI * 2);
-              ctx.strokeStyle = "#5b8cff";
-              ctx.lineWidth = Math.max(2.5, 3 * scale);
-              ctx.stroke();
-
-              // Precision crosshair ticks outside the ring + tiny center dot
-              const tickIn = ringR + 2 * scale;
-              const tickOut = ringR + 9 * scale;
-              ctx.strokeStyle = "#ffffff";
-              ctx.lineWidth = Math.max(1.5, 2 * scale);
-              for (const [dx, dy] of [
-                [1, 0],
-                [-1, 0],
-                [0, 1],
-                [0, -1],
-              ] as const) {
-                ctx.beginPath();
-                ctx.moveTo(px + dx * tickIn, py + dy * tickIn);
-                ctx.lineTo(px + dx * tickOut, py + dy * tickOut);
-                ctx.stroke();
-              }
-
-              ctx.beginPath();
-              ctx.arc(px, py, Math.max(2.2, 2.6 * scale), 0, Math.PI * 2);
-              ctx.fillStyle = "#ff4d6d";
-              ctx.fill();
-
-              // Offset pill badge ("Pin 1") with thin leader line so the VLM reads the exact index clearly
-              const label = `Pin ${pin.index}`;
-              const fontPx = Math.round(13 * scale);
-              ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-              const tw = ctx.measureText(label).width;
-              const padX = Math.round(8 * scale);
-              const badgeW = tw + padX * 2;
-              const badgeH = Math.round(22 * scale);
-              const placeLeft = px + ringR + 12 * scale + badgeW > w - 8;
-              const placeBelow = py - ringR - 8 * scale - badgeH < 8;
-              const bx = Math.max(
-                8,
-                Math.min(
-                  w - badgeW - 8,
-                  placeLeft ? px - ringR - 12 * scale - badgeW : px + ringR + 12 * scale
-                )
-              );
-              const by = Math.max(
-                8,
-                Math.min(
-                  h - badgeH - 8,
-                  placeBelow ? py + ringR + 8 * scale : py - ringR - 8 * scale - badgeH
-                )
-              );
-
-              const anchorX = placeLeft ? bx + badgeW : bx;
-              const anchorY = by + badgeH / 2;
-              const angle = Math.atan2(anchorY - py, anchorX - px);
-              ctx.beginPath();
-              ctx.moveTo(px + Math.cos(angle) * ringR, py + Math.sin(angle) * ringR);
-              ctx.lineTo(anchorX, anchorY);
-              ctx.strokeStyle = "#5b8cff";
-              ctx.lineWidth = Math.max(1.5, 2 * scale);
-              ctx.stroke();
-
-              const br = Math.round(6 * scale);
-              ctx.beginPath();
-              ctx.roundRect(bx, by, badgeW, badgeH, br);
-              ctx.fillStyle = "rgba(12, 16, 26, 0.9)";
-              ctx.fill();
-              ctx.strokeStyle = "#5b8cff";
-              ctx.lineWidth = Math.max(1.5, 1.8 * scale);
-              ctx.stroke();
-
-              ctx.fillStyle = "#ffffff";
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillText(label, bx + badgeW / 2, by + badgeH / 2 + 0.5);
-              ctx.restore();
-            }
-            resolve(canvas.toDataURL("image/jpeg", 0.88));
-          } catch {
-            resolve(dataUrl);
-          }
-        };
-        img.onerror = () => resolve(dataUrl);
-        img.src = dataUrl;
-      });
     },
     []
   );
@@ -2755,6 +2584,7 @@ export default function App() {
                   fullTimeline: true,
                   attachments: effectiveAttachments,
                   onReasoning: addThinkingReasoning,
+                  onTextDelta: setThinkingStreamText,
                   onToolStep: (label, detail) => stepThinking(label, detail),
                   hosts: buildHostsForTurn(workingProjInit),
                 }
@@ -2774,6 +2604,7 @@ export default function App() {
                 branchForked: undefined as string | undefined,
                 lockedVo: undefined,
                 toolLog: [],
+                usage: undefined,
               };
 
           if (res.thought) addThinkingReasoning(res.thought);
@@ -2783,16 +2614,16 @@ export default function App() {
               await persistProject(res.project, false);
             }
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("answered"),
+              thinking: finalizeThinking("answered", res.usage),
             });
           } else if (res.mode === "clarify" && res.clarify) {
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("confirming direction"),
+              thinking: finalizeThinking("confirming direction", res.usage),
               clarify: res.clarify,
             });
           } else if (res.mode === "propose" && res.proposal) {
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("plan ready"),
+              thinking: finalizeThinking("plan ready", res.usage),
               proposal: res.proposal,
             });
           } else {
@@ -3053,7 +2884,8 @@ export default function App() {
                   ? `${finalReview.overall_score}/100`
                   : finalRes.toolLog.length > 0
                   ? `${finalRes.toolLog.length} tools · ${finalRes.diff.hunks.length} edits`
-                  : `${finalRes.diff.hunks.length} edits`
+                  : `${finalRes.diff.hunks.length} edits`,
+                finalRes.usage
               ),
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
@@ -3448,7 +3280,11 @@ export default function App() {
     await persistProject({ ...project, pending_diff: null });
   };
 
-  const handleAddAssetToTimeline = async (asset: MediaAsset, startAtSec = 0) => {
+  const handleAddAssetToTimeline = async (
+    asset: MediaAsset,
+    startAtSec = 0,
+    rangeOverride?: { sourceIn: number; duration: number }
+  ) => {
     const curProj = projectRef.current;
     const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
     if (!curProj || !curTl) return;
@@ -3502,10 +3338,15 @@ export default function App() {
           track: 1,
           timeline_start: Math.round(end * 100) / 100,
           duration:
-            asset.kind === "photo"
+            rangeOverride && rangeOverride.duration > 0.2
+              ? Math.round(rangeOverride.duration * 100) / 100
+              : asset.kind === "photo"
               ? studioCfg.defaultPhotoDurationSec
               : Math.min(4, Math.max(1.2, asset.duration_sec)),
-          source_in: 0,
+          source_in:
+            rangeOverride && rangeOverride.sourceIn >= 0
+              ? Math.round(rangeOverride.sourceIn * 100) / 100
+              : 0,
           motion: {
             start_scale: 1.0,
             end_scale: 1.09,
@@ -3963,6 +3804,10 @@ export default function App() {
   }, [handleUserSeek]);
 
   const stableAddAssetToTimeline = useStableCallback((a: MediaAsset) => void handleAddAssetToTimeline(a));
+  const stableAddSubclipToTimeline = useStableCallback(
+    (a: MediaAsset, startSec: number, durationSec: number) =>
+      void handleAddAssetToTimeline(a, 0, { sourceIn: startSec, duration: durationSec })
+  );
   const stableAddAssetAsPip = useStableCallback((a: MediaAsset) => void handleAddAssetAsPip(a));
   const stableAddAudioUrl = useStableCallback((url: string) => handleAddAudioUrl(url));
   const stableRestoreCulled = useStableCallback((id: string) => {
@@ -3977,10 +3822,40 @@ export default function App() {
       ),
     });
   });
+  const bgDailiesRunningRef = useRef(false);
   const stableUploadFilesToBin = useStableCallback(async (files: File[]) => {
     const added = await handleAttachFiles(files);
     if (added.length > 0) {
       flashToast(`Imported ${added.length === 1 ? added[0]!.name : `${added.length} files`}`);
+      // Quiet, non-blocking background Film Dailies indexing on newly uploaded video/photo assets
+      const newAssetIds = added.map((a) => a.assetId).filter((id): id is string => Boolean(id));
+      const curProj = projectRef.current;
+      if (
+        newAssetIds.length > 0 &&
+        curProj &&
+        effectiveSettingsRef.current.director.autoIndexUploads &&
+        aiConnected &&
+        !busyRef.current &&
+        !bgDailiesRunningRef.current
+      ) {
+        bgDailiesRunningRef.current = true;
+        void runVisualDailiesIndexing({
+          baseProject: curProj,
+          assetIds: newAssetIds,
+          includeKeyframes: true,
+        })
+          .then((res) => {
+            if (res.captionedCount > 0) {
+              flashToast(`Film Dailies logged for ${res.captionedCount} uploaded clip${res.captionedCount === 1 ? "" : "s"}`);
+            }
+          })
+          .catch(() => {
+            // Silent background failure — Director can still call index_project_media explicitly
+          })
+          .finally(() => {
+            bgDailiesRunningRef.current = false;
+          });
+      }
     }
   });
 
@@ -4581,6 +4456,7 @@ export default function App() {
             forceExecute: true,
             fullTimeline: true,
             onReasoning: addThinkingReasoning,
+            onTextDelta: setThinkingStreamText,
             onToolStep: (label, detail) => stepThinking(label, detail),
           }
         );
@@ -4595,7 +4471,7 @@ export default function App() {
             `${res.diff.hunks.length} proposed ${res.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
           ],
           {
-            thinking: finalizeThinking(`${res.diff.hunks.length} edits`),
+            thinking: finalizeThinking(`${res.diff.hunks.length} edits`, res.usage),
             sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
           }
         );
@@ -4659,6 +4535,7 @@ export default function App() {
       assets={projectAssets}
       pendingUploads={pendingMediaUploads}
       onAddAssetToTimeline={stableAddAssetToTimeline}
+      onAddSubclipToTimeline={stableAddSubclipToTimeline}
       onAddAssetAsPip={stableAddAssetAsPip}
       onDeleteAsset={stableDeleteAsset}
       onAddAudioUrl={stableAddAudioUrl}
@@ -5059,6 +4936,23 @@ export default function App() {
           repackV1Timeline({
             ...tl,
             video_clips: tl.video_clips.filter((c) => c.id !== clipId),
+          })
+        );
+      }}
+      onBatchUpdateClips={(clipIds, patch) => {
+        const idSet = new Set(clipIds);
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) => (idSet.has(c.id) ? { ...c, ...patch } : c)),
+        }));
+      }}
+      onBatchDeleteClips={(clipIds) => {
+        const idSet = new Set(clipIds);
+        setSelectedClipId(null);
+        void updateActiveTimeline((tl) =>
+          repackV1Timeline({
+            ...tl,
+            video_clips: tl.video_clips.filter((c) => !idSet.has(c.id)),
           })
         );
       }}
@@ -5888,7 +5782,7 @@ export default function App() {
           defaultCrf={effectiveSettings.studio.defaultExportCrf}
           defaultExportDir={effectiveSettings.studio.defaultExportDir}
           onAcceptAllDiff={handleAcceptAllDiff}
-          onRenderMp4={async (crf, onProgress) => {
+          onRenderMp4={async (crf, onProgress, opts) => {
             const latest = projectRef.current ?? project;
             await saveProject(latest);
             const eff = effectiveSettingsRef.current;
@@ -5897,6 +5791,7 @@ export default function App() {
               crf,
               exportDir: eff.studio.defaultExportDir || undefined,
               duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
+              audioMasterLoudnorm: opts?.audioMasterLoudnorm ?? true,
               onProgress,
             });
             return res.output;

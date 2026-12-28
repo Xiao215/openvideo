@@ -178,11 +178,16 @@ export function ExportModal({
   defaultCrf?: number;
   defaultExportDir?: string;
   onAcceptAllDiff?: () => Promise<void>;
-  onRenderMp4: (crf: number, onProgress?: (ev: RenderProgressEvent) => void) => Promise<string>;
+  onRenderMp4: (
+    crf: number,
+    onProgress?: (ev: RenderProgressEvent) => void,
+    opts?: { audioMasterLoudnorm?: boolean }
+  ) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
 }) {
   const [crf, setCrf] = useState(defaultCrf);
+  const [audioMasterLoudnorm, setAudioMasterLoudnorm] = useState(true);
   const [copiedCredits, setCopiedCredits] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -223,7 +228,7 @@ export function ExportModal({
         setLiveProgress({ status: "running", percent: 2, stage: "Applying pending edits…", detail: "" });
         await onAcceptAllDiff();
       }
-      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev));
+      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev), { audioMasterLoudnorm });
       setRenderedPath(out);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -308,6 +313,36 @@ export function ExportModal({
               Destination: <code>{defaultExportDir}</code>
             </div>
           )}
+        </div>
+
+        <div
+          className="settings-row"
+          style={{
+            marginBottom: 12,
+            padding: "8px 10px",
+            borderRadius: 8,
+            background: "rgba(255, 255, 255, 0.025)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          <div className="settings-row-info">
+            <div className="settings-row-label" style={{ fontSize: 12 }}>
+              Broadcast Loudness Mastering (-14 LUFS)
+            </div>
+            <div className="settings-row-hint" style={{ fontSize: 11 }}>
+              EBU R128 mastering (-1.5 dBTP) for YouTube, Bilibili &amp; Reels.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={audioMasterLoudnorm}
+            className={`studio-switch ${audioMasterLoudnorm ? "on" : ""}`}
+            onClick={() => setAudioMasterLoudnorm((v) => !v)}
+            data-testid="export-loudnorm-toggle"
+          >
+            <span className="studio-switch-thumb" />
+          </button>
         </div>
 
         {busy && (

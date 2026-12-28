@@ -65,6 +65,9 @@ import {
   type VideoClip,
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
+import { AudioInspectorBar } from "./timeline/AudioInspectorBar";
+import { BatchClipBar } from "./timeline/BatchClipBar";
+import { TimelineContextMenu } from "./timeline/TimelineContextMenu";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
 import { FxLivePreviewCanvas } from "./FxLivePreviewCanvas";
 import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
@@ -115,6 +118,8 @@ interface TimelinePanelProps {
   onUpdateAudio: (audio: AudioClip) => void;
   onDeleteAudio: (audioId: string) => void;
   onDeleteClip: (clipId: string) => void;
+  onBatchUpdateClips?: (clipIds: string[], patch: Partial<VideoClip>) => void;
+  onBatchDeleteClips?: (clipIds: string[]) => void;
   onSplitAtPlayhead: () => void;
   onDetachAudio?: (clipId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
@@ -192,6 +197,8 @@ export function TimelinePanel({
   onUpdateAudio,
   onDeleteAudio,
   onDeleteClip,
+  onBatchUpdateClips,
+  onBatchDeleteClips,
   onSplitAtPlayhead,
   onDetachAudio,
   onAddGraphic,
@@ -298,6 +305,63 @@ export function TimelinePanel({
     }
   }, [pxPerSec]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
+  const [multiSelectedClipIds, setMultiSelectedClipIds] = useState<string[]>([]);
+  const multiSelectedSet = useMemo(() => new Set(multiSelectedClipIds), [multiSelectedClipIds]);
+
+  // Keep multi-selection pruned to live timeline clips
+  useEffect(() => {
+    if (multiSelectedClipIds.length === 0) return;
+    const liveIds = new Set((timeline?.video_clips ?? []).map((c) => c.id));
+    const next = multiSelectedClipIds.filter((id) => liveIds.has(id));
+    if (next.length !== multiSelectedClipIds.length) {
+      setMultiSelectedClipIds(next);
+    }
+  }, [timeline?.video_clips, multiSelectedClipIds]);
+
+  const handleSelectVideoClip = useCallback(
+    (clip: VideoClip, e?: React.MouseEvent) => {
+      setSelectedOverlayId(null);
+      setAudioSelected(false);
+      if (e && e.shiftKey && selectedClipId && timeline) {
+        const trackClips = timeline.video_clips
+          .filter((c) => c.track === clip.track)
+          .sort((a, b) => a.timeline_start - b.timeline_start);
+        const aIdx = trackClips.findIndex((c) => c.id === selectedClipId);
+        const bIdx = trackClips.findIndex((c) => c.id === clip.id);
+        if (aIdx >= 0 && bIdx >= 0) {
+          const lo = Math.min(aIdx, bIdx);
+          const hi = Math.max(aIdx, bIdx);
+          const rangeIds = trackClips.slice(lo, hi + 1).map((c) => c.id);
+          setMultiSelectedClipIds(rangeIds);
+          onSelectClip(clip.id);
+          return;
+        }
+      }
+      if (e && (e.metaKey || e.ctrlKey)) {
+        const base =
+          multiSelectedClipIds.length > 0
+            ? [...multiSelectedClipIds]
+            : selectedClipId
+            ? [selectedClipId]
+            : [];
+        const exists = base.includes(clip.id);
+        const next = exists ? base.filter((id) => id !== clip.id) : [...base, clip.id];
+        setMultiSelectedClipIds(next);
+        onSelectClip(next[next.length - 1] ?? null);
+        return;
+      }
+      setMultiSelectedClipIds([]);
+      onSelectClip(clip.id);
+      onSeek(clip.timeline_start + 0.05);
+    },
+    [selectedClipId, timeline, multiSelectedClipIds, onSelectClip, onSeek]
+  );
+
+  const selectedMultiClips = useMemo(() => {
+    if (multiSelectedClipIds.length < 2 || !timeline) return [];
+    const idSet = new Set(multiSelectedClipIds);
+    return timeline.video_clips.filter((c) => idSet.has(c.id));
+  }, [multiSelectedClipIds, timeline]);
   const [audioSelected, setAudioSelected] = useState(false);
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
@@ -765,7 +829,34 @@ export function TimelinePanel({
         onDuplicateOverlay(selectedOverlayId);
         return;
       }
+      if (e.key === "Escape") {
+        if (multiSelectedClipIds.length > 0) {
+          setMultiSelectedClipIds([]);
+        }
+      }
       if (e.key === "Delete" || e.key === "Backspace") {
+        if (multiSelectedClipIds.length >= 2 && timeline) {
+          const unlockedIds = multiSelectedClipIds.filter((id) => {
+            const c = timeline.video_clips.find((v) => v.id === id);
+            return c && !timeline.track_states?.[`V${c.track}`]?.locked;
+          });
+          if (unlockedIds.length > 0) {
+            e.preventDefault();
+            if (onBatchDeleteClips) {
+              onBatchDeleteClips(unlockedIds);
+            } else {
+              for (const id of unlockedIds) onDeleteClip(id);
+            }
+            setMultiSelectedClipIds([]);
+            onSelectClip(null);
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail: `Removed ${unlockedIds.length} selected clips`,
+              })
+            );
+            return;
+          }
+        }
         if (selectedOverlayId) {
           e.preventDefault();
           onDeleteOverlay(selectedOverlayId);
@@ -809,7 +900,7 @@ export function TimelinePanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay]);
+  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, multiSelectedClipIds, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay, onBatchDeleteClips, onDeleteClip, onSelectClip]);
 
   const contentDur = useMemo(
     () => (timeline ? timelineDuration(timeline) : 0),
@@ -1646,8 +1737,22 @@ export function TimelinePanel({
         </div>
       </div>
 
-      {/* Contextual Inspector Strip — ONLY shown when a Clip or Graphic is clicked! */}
-      {selectedClip && (
+      {/* Multi-Clip Batch Inspector Bar — shown when 2+ clips are Shift/Cmd-selected */}
+      <BatchClipBar
+        selectedClips={selectedMultiClips}
+        timeline={timeline}
+        onUpdateClip={onUpdateClip}
+        onDeleteClip={onDeleteClip}
+        onBatchUpdateClips={onBatchUpdateClips}
+        onBatchDeleteClips={onBatchDeleteClips}
+        onClearSelection={() => {
+          setMultiSelectedClipIds([]);
+          onSelectClip(null);
+        }}
+      />
+
+      {/* Contextual Inspector Strip — ONLY shown when a single Clip or Graphic is clicked! */}
+      {selectedClip && selectedMultiClips.length < 2 && (
         <div className="inspector-bar" data-testid="clip-inspector-bar">
           <span style={{ fontWeight: 600, color: "var(--accent)" }}>
             Clip: {selectedClip.label || selectedClip.asset_id} ({selectedClip.duration.toFixed(1)}s)
@@ -2596,203 +2701,21 @@ export function TimelinePanel({
         </div>
       )}
 
-      {audioSelected && primaryAudio && !selectedClip && !selectedOverlay && (() => {
-        const isDetachedOrExtra =
-          audioAsset?.kind === "video" ||
-          primaryAudio.track >= 3 ||
-          extraAudioTracks.some((t) => t.clips.some((c) => c.id === primaryAudio.id));
-        const isVoClip = !isDetachedOrExtra && primaryAudio.track === 1;
-        return (
-        <div className="inspector-bar" data-testid="audio-inspector-bar">
-          <span
-            style={{
-              fontWeight: 600,
-              color: isVoClip ? "#38bdf8" : "var(--green)",
-            }}
-          >
-            {isVoClip ? "🎙 " : isDetachedOrExtra ? "🔊 " : "♪ "}
-            {audioAsset?.filename ?? primaryAudio.asset_id}
-          </span>
-          <StudioSelect
-            ariaLabel={isVoClip ? "Voiceover volume" : isDetachedOrExtra ? "Clip audio volume" : "Music volume"}
-            prefix="Vol:"
-            direction="up"
-            minMenuWidth={110}
-            value={(() => {
-              const pct = Math.round(primaryAudio.volume * 100);
-              const presets = [25, 40, 55, 75, 85, 100];
-              const closest = presets.reduce((a, b) =>
-                Math.abs(b - pct) < Math.abs(a - pct) ? b : a
-              );
-              return String(closest);
-            })()}
-            options={[
-              { value: "25", label: "25%" },
-              { value: "40", label: "40%" },
-              { value: "55", label: "55%" },
-              { value: "75", label: "75%" },
-              { value: "85", label: "85%" },
-              { value: "100", label: "100%" },
-            ]}
-            onChange={(v) => onUpdateAudio({ ...primaryAudio, volume: Number(v) / 100 })}
-          />
-          <StudioSelect
-            ariaLabel="Audio fade in"
-            prefix="Fade In:"
-            direction="up"
-            minMenuWidth={100}
-            value={(() => {
-              const cur = primaryAudio.fade_in || 0;
-              const presets = [0, 0.5, 1, 1.5, 2, 3];
-              const closest = presets.reduce((a, b) =>
-                Math.abs(b - cur) < Math.abs(a - cur) ? b : a
-              );
-              return String(closest);
-            })()}
-            options={[
-              { value: "0", label: "0s" },
-              { value: "0.5", label: "0.5s" },
-              { value: "1", label: "1.0s" },
-              { value: "1.5", label: "1.5s" },
-              { value: "2", label: "2.0s" },
-              { value: "3", label: "3.0s" },
-            ]}
-            onChange={(v) => onUpdateAudio({ ...primaryAudio, fade_in: Number(v) })}
-          />
-          <StudioSelect
-            ariaLabel="Audio fade out"
-            prefix="Fade Out:"
-            direction="up"
-            minMenuWidth={100}
-            value={(() => {
-              const cur = primaryAudio.fade_out || 0;
-              const presets = [0, 0.5, 1, 1.5, 2, 3];
-              const closest = presets.reduce((a, b) =>
-                Math.abs(b - cur) < Math.abs(a - cur) ? b : a
-              );
-              return String(closest);
-            })()}
-            options={[
-              { value: "0", label: "0s" },
-              { value: "0.5", label: "0.5s" },
-              { value: "1", label: "1.0s" },
-              { value: "1.5", label: "1.5s" },
-              { value: "2", label: "2.0s" },
-              { value: "3", label: "3.0s" },
-            ]}
-            onChange={(v) => onUpdateAudio({ ...primaryAudio, fade_out: Number(v) })}
-          />
-          <div className="pill-group" title="Adjust song start offset (source_in)">
-            <button
-              className="pill-btn"
-              style={{ padding: "2px 6px" }}
-              onClick={() =>
-                onUpdateAudio({
-                  ...primaryAudio,
-                  source_in: Math.max(0, Math.round((primaryAudio.source_in - 5) * 10) / 10),
-                })
-              }
-            >
-              −5s
-            </button>
-            <span style={{ fontSize: 10.5, padding: "2px 6px", color: "var(--text-2)" }}>
-              Start {primaryAudio.source_in.toFixed(0)}s
-            </span>
-            <button
-              className="pill-btn"
-              style={{ padding: "2px 6px" }}
-              onClick={() =>
-                onUpdateAudio({
-                  ...primaryAudio,
-                  source_in: Math.min(
-                    Math.max(0, (audioAsset?.duration_sec ?? 60) - Math.max(contentDur, 1)),
-                    Math.round((primaryAudio.source_in + 5) * 10) / 10
-                  ),
-                })
-              }
-            >
-              +5s
-            </button>
-          </div>
-          {(audioAsset?.signals.energy_curve?.length ?? 0) > 4 && (
-            <button
-              className="btn btn-sm"
-              onClick={() => {
-                const curve = audioAsset!.signals.energy_curve;
-                const maxStart = Math.max(1, Math.min(curve.length - 1, Math.floor((audioAsset!.duration_sec || curve.length) - Math.max(contentDur, 1))));
-                let peakIdx = 0;
-                let peakVal = -1;
-                for (let i = 0; i <= maxStart; i++) {
-                  if ((curve[i] ?? 0) > peakVal) {
-                    peakVal = curve[i] ?? 0;
-                    peakIdx = i;
-                  }
-                }
-                const targetIn = Math.max(0, peakIdx - 2);
-                onUpdateAudio({ ...primaryAudio, source_in: targetIn });
-              }}
-              title="Jump soundtrack start right before its highest-energy musical drop"
-              data-testid="jump-peak-drop-btn"
-            >
-              <Zap size={11} color="var(--amber)" /> Jump to Peak Drop
-            </button>
-          )}
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 11.5,
-              color: "var(--text-2)",
-              padding: "0 4px",
-              cursor: "pointer",
-            }}
-          >
-            <span>Auto-Duck</span>
-            <StudioSwitch
-              checked={Boolean(primaryAudio.duck_under_speech)}
-              onChange={() =>
-                onUpdateAudio({
-                  ...primaryAudio,
-                  duck_under_speech: !primaryAudio.duck_under_speech,
-                })
-              }
-              ariaLabel="Auto-Duck under speech"
-            />
-          </label>
-          <button
-            className="btn btn-red btn-sm"
-            onClick={() => {
-              const resolvedTrackKey =
-                extraAudioTracks.find((t) => t.clips.some((c) => c.id === primaryAudio.id))
-                  ? `A${extraAudioTracks.find((t) => t.clips.some((c) => c.id === primaryAudio.id))!.track}`
-                  : `A${primaryAudio.track}`;
-              if (guardTrackLock(resolvedTrackKey)) return;
-              onDeleteAudio(primaryAudio.id);
-              setAudioSelected(false);
-              setSelectedAudioId(null);
-            }}
-            title={
-              isVoClip
-                ? "Remove voiceover clip"
-                : isDetachedOrExtra
-                ? "Remove audio clip"
-                : "Remove music track"
-            }
-          >
-            <Trash2 size={11} />
-          </button>
-          <button
-            className="btn btn-sm"
-            style={{ marginLeft: "auto" }}
-            onClick={() => setAudioSelected(false)}
-            aria-label="Close audio inspector"
-          >
-            <X size={11} />
-          </button>
-        </div>
-        );
-      })()}
+      {audioSelected && primaryAudio && !selectedClip && !selectedOverlay && (
+        <AudioInspectorBar
+          primaryAudio={primaryAudio}
+          audioAsset={audioAsset}
+          extraAudioTracks={extraAudioTracks}
+          contentDur={contentDur}
+          guardTrackLock={guardTrackLock}
+          onUpdateAudio={onUpdateAudio}
+          onDeleteAudio={onDeleteAudio}
+          onClearAudioSelection={() => {
+            setAudioSelected(false);
+            setSelectedAudioId(null);
+          }}
+        />
+      )}
 
       <div
         ref={timelineBodyRef}
@@ -3208,7 +3131,11 @@ export function TimelinePanel({
                       return (
                       <div
                         key={clip.id}
-                        className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
+                        className={`clip-block ${
+                          selectedClipId === clip.id || multiSelectedSet.has(clip.id)
+                            ? "selected"
+                            : ""
+                        } ${multiSelectedSet.has(clip.id) ? "multi-selected" : ""}`}
                         style={{
                           left: dispStart * pxPerSec,
                           width: Math.max(14, dispDur * pxPerSec - 2),
@@ -3232,10 +3159,7 @@ export function TimelinePanel({
                             v2DidDragRef.current = false;
                             return;
                           }
-                          setSelectedOverlayId(null);
-                          setAudioSelected(false);
-                          onSelectClip(clip.id);
-                          onSeek(clip.timeline_start + 0.05);
+                          handleSelectVideoClip(clip, e);
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -3393,7 +3317,11 @@ export function TimelinePanel({
                     return (
                       <div
                         key={clip.id}
-                        className={`clip-block ${selectedClipId === clip.id ? "selected" : ""}`}
+                        className={`clip-block ${
+                          selectedClipId === clip.id || multiSelectedSet.has(clip.id)
+                            ? "selected"
+                            : ""
+                        } ${multiSelectedSet.has(clip.id) ? "multi-selected" : ""}`}
                         style={{
                           left: dispStart * pxPerSec,
                           width: Math.max(10, dispDur * pxPerSec - 2),
@@ -3407,15 +3335,12 @@ export function TimelinePanel({
                           zIndex: isLiveV2 ? 10 : undefined,
                         }}
                         title="Click to inspect · Drag horizontally to time or down onto V1 · Drag right edge to resize"
-                        onClick={() => {
+                        onClick={(e) => {
                           if (v2DidDragRef.current) {
                             v2DidDragRef.current = false;
                             return;
                           }
-                          setSelectedOverlayId(null);
-                          setAudioSelected(false);
-                          onSelectClip(clip.id);
-                          onSeek(clip.timeline_start + 0.05);
+                          handleSelectVideoClip(clip, e);
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -3642,8 +3567,10 @@ export function TimelinePanel({
                     <div
                       key={clip.id}
                       className={`clip-block v1-filmstrip ${diffCls} ${
-                        selectedClipId === clip.id ? "selected" : ""
-                      } ${
+                        selectedClipId === clip.id || multiSelectedSet.has(clip.id)
+                          ? "selected"
+                          : ""
+                      } ${multiSelectedSet.has(clip.id) ? "multi-selected" : ""} ${
                         reorderHover?.clipId === clip.id
                           ? reorderHover.side === "before"
                             ? "reorder-before"
@@ -3705,11 +3632,8 @@ export function TimelinePanel({
                         setDraggedClipId(null);
                         setReorderHover(null);
                       }}
-                      onClick={() => {
-                        setSelectedOverlayId(null);
-                        setAudioSelected(false);
-                        onSelectClip(clip.id);
-                        onSeek(clip.timeline_start + 0.05);
+                      onClick={(e) => {
+                        handleSelectVideoClip(clip, e);
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -4936,245 +4860,28 @@ export function TimelinePanel({
 
       {/* Pro NLE Right-Click Context Menu for V1 Clips & FX Graphics */}
       {ctxMenu && (
-        <div
-          className="clip-context-menu"
-          style={{
-            left: Math.min(
-              typeof window !== "undefined" ? window.innerWidth - 210 : ctxMenu.x,
-              Math.max(8, ctxMenu.x)
-            ),
-            top: Math.min(
-              typeof window !== "undefined" ? window.innerHeight - 190 : ctxMenu.y,
-              Math.max(8, ctxMenu.y - 12)
-            ),
+        <TimelineContextMenu
+          ctxMenu={ctxMenu}
+          assets={assets}
+          v1={v1}
+          guardTrackLock={guardTrackLock}
+          onClose={() => setCtxMenu(null)}
+          onSplitAtPlayhead={onSplitAtPlayhead}
+          onDuplicateClip={onDuplicateClip}
+          onDetachAudio={onDetachAudio}
+          onSetClipVolume={onSetClipVolume}
+          onDeleteClip={onDeleteClip}
+          onSelectClip={onSelectClip}
+          onDuplicateOverlay={onDuplicateOverlay}
+          onDeleteOverlay={onDeleteOverlay}
+          onClearOverlaySelection={() => setSelectedOverlayId(null)}
+          onUpdateAudio={onUpdateAudio}
+          onDeleteAudio={onDeleteAudio}
+          onClearAudioSelection={() => {
+            setAudioSelected(false);
+            setSelectedAudioId(null);
           }}
-          onMouseDown={(e) => e.stopPropagation()}
-          data-testid="timeline-context-menu"
-        >
-          {ctxMenu.kind === "clip" ? (
-            <>
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  const tKey = `V${ctxMenu.clip.track}`;
-                  if (guardTrackLock(tKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  onSplitAtPlayhead();
-                  setCtxMenu(null);
-                }}
-              >
-                <Scissors size={12} />
-                <span>Split at Playhead</span>
-                <kbd>⌘B</kbd>
-              </button>
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  const tKey = `V${ctxMenu.clip.track}`;
-                  if (guardTrackLock(tKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  onDuplicateClip(ctxMenu.clip.id);
-                  setCtxMenu(null);
-                }}
-              >
-                <Copy size={12} />
-                <span>Duplicate Clip</span>
-                <kbd>⌘D</kbd>
-              </button>
-              {onDetachAudio &&
-                assetById(assets, ctxMenu.clip.asset_id)?.kind === "video" &&
-                assetById(assets, ctxMenu.clip.asset_id)?.has_audio && (
-                  <button
-                    type="button"
-                    className="clip-context-item"
-                    onClick={() => {
-                      onDetachAudio(ctxMenu.clip.id);
-                      setCtxMenu(null);
-                    }}
-                  >
-                    <Unlink size={12} />
-                    <span>Detach Audio</span>
-                    <kbd>⌥⌘B</kbd>
-                  </button>
-                )}
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  onSetClipVolume(ctxMenu.clip.id, ctxMenu.clip.volume > 0.05 ? 0 : 0.85);
-                  setCtxMenu(null);
-                }}
-              >
-                {ctxMenu.clip.volume > 0.05 ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                <span>{ctxMenu.clip.volume > 0.05 ? "Mute Clip" : "Unmute Clip"}</span>
-                <kbd>M</kbd>
-              </button>
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  window.dispatchEvent(
-                    new CustomEvent("openvideo:focus-composer", {
-                      detail: { mention: `@${ctxMenu.clip.id}` },
-                    })
-                  );
-                  setCtxMenu(null);
-                }}
-              >
-                <Sparkles size={12} />
-                <span>Edit in Video Agent</span>
-                <kbd>⌘K</kbd>
-              </button>
-              <div className="add-context-divider" />
-              <button
-                type="button"
-                className="clip-context-item danger"
-                onClick={() => {
-                  const tKey = `V${ctxMenu.clip.track}`;
-                  if (guardTrackLock(tKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  onDeleteClip(ctxMenu.clip.id);
-                  onSelectClip(null);
-                  setCtxMenu(null);
-                }}
-              >
-                <Trash2 size={12} />
-                <span>Delete Clip</span>
-                <kbd>⌫</kbd>
-              </button>
-            </>
-          ) : ctxMenu.kind === "overlay" ? (
-            <>
-              {onDuplicateOverlay && (
-                <button
-                  type="button"
-                  className="clip-context-item"
-                  onClick={() => {
-                    onDuplicateOverlay(ctxMenu.ov.id);
-                    setCtxMenu(null);
-                  }}
-                >
-                  <Copy size={12} />
-                  <span>Duplicate Graphic</span>
-                  <kbd>⌘D</kbd>
-                </button>
-              )}
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  window.dispatchEvent(
-                    new CustomEvent("openvideo:focus-composer", {
-                      detail: { mention: `@${ctxMenu.ov.id}` },
-                    })
-                  );
-                  setCtxMenu(null);
-                }}
-              >
-                <Sparkles size={12} />
-                <span>Edit Graphic in Agent</span>
-                <kbd>⌘K</kbd>
-              </button>
-              <div className="add-context-divider" />
-              <button
-                type="button"
-                className="clip-context-item danger"
-                onClick={() => {
-                  onDeleteOverlay(ctxMenu.ov.id);
-                  setSelectedOverlayId(null);
-                  setCtxMenu(null);
-                }}
-              >
-                <Trash2 size={12} />
-                <span>Delete Graphic</span>
-                <kbd>⌫</kbd>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  const aKey = `A${ctxMenu.audio.track}`;
-                  if (guardTrackLock(aKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  onUpdateAudio({
-                    ...ctxMenu.audio,
-                    duck_under_speech: !ctxMenu.audio.duck_under_speech,
-                  });
-                  setCtxMenu(null);
-                }}
-              >
-                <Volume2 size={12} />
-                <span>
-                  {ctxMenu.audio.duck_under_speech ? "Disable Auto-Duck" : "Enable Auto-Duck"}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="clip-context-item"
-                onClick={() => {
-                  const aKey = `A${ctxMenu.audio.track}`;
-                  if (guardTrackLock(aKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  const v1End = v1.reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 10);
-                  const targetAsset = assetById(assets, ctxMenu.audio.asset_id);
-                  const maxA =
-                    targetAsset && targetAsset.duration_sec > 0
-                      ? Math.max(1, targetAsset.duration_sec - ctxMenu.audio.source_in)
-                      : v1End;
-                  onUpdateAudio({
-                    ...ctxMenu.audio,
-                    duration: Math.round(Math.min(v1End, maxA) * 10) / 10,
-                  });
-                  setCtxMenu(null);
-                }}
-              >
-                <Scissors size={12} />
-                <span>Match Video Length</span>
-              </button>
-              <div className="add-context-divider" />
-              <button
-                type="button"
-                className="clip-context-item danger"
-                onClick={() => {
-                  const aKey = `A${ctxMenu.audio.track}`;
-                  if (guardTrackLock(aKey)) {
-                    setCtxMenu(null);
-                    return;
-                  }
-                  onDeleteAudio(ctxMenu.audio.id);
-                  setAudioSelected(false);
-                  setSelectedAudioId(null);
-                  setCtxMenu(null);
-                }}
-              >
-                <Trash2 size={12} />
-                <span>
-                  {ctxMenu.audio.track === 1
-                    ? "Remove Voiceover"
-                    : ctxMenu.audio.track >= 3
-                    ? "Remove Audio Clip"
-                    : "Remove Soundtrack"}
-                </span>
-                <kbd>⌫</kbd>
-              </button>
-            </>
-          )}
-        </div>
+        />
       )}
 
       {/* Real 60fps Live-Rendered FX Hover Preview Popover (exact Canvas2D effect over underlying V1 frame!) */}

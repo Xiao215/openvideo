@@ -196,4 +196,33 @@ describe("AppSettings schema & helpers", () => {
       speed: 1,
     });
   });
+
+  it("sanitizes Channel Brand Kit and autoIndexUploads, injecting active Brand Kit rules into effectiveStyleRules", () => {
+    const user = sanitizeAppSettings({
+      director: { autoIndexUploads: false, globalStyleRules: "Calm 4s cuts" },
+      brandKit: {
+        enabled: true,
+        channelName: "OpenVideo Lab",
+        accentColor: "#22c55e",
+        defaultLut: "kodak_2383",
+        defaultCaptionStyle: "cinema",
+        brandNotes: "Geometric sans headlines with generous margin.",
+      },
+    });
+    expect(user.director.autoIndexUploads).toBe(false);
+    expect(user.brandKit.enabled).toBe(true);
+    expect(user.brandKit.accentColor).toBe("#22c55e");
+
+    const eff = resolveEffectiveSettings(user, null);
+    expect(eff.effectiveStyleRules).toContain("CHANNEL BRAND KIT");
+    expect(eff.effectiveStyleRules).toContain("OpenVideo Lab");
+    expect(eff.effectiveStyleRules).toContain("#22c55e");
+    expect(eff.effectiveStyleRules).toContain("kodak_2383");
+    expect(eff.effectiveStyleRules).toContain("Calm 4s cuts");
+
+    // Invalid hex falls back safely
+    const badHex = sanitizeAppSettings({ brandKit: { enabled: false, accentColor: "not-a-hex" } });
+    expect(badHex.brandKit.accentColor).toBe(DEFAULT_APP_SETTINGS.brandKit.accentColor);
+    expect(resolveEffectiveSettings(badHex, null).effectiveStyleRules).not.toContain("CHANNEL BRAND KIT");
+  });
 });

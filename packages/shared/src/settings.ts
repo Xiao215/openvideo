@@ -54,6 +54,15 @@ export interface TtsVoiceOption {
   meta?: string;
 }
 
+export interface BrandKitSettings {
+  enabled: boolean;
+  channelName: string;
+  accentColor: string;
+  defaultLut: string;
+  defaultCaptionStyle: CaptionStyle;
+  brandNotes: string;
+}
+
 export interface AppSettings {
   version: 1;
   ai: {
@@ -70,8 +79,10 @@ export interface AppSettings {
     onlineSourcing: OnlineSourcingPolicy;
     autoReview: AutoReviewMode;
     autoReviewThreshold: number;
+    autoIndexUploads: boolean;
     globalStyleRules: string;
   };
+  brandKit: BrandKitSettings;
   audio: {
     ttsProvider: TtsProviderId;
     ttsProviders: Record<TtsProviderId, TtsProviderConfig>;
@@ -333,7 +344,16 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     onlineSourcing: "auto",
     autoReview: "auto_fix",
     autoReviewThreshold: 78,
+    autoIndexUploads: true,
     globalStyleRules: "",
+  },
+  brandKit: {
+    enabled: false,
+    channelName: "",
+    accentColor: "#6c8cff",
+    defaultLut: "none",
+    defaultCaptionStyle: "clean",
+    brandNotes: "",
   },
   audio: {
     ttsProvider: "edge",
@@ -448,6 +468,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
   const root = asRec(raw);
   const ai = asRec(root.ai);
   const director = asRec(root.director);
+  const brandKit = asRec(root.brandKit);
   const audio = asRec(root.audio);
   const studio = asRec(root.studio);
   const integrations = asRec(root.integrations);
@@ -505,10 +526,39 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       autoReviewThreshold: Math.round(
         clampNum(director.autoReviewThreshold, 50, 95, DEFAULT_APP_SETTINGS.director.autoReviewThreshold)
       ),
+      autoIndexUploads:
+        typeof director.autoIndexUploads === "boolean"
+          ? director.autoIndexUploads
+          : DEFAULT_APP_SETTINGS.director.autoIndexUploads,
       globalStyleRules:
         typeof director.globalStyleRules === "string"
           ? director.globalStyleRules
           : DEFAULT_APP_SETTINGS.director.globalStyleRules,
+    },
+    brandKit: {
+      enabled:
+        typeof brandKit.enabled === "boolean"
+          ? brandKit.enabled
+          : DEFAULT_APP_SETTINGS.brandKit.enabled,
+      channelName:
+        typeof brandKit.channelName === "string"
+          ? brandKit.channelName.trim().slice(0, 64)
+          : DEFAULT_APP_SETTINGS.brandKit.channelName,
+      accentColor:
+        typeof brandKit.accentColor === "string" && /^#[0-9a-fA-F]{6}$/.test(brandKit.accentColor.trim())
+          ? brandKit.accentColor.trim()
+          : DEFAULT_APP_SETTINGS.brandKit.accentColor,
+      defaultLut:
+        typeof brandKit.defaultLut === "string" && brandKit.defaultLut.trim()
+          ? brandKit.defaultLut.trim()
+          : DEFAULT_APP_SETTINGS.brandKit.defaultLut,
+      defaultCaptionStyle: VALID_CAPTIONS.has(brandKit.defaultCaptionStyle as CaptionStyle)
+        ? (brandKit.defaultCaptionStyle as CaptionStyle)
+        : DEFAULT_APP_SETTINGS.brandKit.defaultCaptionStyle,
+      brandNotes:
+        typeof brandKit.brandNotes === "string"
+          ? brandKit.brandNotes.trim().slice(0, 400)
+          : DEFAULT_APP_SETTINGS.brandKit.brandNotes,
     },
     audio: (() => {
       const legacyVoice =
@@ -642,6 +692,9 @@ export function sanitizeProjectSettingsOverride(raw: unknown): ProjectSettingsOv
     if (dir.autoReviewThreshold !== undefined) {
       cleanDir.autoReviewThreshold = Math.round(clampNum(dir.autoReviewThreshold, 50, 95, 78));
     }
+    if (typeof dir.autoIndexUploads === "boolean") {
+      cleanDir.autoIndexUploads = dir.autoIndexUploads;
+    }
     if (Object.keys(cleanDir).length > 0) out.director = cleanDir;
   }
   const aud = asRec(root.audio);
@@ -693,6 +746,23 @@ export function sanitizeProjectSettingsOverride(raw: unknown): ProjectSettingsOv
   return out;
 }
 
+export function formatBrandKitRules(kit: BrandKitSettings): string {
+  if (!kit.enabled) return "";
+  const parts: string[] = [];
+  if (kit.channelName.trim()) parts.push(`Channel/Brand: ${kit.channelName.trim()}`);
+  if (kit.accentColor) parts.push(`Primary Accent Color: ${kit.accentColor} (use for title accents, chart highlights, and motion graphic rules)`);
+  if (kit.defaultLut && kit.defaultLut !== "none") {
+    parts.push(`Preferred Film LUT: ${kit.defaultLut}`);
+  }
+  if (kit.defaultCaptionStyle) {
+    parts.push(`Preferred Caption Style: ${kit.defaultCaptionStyle}`);
+  }
+  if (kit.brandNotes.trim()) {
+    parts.push(`Brand Tone & Typography Notes: ${kit.brandNotes.trim()}`);
+  }
+  return parts.length > 0 ? `CHANNEL BRAND KIT (ALWAYS APPLY):\n- ${parts.join("\n- ")}` : "";
+}
+
 export function resolveEffectiveSettings(
   user: AppSettings,
   project?: ProjectSettingsOverride | null
@@ -700,7 +770,9 @@ export function resolveEffectiveSettings(
   const p = project ?? {};
   const globalRules = user.director.globalStyleRules.trim();
   const projectRules = (p.projectStyleRules ?? "").trim();
+  const brandRules = formatBrandKitRules(user.brandKit);
   const effectiveStyleRules = [
+    brandRules,
     globalRules ? `GLOBAL STUDIO RULES:\n${globalRules}` : "",
     projectRules ? `PROJECT-SPECIFIC RULES:\n${projectRules}` : "",
   ]
@@ -714,6 +786,7 @@ export function resolveEffectiveSettings(
       ...user.director,
       ...(p.director ?? {}),
     },
+    brandKit: { ...user.brandKit },
     audio: {
       ...user.audio,
       ...(p.audio ?? {}),

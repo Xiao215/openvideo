@@ -649,10 +649,17 @@ export interface AgentThinkingStep {
   detail?: string;
 }
 
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
 export interface AgentThinkingTrace {
   durationMs: number;
   steps: AgentThinkingStep[];
   reasoning?: string;
+  usage?: TokenUsage;
 }
 
 export interface ResourceCandidate {

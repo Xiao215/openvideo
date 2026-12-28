@@ -1546,6 +1546,33 @@ export function SettingsModal({
                     </div>
                   )}
 
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <div className="settings-row-label">Auto-Index Uploads (Film Dailies)</div>
+                      <div className="settings-row-hint">
+                        Automatically analyze dropped footage in the background to tag Hero shots, stability, and Best Moments.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={draft.director.autoIndexUploads}
+                      className={`studio-switch ${draft.director.autoIndexUploads ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          director: {
+                            ...d.director,
+                            autoIndexUploads: !d.director.autoIndexUploads,
+                          },
+                        }))
+                      }
+                      data-testid="settings-auto-index-uploads"
+                    >
+                      <span className="studio-switch-thumb" />
+                    </button>
+                  </div>
+
                   <div className="settings-divider" />
 
                   <div className="settings-section-title" style={{ marginBottom: 4 }}>
@@ -1614,6 +1641,145 @@ export function SettingsModal({
                         }
                         data-testid="settings-project-rules"
                       />
+                    </div>
+                  )}
+
+                  <div className="settings-divider" />
+
+                  <div className="settings-row" style={{ marginBottom: 6 }}>
+                    <div className="settings-row-info">
+                      <div className="settings-section-title" style={{ marginBottom: 2 }}>
+                        Channel Brand Kit
+                      </div>
+                      <div className="settings-row-hint">
+                        Reusable channel identity (accent color, LUT, caption style &amp; typography notes) applied across every Director edit.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={draft.brandKit.enabled}
+                      className={`studio-switch ${draft.brandKit.enabled ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          brandKit: { ...d.brandKit, enabled: !d.brandKit.enabled },
+                        }))
+                      }
+                      data-testid="settings-brandkit-toggle"
+                    >
+                      <span className="studio-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {draft.brandKit.enabled && (
+                    <div className="ui-reveal-in" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="settings-brandkit-panel">
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 160px", gap: 10 }}>
+                        <div className="field-row" style={{ marginBottom: 0 }}>
+                          <label className="field-label">Channel / Studio Name</label>
+                          <input
+                            type="text"
+                            style={{ width: "100%" }}
+                            placeholder="e.g. OpenVideo Lab"
+                            value={draft.brandKit.channelName}
+                            onChange={(e) =>
+                              setDraft((d) => ({
+                                ...d,
+                                brandKit: { ...d.brandKit, channelName: e.target.value },
+                              }))
+                            }
+                            data-testid="settings-brandkit-name"
+                          />
+                        </div>
+                        <div className="field-row" style={{ marginBottom: 0 }}>
+                          <label className="field-label">Brand Accent</label>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <input
+                              type="color"
+                              value={draft.brandKit.accentColor}
+                              onChange={(e) =>
+                                setDraft((d) => ({
+                                  ...d,
+                                  brandKit: { ...d.brandKit, accentColor: e.target.value },
+                                }))
+                              }
+                              style={{ width: 32, height: 28, padding: 0, border: "1px solid var(--border)", borderRadius: 6, background: "transparent", cursor: "pointer" }}
+                              aria-label="Brand accent color"
+                            />
+                            <input
+                              type="text"
+                              value={draft.brandKit.accentColor}
+                              onChange={(e) =>
+                                setDraft((d) => ({
+                                  ...d,
+                                  brandKit: { ...d.brandKit, accentColor: e.target.value },
+                                }))
+                              }
+                              style={{ width: 84, fontFamily: "var(--font-mono)", fontSize: 11.5 }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                        <div className="field-row" style={{ marginBottom: 0 }}>
+                          <label className="field-label">Preferred Film LUT</label>
+                          <StudioSelect
+                            ariaLabel="Preferred Film LUT"
+                            value={draft.brandKit.defaultLut}
+                            options={[
+                              { value: "none", label: "None (Natural)" },
+                              { value: "kodak_2383", label: "Kodak 2383 (Warm Cinema)" },
+                              { value: "fuji_eternal", label: "Fuji Eternal (Soft Film)" },
+                              { value: "cine_teal", label: "Cine Teal (Cool Contrast)" },
+                              { value: "muted_doc", label: "Muted Doc (Editorial)" },
+                              { value: "pastel_film", label: "Pastel Film (Airy)" },
+                              { value: "high_contrast_bw", label: "High Contrast B&W" },
+                            ]}
+                            onChange={(val) =>
+                              setDraft((d) => ({
+                                ...d,
+                                brandKit: { ...d.brandKit, defaultLut: val },
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="field-row" style={{ marginBottom: 0 }}>
+                          <label className="field-label">Preferred Caption Style</label>
+                          <StudioSelect
+                            ariaLabel="Preferred Caption Style"
+                            value={draft.brandKit.defaultCaptionStyle}
+                            options={[
+                              { value: "clean", label: "Clean Editorial" },
+                              { value: "pop", label: "Bold Pop (Shorts)" },
+                              { value: "cinema", label: "Cinema Lower-Third" },
+                              { value: "bilingual", label: "Bilingual Dual-Line" },
+                            ]}
+                            onChange={(val) =>
+                              setDraft((d) => ({
+                                ...d,
+                                brandKit: { ...d.brandKit, defaultCaptionStyle: val as CaptionStyle },
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div className="field-row" style={{ marginBottom: 0 }}>
+                        <label className="field-label">Brand Typography &amp; Tone Notes</label>
+                        <textarea
+                          rows={2}
+                          style={{ width: "100%", resize: "vertical" }}
+                          placeholder="e.g. Clean geometric sans headlines, subtle lower-thirds, avoid flashing stingers..."
+                          value={draft.brandKit.brandNotes}
+                          onChange={(e) =>
+                            setDraft((d) => ({
+                              ...d,
+                              brandKit: { ...d.brandKit, brandNotes: e.target.value },
+                            }))
+                          }
+                        />
+                      </div>
                     </div>
                   )}
                 </div>

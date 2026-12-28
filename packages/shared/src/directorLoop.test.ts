@@ -1489,4 +1489,110 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(pacingIssues.some((i) => i.observation.includes("flashy transitions"))).toBe(true);
     expect(pacingIssues.some((i) => i.observation.includes("low measured camera stability"))).toBe(true);
   });
+
+  it("streams SSE tool calls + incremental text deltas and accumulates token usage telemetry", async () => {
+    const proj = makeTestProject();
+    let callCount = 0;
+
+    const makeSseResponse = (chunks: unknown[]) => {
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const c of chunks) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(c)}\n\n`));
+          }
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      callCount++;
+      if (callCount === 1) {
+        return makeSseResponse([
+          {
+            model: "test-stream-model",
+            choices: [
+              {
+                delta: {
+                  reasoning_content: "Checking timeline overview first.",
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_stream_1",
+                      type: "function",
+                      function: { name: "get_timeline_", arguments: "{" },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      function: { name: "overview", arguments: "}" },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          },
+          {
+            choices: [],
+            usage: { prompt_tokens: 420, completion_tokens: 35, total_tokens: 455 },
+          },
+        ]);
+      }
+      return makeSseResponse([
+        {
+          model: "test-stream-model",
+          choices: [{ delta: { content: "<think>Summarize cleanly</think>Your timeline has " } }],
+        },
+        {
+          choices: [{ delta: { content: "2 clips and clean pacing." }, finish_reason: "stop" }],
+        },
+        {
+          choices: [],
+          usage: { prompt_tokens: 510, completion_tokens: 18, total_tokens: 528 },
+        },
+      ]);
+    });
+
+    const deltas: string[] = [];
+    const res = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "test-stream-model" },
+      proj,
+      "How many clips are on my timeline?",
+      { start: 0, end: 12 },
+      null,
+      {
+        autonomy: "autopilot",
+        forceExecute: true,
+        onTextDelta: (textSoFar) => deltas.push(textSoFar),
+      }
+    );
+
+    expect(res.mode).toBe("answer");
+    expect(res.reply).toBe("Your timeline has 2 clips and clean pacing.");
+    expect(res.thought).toContain("Checking timeline overview first.");
+    expect(res.thought).toContain("Summarize cleanly");
+    expect(deltas.some((d) => d.includes("Your timeline has "))).toBe(true);
+    expect(deltas.some((d) => d.includes("<think>"))).toBe(false);
+    expect(res.usage).toEqual({
+      prompt_tokens: 930,
+      completion_tokens: 53,
+      total_tokens: 983,
+    });
+  });
 });

@@ -34,6 +34,7 @@ import type {
   TimeRange,
   Timeline,
   TimelineDiff,
+  TokenUsage,
 } from "./types";
 
 const nativeToolsSupportCache = new Map<string, boolean>();
@@ -48,6 +49,8 @@ export interface DirectorLoopOptions extends InlineEditOptions {
   hosts?: DirectorHostHooks;
   maxSteps?: number;
   onToolStep?: (label: string, detail?: string) => void;
+  /** Live streamed assistant text callback (emits clean text-so-far during SSE responses). */
+  onTextDelta?: (textSoFar: string) => void;
   /** Force JSON tool-call mode (useful for testing fallback or non-tool models). */
   forceJsonToolMode?: boolean;
 }
@@ -71,6 +74,7 @@ export interface DirectorLoopResult {
   };
   toolLog: DirectorToolLogEntry[];
   usedFallbackMode?: "json_tools" | "legacy_single_shot";
+  usage?: TokenUsage;
 }
 
 const COMPACT_FX_GUIDE = `PROGRAMMATIC MOTION GRAPHICS (for edit_overlays with kind="custom_canvas", pure JS body receiving (ctx,w,h,t,dur,p,accent,fx)):
@@ -363,6 +367,17 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
 
   let finalReply = "";
   let usedFallbackMode: DirectorLoopResult["usedFallbackMode"];
+  const totalUsage: TokenUsage = {
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+  };
+  const accumulateUsage = (u?: TokenUsage) => {
+    if (!u) return;
+    totalUsage.prompt_tokens += u.prompt_tokens;
+    totalUsage.completion_tokens += u.completion_tokens;
+    totalUsage.total_tokens += u.total_tokens;
+  };
 
   // ── NATIVE TOOL-CALLING LOOP ──────────────────────────────────────────────
   if (!useJsonMode) {
@@ -395,7 +410,10 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           maxTokens: 12000,
           signal: options?.signal,
           onReasoning: captureReasoning,
+          onTextDelta: options?.onTextDelta,
+          stream: Boolean(options?.onTextDelta),
         });
+        accumulateUsage(resp.usage);
         nativeToolsSupportCache.set(cacheKey, true);
       } catch (err) {
         if (options?.signal?.aborted) throw err;
@@ -423,6 +441,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         }
         break;
       }
+
+      // Reset any intermediate streamed prose before tool execution begins
+      options?.onTextDelta?.("");
 
       // Record assistant tool-call turn (use "" rather than null for Anthropic/OpenRouter/Ollama proxy compat)
       messages.push({
@@ -630,6 +651,8 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     }
   }
 
+  const usageSummary = totalUsage.total_tokens > 0 ? totalUsage : undefined;
+
   // Handle Clarify / Propose returns cleanly
   if (ctx.clarify && ctx.clarify.length > 0) {
     return {
@@ -642,6 +665,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       clarify: ctx.clarify,
       toolLog: ctx.toolLog,
       usedFallbackMode,
+      usage: usageSummary,
     };
   }
 
@@ -656,6 +680,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       proposal: ctx.proposal,
       toolLog: ctx.toolLog,
       usedFallbackMode,
+      usage: usageSummary,
     };
   }
 
@@ -694,6 +719,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       thought: reasoningParts.join("\n\n").trim() || undefined,
       toolLog: ctx.toolLog,
       usedFallbackMode,
+      usage: usageSummary,
     };
   }
 
@@ -719,5 +745,6 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     lockedVo: ctx.lockedVo,
     toolLog: ctx.toolLog,
     usedFallbackMode,
+    usage: usageSummary,
   };
 }

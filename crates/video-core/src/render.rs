@@ -20,6 +20,37 @@ pub struct RenderOptions {
     pub work_dir: PathBuf,
     pub crf: u8,
     pub skip_overlays: bool,
+    pub audio_master_loudnorm: bool,
+}
+
+/// Build the final FFmpeg audio bus mastering filtergraph.
+/// When `loudnorm` is true, applies EBU R128 broadcast mastering (`-14 LUFS`, `-1.5 dBTP`);
+/// otherwise applies gentle true-peak protection (`alimiter=limit=0.95`) preserving raw dynamics.
+pub fn build_master_audio_bus_filter(
+    mixed_labels: &[String],
+    total_dur: f64,
+    loudnorm: bool,
+) -> Option<String> {
+    if mixed_labels.is_empty() {
+        return None;
+    }
+    let master_stage = if loudnorm {
+        "loudnorm=I=-14:TP=-1.5:LRA=11"
+    } else {
+        "alimiter=limit=0.95"
+    };
+    if mixed_labels.len() == 1 {
+        Some(format!(
+            "{}{master_stage},apad=whole_dur={total_dur:.3}[aout]",
+            mixed_labels[0]
+        ))
+    } else {
+        Some(format!(
+            "{}amix=inputs={}:duration=longest:normalize=0,{master_stage},apad=whole_dur={total_dur:.3}[aout]",
+            mixed_labels.join(""),
+            mixed_labels.len()
+        ))
+    }
 }
 
 /// Render a Timeline (photos with Ken Burns, videos, overlays, transitions, & mixed audio) to MP4.
@@ -677,21 +708,13 @@ pub fn render_timeline_to_mp4(
             mixed_labels.push(format!("[{label}]"));
         }
 
-        if mixed_labels.is_empty() {
-            None
-        } else if mixed_labels.len() == 1 {
-            filter_parts.push(format!(
-                "{}loudnorm=I=-14:TP=-1.5:LRA=11,apad=whole_dur={total_dur:.3}[aout]",
-                mixed_labels[0]
-            ));
+        if let Some(bus_filter) =
+            build_master_audio_bus_filter(&mixed_labels, total_dur, opts.audio_master_loudnorm)
+        {
+            filter_parts.push(bus_filter);
             Some("[aout]")
         } else {
-            filter_parts.push(format!(
-                "{}amix=inputs={}:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,apad=whole_dur={total_dur:.3}[aout]",
-                mixed_labels.join(""),
-                mixed_labels.len()
-            ));
-            Some("[aout]")
+            None
         }
     } else {
         None
@@ -2000,6 +2023,24 @@ mod tests {
         // Verify photo zoompan keyframe expr with (on/fps) evaluates cleanly in FFmpeg!
         let photo_z = format!("clip({},1,3)", build_keyframe_expr_with_var(&kfs, 1.0, "(on/24)"));
         assert!(photo_z.contains("(on/24)"));
+    }
+
+    #[test]
+    fn master_audio_bus_filter_switches_between_loudnorm_and_limiter() {
+        let labels = vec!["[a0]".to_string(), "[a1]".to_string()];
+        let broadcast = build_master_audio_bus_filter(&labels, 12.5, true).unwrap();
+        assert!(broadcast.contains("amix=inputs=2:duration=longest:normalize=0"));
+        assert!(broadcast.contains("loudnorm=I=-14:TP=-1.5:LRA=11"));
+        assert!(broadcast.contains("apad=whole_dur=12.500[aout]"));
+
+        let raw = build_master_audio_bus_filter(&labels, 12.5, false).unwrap();
+        assert!(raw.contains("alimiter=limit=0.95"));
+        assert!(!raw.contains("loudnorm="));
+
+        let single = build_master_audio_bus_filter(&["[a0]".to_string()], 5.0, true).unwrap();
+        assert!(!single.contains("amix="));
+        assert!(single.contains("loudnorm=I=-14:TP=-1.5:LRA=11"));
+        assert!(build_master_audio_bus_filter(&[], 5.0, true).is_none());
     }
 
     #[test]

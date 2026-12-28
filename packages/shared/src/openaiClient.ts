@@ -1,4 +1,4 @@
-import type { OpenAiConfig } from "./types";
+import type { OpenAiConfig, TokenUsage } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 150_000;
 
@@ -48,6 +48,7 @@ export interface ToolCompletionResult {
   reasoning: string;
   toolCalls: ToolCall[];
   finishReason?: string;
+  usage?: TokenUsage;
 }
 
 export interface ObservedModelEvent {
@@ -467,6 +468,208 @@ export function sanitizeToolDefinitionsForCompat(tools: ToolDefinition[]): ToolD
   }));
 }
 
+function normalizeTokenUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const u = raw as Record<string, unknown>;
+  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0);
+  const completion = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+  const total = Number(u.total_tokens ?? (prompt + completion));
+  if (!Number.isFinite(total) || total <= 0) return undefined;
+  return {
+    prompt_tokens: Number.isFinite(prompt) && prompt >= 0 ? Math.round(prompt) : 0,
+    completion_tokens: Number.isFinite(completion) && completion >= 0 ? Math.round(completion) : 0,
+    total_tokens: Math.round(total),
+  };
+}
+
+/**
+ * Strip complete or in-progress `<think>...</think>` blocks from streamed content
+ * so live UI streaming only emits clean user-facing prose while routing thoughts to `onReasoning`.
+ */
+function splitStreamingThinkContent(raw: string): { visible: string; thinkSoFar: string } {
+  let visible = "";
+  const thinks: string[] = [];
+  let cursor = 0;
+  const lower = raw.toLowerCase();
+  while (cursor < raw.length) {
+    const openIdx = lower.indexOf("<think>", cursor);
+    if (openIdx === -1) {
+      visible += raw.slice(cursor);
+      break;
+    }
+    visible += raw.slice(cursor, openIdx);
+    const closeIdx = lower.indexOf("</think>", openIdx + 7);
+    if (closeIdx === -1) {
+      thinks.push(raw.slice(openIdx + 7));
+      break;
+    }
+    thinks.push(raw.slice(openIdx + 7, closeIdx));
+    cursor = closeIdx + 8;
+  }
+  return {
+    visible: visible.replace(/^\s+/, ""),
+    thinkSoFar: thinks.join("\n\n").trim(),
+  };
+}
+
+async function parseSseChatCompletionStream(
+  res: Response,
+  opts?: {
+    onTextDelta?: (textSoFar: string) => void;
+    onReasoning?: (reasoning: string) => void;
+  }
+): Promise<{
+  rawContent: string;
+  providerReasoning: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
+  reportedModel: string;
+  usage?: TokenUsage;
+}> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error("Streaming response had no readable body.");
+  }
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let rawContent = "";
+  let providerReasoning = "";
+  let finishReason: string | undefined;
+  let reportedModel = "";
+  let usage: TokenUsage | undefined;
+  let lastVisibleEmitted = "";
+  let lastReasoningLen = 0;
+
+  const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+
+  const processDataLine = (payloadStr: string) => {
+    const trimmed = payloadStr.trim();
+    if (!trimmed || trimmed === "[DONE]") return;
+    let chunk: {
+      model?: string;
+      usage?: unknown;
+      choices?: Array<{
+        finish_reason?: string | null;
+        delta?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            type?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+    };
+    try {
+      chunk = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (typeof chunk.model === "string" && chunk.model.trim()) {
+      reportedModel = chunk.model.trim();
+    }
+    if (chunk.usage) {
+      const parsedUsage = normalizeTokenUsage(chunk.usage);
+      if (parsedUsage) usage = parsedUsage;
+    }
+    const choice = chunk.choices?.[0];
+    if (!choice) return;
+    if (typeof choice.finish_reason === "string" && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
+    const delta = choice.delta;
+    if (!delta) return;
+
+    const rDelta =
+      typeof delta.reasoning_content === "string"
+        ? delta.reasoning_content
+        : typeof delta.reasoning === "string"
+        ? delta.reasoning
+        : "";
+    if (rDelta) {
+      providerReasoning += rDelta;
+      if (providerReasoning.length - lastReasoningLen >= 160 || rDelta.includes("\n")) {
+        lastReasoningLen = providerReasoning.length;
+        opts?.onReasoning?.(providerReasoning.trim());
+      }
+    }
+
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      rawContent += delta.content;
+      // Only emit live assistant text when no tool_calls have started streaming
+      if (toolAcc.size === 0 && opts?.onTextDelta) {
+        const { visible } = splitStreamingThinkContent(rawContent);
+        if (visible !== lastVisibleEmitted) {
+          lastVisibleEmitted = visible;
+          opts.onTextDelta(visible);
+        }
+      }
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = typeof tc.index === "number" ? tc.index : toolAcc.size;
+        const cur = toolAcc.get(idx) ?? {
+          id: `call_${Date.now()}_${idx}`,
+          name: "",
+          arguments: "",
+        };
+        if (typeof tc.id === "string" && tc.id.trim()) cur.id = tc.id.trim();
+        if (typeof tc.function?.name === "string") cur.name += tc.function.name;
+        if (typeof tc.function?.arguments === "string") cur.arguments += tc.function.arguments;
+        toolAcc.set(idx, cur);
+      }
+      if (toolAcc.size > 0 && lastVisibleEmitted && opts?.onTextDelta) {
+        // Clear streamed preamble once tool calls start so UI doesn't flash partial tool prose
+        lastVisibleEmitted = "";
+        opts.onTextDelta("");
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx: number;
+    while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, nlIdx).replace(/\r$/, "");
+      buffer = buffer.slice(nlIdx + 1);
+      if (line.startsWith("data:")) {
+        processDataLine(line.slice(5));
+      }
+    }
+  }
+  const rem = (buffer + decoder.decode()).trim();
+  if (rem.startsWith("data:")) {
+    processDataLine(rem.slice(5));
+  }
+
+  const toolCalls: ToolCall[] = [...toolAcc.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .filter(([, tc]) => tc.name.trim().length > 0)
+    .map(([, tc]) => ({
+      id: tc.id,
+      type: "function" as const,
+      function: {
+        name: tc.name.trim(),
+        arguments: tc.arguments || "{}",
+      },
+    }));
+
+  return {
+    rawContent,
+    providerReasoning,
+    toolCalls,
+    finishReason,
+    reportedModel,
+    usage,
+  };
+}
+
 export async function chatCompletionWithTools(
   cfg: OpenAiConfig,
   messages: ChatMessage[],
@@ -477,6 +680,8 @@ export async function chatCompletionWithTools(
     toolChoice?: "auto" | "none" | "required";
     signal?: AbortSignal;
     onReasoning?: (reasoning: string) => void;
+    onTextDelta?: (textSoFar: string) => void;
+    stream?: boolean;
   }
 ): Promise<ToolCompletionResult> {
   if (!cfg.baseUrl.trim()) {
@@ -487,15 +692,25 @@ export async function chatCompletionWithTools(
     throw new Error("AI model is not configured. Pick a model in Settings.");
   }
   const url = `${normalizeBaseUrl(cfg.baseUrl)}/chat/completions`;
-  const payload: Record<string, unknown> = {
-    model,
-    messages,
-    max_tokens: opts?.maxTokens ?? 4096,
+  const wantStream = Boolean(opts?.stream || opts?.onTextDelta);
+  const buildPayload = (includeStreamOptions: boolean): Record<string, unknown> => {
+    const p: Record<string, unknown> = {
+      model,
+      messages,
+      max_tokens: opts?.maxTokens ?? 4096,
+    };
+    if (tools.length > 0) {
+      p.tools = sanitizeToolDefinitionsForCompat(tools);
+      p.tool_choice = opts?.toolChoice ?? "auto";
+    }
+    if (wantStream) {
+      p.stream = true;
+      if (includeStreamOptions) {
+        p.stream_options = { include_usage: true };
+      }
+    }
+    return p;
   };
-  if (tools.length > 0) {
-    payload.tools = sanitizeToolDefinitionsForCompat(tools);
-    payload.tool_choice = opts?.toolChoice ?? "auto";
-  }
 
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
@@ -510,9 +725,9 @@ export async function chatCompletionWithTools(
     cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
   );
 
-  try {
-    const res = shouldUseLocalDevProxy()
-      ? await fetch("/api/ai/proxy", {
+  const sendRequest = async (payloadObj: Record<string, unknown>): Promise<Response> =>
+    shouldUseLocalDevProxy()
+      ? fetch("/api/ai/proxy", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -520,26 +735,81 @@ export async function chatCompletionWithTools(
             url,
             method: "POST",
             apiKey: cfg.apiKey.trim(),
-            payload,
+            payload: payloadObj,
           }),
         })
-      : await fetch(url, {
+      : fetch(url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
           },
           signal: controller.signal,
-          body: JSON.stringify(payload),
+          body: JSON.stringify(payloadObj),
         });
+
+  try {
+    let payload = buildPayload(true);
+    let res = await sendRequest(payload);
+
+    // Some OpenAI-compatible gateways reject `stream_options`; transparently retry with `stream: true` only
+    if (!res.ok && wantStream && res.status === 400) {
+      const errText = await res.text().catch(() => "");
+      if (/stream_options|include_usage|unknown.*field|extra.*forbidden/i.test(errText)) {
+        payload = buildPayload(false);
+        res = await sendRequest(payload);
+      } else {
+        throw new Error(`API ${res.status}: ${errText.slice(0, 320)}`);
+      }
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       throw new Error(`API ${res.status}: ${errText.slice(0, 320)}`);
     }
 
+    const resContentType = (res.headers?.get("content-type") || "").toLowerCase();
+    if (wantStream && resContentType.includes("text/event-stream") && res.body) {
+      const streamed = await parseSseChatCompletionStream(res, {
+        onTextDelta: opts?.onTextDelta,
+        onReasoning: opts?.onReasoning,
+      });
+      const reportedModel =
+        streamed.reportedModel ||
+        res.headers?.get("openai-model")?.trim() ||
+        res.headers?.get("x-model")?.trim() ||
+        "";
+      if (reportedModel) {
+        notifyObservedModel({
+          requestedModel: String(payload.model),
+          resolvedModel: reportedModel,
+          baseUrl: normalizeBaseUrl(cfg.baseUrl),
+          isOverride: Boolean(opts?.modelOverride && opts.modelOverride !== cfg.model),
+        });
+      }
+      const { clean, reasoning: tagReasoning } = stripThinkTags(streamed.rawContent);
+      const combinedReasoning = [streamed.providerReasoning.trim(), tagReasoning]
+        .filter(Boolean)
+        .join("\n\n")
+        .trim();
+      if (combinedReasoning) {
+        opts?.onReasoning?.(combinedReasoning);
+      }
+      if (!clean && !streamed.rawContent && streamed.toolCalls.length === 0) {
+        throw new Error("Model returned an empty response.");
+      }
+      return {
+        content: clean || streamed.rawContent,
+        reasoning: combinedReasoning,
+        toolCalls: streamed.toolCalls,
+        finishReason: streamed.finishReason,
+        usage: streamed.usage,
+      };
+    }
+
     const body = (await res.json()) as {
       model?: string;
+      usage?: unknown;
       choices?: Array<{
         finish_reason?: string;
         message?: {
@@ -603,6 +873,7 @@ export async function chatCompletionWithTools(
       reasoning: combinedReasoning,
       toolCalls,
       finishReason: choice?.finish_reason,
+      usage: normalizeTokenUsage(body.usage),
     };
   } finally {
     clearTimeout(timer);

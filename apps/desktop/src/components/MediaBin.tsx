@@ -42,6 +42,7 @@ interface MediaBinProps {
   assets: MediaAsset[];
   pendingUploads?: PendingMediaUpload[];
   onAddAssetToTimeline: (asset: MediaAsset) => void;
+  onAddSubclipToTimeline?: (asset: MediaAsset, startSec: number, durationSec: number) => void;
   onAddAssetAsPip?: (asset: MediaAsset) => void;
   onDeleteAsset?: (asset: MediaAsset) => void | Promise<void>;
   onAddAudioUrl: (url: string) => Promise<void>;
@@ -91,6 +92,7 @@ export const MediaBin = memo(function MediaBin({
   assets,
   pendingUploads = [],
   onAddAssetToTimeline,
+  onAddSubclipToTimeline,
   onAddAssetAsPip,
   onDeleteAsset,
   onAddAudioUrl,
@@ -102,6 +104,7 @@ export const MediaBin = memo(function MediaBin({
   busyAudio,
 }: MediaBinProps) {
   const [query, setQuery] = useState("");
+  const [dailiesFilter, setDailiesFilter] = useState<"all" | "hero" | "speech">("all");
   const [tab, setTab] = useState<"video" | "audio">("video");
   const [tabDir, setTabDir] = useState<"none" | "left" | "right">("none");
   const [showCulled, setShowCulled] = useState(false);
@@ -336,12 +339,30 @@ export const MediaBin = memo(function MediaBin({
     return hay.includes(q);
   };
 
+  const dailiesCounts = useMemo(() => {
+    const visualAssets = assets.filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled);
+    const hero = visualAssets.filter((a) => a.signals.usability === "hero").length;
+    const speech = visualAssets.filter(
+      (a) => a.signals.audio_class === "speech" || Boolean(a.signals.transcript)
+    ).length;
+    return { hero, speech };
+  }, [assets]);
+
   const filteredVisual = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return assets.filter(
-      (a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled && matchesFilter(a, q)
-    );
-  }, [assets, query]);
+    return assets.filter((a) => {
+      if (a.kind === "audio" || a.kind === "data" || a.signals.culled) return false;
+      if (dailiesFilter === "hero" && a.signals.usability !== "hero") return false;
+      if (
+        dailiesFilter === "speech" &&
+        a.signals.audio_class !== "speech" &&
+        !a.signals.transcript
+      ) {
+        return false;
+      }
+      return matchesFilter(a, q);
+    });
+  }, [assets, query, dailiesFilter]);
 
   const filteredData = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -588,6 +609,30 @@ export const MediaBin = memo(function MediaBin({
         <span className="media-badge-right">
           {Math.round(a.signals.quality_score)}
         </span>
+        {!a.signals.culled && (
+          <div className="media-dailies-strip">
+            {a.signals.usability === "hero" && (
+              <span className="media-dailies-chip hero" title={a.signals.usability_reason || "Hero shot"}>
+                ★ Hero
+              </span>
+            )}
+            {a.signals.usability === "reject" && (
+              <span className="media-dailies-chip reject" title={a.signals.usability_reason || "Low usability"}>
+                Skip
+              </span>
+            )}
+            {typeof a.signals.camera_stability === "number" && a.signals.camera_stability < 45 && (
+              <span className="media-dailies-chip shaky" title={`Measured stability ${Math.round(a.signals.camera_stability)}/100`}>
+                Shaky
+              </span>
+            )}
+            {a.signals.audio_class === "speech" && (
+              <span className="media-dailies-chip speech" title="Detected speech audio">
+                Speech
+              </span>
+            )}
+          </div>
+        )}
         {a.signals.culled && (
           <button
             className="media-add-btn"
@@ -1021,6 +1066,36 @@ export const MediaBin = memo(function MediaBin({
                 )}
               </div>
             )}
+
+            {tab === "video" && (dailiesCounts.hero > 0 || dailiesCounts.speech > 0) && (
+              <div className="mediabin-dailies-filters" data-testid="mediabin-dailies-filters">
+                <button
+                  type="button"
+                  className={`dailies-filter-pill ${dailiesFilter === "all" ? "active" : ""}`}
+                  onClick={() => setDailiesFilter("all")}
+                >
+                  All
+                </button>
+                {dailiesCounts.hero > 0 && (
+                  <button
+                    type="button"
+                    className={`dailies-filter-pill hero ${dailiesFilter === "hero" ? "active" : ""}`}
+                    onClick={() => setDailiesFilter((f) => (f === "hero" ? "all" : "hero"))}
+                  >
+                    ★ Hero ({dailiesCounts.hero})
+                  </button>
+                )}
+                {dailiesCounts.speech > 0 && (
+                  <button
+                    type="button"
+                    className={`dailies-filter-pill speech ${dailiesFilter === "speech" ? "active" : ""}`}
+                    onClick={() => setDailiesFilter((f) => (f === "speech" ? "all" : "speech"))}
+                  >
+                    Speech ({dailiesCounts.speech})
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="panel-scroll">
@@ -1159,6 +1234,11 @@ export const MediaBin = memo(function MediaBin({
                           <span className="media-badge" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
                             {isVoiceover ? <Mic size={9} color="#38bdf8" /> : <Music size={9} color="#34d399" />}
                             {isVoiceover ? "VO" : a.id}
+                            {!isVoiceover && a.signals.bgm_has_vocals && (
+                              <span className="media-audio-vocal-tag" title="Track contains prominent vocals (keep low under narration)">
+                                Vocal
+                              </span>
+                            )}
                           </span>
                           <span className="media-badge-right" style={{ color: isVoiceover ? "#7dd3fc" : "#6ee7b7" }}>
                             {hoverFrac !== null
@@ -1245,6 +1325,7 @@ export const MediaBin = memo(function MediaBin({
                           </div>
                           <div className="media-caption">
                             {a.signals.bpm ? `${Math.round(a.signals.bpm)} BPM` : fmtSec(a.duration_sec)}
+                            {a.signals.audio_mood ? ` · ${a.signals.audio_mood.replace(/_/g, " ")}` : ""}
                             {a.attribution ? ` · ${a.attribution.source}` : ""}
                             <span className="audio-drag-hint"> · Drag to timeline</span>
                           </div>
@@ -1488,6 +1569,7 @@ export const MediaBin = memo(function MediaBin({
         <MediaPreviewModal
           asset={previewAsset}
           onClose={() => setPreviewAsset(null)}
+          onAddSubclipToTimeline={onAddSubclipToTimeline}
         />
       )}
     </aside>

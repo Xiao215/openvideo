@@ -1097,7 +1097,12 @@ fn lint_and_fix(project_dir: String, autofix: bool) -> Result<(Project, LintRepo
 }
 
 #[tauri::command]
-fn render_mp4(project_dir: String, out_path: String, crf: Option<u8>) -> Result<String, String> {
+fn render_mp4(
+    project_dir: String,
+    out_path: String,
+    crf: Option<u8>,
+    audio_master_loudnorm: Option<bool>,
+) -> Result<String, String> {
     let pdir = PathBuf::from(&project_dir);
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let tl = proj.active_timeline().ok_or("Missing active branch")?;
@@ -1109,6 +1114,7 @@ fn render_mp4(project_dir: String, out_path: String, crf: Option<u8>) -> Result<
             work_dir: pdir.join("render_cache").join(&tl.name),
             crf: crf.unwrap_or(19),
             skip_overlays: false,
+            audio_master_loudnorm: audio_master_loudnorm.unwrap_or(true),
         },
     )
     .map_err(|e| e.to_string())?;
