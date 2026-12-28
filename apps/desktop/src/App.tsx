@@ -139,6 +139,7 @@ import {
   synthesizeVoiceover,
   transcribeAsset,
   uploadProjectFile,
+  uploadProjectFileRaw,
   type ProjectSummary,
 } from "./api/studioApi";
 import { AgentPanel } from "./components/AgentPanel";
@@ -2099,6 +2100,68 @@ export default function App() {
           r.readAsText(file);
         });
 
+      const downscaleImageToDataUrl = (file: File, maxDim = 1024): Promise<string | undefined> =>
+        new Promise((resolve) => {
+          if (/\.(heic|heif)$/i.test(file.name)) {
+            resolve(undefined);
+            return;
+          }
+          let settled = false;
+          let objUrl = "";
+          const done = (val?: string) => {
+            if (settled) return;
+            settled = true;
+            if (objUrl) URL.revokeObjectURL(objUrl);
+            resolve(val);
+          };
+          const timer = window.setTimeout(() => done(undefined), 3000);
+          try {
+            objUrl = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+              window.clearTimeout(timer);
+              try {
+                const nw = img.naturalWidth || 0;
+                const nh = img.naturalHeight || 0;
+                if (nw <= 0 || nh <= 0) {
+                  done(undefined);
+                  return;
+                }
+                const scale = Math.min(1, maxDim / Math.max(nw, nh));
+                const tw = Math.max(1, Math.round(nw * scale));
+                const th = Math.max(1, Math.round(nh * scale));
+                const canvas = document.createElement("canvas");
+                canvas.width = tw;
+                canvas.height = th;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) {
+                  done(undefined);
+                  return;
+                }
+                ctx.drawImage(img, 0, 0, tw, th);
+                const keepPng =
+                  (file.type === "image/png" || /\.png$/i.test(file.name)) &&
+                  tw * th <= 512 * 512;
+                done(
+                  keepPng
+                    ? canvas.toDataURL("image/png")
+                    : canvas.toDataURL("image/jpeg", 0.82)
+                );
+              } catch {
+                done(undefined);
+              }
+            };
+            img.onerror = () => {
+              window.clearTimeout(timer);
+              done(undefined);
+            };
+            img.src = objUrl;
+          } catch {
+            window.clearTimeout(timer);
+            done(undefined);
+          }
+        });
+
       const classifyPendingKind = (file: File): PendingMediaUpload["kind"] => {
         if (file.type.startsWith("audio/") || /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(file.name)) {
           return "audio";
@@ -2211,38 +2274,61 @@ export default function App() {
         }
       }
 
+      const RAW_UPLOAD_THRESHOLD_BYTES = 2 * 1024 * 1024;
+      const IMAGE_THUMB_DOWNSCALE_BYTES = 256 * 1024;
+
       for (const item of batch) {
         const f = item.file;
         try {
           const isImg =
             f.type.startsWith("image/") ||
-            /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name);
+            /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(f.name);
           const isMedia =
             f.type.startsWith("video/") ||
             f.type.startsWith("audio/") ||
-            /\.(mp4|mov|webm|mp3|wav|m4a)$/i.test(f.name);
+            /\.(mp4|mov|m4v|mkv|webm|mp3|wav|m4a|aac|flac|ogg)$/i.test(f.name);
           const kind: ChatAttachment["kind"] = isImg
             ? "image"
             : isMedia
             ? "media"
             : "document";
 
-          const dataUrl = await readAsDataUrl(f);
-          const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+          const useRawUpload =
+            !isDesktopApp() && (isMedia || f.size > RAW_UPLOAD_THRESHOLD_BYTES);
+
+          let rawDataUrl: string | undefined;
           let textContent: string | undefined;
           if (kind === "document" && !/\.pdf$/i.test(f.name)) {
             textContent = (await readAsText(f)).slice(0, 8000);
           }
 
           let assetId: string | undefined;
-          if (curProj?.project_dir && base64) {
+          if (!curProj?.project_dir) {
+            flashToast(`Upload failed for ${f.name}: could not initialize project`, {
+              durationMs: 4200,
+              tone: "error",
+            });
+            if (isMedia) continue;
+          } else {
             try {
-              const uploaded = await uploadProjectFile({
-                projectDir: curProj.project_dir,
-                filename: f.name,
-                mimeType: f.type || "application/octet-stream",
-                base64,
-              });
+              let uploaded: Awaited<ReturnType<typeof uploadProjectFile>>;
+              if (useRawUpload) {
+                uploaded = await uploadProjectFileRaw(curProj.project_dir, f);
+              } else {
+                rawDataUrl = await readAsDataUrl(f);
+                const base64 = rawDataUrl.includes(",")
+                  ? rawDataUrl.slice(rawDataUrl.indexOf(",") + 1)
+                  : "";
+                if (!base64) {
+                  throw new Error("File is empty or unreadable");
+                }
+                uploaded = await uploadProjectFile({
+                  projectDir: curProj.project_dir,
+                  filename: f.name,
+                  mimeType: f.type || "application/octet-stream",
+                  base64,
+                });
+              }
               if (uploaded.project) {
                 projectRef.current = uploaded.project;
                 setProject(uploaded.project);
@@ -2251,9 +2337,36 @@ export default function App() {
               if (!textContent && uploaded.textExcerpt) {
                 textContent = uploaded.textExcerpt;
               }
-            } catch {
-              // Still attach locally to chat even if upload fails
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              flashToast(`Upload failed for ${f.name}: ${errMsg}`, {
+                durationMs: 4200,
+                tone: "error",
+              });
+              // Never push hollow assetId: undefined video/audio pills into chat when upload fails
+              if (isMedia) continue;
             }
+          }
+
+          let previewDataUrl: string | undefined;
+          if (isImg) {
+            if (useRawUpload || f.size > IMAGE_THUMB_DOWNSCALE_BYTES) {
+              previewDataUrl = await downscaleImageToDataUrl(f, 1024);
+            }
+            if (!previewDataUrl && f.size <= 512 * 1024) {
+              previewDataUrl = rawDataUrl ?? (await readAsDataUrl(f).catch(() => undefined));
+            }
+          }
+
+          if (isMedia && !assetId) {
+            flashToast(`Upload failed for ${f.name}: no media asset was created`, {
+              durationMs: 4200,
+              tone: "error",
+            });
+            continue;
+          }
+          if (isImg && !assetId && !previewDataUrl) {
+            continue;
           }
 
           results.push({
@@ -2262,9 +2375,15 @@ export default function App() {
             mimeType: f.type || "application/octet-stream",
             kind,
             sizeBytes: f.size,
-            dataUrl: isImg ? dataUrl : undefined,
+            dataUrl: isImg ? previewDataUrl : undefined,
             textContent,
             assetId,
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          flashToast(`Failed to attach ${f.name}: ${errMsg}`, {
+            durationMs: 4200,
+            tone: "error",
           });
         } finally {
           setPendingMediaUploads((prev) => prev.filter((p) => p.id !== item.pending.id));
@@ -2273,7 +2392,7 @@ export default function App() {
       }
       return results;
     },
-    []
+    [ensureProjectReady, flashToast]
   );
 
   const capturePinnedFrameAttachments = useCallback(
@@ -5115,6 +5234,7 @@ export default function App() {
     >
       <PreviewCanvas
       ref={previewCanvasRef}
+      projectKey={project?.project_dir}
       timeline={displayTimeline}
       beforeTimeline={activeBaseTimeline}
       assets={projectAssets}
@@ -5677,19 +5797,26 @@ export default function App() {
         if (!curProj) return;
         const ext = blob.type.includes("mp4") ? "m4a" : "webm";
         const fname = `voiceover_${Math.round(startSec)}s.${ext}`;
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const r = new FileReader();
-          r.onload = () => resolve(String(r.result || ""));
-          r.onerror = reject;
-          r.readAsDataURL(blob);
-        });
-        const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
-        const uploaded = await uploadProjectFile({
-          projectDir: curProj.project_dir,
-          filename: fname,
-          mimeType: blob.type || "audio/webm",
-          base64,
-        });
+        const mimeType = blob.type || "audio/webm";
+        let uploaded: Awaited<ReturnType<typeof uploadProjectFile>>;
+        if (!isDesktopApp()) {
+          const voiceFile = new File([blob], fname, { type: mimeType });
+          uploaded = await uploadProjectFileRaw(curProj.project_dir, voiceFile);
+        } else {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result || ""));
+            r.onerror = reject;
+            r.readAsDataURL(blob);
+          });
+          const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
+          uploaded = await uploadProjectFile({
+            projectDir: curProj.project_dir,
+            filename: fname,
+            mimeType,
+            base64,
+          });
+        }
         const nextProj = uploaded.project ?? curProj;
         const asset = uploaded.asset;
         if (asset) {

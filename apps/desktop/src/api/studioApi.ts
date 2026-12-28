@@ -498,6 +498,60 @@ export async function uploadProjectFile(params: {
   return postJson("/api/project/upload", params);
 }
 
+async function readFileAsBase64(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result || "");
+      resolve(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadProjectFileRaw(
+  projectDir: string,
+  file: File
+): Promise<{ ok: boolean; asset: MediaAsset; project: Project; textExcerpt?: string }> {
+  if (isTauri()) {
+    const base64 = await readFileAsBase64(file);
+    return uploadProjectFile({
+      projectDir,
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+      base64,
+    });
+  }
+  const qs = new URLSearchParams({
+    projectDir,
+    fileName: file.name,
+  });
+  if (file.type) {
+    qs.set("mimeType", file.type);
+  }
+  const res = await fetch(apiUrl(`/api/project/upload-raw?${qs.toString()}`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-OpenVideo-Upload": "1",
+    },
+    body: file,
+  });
+  if (res.status === 404) {
+    const base64 = await readFileAsBase64(file);
+    return uploadProjectFile({
+      projectDir,
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+      base64,
+    });
+  }
+  return readJsonResponse<{ ok: boolean; asset: MediaAsset; project: Project; textExcerpt?: string }>(
+    res
+  );
+}
+
 export async function importProjectFilePaths(params: {
   projectDir: string;
   paths: string[];

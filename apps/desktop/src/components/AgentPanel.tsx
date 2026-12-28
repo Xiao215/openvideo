@@ -429,7 +429,15 @@ export const AgentPanel = memo(function AgentPanel({
   const [inspectedHunkId, setInspectedHunkId] = useState<string | null>(null);
   const [pickerSelections, setPickerSelections] = useState<Record<string, Record<string, string>>>({});
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prevScrollHeightRef = useRef(0);
+  const prevScrollTriggerRef = useRef<{ msgLen: number; busy: boolean; diffId: string | null }>({
+    msgLen: 0,
+    busy: false,
+    diffId: null,
+  });
 
   const stopPreviewAudio = () => {
     if (audioPreviewRef.current) {
@@ -575,6 +583,17 @@ export const AgentPanel = memo(function AgentPanel({
       if (added.length > 0) {
         setAttachments((prev) => [...prev, ...added]);
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: {
+            text: `Could not attach files: ${msg}`,
+            durationMs: 4200,
+            tone: "error",
+          },
+        })
+      );
     } finally {
       setUploadingFiles(false);
     }
@@ -598,8 +617,46 @@ export const AgentPanel = memo(function AgentPanel({
     return () => clearInterval(id);
   }, [busy, liveThinking?.startedAt]);
 
+  const handleChatScroll = () => {
+    const scroller = chatScrollRef.current;
+    if (!scroller) return;
+    const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    stickToBottomRef.current = distFromBottom <= 90;
+    prevScrollHeightRef.current = scroller.scrollHeight;
+  };
+
   useEffect(() => {
-    if (messages.length <= 1 && !busy && !pendingDiff) return;
+    const prev = prevScrollTriggerRef.current;
+    const isStreamOnlyUpdate =
+      Boolean(liveThinking?.streamText) &&
+      prev.msgLen === messages.length &&
+      prev.busy === busy &&
+      prev.diffId === (pendingDiff?.id ?? null);
+    prevScrollTriggerRef.current = {
+      msgLen: messages.length,
+      busy,
+      diffId: pendingDiff?.id ?? null,
+    };
+
+    const scroller = chatScrollRef.current;
+    if (messages.length <= 1 && !busy && !pendingDiff) {
+      if (scroller) prevScrollHeightRef.current = scroller.scrollHeight;
+      return;
+    }
+
+    if (isStreamOnlyUpdate && scroller) {
+      const prevH = prevScrollHeightRef.current || scroller.scrollHeight;
+      const deltaH = Math.max(0, scroller.scrollHeight - prevH);
+      const distBefore =
+        scroller.scrollHeight - deltaH - scroller.scrollTop - scroller.clientHeight;
+      const distNow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      const nearBottom = distNow <= 90 || (stickToBottomRef.current && distBefore <= 90);
+      prevScrollHeightRef.current = scroller.scrollHeight;
+      if (!nearBottom) return;
+    } else if (scroller) {
+      prevScrollHeightRef.current = scroller.scrollHeight;
+    }
+
     chatEndRef.current?.scrollIntoView({
       behavior: liveThinking?.streamText ? "auto" : "smooth",
       block: "end",
@@ -706,7 +763,12 @@ export const AgentPanel = memo(function AgentPanel({
     prefillComposer(composerDraft.text, composerDraft.attachments);
   }, [composerDraft]);
 
-  const runSlashCommand = (cmd: string, args: string, curAtts: ChatAttachment[]): boolean => {
+  const runSlashCommand = (
+    cmd: string,
+    args: string,
+    curAtts: ChatAttachment[],
+    delivery: "send" | "queue" = "send"
+  ): boolean => {
     const lc = cmd.toLowerCase();
     switch (lc) {
       case "/plan": {
@@ -715,7 +777,8 @@ export const AgentPanel = memo(function AgentPanel({
           onSendPrompt(
             args.trim(),
             curAtts.length > 0 ? curAtts : undefined,
-            "copilot"
+            "copilot",
+            delivery
           );
         } else {
           window.dispatchEvent(
@@ -730,7 +793,8 @@ export const AgentPanel = memo(function AgentPanel({
           onSendPrompt(
             args.trim(),
             curAtts.length > 0 ? curAtts : undefined,
-            "autopilot"
+            "autopilot",
+            delivery
           );
         } else {
           window.dispatchEvent(
@@ -812,7 +876,7 @@ export const AgentPanel = memo(function AgentPanel({
       default: {
         const expanded = expandPromptSlashCommand(lc, args);
         if (expanded) {
-          onSendPrompt(expanded, curAtts.length > 0 ? curAtts : undefined);
+          onSendPrompt(expanded, curAtts.length > 0 ? curAtts : undefined, undefined, delivery);
           return true;
         }
         return false;
@@ -866,9 +930,10 @@ export const AgentPanel = memo(function AgentPanel({
     }
 
     // Parse leading /command [args]
+    stickToBottomRef.current = true;
     const slashMatch = text.match(/^(\/[a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
     if (slashMatch) {
-      const handled = runSlashCommand(slashMatch[1]!, slashMatch[2] || "", curAtts);
+      const handled = runSlashCommand(slashMatch[1]!, slashMatch[2] || "", curAtts, delivery);
       if (handled) return;
     }
 
@@ -1013,7 +1078,7 @@ export const AgentPanel = memo(function AgentPanel({
         </button>
       </div>
 
-      <div className="panel-scroll">
+      <div className="panel-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
         {/* VLM Visual Critique Card */}
         {critique && (
           <div className="artifact-card" data-testid="vlm-critique-card">

@@ -130,7 +130,16 @@ class WebAudioPreviewBus {
     }
   }
 
+  private pruneDisconnectedPending(): void {
+    for (const el of this.pending.keys()) {
+      if (!el.isConnected) {
+        this.pending.delete(el);
+      }
+    }
+  }
+
   private flushPending(): void {
+    this.pruneDisconnectedPending();
     if (!this.ctx || this.ctx.state !== "running" || !this.voiceInput || !this.musicInput) return;
     for (const [el, role] of this.pending.entries()) {
       this.pending.delete(el);
@@ -147,6 +156,7 @@ class WebAudioPreviewBus {
 
   /** Unlock AudioContext synchronously inside a user gesture (click or keydown). */
   unlock(): void {
+    this.pruneDisconnectedPending();
     if (!this.ensureGraph() || !this.ctx) return;
     if (this.ctx.state === "running") {
       this.flushPending();
@@ -164,7 +174,8 @@ class WebAudioPreviewBus {
 
   /** Attach an `<audio>` element once `AudioContext` is confirmed running. */
   attachElement(el: HTMLMediaElement | null, role: AudioBusRole): void {
-    if (!el) return;
+    this.pruneDisconnectedPending();
+    if (!el || !el.isConnected) return;
     if (this.attached.has(el)) return;
     if (!this.ensureGraph() || !this.ctx || !this.voiceInput || !this.musicInput) return;
     if (this.ctx.state !== "running") {
@@ -182,6 +193,7 @@ class WebAudioPreviewBus {
 
   /** Disconnect and release Web Audio routing when an `<audio>` element unmounts. */
   detachElement(el: HTMLMediaElement | null | undefined): void {
+    this.pruneDisconnectedPending();
     if (!el) return;
     this.pending.delete(el);
     const entry = this.attached.get(el);

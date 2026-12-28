@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { parseMarkdownBlocks } from "./ChatMarkdown";
+import { ChatMarkdown, parseMarkdownBlocks } from "./ChatMarkdown";
 
 describe("ChatMarkdown parser & inline list normalization", () => {
+  it("wraps ChatMarkdown in React.memo to prevent re-parsing unchanged history", () => {
+    expect((ChatMarkdown as unknown as { $$typeof?: symbol }).$$typeof).toBe(
+      Symbol.for("react.memo")
+    );
+  });
+
   it("normalizes collapsed single-line bold headings, bullets, and numbered options cleanly", () => {
     const raw =
       "I haven't built the 10-minute video yet. **What I have now** - **Videos:** I imported 7 clips. - **Photos:** I only have 1 photo. - **Not found:** No music. **The gap** Ten minutes is about 600 s. **Options** 1. **Build a 2–3 minute cut now.** Chapters and music. 2. **Keep collecting.** Run more searches. 3. **You supply footage.** Add your own clips.";

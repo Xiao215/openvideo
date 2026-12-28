@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Crosshair,
@@ -66,6 +66,7 @@ export interface PinnedTarget extends SpatialPin {
 }
 
 interface PreviewCanvasProps {
+  projectKey?: string;
   timeline: Timeline | null;
   beforeTimeline?: Timeline | null;
   assets: MediaAsset[];
@@ -152,8 +153,55 @@ function detectVideoPillarbox(vid: HTMLVideoElement): BakedCropBox | null {
   return null;
 }
 
+export function computePreviewCanvasSize(
+  width?: number,
+  height?: number,
+  maxPixels = 960 * 540,
+  maxEdge = 960
+): { width: number; height: number } {
+  const srcW = Number.isFinite(width) && (width ?? 0) > 0 ? width! : 1920;
+  const srcH = Number.isFinite(height) && (height ?? 0) > 0 ? height! : 1080;
+  const areaScale = Math.sqrt(maxPixels / (srcW * srcH));
+  const edgeScale = maxEdge / Math.max(srcW, srcH);
+  const scale = Math.min(areaScale, edgeScale);
+  const even = (v: number) => Math.max(2, Math.round(v / 2) * 2);
+  return {
+    width: even(srcW * scale),
+    height: even(srcH * scale),
+  };
+}
+
+export function selectAudioClipForLane(
+  clips: AudioClip[],
+  currentTime: number
+): AudioClip | null {
+  if (clips.length === 0) return null;
+  const active = clips.find(
+    (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+  );
+  if (active) return active;
+  let nextUpcoming: AudioClip | null = null;
+  let lastPreceding: AudioClip | null = null;
+  for (const clip of clips) {
+    if (clip.timeline_start > currentTime) {
+      if (!nextUpcoming || clip.timeline_start < nextUpcoming.timeline_start) {
+        nextUpcoming = clip;
+      }
+    } else if (clip.timeline_start + clip.duration < currentTime) {
+      if (
+        !lastPreceding ||
+        clip.timeline_start + clip.duration > lastPreceding.timeline_start + lastPreceding.duration
+      ) {
+        lastPreceding = clip;
+      }
+    }
+  }
+  return nextUpcoming ?? lastPreceding ?? clips[0] ?? null;
+}
+
 export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>(function PreviewCanvas(
   {
+    projectKey,
     timeline,
     beforeTimeline,
     assets,
@@ -314,22 +362,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     [timeline?.audio_clips, assets]
   );
   const a1AudioClips = resolvedAudioLanes.a1;
-  const voiceAudio =
-    a1AudioClips.find(
-      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
-    ) ??
-    a1AudioClips[0] ??
-    null;
+  const voiceAudio = useMemo(
+    () => selectAudioClipForLane(a1AudioClips, currentTime),
+    [a1AudioClips, currentTime]
+  );
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
   const extraLanePlayers = useMemo(
     () =>
       resolvedAudioLanes.extra.map((lane) => {
-        const clip =
-          lane.clips.find(
-            (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
-          ) ??
-          lane.clips[0] ??
-          null;
+        const clip = selectAudioClipForLane(lane.clips, currentTime);
         const asset = clip ? assetById(assets, clip.asset_id) : undefined;
         return {
           track: lane.track,
@@ -337,8 +378,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           asset,
         };
       }),
-    [resolvedAudioLanes.extra, assets, Math.floor(currentTime * 4)]
+    [resolvedAudioLanes.extra, assets, currentTime]
   );
+  const extraLanePathsSig = extraLanePlayers
+    .map((lp) => `${lp.track}:${lp.asset?.path ?? ""}`)
+    .join("|");
   const extraAudioClips = useMemo(
     () =>
       resolvedAudioLanes.extra
@@ -347,12 +391,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     [resolvedAudioLanes.extra]
   );
   const a2AudioClips = resolvedAudioLanes.a2;
-  const primaryAudio =
-    a2AudioClips.find(
-      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
-    ) ??
-    a2AudioClips[0] ??
-    (a1AudioClips.length > 0 || extraAudioClips.length > 0 ? null : timeline?.audio_clips[0] ?? null);
+  const primaryAudio = useMemo(
+    () =>
+      selectAudioClipForLane(a2AudioClips, currentTime) ??
+      (a1AudioClips.length > 0 || extraAudioClips.length > 0
+        ? null
+        : timeline?.audio_clips[0] ?? null),
+    [a2AudioClips, a1AudioClips.length, extraAudioClips.length, timeline?.audio_clips, currentTime]
+  );
   const primaryAudioAsset = primaryAudio
     ? assetById(assets, primaryAudio.asset_id)
     : undefined;
@@ -435,6 +481,75 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     } catch {
       // ignore teardown errors
     }
+  };
+
+  const scheduleMediaRetry = (src: string, kind: "video" | "image") => {
+    const prev = mediaErrorRef.current.get(src) ?? { attempts: 0, failed: false };
+    const attempts = prev.attempts + 1;
+    mediaErrorRef.current.set(src, { attempts, failed: true });
+    setImgLoadTick((n) => n + 1);
+    if (attempts > 4 || mediaRetryTimersRef.current.has(src)) return;
+    const delayMs = Math.min(8000, 1200 * Math.pow(2, attempts - 1));
+    const timerId = window.setTimeout(() => {
+      mediaRetryTimersRef.current.delete(src);
+      if (!isMountedRef.current) return;
+      if (kind === "video") {
+        const oldVid = videoCacheRef.current.get(src);
+        if (oldVid) releaseVideoEl(oldVid);
+        videoCacheRef.current.delete(src);
+      } else {
+        imgCacheRef.current.delete(src);
+      }
+      setMediaRetryTick((n) => n + 1);
+    }, delayMs);
+    mediaRetryTimersRef.current.set(src, timerId);
+  };
+
+  // Single video-element factory shared by live preload AND captureCompositedStrip so
+  // onloadeddata/oncanplay/onerror/onseeked (and pendingSeekRef cleanup) are ALWAYS wired!
+  const getOrCreateVideoEl = (vSrc: string): HTMLVideoElement => {
+    const existing = videoCacheRef.current.get(vSrc);
+    if (existing) return existing;
+    const vid = document.createElement("video");
+    vid.crossOrigin = "anonymous";
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = "auto";
+    const markReady = () => {
+      mediaErrorRef.current.delete(vSrc);
+      if (!vid.seeking && vid.readyState >= 2) {
+        snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+      }
+      setImgLoadTick((n) => n + 1);
+    };
+    vid.onloadeddata = markReady;
+    vid.oncanplay = markReady;
+    vid.onerror = () => {
+      scheduleMediaRetry(vSrc, "video");
+    };
+    vid.onseeked = () => {
+      // 1. Freeze freshly decoded frame into lastFrameCache so future seeks NEVER flash back to 0:00 thumb!
+      if (!vid.seeking && vid.readyState >= 2) {
+        snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+      }
+      // 2. Immediately repaint canvas with the newly decoded frame!
+      setImgLoadTick((n) => n + 1);
+      // 3. If user kept dragging while this decode was in flight, dispatch ONE clean seek to latest target!
+      const queued = pendingSeekRef.current.get(vSrc);
+      if (queued !== undefined) {
+        pendingSeekRef.current.delete(vSrc);
+        if (Math.abs(vid.currentTime - queued) > 0.03) {
+          try {
+            vid.currentTime = queued;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    vid.src = vSrc;
+    videoCacheRef.current.set(vSrc, vid);
+    return vid;
   };
 
   // Clear media caches, WebGL2 globe renderer, and retry timers on unmount
@@ -522,69 +637,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       return;
     }
 
-    const scheduleMediaRetry = (src: string, kind: "video" | "image") => {
-      const prev = mediaErrorRef.current.get(src) ?? { attempts: 0, failed: false };
-      const attempts = prev.attempts + 1;
-      mediaErrorRef.current.set(src, { attempts, failed: true });
-      setImgLoadTick((n) => n + 1);
-      if (attempts > 4 || mediaRetryTimersRef.current.has(src)) return;
-      const delayMs = Math.min(8000, 1200 * Math.pow(2, attempts - 1));
-      const timerId = window.setTimeout(() => {
-        mediaRetryTimersRef.current.delete(src);
-        if (kind === "video") {
-          const oldVid = videoCacheRef.current.get(src);
-          if (oldVid) releaseVideoEl(oldVid);
-          videoCacheRef.current.delete(src);
-        } else {
-          imgCacheRef.current.delete(src);
-        }
-        setMediaRetryTick((n) => n + 1);
-      }, delayMs);
-      mediaRetryTimersRef.current.set(src, timerId);
-    };
-
     for (const clip of timeline.video_clips) {
       const asset = assetById(assets, clip.asset_id);
       if (!asset) continue;
       if (asset.kind === "video") {
         const vSrc = mediaUrl(asset.proxy_path || asset.path);
-        if (vSrc) activeVideoSrcs.add(vSrc);
-        if (vSrc && !videoCacheRef.current.has(vSrc)) {
-          const vid = document.createElement("video");
-          vid.crossOrigin = "anonymous";
-          vid.muted = true;
-          vid.playsInline = true;
-          vid.preload = "auto";
-          const markReady = () => {
-            mediaErrorRef.current.delete(vSrc);
-            snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
-            setImgLoadTick((n) => n + 1);
-          };
-          vid.onloadeddata = markReady;
-          vid.oncanplay = markReady;
-          vid.onerror = () => {
-            scheduleMediaRetry(vSrc, "video");
-          };
-          vid.onseeked = () => {
-            // 1. Freeze freshly decoded frame into lastFrameCache so future seeks NEVER flash back to 0:00 thumb!
-            snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
-            // 2. Immediately repaint canvas with the newly decoded frame!
-            setImgLoadTick((n) => n + 1);
-            // 3. If user kept dragging while this decode was in flight, dispatch ONE clean seek to latest target!
-            const queued = pendingSeekRef.current.get(vSrc);
-            if (queued !== undefined) {
-              pendingSeekRef.current.delete(vSrc);
-              if (Math.abs(vid.currentTime - queued) > 0.03) {
-                try {
-                  vid.currentTime = queued;
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          };
-          vid.src = vSrc;
-          videoCacheRef.current.set(vSrc, vid);
+        if (vSrc) {
+          activeVideoSrcs.add(vSrc);
+          getOrCreateVideoEl(vSrc);
         }
       }
       const targetPath =
@@ -660,6 +720,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         ? 0
         : currentTimeRef.current;
     let lastCommittedTime = localTime;
+    let lastObservedPropTime = currentTimeRef.current;
     let lastCommitAt = last;
     lastTickTimeRef.current = localTime;
     lastHandledSeekSeqRef.current = seekSeqRef.current;
@@ -672,6 +733,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (isScrubbingRef.current) {
         localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
         lastCommittedTime = localTime;
+        lastObservedPropTime = currentTimeRef.current;
         lastTickTimeRef.current = localTime;
         lastHandledSeekSeqRef.current = seekSeqRef.current;
         raf = requestAnimationFrame(tick);
@@ -679,11 +741,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
 
       // If user clicked the ruler/clip or jumped cuts while playing, immediately re-anchor to their seek!
+      // Ignore stale unchanged `currentTimeRef.current` props while React lags behind our 60fps RAF loop.
+      const observedPropTime = currentTimeRef.current;
+      const propTimeChanged = observedPropTime !== lastObservedPropTime;
+      lastObservedPropTime = observedPropTime;
       if (
         seekSeqRef.current !== lastHandledSeekSeqRef.current ||
-        Math.abs(currentTimeRef.current - lastCommittedTime) > 0.001
+        (propTimeChanged && Math.abs(observedPropTime - lastCommittedTime) > 0.015)
       ) {
-        localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
+        localTime = Math.max(0, Math.min(totalDur, observedPropTime));
         lastCommittedTime = localTime;
         lastHandledSeekSeqRef.current = seekSeqRef.current;
       }
@@ -741,6 +807,25 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     webAudioPreviewBus.setMasterLimiter(true);
   }, [timeline?.voice_enhance]);
 
+  // Callback refs detach `<audio>` elements synchronously on unmount/swap (avoiding stale null refs in passive unmount effects)
+  const setPrimaryAudioRef = useCallback((el: HTMLAudioElement | null) => {
+    const prev = audioRef.current;
+    if (prev && prev !== el) {
+      prev.pause();
+      webAudioPreviewBus.detachElement(prev);
+    }
+    audioRef.current = el;
+  }, []);
+
+  const setVoiceAudioRef = useCallback((el: HTMLAudioElement | null) => {
+    const prev = voiceAudioRef.current;
+    if (prev && prev !== el) {
+      prev.pause();
+      webAudioPreviewBus.detachElement(prev);
+    }
+    voiceAudioRef.current = el;
+  }, []);
+
   // Attach `<audio>` elements to Web Audio processing bus once unlocked
   useEffect(() => {
     if (!isPlaying) return;
@@ -750,35 +835,30 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     for (const eel of extraAudioRefs.current.values()) {
       webAudioPreviewBus.attachElement(eel, "sfx");
     }
-  }, [isPlaying, primaryAudioAsset?.path, voiceAudioAsset?.path, extraLanePlayers.length]);
+  }, [isPlaying, primaryAudioAsset?.path, voiceAudioAsset?.path, extraLanePathsSig]);
 
+  // Cleanly stop & reset ALL audio/video tracks whenever switching projects or timelines!
   useEffect(() => {
-    return () => {
-      webAudioPreviewBus.detachElement(audioRef.current);
-      webAudioPreviewBus.detachElement(voiceAudioRef.current);
-      for (const eel of extraAudioRefs.current.values()) {
-        webAudioPreviewBus.detachElement(eel);
-      }
-    };
-  }, []);
-
-  // Bug-bash fix: cleanly stop & reset audio/video whenever switching projects!
-  useEffect(() => {
-    const el = audioRef.current;
-    if (el) {
+    const resetAudioEl = (el: HTMLAudioElement | null | undefined) => {
+      if (!el) return;
       el.pause();
       try {
         el.currentTime = 0;
       } catch {
         // ignore
       }
+    };
+    resetAudioEl(audioRef.current);
+    resetAudioEl(voiceAudioRef.current);
+    for (const eel of extraAudioRefs.current.values()) {
+      resetAudioEl(eel);
     }
     for (const vid of videoCacheRef.current.values()) {
       vid.pause();
       vid.muted = true;
     }
     pendingSeekRef.current.clear();
-  }, [timeline?.id, primaryAudioAsset?.path]);
+  }, [projectKey, timeline?.id]);
 
   // Sync soundtrack HTML5 <audio> cleanly without 60fps thrashing (also handles V1 speech ducking!)
   const activeClipNow = timeline ? findActiveClipAt(timeline, currentTime, 1) : null;
@@ -2147,18 +2227,24 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     ref,
     () => ({
       captureCompositedStrip: async (targetTimeline, moments) => {
-        const isVert = targetTimeline.height > targetTimeline.width;
-        const capW = isVert ? 540 : 960;
-        const capH = isVert ? 960 : 540;
+        const { width: capW, height: capH } = computePreviewCanvasSize(
+          targetTimeline.width,
+          targetTimeline.height
+        );
         const off = document.createElement("canvas");
         off.width = capW;
         off.height = capH;
 
-        // Composite a crisp HD 2x2 / 3x2 / 3x3 Contact Sheet so typography, framing & multi-act flow stay sharp for the VLM Critic!
+        // Composite a crisp HD 2x2 / 3x2 / 3x3 Contact Sheet preserving exact timeline aspect ratio (16:9, 9:16, 1:1, 4:5, etc.)
         const cols = moments.length <= 4 ? 2 : 3;
         const rows = Math.max(1, Math.ceil(moments.length / cols));
-        const tileW = isVert ? (cols === 2 ? 360 : 300) : cols === 2 ? 720 : 520;
-        const tileH = isVert ? (cols === 2 ? 640 : 534) : cols === 2 ? 405 : 292;
+        const isVert = capH > capW;
+        const { width: tileW, height: tileH } = computePreviewCanvasSize(
+          capW,
+          capH,
+          cols === 2 ? 720 * 405 : 520 * 292,
+          cols === 2 ? (isVert ? 640 : 720) : isVert ? 534 : 520
+        );
         const gap = 8;
         const sheet = document.createElement("canvas");
         sheet.width = cols * tileW + (cols + 1) * gap;
@@ -2178,34 +2264,29 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           if (asset.kind === "video") {
             const vSrc = mediaUrl(asset.proxy_path || asset.path);
             if (!vSrc) return;
-            let vid = videoCacheRef.current.get(vSrc);
-            if (!vid) {
-              vid = document.createElement("video");
-              vid.crossOrigin = "anonymous";
-              vid.muted = true;
-              vid.playsInline = true;
-              vid.preload = "auto";
-              vid.src = vSrc;
-              videoCacheRef.current.set(vSrc, vid);
-            }
+            const vid = getOrCreateVideoEl(vSrc);
+            if (!vid.paused) vid.pause();
+            pendingSeekRef.current.delete(vSrc);
             if (vid.readyState < 2) {
               await new Promise<void>((resolve) => {
                 let done = false;
                 const finish = () => {
                   if (done) return;
                   done = true;
-                  vid!.removeEventListener("loadeddata", finish);
-                  vid!.removeEventListener("canplay", finish);
-                  vid!.removeEventListener("error", finish);
+                  vid.removeEventListener("loadeddata", finish);
+                  vid.removeEventListener("canplay", finish);
+                  vid.removeEventListener("error", finish);
                   resolve();
                 };
-                vid!.addEventListener("loadeddata", finish, { once: true });
-                vid!.addEventListener("canplay", finish, { once: true });
-                vid!.addEventListener("error", finish, { once: true });
+                vid.addEventListener("loadeddata", finish, { once: true });
+                vid.addEventListener("canplay", finish, { once: true });
+                vid.addEventListener("error", finish, { once: true });
                 setTimeout(finish, 1100);
               });
             }
             if (vid.readyState >= 1) {
+              if (!vid.paused) vid.pause();
+              pendingSeekRef.current.delete(vSrc);
               const elapsed = Math.max(0, atSec - clip.timeline_start);
               const spd = clip.speed || 1;
               const rampedOffset = evaluateSpeedRampSourceOffset(
@@ -2228,19 +2309,21 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                   const finish = () => {
                     if (done) return;
                     done = true;
-                    vid!.removeEventListener("seeked", finish);
+                    vid.removeEventListener("seeked", finish);
                     resolve();
                   };
-                  vid!.addEventListener("seeked", finish, { once: true });
+                  vid.addEventListener("seeked", finish, { once: true });
                   try {
-                    vid!.currentTime = clampedT;
+                    vid.currentTime = clampedT;
                   } catch {
                     finish();
                   }
                   setTimeout(finish, 450);
                 });
               }
-              snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+              if (!vid.seeking && vid.readyState >= 2) {
+                snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+              }
             }
           } else if (asset.kind === "photo") {
             const pSrc = mediaUrl(asset.proxy_path || asset.thumb_path || asset.path);
@@ -2387,22 +2470,28 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     [assets, timeline, currentTime]
   );
 
-  const isVertical = timeline ? timeline.height > timeline.width : false;
-  const canvasW = isVertical ? 540 : 960;
-  const canvasH = isVertical ? 960 : 540;
+  const { width: canvasW, height: canvasH } = computePreviewCanvasSize(
+    timeline?.width,
+    timeline?.height
+  );
+  const isVertical = canvasH > canvasW;
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!timeline) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const nx = Math.min(0.95, Math.max(0.05, (e.clientX - rect.left) / rect.width));
-    const ny = Math.min(0.95, Math.max(0.05, (e.clientY - rect.top) / rect.height));
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
     if (hasPendingDiff && diffPreviewMode === "split" && Math.abs(nx - splitPos) < 0.06) {
       draggingSplitRef.current = true;
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
     if (pinMode) {
-      onAddPin?.({ x: nx, y: ny, time: currentTime });
+      onAddPin?.({
+        x: Math.min(0.95, Math.max(0.05, nx)),
+        y: Math.min(0.95, Math.max(0.05, ny)),
+        time: currentTime,
+      });
       setPinMode(false);
       return;
     }
@@ -2491,8 +2580,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
+    const safeW = Math.max(1, rect.width);
+    const safeH = Math.max(1, rect.height);
     if (draggingSplitRef.current) {
-      setSplitPos(Math.min(0.92, Math.max(0.08, (e.clientX - rect.left) / rect.width)));
+      setSplitPos(Math.min(0.92, Math.max(0.08, (e.clientX - rect.left) / safeW)));
       return;
     }
     const rz = resizeTargetRef.current;
@@ -2517,8 +2608,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         return;
       }
       drag.moved = true;
-      const rawX = (e.clientX - rect.left) / rect.width;
-      const rawY = (e.clientY - rect.top) / rect.height;
+      const rawX = (e.clientX - rect.left) / safeW;
+      const rawY = (e.clientY - rect.top) / safeH;
       const sx = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.1, 0.9);
       const sy = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawY)) * 100) / 100, guide: null } : snapNormalizedCoord(rawY, 0.1, 0.9);
       drag.x = sx.snapped;
@@ -2535,8 +2626,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         return;
       }
       pipDrag.moved = true;
-      const rawX = (e.clientX - rect.left) / rect.width;
-      const rawY = (e.clientY - rect.top) / rect.height;
+      const rawX = (e.clientX - rect.left) / safeW;
+      const rawY = (e.clientY - rect.top) / safeH;
       const sx = e.altKey ? { snapped: Math.round(Math.min(0.86, Math.max(0.14, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.14, 0.86);
       const sy = e.altKey ? { snapped: Math.round(Math.min(0.86, Math.max(0.14, rawY)) * 100) / 100, guide: null } : snapNormalizedCoord(rawY, 0.14, 0.86);
       pipDrag.x = sx.snapped;
@@ -2547,8 +2638,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       return;
     }
     if (!pinMode) {
-      const nx = (e.clientX - rect.left) / rect.width;
-      const ny = (e.clientY - rect.top) / rect.height;
+      const nx = (e.clientX - rect.left) / safeW;
+      const ny = (e.clientY - rect.top) / safeH;
       const hit = onMoveOverlay
         ? [...overlayHitsRef.current]
             .reverse()
@@ -2603,8 +2694,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!timeline || pinMode) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const nx = (e.clientX - rect.left) / rect.width;
-    const ny = (e.clientY - rect.top) / rect.height;
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
     const hit = [...overlayHitsRef.current]
       .reverse()
       .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
@@ -2636,7 +2727,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     >
       {primaryAudioAsset && (
         <audio
-          ref={audioRef}
+          ref={setPrimaryAudioRef}
           crossOrigin="anonymous"
           src={mediaUrl(primaryAudioAsset.path)}
           preload="auto"
@@ -2644,7 +2735,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       )}
       {voiceAudioAsset && (
         <audio
-          ref={voiceAudioRef}
+          ref={setVoiceAudioRef}
           crossOrigin="anonymous"
           src={mediaUrl(voiceAudioAsset.path)}
           preload="auto"
@@ -2656,11 +2747,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             key={`extra-audio-lane-${lp.track}`}
             crossOrigin="anonymous"
             ref={(el) => {
+              const prev = extraAudioRefs.current.get(lp.track);
+              if (prev && prev !== el) {
+                prev.pause();
+                webAudioPreviewBus.detachElement(prev);
+              }
               if (el) {
                 extraAudioRefs.current.set(lp.track, el);
               } else {
-                const prev = extraAudioRefs.current.get(lp.track);
-                if (prev) webAudioPreviewBus.detachElement(prev);
                 extraAudioRefs.current.delete(lp.track);
               }
             }}

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 
 export type MarkdownBlock =
   | { kind: "code"; lang: string; text: string }
@@ -206,8 +206,8 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
-export function ChatMarkdown({ content }: { content: string }) {
-  const blocks = parseMarkdownBlocks(content);
+export const ChatMarkdown = memo(function ChatMarkdown({ content }: { content: string }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
   if (blocks.length === 0) return null;
 
   return (
@@ -259,4 +259,4 @@ export function ChatMarkdown({ content }: { content: string }) {
       })}
     </div>
   );
-}
+});
