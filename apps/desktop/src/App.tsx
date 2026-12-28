@@ -27,6 +27,7 @@ import {
   critiqueTimelineWithVlm,
   deleteTranscriptRange,
   detachAudioFromClip,
+  exportTimelineToSrt,
   detectFocalPointsBatch,
   duplicateClipInTimeline,
   findHighlightMoments,
@@ -2517,9 +2518,27 @@ export default function App() {
             // CLOSED-LOOP VISUAL SELF-CRITIQUE & AUTO-REFINEMENT (Render -> Watch -> Score -> Refine)
             const reviewMode = effectiveSettingsRef.current.director.autoReview;
             const reviewThreshold = effectiveSettingsRef.current.director.autoReviewThreshold;
+            // When the user explicitly sent a manual "Fix these visual review issues:" turn, verify the result
+            // once (report_only) instead of chaining another multi-pass auto-fix loop on top of their fix turn.
+            const isManualVisualRefine = /^Fix these visual review issues:/i.test(prompt.trim());
+            const effectiveReviewMode =
+              isManualVisualRefine && reviewMode === "auto_fix" ? "report_only" : reviewMode;
+            const mergeUsage = (
+              a?: typeof finalRes.usage,
+              b?: typeof finalRes.usage
+            ): typeof finalRes.usage => {
+              if (!a) return b;
+              if (!b) return a;
+              return {
+                prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+                completion_tokens: a.completion_tokens + b.completion_tokens,
+                total_tokens: a.total_tokens + b.total_tokens,
+              };
+            };
+            let cumulativeUsage = finalRes.usage;
             if (
               aiConnected &&
-              reviewMode !== "off" &&
+              effectiveReviewMode !== "off" &&
               finalRes.diff.hunks.length > 0 &&
               previewCanvasRef.current &&
               !controller.signal.aborted
@@ -2560,7 +2579,7 @@ export default function App() {
 
                   for (let refPass = 2; refPass <= 3; refPass++) {
                     if (
-                      reviewMode !== "auto_fix" ||
+                      effectiveReviewMode !== "auto_fix" ||
                       bestScore >= reviewThreshold ||
                       (latestRev.verdict !== "refine" && bestScore >= reviewThreshold) ||
                       latestRev.issues.length === 0 ||
@@ -2608,6 +2627,7 @@ export default function App() {
                           hosts: buildHostsForTurn(bestProj),
                         }
                       );
+                      cumulativeUsage = mergeUsage(cumulativeUsage, refined.usage);
                       if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
                       // Keep synthesized A1 voiceover & measured subtitle cues locked across visual refinement passes!
                       let syncedRefined = refined;
@@ -2663,17 +2683,18 @@ export default function App() {
                         capNext.contactSheetDataUrl,
                         sessionMemBlock
                       );
-                      const regressed = revNext.overall_score < bestScore;
+                      const improved = revNext.overall_score > bestScore;
                       passHistory.push({
                         pass: refPass,
                         overall_score: revNext.overall_score,
                         verdict: revNext.verdict,
                         top_fix: revNext.issues[0]?.observation,
-                        reverted: regressed,
+                        reverted: !improved,
                       });
 
-                      if (regressed) {
-                        // Automatic Reviewer Rollback: revert to the higher-scoring cut!
+                      if (!improved) {
+                        // Automatic Reviewer Rollback: revert when Pass 2/3 regresses or yields +0 gain
+                        // (also preserves Pass 1's written reply instead of overwriting it on a tie).
                         finalRes = bestRes;
                         finalProj = bestProj;
                         finalReview = bestReview;
@@ -2681,8 +2702,20 @@ export default function App() {
                         break;
                       }
 
-                      // Promote improved candidate as new best cut
-                      bestRes = syncedRefined;
+                      // Promote strictly improved candidate as new best cut, preserving a written reply
+                      // if the refinement pass only produced a generic fallback string.
+                      const preservedReply =
+                        syncedRefined.replyIsFallback && !bestRes.replyIsFallback && bestRes.reply
+                          ? bestRes.reply
+                          : syncedRefined.reply;
+                      bestRes = {
+                        ...syncedRefined,
+                        reply: preservedReply,
+                        replyIsFallback:
+                          syncedRefined.replyIsFallback && !bestRes.replyIsFallback
+                            ? false
+                            : syncedRefined.replyIsFallback,
+                      };
                       bestProj = candidateProj;
                       bestReview = revNext;
                       bestScore = revNext.overall_score;
@@ -2755,7 +2788,7 @@ export default function App() {
                   : finalRes.toolLog.length > 0
                   ? `${finalRes.toolLog.length} tools · ${finalRes.diff.hunks.length} edits`
                   : `${finalRes.diff.hunks.length} edits`,
-                finalRes.usage
+                cumulativeUsage
               ),
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
@@ -4448,6 +4481,14 @@ export default function App() {
           ),
         }));
       }}
+      onResizeOverlay={(overlayId, fontSize) => {
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.map((o) =>
+            o.id === overlayId ? { ...o, font_size: fontSize } : o
+          ),
+        }));
+      }}
       onMovePip={(clipId, x, y) => {
         void updateActiveTimeline((tl) => ({
           ...tl,
@@ -4461,6 +4502,19 @@ export default function App() {
           ),
         }));
         flashToast("Repositioned PiP");
+      }}
+      onResizePip={(clipId, scale) => {
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  motion: { ...c.motion, start_scale: scale, end_scale: scale },
+                }
+              : c
+          ),
+        }));
       }}
       onQuickUploadFiles={async (files) => {
         const added = await handleAttachFiles(files);
@@ -5424,6 +5478,16 @@ export default function App() {
         onSwitchProject={stableSwitchProject}
         onOpenFolder={stableOpenFolder}
         onCreateBlankProject={stableCreateBlankProject}
+        onRenameProject={() => {
+          const cur = projectRef.current;
+          if (!cur) return;
+          const nextName = window.prompt("Rename project:", cur.name)?.trim();
+          if (!nextName || nextName === cur.name) return;
+          void persistProject({ ...cur, name: nextName }, false).then(() => {
+            refreshAvailableProjects();
+            flashToast(`Renamed project to "${nextName}"`);
+          });
+        }}
         onSwitchBranch={stableSwitchBranch}
         onCreateVerticalBranch={stableCreateVerticalBranch}
         onOpenAiSettings={stableOpenAiSettings}
@@ -5648,6 +5712,9 @@ export default function App() {
           pendingDiffCount={project.pending_diff?.hunks.length ?? 0}
           creditsText={
             displayTimeline ? buildCreditsTextBlock(displayTimeline, project.assets) : ""
+          }
+          srtText={
+            displayTimeline ? exportTimelineToSrt(displayTimeline, project.assets) : ""
           }
           defaultCrf={effectiveSettings.studio.defaultExportCrf}
           defaultExportDir={effectiveSettings.studio.defaultExportDir}

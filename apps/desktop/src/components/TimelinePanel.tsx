@@ -306,6 +306,8 @@ export function TimelinePanel({
   }, [pxPerSec]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [multiSelectedClipIds, setMultiSelectedClipIds] = useState<string[]>([]);
+  const [marqueeRange, setMarqueeRange] = useState<{ startSec: number; endSec: number } | null>(null);
+  const marqueeRef = useRef<{ anchorSec: number; curSec: number } | null>(null);
   const multiSelectedSet = useMemo(() => new Set(multiSelectedClipIds), [multiSelectedClipIds]);
 
   // Keep multi-selection pruned to live timeline clips
@@ -1130,8 +1132,18 @@ export function TimelinePanel({
   };
 
   // Click or drag ANY empty area on FX / V2 / V1 / A2 track lanes to scrub the red playhead!
+  // Hold Shift + Drag on an empty lane area for marquee multi-clip range selection!
   const handleEmptyLanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return;
+    if (e.shiftKey && timeline) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const xPx = Math.max(0, e.clientX - rect.left);
+      const t = Math.max(0, xPx / pxPerSec);
+      marqueeRef.current = { anchorSec: t, curSec: t };
+      setMarqueeRange({ startSec: t, endSec: t });
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
     scrubbingRef.current = true;
     setIsScrubbing(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1139,11 +1151,31 @@ export function TimelinePanel({
   };
 
   const handleEmptyLanePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (marqueeRef.current && timeline) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const xPx = Math.max(0, e.clientX - rect.left);
+      const t = Math.max(0, xPx / pxPerSec);
+      marqueeRef.current.curSec = t;
+      const lo = Math.min(marqueeRef.current.anchorSec, t);
+      const hi = Math.max(marqueeRef.current.anchorSec, t);
+      setMarqueeRange({ startSec: lo, endSec: hi });
+      const hits = timeline.video_clips
+        .filter((c) => c.timeline_start + c.duration > lo && c.timeline_start < hi)
+        .map((c) => c.id);
+      setMultiSelectedClipIds(hits);
+      if (hits.length > 0) onSelectClip(hits[hits.length - 1]!);
+      return;
+    }
     if (!scrubbingRef.current) return;
     seekFromClientX(e.currentTarget, e.clientX);
   };
 
   const handleEmptyLanePointerUp = () => {
+    if (marqueeRef.current) {
+      marqueeRef.current = null;
+      setMarqueeRange(null);
+      return;
+    }
     scrubbingRef.current = false;
     setIsScrubbing(false);
   };
@@ -4767,6 +4799,20 @@ export function TimelinePanel({
             })}
 
             </div>
+
+            {/* Shift+Drag Marquee Multi-Select Box */}
+            {marqueeRange && marqueeRange.endSec - marqueeRange.startSec > 0.05 && (
+              <div
+                className="timeline-marquee-box"
+                style={{
+                  left: 72 + marqueeRange.startSec * pxPerSec,
+                  width: Math.max(4, (marqueeRange.endSec - marqueeRange.startSec) * pxPerSec),
+                  top: 28,
+                  bottom: 6,
+                }}
+                data-testid="timeline-marquee-box"
+              />
+            )}
 
             {/* Magnetic Snap Amber Guide Line */}
             {snapGuideTime !== null && (

@@ -1801,3 +1801,57 @@ export function syncTimelineAndSubtitlesToVoiceover(
     markers: nextMarkers,
   };
 }
+
+function formatSrtTimestamp(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const totalMs = Math.round(clamped * 1000);
+  const hrs = Math.floor(totalMs / 3_600_000);
+  const mins = Math.floor((totalMs % 3_600_000) / 60_000);
+  const secs = Math.floor((totalMs % 60_000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+/**
+ * Export timeline captions/subtitles into a standard SubRip (`.srt`) string.
+ * Extracts timed subtitle overlays (and `fx.subtitleBar`/`fx.wordCaption` overlays),
+ * falling back to spoken transcript segments when no subtitle overlays exist.
+ */
+export function exportTimelineToSrt(tl: Timeline, assets: MediaAsset[] = []): string {
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+
+  const subOverlays = tl.overlays
+    .filter(
+      (o) =>
+        o.text.trim().length > 0 &&
+        (o.kind === "subtitle" ||
+          /fx\.(?:subtitleBar|wordCaption)\s*\(/.test(o.render_code ?? ""))
+    )
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+
+  for (const ov of subOverlays) {
+    const start = Math.max(0, ov.timeline_start);
+    const end = Math.max(start + 0.25, start + ov.duration);
+    const lines = [ov.text.trim(), ov.subtext?.trim() || ""].filter(Boolean).join("\n");
+    cues.push({ start, end, text: lines });
+  }
+
+  if (cues.length === 0 && assets.length > 0) {
+    const segs = buildTimelineTranscript(tl, assets);
+    for (const seg of segs) {
+      if (!seg.text.trim()) continue;
+      cues.push({
+        start: Math.max(0, seg.timeline_start),
+        end: Math.max(seg.timeline_start + 0.3, seg.timeline_end),
+        text: seg.text.trim(),
+      });
+    }
+  }
+
+  return cues
+    .map(
+      (c, idx) =>
+        `${idx + 1}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${c.text}`
+    )
+    .join("\n\n");
+}

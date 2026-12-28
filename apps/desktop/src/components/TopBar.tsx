@@ -21,6 +21,7 @@ interface TopBarProps {
   onSwitchProject: (projectDir: string) => void;
   onOpenFolder: () => void;
   onCreateBlankProject: () => void;
+  onRenameProject?: () => void;
   onSwitchBranch: (name: string) => void;
   onCreateVerticalBranch: () => void;
   onOpenAiSettings: () => void;
@@ -40,6 +41,7 @@ export const TopBar = memo(function TopBar({
   onSwitchProject,
   onOpenFolder,
   onCreateBlankProject,
+  onRenameProject,
   onSwitchBranch,
   onCreateVerticalBranch,
   onOpenAiSettings,
@@ -89,6 +91,15 @@ export const TopBar = memo(function TopBar({
                 onClick: onCreateBlankProject,
                 testId: "topbar-new-project-btn",
               },
+              ...(project && onRenameProject
+                ? [
+                    {
+                      label: "Rename Current Project…",
+                      onClick: onRenameProject,
+                      testId: "topbar-rename-project-btn",
+                    },
+                  ]
+                : []),
               {
                 label: "+ Open Local Folder...",
                 onClick: onOpenFolder,

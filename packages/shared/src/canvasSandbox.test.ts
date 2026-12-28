@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { searchProjectMedia, summarizeMediaForPrompt } from "./agent";
 import { validateCustomCanvasSandbox } from "./canvasSandbox";
 import { compileMotionTemplateToCode, MOTION_TEMPLATES } from "./motionTemplates";
-import { smartAutoReframeTimeline } from "./studioFeatures";
+import { exportTimelineToSrt, smartAutoReframeTimeline } from "./studioFeatures";
 import type { MediaAsset, Timeline } from "./types";
 
 function makeEvalAsset(id: string, caption: string, extra?: Partial<MediaAsset["signals"]>): MediaAsset {
@@ -163,5 +163,50 @@ describe("CustomCanvas static security sandbox", () => {
     expect(clip.keyframes?.x?.length).toBe(3);
     expect(clip.keyframes?.x?.[0]!.value).toBe(0.25);
     expect(clip.keyframes?.x?.[2]!.value).toBe(0.78);
+  });
+
+  it("exports timed subtitle overlays cleanly to SubRip (.srt) format", () => {
+    const tl: Timeline = {
+      id: "tl_srt",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [],
+      audio_clips: [],
+      markers: [],
+      overlays: [
+        {
+          id: "sub1",
+          kind: "subtitle",
+          timeline_start: 0.5,
+          duration: 3.25,
+          text: "Hello from Berlin!",
+          subtext: "你好柏林",
+          x: 0.5,
+          y: 0.86,
+          font_size: 36,
+          color: "#fff",
+          bg_color: "rgba(0,0,0,0.6)",
+          animation: "fade",
+        },
+        {
+          id: "sub2",
+          kind: "subtitle",
+          timeline_start: 4.0,
+          duration: 2.5,
+          text: "Let's explore the city.",
+          x: 0.5,
+          y: 0.86,
+          font_size: 36,
+          color: "#fff",
+          bg_color: "rgba(0,0,0,0.6)",
+          animation: "fade",
+        },
+      ],
+    };
+    const srt = exportTimelineToSrt(tl);
+    expect(srt).toContain("1\n00:00:00,500 --> 00:00:03,750\nHello from Berlin!\n你好柏林");
+    expect(srt).toContain("2\n00:00:04,000 --> 00:00:06,500\nLet's explore the city.");
   });
 });

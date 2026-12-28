@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, FileCode2, FolderOpen, Plus, X } from "lucide-react";
+import { Download, FileCode2, FileText, FolderOpen, Plus, X } from "lucide-react";
 import { isDesktopApp, mediaUrl, pickFolderDialog, type RenderProgressEvent } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
@@ -165,6 +165,7 @@ export function ExportModal({
   branchName,
   pendingDiffCount = 0,
   creditsText = "",
+  srtText = "",
   defaultCrf = 19,
   defaultExportDir = "",
   onAcceptAllDiff,
@@ -175,6 +176,7 @@ export function ExportModal({
   branchName: string;
   pendingDiffCount?: number;
   creditsText?: string;
+  srtText?: string;
   defaultCrf?: number;
   defaultExportDir?: string;
   onAcceptAllDiff?: () => Promise<void>;
@@ -301,9 +303,9 @@ export function ExportModal({
             ariaLabel="MP4 Quality Preset"
             value={String(crf)}
             options={[
-              { value: "17", label: "Master Quality", meta: "Largest" },
-              { value: "19", label: "Balanced · YouTube / Social", meta: "Recommended" },
-              { value: "23", label: "Fast & Compact", meta: "Smallest" },
+              { value: "17", label: "Master Quality · Archival / 4K", meta: "CRF 17 · Largest" },
+              { value: "19", label: "YouTube / Bilibili · Balanced", meta: "CRF 19 · Recommended" },
+              { value: "23", label: "Shorts / Reels · Fast Social", meta: "CRF 23 · Compact" },
             ]}
             onChange={(val) => setCrf(Number(val))}
             minMenuWidth={360}
@@ -499,15 +501,42 @@ export function ExportModal({
           </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() => void handleXml()}
-            title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
-          >
-            <FileCode2 size={13} /> Export XML
-          </button>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleXml()}
+              title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
+            >
+              <FileCode2 size={13} /> Export XML
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || !srtText.trim()}
+              onClick={() => {
+                if (!srtText.trim()) return;
+                const blob = new Blob([srtText], { type: "application/x-subrip;charset=utf-8" });
+                const blobUrl = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = blobUrl;
+                a.download = `openvideo_${branchName.replace(/[^a-zA-Z0-9_-]/g, "_")}.srt`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+              }}
+              title={
+                srtText.trim()
+                  ? "Download timed SubRip (.srt) subtitle file for YouTube / Bilibili"
+                  : "Add subtitles or captions to enable .srt export"
+              }
+              data-testid="export-srt-btn"
+            >
+              <FileText size={13} /> Export .srt
+            </button>
+          </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn" onClick={onClose}>
               Close

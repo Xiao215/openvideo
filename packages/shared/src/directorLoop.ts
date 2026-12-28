@@ -75,6 +75,8 @@ export interface DirectorLoopResult {
   toolLog: DirectorToolLogEntry[];
   usedFallbackMode?: "json_tools" | "legacy_single_shot";
   usage?: TokenUsage;
+  /** True when the model produced no final prose reply and a synthesized tool-log fallback was used. */
+  replyIsFallback?: boolean;
 }
 
 const COMPACT_FX_GUIDE = `PROGRAMMATIC MOTION GRAPHICS (for edit_overlays with kind="custom_canvas", pure JS body receiving (ctx,w,h,t,dur,p,accent,fx)):
@@ -400,6 +402,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       messages = stripImagesFromMessages(messages);
     }
 
+    let loopTerminated = false;
     for (let step = 0; step < maxSteps; step++) {
       if (options?.signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
@@ -519,7 +522,39 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       }
 
       if (shouldStop) {
+        loopTerminated = true;
         break;
+      }
+    }
+
+    // If the loop hit maxSteps while still invoking tools, request one concise tool-free wrap-up reply
+    // so the user always gets an explanation of what was changed instead of a generic fallback string.
+    if (
+      !useJsonMode &&
+      !finalReply &&
+      !loopTerminated &&
+      ctx.toolLog.length > 0 &&
+      !options?.signal?.aborted
+    ) {
+      try {
+        messages.push({
+          role: "user",
+          content:
+            "You have reached the tool step limit for this turn. Do NOT call any more tools. Write a concise, helpful reply to the user explaining what you changed, which items were resolved, and any remaining caveats.",
+        });
+        const wrapResp = await chatCompletionWithTools(cfg, messages, tools, {
+          maxTokens: 1500,
+          toolChoice: "none",
+          signal: options?.signal,
+          onReasoning: captureReasoning,
+          onTextDelta: options?.onTextDelta,
+          stream: Boolean(options?.onTextDelta),
+        });
+        accumulateUsage(wrapResp.usage);
+        finalReply = wrapResp.content.trim();
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        // Swallow proxy/provider errors on the optional wrap-up call so completed edits are never lost.
       }
     }
   }
@@ -547,6 +582,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       messages = stripImagesFromMessages(messages);
     }
 
+    let jsonLoopTerminated = false;
     for (let step = 0; step < maxSteps; step++) {
       if (options?.signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
@@ -647,7 +683,37 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         });
       }
 
-      if (shouldStop) break;
+      if (shouldStop) {
+        jsonLoopTerminated = true;
+        break;
+      }
+    }
+
+    if (
+      !finalReply &&
+      !jsonLoopTerminated &&
+      ctx.toolLog.length > 0 &&
+      !options?.signal?.aborted
+    ) {
+      try {
+        messages.push({
+          role: "user",
+          content:
+            'You have reached the tool step limit for this turn. Do NOT return any tool_calls. Return only {"final_reply": "..."} summarizing what you changed and any caveats.',
+        });
+        const wrapParsed = await chatCompletionJson<{ final_reply?: string; reply?: string }>(
+          cfg,
+          messages,
+          {
+            maxTokens: 1500,
+            signal: options?.signal,
+            onReasoning: captureReasoning,
+          }
+        );
+        finalReply = String(wrapParsed.final_reply || wrapParsed.reply || "").trim();
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+      }
     }
   }
 
@@ -724,11 +790,21 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     };
   }
 
+  const completedToolLabels = Array.from(
+    new Set(
+      ctx.toolLog
+        .filter((e) => e.ok && e.label && !/^Inspected\b/i.test(e.label))
+        .map((e) => e.label.trim())
+    )
+  ).slice(0, 4);
+  const toolSummarySuffix =
+    completedToolLabels.length > 0 ? ` (${completedToolLabels.join(" · ")})` : "";
+
   const defaultReply =
     ctx.branchForked
-      ? `Created branch "${ctx.branchForked}" with ${diff.hunks.length} timeline updates.`
+      ? `Created branch "${ctx.branchForked}" with ${diff.hunks.length} timeline updates${toolSummarySuffix}.`
       : diff.hunks.length > 0
-      ? `Prepared ${diff.hunks.length} timeline ${diff.hunks.length === 1 ? "change" : "changes"} using ${ctx.toolLog.length} tool ${ctx.toolLog.length === 1 ? "step" : "steps"}.`
+      ? `Prepared ${diff.hunks.length} timeline ${diff.hunks.length === 1 ? "change" : "changes"}${toolSummarySuffix}.`
       : ctx.highlights && ctx.highlights.length > 0
       ? `Found ${ctx.highlights.length} highlight moments on the timeline.`
       : "Completed your request.";
@@ -739,6 +815,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     proposed: ctx.timeline,
     diff,
     reply: finalReply || defaultReply,
+    replyIsFallback: !finalReply,
     thought: reasoningParts.join("\n\n").trim() || undefined,
     highlights: ctx.highlights,
     sourcedResources: ctx.sourcedResources.length > 0 ? ctx.sourcedResources : undefined,

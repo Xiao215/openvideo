@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import {
+  Camera,
   Crosshair,
   Maximize2,
   Minimize2,
@@ -78,7 +79,9 @@ interface PreviewCanvasProps {
   onAddPin?: (pin: SpatialPin) => void;
   onRemovePin?: (id: string) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
+  onResizeOverlay?: (overlayId: string, fontSize: number) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
+  onResizePip?: (clipId: string, scale: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
   onDropAssetOnStage?: (assetId: string) => void;
   onQuickPrompt?: (prompt: string) => void;
@@ -160,7 +163,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onAddPin,
     onRemovePin,
     onMoveOverlay,
+    onResizeOverlay,
     onMovePip,
+    onResizePip,
     onQuickUploadFiles,
     onDropAssetOnStage,
     onQuickPrompt,
@@ -186,6 +191,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{ id: string; x: number; y: number } | null>(null);
   const dragPipRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const resizeTargetRef = useRef<{
+    kind: "overlay" | "pip";
+    id: string;
+    startClientX: number;
+    baseValue: number;
+  } | null>(null);
+  const [snapGuides, setSnapGuides] = useState<{ x: number | null; y: number | null }>({
+    x: null,
+    y: null,
+  });
   const globeRendererRef = useRef<TravelGlobeRendererType | null>(null);
   const globeLoadingRef = useRef(false);
   const globeConfigSigRef = useRef<string>("");
@@ -1956,30 +1971,85 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
   };
 
+  const snapNormalizedCoord = (val: number, lo: number, hi: number): { snapped: number; guide: number | null } => {
+    const clamped = Math.min(hi, Math.max(lo, val));
+    const targets = [0.5, 0.1, 0.9, 0.333, 0.667];
+    for (const target of targets) {
+      if (Math.abs(clamped - target) <= 0.024) {
+        return { snapped: Math.round(target * 100) / 100, guide: target };
+      }
+    }
+    return { snapped: Math.round(clamped * 100) / 100, guide: null };
+  };
+
+  const handleGrabCoverPng = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const dataUrl = canvas.toDataURL("image/png");
+      const tc = formatTc(currentTime).replace(/[^0-9a-zA-Z_-]/g, "_");
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = `openvideo_cover_${tc}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: `Saved cover frame PNG at ${formatTc(currentTime)}`,
+        })
+      );
+    } catch {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: "Could not capture cover frame PNG",
+        })
+      );
+    }
+  };
+
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (draggingSplitRef.current) {
       setSplitPos(Math.min(0.92, Math.max(0.08, (e.clientX - rect.left) / rect.width)));
       return;
     }
+    const rz = resizeTargetRef.current;
+    if (rz) {
+      const dx = e.clientX - rz.startClientX;
+      if (rz.kind === "overlay" && onResizeOverlay) {
+        const nextSize = Math.round(Math.max(18, Math.min(110, rz.baseValue + dx * 0.28)));
+        onResizeOverlay(rz.id, nextSize);
+      } else if (rz.kind === "pip" && onResizePip) {
+        const nextScale = Math.round(Math.max(0.18, Math.min(0.85, rz.baseValue + dx / Math.max(160, rect.width))) * 100) / 100;
+        onResizePip(rz.id, nextScale);
+      }
+      return;
+    }
     const drag = dragOverlayRef.current;
     if (drag && onMoveOverlay) {
-      const nx = Math.round(Math.min(0.9, Math.max(0.1, (e.clientX - rect.left) / rect.width)) * 100) / 100;
-      const ny = Math.round(Math.min(0.9, Math.max(0.1, (e.clientY - rect.top) / rect.height)) * 100) / 100;
-      drag.x = nx;
-      drag.y = ny;
-      setLiveOverlayPos({ id: drag.id, x: nx, y: ny });
+      const rawX = (e.clientX - rect.left) / rect.width;
+      const rawY = (e.clientY - rect.top) / rect.height;
+      const sx = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.1, 0.9);
+      const sy = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawY)) * 100) / 100, guide: null } : snapNormalizedCoord(rawY, 0.1, 0.9);
+      drag.x = sx.snapped;
+      drag.y = sy.snapped;
+      setSnapGuides({ x: sx.guide, y: sy.guide });
+      setLiveOverlayPos({ id: drag.id, x: sx.snapped, y: sy.snapped });
       const hit = overlayHitsRef.current.find((b) => b.id === drag.id) ?? null;
       setHoveredOverlayBox(hit);
       return;
     }
     const pipDrag = dragPipRef.current;
     if (pipDrag && onMovePip) {
-      const nx = Math.round(Math.min(0.86, Math.max(0.14, (e.clientX - rect.left) / rect.width)) * 100) / 100;
-      const ny = Math.round(Math.min(0.86, Math.max(0.14, (e.clientY - rect.top) / rect.height)) * 100) / 100;
-      pipDrag.x = nx;
-      pipDrag.y = ny;
-      setLivePipPos({ id: pipDrag.id, x: nx, y: ny });
+      const rawX = (e.clientX - rect.left) / rect.width;
+      const rawY = (e.clientY - rect.top) / rect.height;
+      const sx = e.altKey ? { snapped: Math.round(Math.min(0.86, Math.max(0.14, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.14, 0.86);
+      const sy = e.altKey ? { snapped: Math.round(Math.min(0.86, Math.max(0.14, rawY)) * 100) / 100, guide: null } : snapNormalizedCoord(rawY, 0.14, 0.86);
+      pipDrag.x = sx.snapped;
+      pipDrag.y = sy.snapped;
+      setSnapGuides({ x: sx.guide, y: sy.guide });
+      setLivePipPos({ id: pipDrag.id, x: sx.snapped, y: sy.snapped });
       setHoveredPipBox(pipHitRef.current);
       return;
     }
@@ -2003,6 +2073,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
   const handleCanvasPointerUp = () => {
     draggingSplitRef.current = false;
+    resizeTargetRef.current = null;
+    setSnapGuides({ x: null, y: null });
     if (dragOverlayRef.current) {
       const finalDrag = dragOverlayRef.current;
       dragOverlayRef.current = null;
@@ -2178,10 +2250,27 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               </div>
             )}
 
+          {/* Magnetic WYSIWYG Center & Title-Safe Snap Guides */}
+          {snapGuides.x !== null && (
+            <div
+              className="canvas-snap-guide-v"
+              style={{ left: `${snapGuides.x * 100}%` }}
+              data-testid="canvas-snap-guide-x"
+            />
+          )}
+          {snapGuides.y !== null && (
+            <div
+              className="canvas-snap-guide-h"
+              style={{ top: `${snapGuides.y * 100}%` }}
+              data-testid="canvas-snap-guide-y"
+            />
+          )}
+
           {/* Direct Canvas Overlay / PiP Hover & Drag Bounding Guide */}
           {(hoveredOverlayBox || hoveredPipBox) && !pinMode && (() => {
             const box = hoveredOverlayBox || hoveredPipBox!;
             const isPipGuide = !hoveredOverlayBox && Boolean(hoveredPipBox);
+            const canResize = isPipGuide ? Boolean(onResizePip) : Boolean(onResizeOverlay);
             return (
               <div
                 className="canvas-overlay-guide"
@@ -2196,13 +2285,33 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               >
                 <span className="canvas-overlay-guide-pill">
                   {draggingPipId
-                    ? "Moving PiP…"
+                    ? "Moving PiP (⌥ free)…"
                     : isPipGuide
-                    ? "Drag PiP to reposition"
+                    ? "Drag PiP · Corner to resize"
                     : draggingOverlayId
-                    ? "Moving graphic…"
+                    ? "Moving graphic (⌥ free)…"
                     : "Drag to move · Double-click to edit"}
                 </span>
+                {canResize && (
+                  <div
+                    className="canvas-resize-corner"
+                    title={isPipGuide ? "Drag to resize PiP scale" : "Drag to resize text size"}
+                    data-testid="canvas-resize-handle"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      const baseVal = isPipGuide
+                        ? timeline?.video_clips.find((c) => c.id === box.id)?.motion.start_scale ?? 0.34
+                        : timeline?.overlays.find((o) => o.id === box.id)?.font_size ?? 44;
+                      resizeTargetRef.current = {
+                        kind: isPipGuide ? "pip" : "overlay",
+                        id: box.id,
+                        startClientX: e.clientX,
+                        baseValue: baseVal,
+                      };
+                      e.currentTarget.parentElement?.parentElement?.setPointerCapture?.(e.pointerId);
+                    }}
+                  />
+                )}
               </div>
             );
           })()}
@@ -2458,6 +2567,20 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             <div className="timecode">
               {formatTc(currentTime)} / {formatTc(totalDur)}
             </div>
+            <button
+              type="button"
+              className="transport-icon-btn"
+              disabled={
+                !timeline ||
+                (timeline.video_clips.length === 0 && timeline.overlays.length === 0)
+              }
+              onClick={handleGrabCoverPng}
+              title="Grab current frame as Cover Thumbnail PNG"
+              aria-label="Save cover thumbnail PNG"
+              data-testid="grab-cover-frame-btn"
+            >
+              <Camera size={13} />
+            </button>
             <button
               type="button"
               className={`transport-icon-btn preview-fullscreen-btn ${fullPage ? "active" : ""}`}

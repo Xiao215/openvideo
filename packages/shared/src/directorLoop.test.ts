@@ -1595,4 +1595,173 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
       total_tokens: 983,
     });
   });
+
+  it("requests a tool-free wrap-up summary when maxSteps is reached during tool execution", async () => {
+    resetNativeToolsSupportCache();
+    const proj = makeTestProject();
+    let callIdx = 0;
+    let sawToolChoiceNone = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      callIdx += 1;
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.tool_choice === "none") {
+        sawToolChoiceNone = true;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "Muted B-roll clip volume and added an opening lower-third title.",
+                },
+              },
+            ],
+            usage: { prompt_tokens: 300, completion_tokens: 20, total_tokens: 320 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      // First two steps (maxSteps: 2) both return tool calls so the loop hits maxSteps
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "call_cap_1",
+                      type: "function",
+                      function: {
+                        name: "edit_video_clips",
+                        arguments: JSON.stringify({
+                          ops: [{ op: "update", id: "c01", volume: 0 }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [
+                  {
+                    id: "call_cap_2",
+                    type: "function",
+                    function: {
+                      name: "run_timeline_linter",
+                      arguments: "{}",
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const res = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "test-cap-model" },
+      proj,
+      "Mute clip 1",
+      { start: 0, end: 12 },
+      null,
+      { autonomy: "autopilot", forceExecute: true, maxSteps: 2 }
+    );
+
+    expect(sawToolChoiceNone).toBe(true);
+    expect(res.mode).toBe("edit");
+    expect(res.reply).toBe("Muted B-roll clip volume and added an opening lower-third title.");
+    expect(res.replyIsFallback).toBe(false);
+    expect(res.diff.hunks.length).toBeGreaterThan(0);
+  });
+
+  it("falls back to descriptive tool-log summary when maxSteps wrap-up fails", async () => {
+    resetNativeToolsSupportCache();
+    const proj = makeTestProject();
+    let callIdx = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      callIdx += 1;
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.tool_choice === "none") {
+        return new Response("tool_choice none unsupported", { status: 400 });
+      }
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "call_fb_1",
+                      type: "function",
+                      function: {
+                        name: "edit_video_clips",
+                        arguments: JSON.stringify({ ops: [{ op: "update", id: "c01", volume: 0 }] }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [
+                  {
+                    id: "call_fb_2",
+                    type: "function",
+                    function: { name: "run_timeline_linter", arguments: "{}" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const res = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "test-cap-fb-model" },
+      proj,
+      "Mute clip 1",
+      { start: 0, end: 12 },
+      null,
+      { autonomy: "autopilot", forceExecute: true, maxSteps: 2 }
+    );
+
+    expect(res.mode).toBe("edit");
+    expect(res.replyIsFallback).toBe(true);
+    expect(res.reply).toContain("Edited 1 clip");
+    expect(res.diff.hunks.length).toBeGreaterThan(0);
+  });
 });

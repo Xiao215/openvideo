@@ -43,10 +43,14 @@ async function run() {
 
   const pageErrors = [];
   const consoleErrors = [];
+  const failedRequests = [];
 
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("response", (res) => {
+      if (res.status() >= 400) failedRequests.push(`${res.status()} ${res.url()}`);
+    });
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
@@ -54,22 +58,24 @@ async function run() {
     await page.goto(STUDIO_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
 
-    // Check live dBFS audio meter readout
+    // Check live dBFS audio meter readout & Cover Frame PNG button
     const dbText = await page.locator('[data-testid="transport-vu-db"]').textContent();
     assert.ok(dbText && (dbText.includes("dB") || dbText.includes("−∞")), `Unexpected dB readout: ${dbText}`);
-    console.log(`✓ Studio loaded cleanly with live dBFS meter (${dbText.trim()})`);
+    await page.locator('[data-testid="grab-cover-frame-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+    console.log(`✓ Studio loaded cleanly with live dBFS meter (${dbText.trim()}) & Cover PNG button`);
 
-    // Check Export modal & -14 LUFS mastering switch
+    // Check Export modal: -14 LUFS mastering switch + Export .srt button
     const exportBtn = page.getByRole("button", { name: /export/i }).first();
     await exportBtn.click();
     const loudnormToggle = page.locator('[data-testid="export-loudnorm-toggle"]');
     await loudnormToggle.waitFor({ state: "visible", timeout: 5_000 });
     assert.equal(await loudnormToggle.getAttribute("aria-checked"), "true");
+    await page.locator('[data-testid="export-srt-btn"]').waitFor({ state: "visible", timeout: 5_000 });
     await page.keyboard.press("Escape");
     await page.locator('[data-testid="export-loudnorm-toggle"]').waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
       await page.getByRole("button", { name: "Close modal" }).click();
     });
-    console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch verified ON by default");
+    console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch & Export .srt button verified");
 
     // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit
     const settingsBtn = page.locator('[title*="Settings"], [aria-label*="Settings"]').first();
@@ -106,7 +112,7 @@ async function run() {
     }
 
     assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
-    assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")}`);
+    assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")} | HTTP>=400: ${failedRequests.join("; ")}`);
     console.log("✓ 0 console errors & 0 uncaught page errors");
     console.log("\nALL E2E CHECKS PASSED!");
   } finally {
