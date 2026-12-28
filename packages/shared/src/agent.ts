@@ -1284,11 +1284,11 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * layout (for track 2 V2 clips): "full" (cutaway), "pip" (corner PiP), "split_left" | "split_right" | "split_top" | "split_bottom" (50/50 split-screen!)
   * color: {brightness: -0.25..0.25, contrast: 0.75..1.3, saturation: 0.6..1.4}
   * motion (works on BOTH photos AND videos!): "zoom_in"|"zoom_out"|"pan_left"|"pan_right" OR MotionSpec {start_scale,end_scale,start_x,start_y,end_x,end_y,easing}
-  * transition_in: "cut"|"crossfade"|"dip_black"|"slide_left"|"slide_up"|"wipe_right"|"zoom_in"|"flash_white"|"circle_open"|"radial"|"pixelize", transition_sec: 0.35-0.55
+  * transition_in: "cut"|"crossfade"|"dip_black"|"slide_left"|"slide_right"|"slide_up"|"slide_down"|"wipe_right"|"zoom_in"|"flash_white"|"circle_open"|"radial"|"pixelize"|"blur_dissolve"|"whip_pan", transition_sec: 0.35-0.55
 - Programmatic Motion Graphics & Bridging Micro-Animations:
-  * "kinetic_intro": Full-frame opening brand/logo animation (expanding geometric rings + corner brackets + elastic overshoot slam of text + subtext)
-  * "stinger_wipe": 0.7-1.0s 3-layer diagonal colored ribbon sweep across the cut (bridging stinger micro-animation + optional center bridge text!)
-  * "chapter_bumper": 1.4-2.2s full-width frosted chapter card with live filling progress rule bridging acts
+  * "kinetic_intro": Full-frame editorial opening title card with mask-revealed headline, hairline accent rule, and optional subtext
+  * "stinger_wipe": 0.7-1.0s multi-layer diagonal ribbon sweep across the cut (bridging stinger micro-animation + optional center bridge text!)
+  * "chapter_bumper": 1.4-2.2s clean editorial chapter card with animated accent rule bridging acts
   * "route_progress": Animated multi-node story roadmap bar (text separated by " · " or " -> ", e.g. "DAY · DUSK · NIGHT", animating glowing progress dot-to-dot!)
   * "viewfinder": Camera REC viewfinder HUD (corner brackets, pulsing red ● REC, live ticking timecode, lens info in text!)
   * "custom_canvas": UNIVERSAL PROGRAMMABLE MOTION-DESIGN ENGINE! Provide a crisp short label in "text" and set "render_code" to a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx).
@@ -1323,10 +1323,10 @@ RULES FOR "mode": "edit":
   "aspect_ratio": "16:9",
   "color_look": "natural",
   "letterbox": false,
-  "vignette": true,
-  "film_grain": 0.2,
+  "vignette": false,
+  "film_grain": 0,
   "chapter_bar": false,
-  "sound_fx": true,
+  "sound_fx": false,
   "voice_enhance": false,
   "video_clips": [...full updated video_clips...],
   "overlays": [...full updated overlays...],

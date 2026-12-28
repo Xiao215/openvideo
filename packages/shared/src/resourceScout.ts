@@ -129,7 +129,7 @@ export async function planResourceScoutTasks(
     {
       role: "system",
       content: `You are OpenVideo's Resource Scout Agent (素材搜寻专员).
-Your ONLY job is to decide whether the user wants to search/import EXTERNAL online media (BGM, SFX, stock B-roll video, archival/editorial photos, or download a clip/audio from a pasted URL) BEFORE the Video Director edits the timeline.
+Your ONLY job is to decide whether the user wants to search/import EXTERNAL online media (online video clips, photos, BGM, SFX, or download a clip/audio from a pasted URL) BEFORE the Video Director edits the timeline.
 
 RULES:
 1. If the user only asks to edit existing Media Bin assets or add code animations/text/effects without asking for new external music/footage/photos/URL clips, return {"shouldScout": false, "rationale": "...", "tasks": []}.
@@ -534,9 +534,12 @@ export interface SourcedQualityCheck {
   passed: boolean;
   hasWatermark: boolean;
   hasHeavyBars: boolean;
+  hasSubtleBars?: boolean;
   hasClutter?: boolean;
   matchesBrief: boolean;
   qualityScore: number;
+  visualCaption?: string;
+  lighting?: "dark" | "balanced" | "bright";
   reason: string;
 }
 
@@ -544,7 +547,8 @@ export interface SourcedQualityCheck {
  * Resource Scout Agent — Pass 3 (Strict High-Craft VLM Quality Gatekeeper):
  * Inspects actual downloaded keyframe(s) / thumbnail pixels BEFORE accepting a sourced video or photo.
  * Rejects stock watermarks, heavy letterbox/pillarbox bars, burnt-in subtitles, messy HUD/UI clutter,
- * blurry/over-compressed captures, or off-topic clips so only cinema-grade footage lands in the cut!
+ * blurry/over-compressed captures, or off-topic clips — AND captures a concise visual caption,
+ * lighting tag, and subtle-letterbox flag in the exact same VLM call (zero extra latency/cost).
  */
 export async function inspectSourcedAssetQuality(
   cfg: OpenAiConfig,
@@ -559,6 +563,7 @@ export async function inspectSourcedAssetQuality(
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      hasSubtleBars: false,
       hasClutter: false,
       matchesBrief: true,
       qualityScore: 7,
@@ -577,12 +582,15 @@ Hold a HIGH broadcast/cinema bar — reject mediocre, blurry, cluttered, or off-
 Check EVERY frame carefully:
 1. "hasWatermark": true if ANY stock agency watermark/logo/slate/ID appears ANYWHERE (VideoHive, Envato, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Alamy, iStock, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, or black production slates).
 2. "hasHeavyBars": true if thick black letterbox/pillarbox bars waste >20% of the frame.
-3. "hasClutter": true if large burnt-in subtitles/captions, distracting YouTube/clickbait text overlays, OR cluttered game HUD/minimap/health-bars/menus ruin the frame when clean scenic/cinematic visuals are needed (dialogue/cutscene subtitles at bottom of an official cutscene are fine only if a story cutscene was explicitly requested).
-4. "qualityScore": 1-10 (9-10 = crisp cinema-grade composition, lighting & sharpness; 7-8 = clean solid HD footage; <=6 = blurry, pixelated, heavy compression, dark/blank frame, awkward amateur framing, or dull).
-5. "matchesBrief": true ONLY if the visual genuinely depicts "${expectedRole}" AND fits the OVERALL USER BRIEF. If the user asked for a specific named game, film, anime, product, or place and this clip is clearly unrelated real-world stock footage from somewhere else, you MUST set "matchesBrief": false!
+3. "hasSubtleBars": true (while "hasHeavyBars" is false) if thin cinema letterbox bars (~8-18% top/bottom) are baked into the frame.
+4. "hasClutter": true if large burnt-in subtitles/captions, distracting YouTube/clickbait text overlays, OR cluttered game HUD/minimap/health-bars/menus ruin the frame when clean scenic/cinematic visuals are needed (dialogue/cutscene subtitles at bottom of an official cutscene are fine only if a story cutscene was explicitly requested).
+5. "qualityScore": 1-10 (9-10 = crisp cinema-grade composition, lighting & sharpness; 7-8 = clean solid HD footage; <=6 = blurry, pixelated, heavy compression, dark/blank frame, awkward amateur framing, or dull).
+6. "matchesBrief": true ONLY if the visual genuinely depicts "${expectedRole}" AND fits the OVERALL USER BRIEF. If the user asked for a specific named game, film, anime, product, or place and this clip is clearly unrelated real-world stock footage from somewhere else, you MUST set "matchesBrief": false!
+7. "lighting": "dark" | "balanced" | "bright" describing the dominant frame luminance/mood.
+8. "visualCaption": one concise factual sentence (max 24 words) describing what is visibly on screen (subject, setting, framing, action) so the video editor knows exactly what this clip shows.
 
 Return ONLY valid JSON:
-{"hasWatermark": false, "hasHeavyBars": false, "hasClutter": false, "matchesBrief": true, "qualityScore": 8, "reason": "Crisp high-craft footage matching brief"}`,
+{"hasWatermark": false, "hasHeavyBars": false, "hasSubtleBars": false, "hasClutter": false, "matchesBrief": true, "qualityScore": 8, "lighting": "balanced", "visualCaption": "Wide aerial shot of misty coastal cliffs at sunset with warm golden light.", "reason": "Crisp high-craft footage matching brief"}`,
     },
   ];
   for (const b64 of framesBase64.slice(0, 2)) {
@@ -596,28 +604,47 @@ Return ONLY valid JSON:
     const raw = await chatCompletionJson<{
       hasWatermark?: boolean;
       hasHeavyBars?: boolean;
+      hasSubtleBars?: boolean;
       hasClutter?: boolean;
       matchesBrief?: boolean;
       qualityScore?: number;
+      lighting?: string;
+      visualCaption?: string;
       reason?: string;
     }>(cfg, [{ role: "user", content: parts }], {
       modelOverride: cfg.visionModel || cfg.model,
-      maxTokens: 260,
+      maxTokens: 320,
       signal,
     });
     const hasWatermark = Boolean(raw.hasWatermark);
     const hasHeavyBars = Boolean(raw.hasHeavyBars);
+    const hasSubtleBars = !hasHeavyBars && Boolean(raw.hasSubtleBars);
     const hasClutter = Boolean(raw.hasClutter);
     const matchesBrief = raw.matchesBrief !== false;
     const qualityScore = Math.max(1, Math.min(10, Math.round(Number(raw.qualityScore) || 7)));
+    const lighting: "dark" | "balanced" | "bright" | undefined =
+      raw.lighting === "dark" || raw.lighting === "balanced" || raw.lighting === "bright"
+        ? raw.lighting
+        : raw.lighting === "moody"
+        ? "dark"
+        : raw.lighting === "neutral"
+        ? "balanced"
+        : undefined;
+    const visualCaption =
+      typeof raw.visualCaption === "string" && raw.visualCaption.trim().length > 0
+        ? raw.visualCaption.trim().slice(0, 180)
+        : undefined;
     const passed = !hasWatermark && !hasHeavyBars && !hasClutter && matchesBrief && qualityScore >= 7;
     return {
       passed,
       hasWatermark,
       hasHeavyBars,
+      hasSubtleBars,
       hasClutter,
       matchesBrief,
       qualityScore,
+      lighting,
+      visualCaption,
       reason: String(
         raw.reason ||
           (hasWatermark
@@ -638,6 +665,7 @@ Return ONLY valid JSON:
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      hasSubtleBars: false,
       hasClutter: false,
       matchesBrief: true,
       qualityScore: 7,

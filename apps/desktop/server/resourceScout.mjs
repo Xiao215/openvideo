@@ -116,19 +116,34 @@ async function searchOpenverseAudio(query, isSfx, limit = 6) {
   }
 }
 
+const NON_PHOTO_GRAPHICS_RE =
+  /\b(logo|icon|coat\s+of\s+arms|flag\s+of|seal\s+of|locator\s+map|diagram|flowchart|schematic|infographic|clipart|vector\s+icon|screenshot|screen\s+shot|meme|watermark|banner\s+ad|qr\s*code)\b/i;
+
+function wantsNonPhotoGraphic(query) {
+  return /\b(flag|seal|logo|coat of arms|emblem|map|diagram|chart|screenshot|ui|interface|poster|blueprint)\b/i.test(
+    String(query || "")
+  );
+}
+
 async function searchOpenverseImages(query, orientation = "landscape", limit = 6) {
   try {
     const aspect = orientation === "portrait" ? "&aspect_ratio=tall" : "&aspect_ratio=wide";
-    const u = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}${aspect}&page_size=${Math.min(14, limit * 2)}`;
+    const u = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}${aspect}&page_size=${Math.min(18, limit * 3)}`;
     const data = await fetchJsonWithTimeout(u, {}, 8000);
     const results = Array.isArray(data.results) ? data.results : [];
+    const allowGraphic = wantsNonPhotoGraphic(query);
     return results
       .filter((r) => {
         if (!r || typeof r.url !== "string" || !r.url.startsWith("http")) return false;
         const w = Number(r.width) || 0;
         const h = Number(r.height) || 0;
-        if (w < 640 || h < 400) return false;
-        if (/\.svg(\?|$)/i.test(r.url)) return false;
+        if (orientation === "portrait") {
+          if (w < 640 || h < 720) return false;
+        } else {
+          if (w < 960 || h < 540) return false;
+        }
+        if (/\.(svg|gif|ico|bmp)(\?|$)/i.test(r.url)) return false;
+        if (!allowGraphic && NON_PHOTO_GRAPHICS_RE.test(`${r.title || ""} ${r.url}`)) return false;
         return true;
       })
       .slice(0, limit)
@@ -156,7 +171,7 @@ async function searchWikimediaImages(query, limit = 6) {
     const u =
       "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=" +
       encodeURIComponent(q) +
-      `&gsrlimit=${Math.min(12, limit * 2)}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=1600&format=json`;
+      `&gsrlimit=${Math.min(16, limit * 3)}&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=1600&format=json`;
     return fetchJsonWithTimeout(u, {}, 7500);
   };
   try {
@@ -165,6 +180,7 @@ async function searchWikimediaImages(query, limit = 6) {
       await new Promise((r) => setTimeout(r, 450));
       data = await runOnce(query);
     }
+    const allowGraphic = wantsNonPhotoGraphic(query);
     const pages = Object.values(data?.query?.pages || {});
     return pages
       .map((p) => {
@@ -174,12 +190,13 @@ async function searchWikimediaImages(query, limit = 6) {
         if (!/^image\/(jpeg|png|webp)$/i.test(mime)) return null;
         const w = Number(info.width) || 0;
         const h = Number(info.height) || 0;
-        if (w < 700 || h < 450) return null;
+        if (!((w >= 960 && h >= 540) || (w >= 640 && h >= 640))) return null;
         const cleanTitle = String(p.title || "")
           .replace(/^File:/i, "")
           .replace(/\.[a-z0-9]+$/i, "")
           .replace(/_/g, " ")
           .trim();
+        if (!allowGraphic && NON_PHOTO_GRAPHICS_RE.test(cleanTitle)) return null;
         const lic = info.extmetadata?.LicenseShortName?.value || "Wikimedia Commons";
         const artist = String(info.extmetadata?.Artist?.value || "")
           .replace(/<[^>]+>/g, "")
@@ -337,12 +354,14 @@ async function searchFlickrPublicPhotos(query, limit = 6) {
     if (items.length === 0 && rawTags.length === 1) {
       items = await fetchTags([rawTags[0]]);
     }
+    const allowGraphic = wantsNonPhotoGraphic(query);
     const out = [];
     const seen = new Set();
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const mUrl = it?.media?.m;
       if (typeof mUrl !== "string" || !mUrl.startsWith("http")) continue;
+      if (!allowGraphic && NON_PHOTO_GRAPHICS_RE.test(String(it.title || ""))) continue;
       // Upgrade _m.jpg (240px) -> _b.jpg (1024px high-res)
       const hiUrl = mUrl.replace(/_m\.jpg$/i, "_b.jpg");
       if (seen.has(hiUrl)) continue;
@@ -844,8 +863,79 @@ export async function fetchCandidateThumbnailsDataUrls(urls = []) {
   return out;
 }
 
-async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stock_broll") {
+export const BGM_AUDIO_CAP_SEC = 150;
+
+/**
+ * Score a YouTube search entry by subject fidelity, production craft (views + verified/official),
+ * low-craft noise filtering, and orientation match (landscape penalizes Shorts; portrait welcomes vertical/Shorts).
+ */
+export function scoreYouTubeCandidate(
+  e,
+  { qTokens = [], isNamedSubject = false, orientation = "landscape" } = {}
+) {
+  const isPortrait = orientation === "portrait";
+  const lowCraftNoiseRe = isPortrait
+    ? /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated/i
+    : /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated|shorts?\b/i;
+  const pureBrollRe =
+    /\b(?:4k|8k|uhd|hdr|60fps|cinematic|timelapse|time[\s-]?lapse|scenic|aerial|drone|ambient|film|relaxing)\b/i;
+  const cleanSubjectMediaRe =
+    /\b(?:cutscene|trailer|teaser|showcase|scenery|cinematic|no\s*commentary|official|ost|theme|4k|8k|uhd|60fps|hdr|all\s*cutscenes)\b/i;
+  const portraitSignalRe = /\b(?:shorts?|vertical|9[:x]16|portrait)\b/i;
+
+  const title = String(e?.title || "").toLowerCase();
+  const uploader = String(e?.uploader || e?.channel || "").toLowerCase();
+  const entryUrl = String(e?.url || e?.webpage_url || "").toLowerCase();
+  const meta = `${title} ${uploader}`;
+  let sc = 0;
+  let matchedTokens = 0;
+  for (const tok of qTokens) {
+    if (meta.includes(tok)) {
+      sc += isNamedSubject ? 44 : 28;
+      matchedTokens++;
+    }
+  }
+  if (isNamedSubject && qTokens.length >= 2 && matchedTokens >= Math.min(2, qTokens.length)) {
+    sc += 34;
+  }
+  // High-craft production signals: view popularity & verified/official channels
+  const views = Number(e?.view_count) || 0;
+  if (views >= 10_000) {
+    sc += Math.min(36, Math.log10(views) * 5.2);
+  } else if (views > 0 && views < 1_000) {
+    sc -= 18;
+  }
+  if (e?.channel_is_verified || /\bofficial\b/i.test(uploader)) {
+    sc += 22;
+  }
+  if (isNamedSubject) {
+    if (cleanSubjectMediaRe.test(title)) sc += 20;
+    // Penalize unrelated real-world stock/drone clips on named-subject queries
+    if (/\b(stock\s*footage|royalty\s*free|dji\s*phantom|mavic)\b/i.test(title)) sc -= 35;
+  } else {
+    if (pureBrollRe.test(title)) sc += 20;
+  }
+  if (isPortrait) {
+    if (portraitSignalRe.test(title) || entryUrl.includes("/shorts/")) sc += 18;
+  } else if (entryUrl.includes("/shorts/")) {
+    sc -= 40;
+  }
+  if (lowCraftNoiseRe.test(title)) sc -= 46;
+  const dur = Number(e?.duration) || 0;
+  if (dur >= 15 && dur <= 360) sc += 12;
+  else if (dur > 1200) sc -= 12;
+  return sc;
+}
+
+async function searchYouTubeWithYtDlp(
+  query,
+  kind,
+  limit = 6,
+  searchMode = "stock_broll",
+  orientation = "landscape"
+) {
   const isNamedSubject = searchMode === "named_subject";
+  const isPortrait = orientation === "portrait";
   const runSearch = async (qStr) => {
     let suffix = "";
     if (kind === "audio_bgm") {
@@ -857,8 +947,12 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
     } else if (kind === "audio_sfx") {
       suffix = "sound effect";
     } else if (!isNamedSubject) {
-      // "4k cinematic" avoids low-effort "FREE STOCK B-ROLL" drone spam while surfacing high-craft cinematography
-      suffix = /\b(4k|8k|cinematic|hdr|timelapse|aerial)\b/i.test(qStr) ? "" : "4k cinematic";
+      if (isPortrait) {
+        suffix = /\b(vertical|portrait|shorts?|9[:x]16)\b/i.test(qStr) ? "" : "4k vertical";
+      } else {
+        // "4k cinematic" avoids low-effort "FREE STOCK B-ROLL" drone spam while surfacing high-craft cinematography
+        suffix = /\b(4k|8k|cinematic|hdr|timelapse|aerial)\b/i.test(qStr) ? "" : "4k cinematic";
+      }
     }
     const finalQuery = suffix ? `${qStr} ${suffix}` : qStr;
     const searchExpr = `ytsearch${Math.min(16, limit + 10)}:${finalQuery}`;
@@ -914,12 +1008,6 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
             "instrumental",
           ].includes(t)
       );
-    const lowCraftNoiseRe =
-      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated|shorts?\b/i;
-    const pureBrollRe =
-      /\b(?:4k|8k|uhd|hdr|60fps|cinematic|timelapse|time[\s-]?lapse|scenic|aerial|drone|ambient|film|relaxing)\b/i;
-    const cleanSubjectMediaRe =
-      /\b(?:cutscene|trailer|teaser|showcase|scenery|cinematic|no\s*commentary|official|ost|theme|4k|8k|uhd|60fps|hdr|all\s*cutscenes)\b/i;
 
     const filtered = entries.filter((e) => {
       if (!e || !e.id) return false;
@@ -939,47 +1027,11 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
     });
 
     if (kind === "video" || kind === "audio_bgm" || isNamedSubject) {
-      filtered.sort((a, b) => {
-        const scoreEntry = (e) => {
-          const title = String(e.title || "").toLowerCase();
-          const uploader = String(e.uploader || e.channel || "").toLowerCase();
-          const meta = `${title} ${uploader}`;
-          let sc = 0;
-          let matchedTokens = 0;
-          for (const tok of qTokens) {
-            if (meta.includes(tok)) {
-              sc += isNamedSubject ? 44 : 28;
-              matchedTokens++;
-            }
-          }
-          if (isNamedSubject && qTokens.length >= 2 && matchedTokens >= Math.min(2, qTokens.length)) {
-            sc += 34;
-          }
-          // High-craft production signals: view popularity & verified/official channels
-          const views = Number(e.view_count) || 0;
-          if (views >= 10_000) {
-            sc += Math.min(36, Math.log10(views) * 5.2);
-          } else if (views > 0 && views < 1_000) {
-            sc -= 18;
-          }
-          if (e.channel_is_verified || /\bofficial\b/i.test(uploader)) {
-            sc += 22;
-          }
-          if (isNamedSubject) {
-            if (cleanSubjectMediaRe.test(title)) sc += 20;
-            // Penalize unrelated real-world stock/drone clips on named-subject queries
-            if (/\b(stock\s*footage|royalty\s*free|dji\s*phantom|mavic)\b/i.test(title)) sc -= 35;
-          } else {
-            if (pureBrollRe.test(title)) sc += 20;
-          }
-          if (lowCraftNoiseRe.test(title)) sc -= 46;
-          const dur = Number(e.duration) || 0;
-          if (dur >= 15 && dur <= 360) sc += 12;
-          else if (dur > 1200) sc -= 12;
-          return sc;
-        };
-        return scoreEntry(b) - scoreEntry(a);
-      });
+      filtered.sort(
+        (a, b) =>
+          scoreYouTubeCandidate(b, { qTokens, isNamedSubject, orientation }) -
+          scoreYouTubeCandidate(a, { qTokens, isNamedSubject, orientation })
+      );
     }
 
     return filtered
@@ -1007,7 +1059,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
           // Leave clipStartSec/clipEndSec undefined for auto-scouted videos so importOnlineResource
           // picks the exact best chapter / Most-Replayed heatmap moment instead of blind 4s..18s!
           clipStartSec: isAudio ? 0 : undefined,
-          clipEndSec: isAudio && dur > 90 ? 75 : undefined,
+          clipEndSec: isAudio && dur > BGM_AUDIO_CAP_SEC + 5 ? BGM_AUDIO_CAP_SEC : undefined,
           viewCount: views,
           channelVerified: verified || undefined,
           tags: [isAudio ? "bgm" : isNamedSubject ? "subject" : "cinematic", "youtube"],
@@ -1087,7 +1139,7 @@ export async function searchOnlineResources({
     // Named-subject video: skip generic stock agencies (Pexels/Pixabay) so authentic subject footage is never crowded out
     batches = await Promise.all([
       wantsSpace ? searchNasaVideos(q, 4) : Promise.resolve([]),
-      searchYouTubeWithYtDlp(q, "video", cap, "named_subject"),
+      searchYouTubeWithYtDlp(q, "video", cap, "named_subject", orientation),
     ]);
   } else {
     // Generic scenic/lifestyle video B-roll
@@ -1095,7 +1147,7 @@ export async function searchOnlineResources({
       wantsSpace ? searchNasaVideos(q, 4) : Promise.resolve([]),
       searchPexels(q, "video", orientation, pexelsKey, Math.ceil(cap * 0.5)),
       searchPixabay(q, "video", pixabayKey, Math.ceil(cap * 0.5)),
-      searchYouTubeWithYtDlp(q, "video", cap, "stock_broll"),
+      searchYouTubeWithYtDlp(q, "video", cap, "stock_broll", orientation),
     ]);
   }
 
@@ -1301,8 +1353,8 @@ export async function importOnlineResource({
       if (hasRange) {
         args.push("--download-sections", `*${formatSectionTime(clipStart)}-${formatSectionTime(clipEnd)}`);
       } else {
-        // Cap anonymous YouTube audio downloads at 75s directly (skipping slow extra --dump-json roundtrip)
-        args.push("--download-sections", "*0:00-1:15");
+        // Cap anonymous YouTube audio downloads at 150s (2m30s) so 90-150s edits never loop awkwardly
+        args.push("--download-sections", "*0:00-2:30");
       }
       args.push("--", cleanUrl);
       try {

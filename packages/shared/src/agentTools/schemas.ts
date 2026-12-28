@@ -1171,7 +1171,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "scout_online_media",
         description:
-          "Search and import online video clips, archival/reference photos, background music (BGM), or sound effects (SFX) into the Media Bin when the user asks for media that isn't in their local project yet. Supports BOTH generic scenic B-roll (search_mode='stock_broll') AND specific named subjects such as games, films, shows, software/products, landmarks, or historical events (search_mode='named_subject'). NEVER replace a specific named subject with unrelated generic stock proxies — keep the exact subject name verbatim in query and set search_mode='named_subject'. Returns newly imported asset_ids you can immediately place on the timeline.",
+          "Search and import online video clips, archival/reference photos, background music (BGM), or sound effects (SFX) into the Media Bin when the user asks for media that isn't in their local project yet. Supports BOTH generic scenic B-roll (search_mode='stock_broll') AND specific named subjects such as games, films, shows, software/products, landmarks, or historical events (search_mode='named_subject'). Prefer kind='video' for dynamic scenes or named media subjects (reserve kind='photo' for archival/editorial stills, static portraits, or explicit photo requests). NEVER replace a specific named subject with unrelated generic stock proxies — keep the exact subject name verbatim in query and set search_mode='named_subject'. Returns newly imported asset_ids (with visual_caption and lighting tags) you can immediately place on the timeline.",
         parameters: {
           type: "object",
           properties: {

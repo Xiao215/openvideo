@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error ESM server module tested directly by Vitest
-import { chooseSmartClipWindow, inferResourceSearchMode } from "./resourceScout.mjs";
+import {
+  BGM_AUDIO_CAP_SEC,
+  chooseSmartClipWindow,
+  inferResourceSearchMode,
+  scoreYouTubeCandidate,
+} from "./resourceScout.mjs";
 
 describe("Server Resource Scout search mode inference & smart clip slicing", () => {
   it("distinguishes named_subject vs stock_broll cleanly across genres and respects explicit overrides", () => {
@@ -68,5 +73,34 @@ describe("Server Resource Scout search mode inference & smart clip slicing", () 
     const shortWin = chooseSmartClipWindow({ duration: 15 }, "", 16);
     expect(shortWin.startSec).toBe(0);
     expect(shortWin.endSec).toBe(15);
+  });
+
+  it("caps BGM audio at 150s and scores YouTube candidates with orientation awareness", () => {
+    expect(BGM_AUDIO_CAP_SEC).toBe(150);
+
+    const shortsEntry = {
+      title: "Neon Tokyo Rain Walk #shorts",
+      uploader: "StreetWalker",
+      url: "https://www.youtube.com/shorts/abc123",
+      view_count: 150_000,
+      duration: 30,
+    };
+    const wideEntry = {
+      title: "Neon Tokyo Rain Walk 4K Cinematic",
+      uploader: "StreetWalker",
+      url: "https://www.youtube.com/watch?v=xyz789",
+      view_count: 150_000,
+      duration: 180,
+    };
+    const optsBase = { qTokens: ["tokyo", "rain"], isNamedSubject: false };
+
+    // Landscape heavily penalizes vertical Shorts
+    const landShorts = scoreYouTubeCandidate(shortsEntry, { ...optsBase, orientation: "landscape" });
+    const landWide = scoreYouTubeCandidate(wideEntry, { ...optsBase, orientation: "landscape" });
+    expect(landWide).toBeGreaterThan(landShorts + 60);
+
+    // Portrait welcomes vertical/Shorts instead of penalizing them
+    const portShorts = scoreYouTubeCandidate(shortsEntry, { ...optsBase, orientation: "portrait" });
+    expect(portShorts).toBeGreaterThan(landShorts + 80);
   });
 });

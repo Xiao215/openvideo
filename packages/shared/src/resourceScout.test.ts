@@ -179,4 +179,47 @@ describe("Entity-Aware Resource Scout Ranker", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("extracts visualCaption, normalized lighting, and hasSubtleBars in the same VLM QC pass", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  hasWatermark: false,
+                  hasHeavyBars: false,
+                  hasSubtleBars: true,
+                  hasClutter: false,
+                  matchesBrief: true,
+                  qualityScore: 9,
+                  lighting: "moody",
+                  visualCaption: "Wide slow-motion shot of neon street reflections after rain.",
+                  reason: "Crisp cinema-grade night footage",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+    );
+
+    try {
+      const qc = await inspectSourcedAssetQuality(
+        DUMMY_CFG,
+        { id: "v02", filename: "night_rain.mp4", kind: "video" },
+        ["FRAME_B64"],
+        "Rainy street establishing shot"
+      );
+      expect(qc.passed).toBe(true);
+      expect(qc.qualityScore).toBe(9);
+      expect(qc.hasSubtleBars).toBe(true);
+      expect(qc.lighting).toBe("dark");
+      expect(qc.visualCaption).toBe("Wide slow-motion shot of neon street reflections after rain.");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

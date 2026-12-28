@@ -3745,13 +3745,50 @@ export default function App() {
                     let latestProj = shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
                       ? projectRef.current
                       : projForHost;
-                    const imported: SourcedResourceSummary[] = [];
-                    const notes: string[] = [];
                     const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
                     const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
-                    for (const t of tasks) {
-                      if (controller.signal.aborted) break;
-                      if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
+
+                    // Deduplicate URLs across already-imported Media Bin assets AND concurrent tasks in this batch
+                    const normUrl = (u?: string | null) =>
+                      String(u || "")
+                        .trim()
+                        .toLowerCase()
+                        .replace(/\/+$/, "");
+                    const claimedUrls = new Set<string>();
+                    for (const a of latestProj.assets) {
+                      const existingUrl = normUrl(a.attribution?.url);
+                      if (existingUrl) claimedUrls.add(existingUrl);
+                    }
+                    const isUrlClaimed = (c: { downloadUrl?: string; pageUrl?: string }) => {
+                      const d = normUrl(c.downloadUrl);
+                      const p = normUrl(c.pageUrl);
+                      return Boolean((d && claimedUrls.has(d)) || (p && claimedUrls.has(p)));
+                    };
+                    const claimCandidateUrls = (c: { downloadUrl?: string; pageUrl?: string }) => {
+                      const d = normUrl(c.downloadUrl);
+                      const p = normUrl(c.pageUrl);
+                      if (d) claimedUrls.add(d);
+                      if (p) claimedUrls.add(p);
+                    };
+
+                    // Serialize projectRef mutations so parallel downloads never overwrite each other's assets
+                    let mutationQueue: Promise<void> = Promise.resolve();
+                    const enqueueProjectMutation = (fn: () => Promise<void>): Promise<void> => {
+                      const next = mutationQueue.then(fn, fn);
+                      mutationQueue = next.catch(() => {});
+                      return next;
+                    };
+
+                    const taskResults: Array<{
+                      imported?: SourcedResourceSummary;
+                      notes: string[];
+                    }> = tasks.map(() => ({ notes: [] }));
+
+                    const processTask = async (taskIdx: number) => {
+                      const t = tasks[taskIdx]!;
+                      const bucket = taskResults[taskIdx]!;
+                      if (controller.signal.aborted) return;
+                      if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
                       try {
                         let activeQuery = t.query;
                         let activeMode: "stock_broll" | "named_subject" | "auto" =
@@ -3766,8 +3803,8 @@ export default function App() {
                           pixabayKey,
                         });
                         if (searchRes.candidates.length === 0) {
-                          notes.push(`No matching online candidates found for "${activeQuery}".`);
-                          continue;
+                          bucket.notes.push(`No matching online candidates found for "${activeQuery}".`);
+                          return;
                         }
                         const buildRankTask = (qStr: string, modeVal: "stock_broll" | "named_subject" | undefined) => ({
                           kind: t.kind,
@@ -3790,18 +3827,19 @@ export default function App() {
                             ? searchRes.searchMode
                             : t.search_mode;
                         const isVisualTask = t.kind === "video" || t.kind === "photo";
+                        // Prefer unused candidates first when ranking so sibling tasks never converge on the same clip
+                        const freshCands1 = searchRes.candidates.filter((c) => !isUrlClaimed(c));
+                        const rankPool1 = freshCands1.length > 0 ? freshCands1 : searchRes.candidates;
                         const thumbs1 =
                           isVisualTask && aiConnected
                             ? await fetchCandidateThumbnails(
-                                searchRes.candidates
-                                  .slice(0, 6)
-                                  .map((c) => c.thumbnailUrl || "")
+                                rankPool1.slice(0, 6).map((c) => c.thumbnailUrl || "")
                               )
                             : undefined;
                         let picked = await selectBestResourceCandidate(
                           aiConfig,
                           buildRankTask(activeQuery, resolvedMode1),
-                          searchRes.candidates,
+                          rankPool1,
                           controller.signal,
                           prompt,
                           thumbs1
@@ -3830,18 +3868,18 @@ export default function App() {
                             pixabayKey,
                           });
                           if (searchRes.candidates.length > 0) {
+                            const freshCands2 = searchRes.candidates.filter((c) => !isUrlClaimed(c));
+                            const rankPool2 = freshCands2.length > 0 ? freshCands2 : searchRes.candidates;
                             const thumbs2 =
                               isVisualTask && aiConnected
                                 ? await fetchCandidateThumbnails(
-                                    searchRes.candidates
-                                      .slice(0, 6)
-                                      .map((c) => c.thumbnailUrl || "")
+                                    rankPool2.slice(0, 6).map((c) => c.thumbnailUrl || "")
                                   )
                                 : undefined;
                             picked = await selectBestResourceCandidate(
                               aiConfig,
                               buildRankTask(activeQuery, "named_subject"),
-                              searchRes.candidates,
+                              rankPool2,
                               controller.signal,
                               prompt,
                               thumbs2
@@ -3854,22 +3892,44 @@ export default function App() {
                           opThinking.reasoning(
                             `Skipped "${t.role}" (${why}) — avoided importing unrelated footage.`
                           );
-                          notes.push(
+                          bucket.notes.push(
                             `No authentic online footage matched "${t.query}" (${why}). Consider pasting a direct YouTube/Bilibili URL or uploading local clips.`
                           );
-                          continue;
+                          return;
                         }
 
-                        const tryOrder = [picked.best, ...picked.alternates.slice(0, 2)];
+                        const rawOrder = [
+                          picked.best,
+                          ...picked.alternates,
+                          ...searchRes.candidates.filter(
+                            (c) =>
+                              c.id !== picked!.best!.id &&
+                              !picked!.alternates.some((a) => a.id === c.id)
+                          ),
+                        ];
+                        // Claim up to 3 unused candidates atomically before downloading so parallel workers never duplicate
+                        const tryOrder = rawOrder.filter((c) => !isUrlClaimed(c)).slice(0, 3);
+                        if (tryOrder.length === 0) {
+                          bucket.notes.push(
+                            `Skipped duplicate download for "${t.role}" — matching clip already in Media Bin.`
+                          );
+                          return;
+                        }
+
                         let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
                         let chosenCand = tryOrder[0]!;
                         let qcReason = picked.reason || "Best match for role";
+                        let qcVisualCaption: string | undefined;
+                        let qcLighting: "dark" | "balanced" | "bright" | undefined;
+                        let qcHasSubtleBars = false;
                         const rejectedIds = new Set<string>();
 
                         for (let ci = 0; ci < tryOrder.length; ci++) {
                           const cand = tryOrder[ci]!;
                           if (controller.signal.aborted) break;
                           if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
+                          if (isUrlClaimed(cand)) continue;
+                          claimCandidateUrls(cand);
                           opThinking.step(`Scouting: downloading "${cand.title.slice(0, 30)}"...`);
                           try {
                             const attempt = await importOnlineResource({
@@ -3886,7 +3946,7 @@ export default function App() {
                               roleHint: `${t.role} ${activeQuery}`,
                             });
 
-                            // VLM Watermark & Subject-Relevance Gatekeeper (skips near-black fade-in frames!)
+                            // VLM Watermark, Clutter, Subject-Relevance Gatekeeper + Zero-Extra-Cost Visual Captioning!
                             if (
                               aiConnected &&
                               (attempt.asset.kind === "video" || attempt.asset.kind === "photo")
@@ -3938,10 +3998,12 @@ export default function App() {
                                     projectDir: targetDir,
                                     assetId: attempt.asset.id,
                                   });
-                                  const liveAfterRm = projectRef.current;
-                                  if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
-                                    latestProj = removeAssetFromProject(liveAfterRm, attempt.asset.id);
-                                  }
+                                  await enqueueProjectMutation(async () => {
+                                    const liveAfterRm = projectRef.current;
+                                    if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
+                                      latestProj = removeAssetFromProject(liveAfterRm, attempt.asset.id);
+                                    }
+                                  });
                                 } catch {
                                   // non-fatal cleanup
                                 }
@@ -3950,6 +4012,9 @@ export default function App() {
                               qcReason = qc.passed
                                 ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
                                 : qc.reason;
+                              qcVisualCaption = qc.visualCaption;
+                              qcLighting = qc.lighting;
+                              qcHasSubtleBars = Boolean(qc.hasSubtleBars);
                             }
 
                             importedResult = attempt;
@@ -3961,39 +4026,87 @@ export default function App() {
                         }
 
                         if (!importedResult?.asset) {
-                          notes.push(`No clean watermark-free candidate passed QC for "${t.query}".`);
-                          continue;
+                          bucket.notes.push(
+                            `No clean watermark-free candidate passed QC for "${t.query}".`
+                          );
+                          return;
                         }
-                        const liveProj = projectRef.current;
-                        if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) break;
-                        latestProj = {
-                          ...liveProj,
-                          assets: appendAssetIfMissing(liveProj.assets, importedResult.asset),
+
+                        // Enrich asset signals with zero-extra-cost VLM visual caption, lighting & subtle letterbox tag
+                        const enrichedAsset: MediaAsset = {
+                          ...importedResult.asset,
+                          signals: {
+                            ...importedResult.asset.signals,
+                            visual_caption:
+                              qcVisualCaption || importedResult.asset.signals.visual_caption,
+                            lighting: qcLighting ?? importedResult.asset.signals.lighting,
+                            visual_indexed:
+                              Boolean(qcVisualCaption) || importedResult.asset.signals.visual_indexed,
+                            tags: qcHasSubtleBars
+                              ? Array.from(
+                                  new Set([...(importedResult.asset.signals.tags || []), "letterboxed"])
+                                )
+                              : importedResult.asset.signals.tags,
+                          },
                         };
-                        await persistProject(latestProj, false);
+
+                        await enqueueProjectMutation(async () => {
+                          const liveProj = projectRef.current;
+                          if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
+                          latestProj = {
+                            ...liveProj,
+                            assets: appendAssetIfMissing(liveProj.assets, enrichedAsset),
+                          };
+                          await persistProject(latestProj, false);
+                        });
+
                         const remainingAlts = searchRes.candidates
                           .filter((c) => c.id !== chosenCand.id && !rejectedIds.has(c.id))
                           .slice(0, 3);
-                        imported.push({
-                          assetId: importedResult.asset.id,
+                        bucket.imported = {
+                          assetId: enrichedAsset.id,
                           kind: chosenCand.kind,
                           role: t.role,
                           title: chosenCand.title,
                           source: chosenCand.source,
                           license: chosenCand.license,
                           reason: qcReason,
+                          visualCaption: qcVisualCaption,
+                          lighting: qcLighting,
+                          hasSubtleBars: qcHasSubtleBars || undefined,
                           thumbnailUrl: chosenCand.thumbnailUrl,
-                          durationSec: importedResult.asset.duration_sec,
+                          durationSec: enrichedAsset.duration_sec,
                           alternates: remainingAlts,
-                        });
-                        notes.push(
-                          `Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s) for "${t.role}".`
+                        };
+                        bucket.notes.push(
+                          `Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s) for "${t.role}"${qcVisualCaption ? ` — ${qcVisualCaption}` : ""}${qcHasSubtleBars ? " [subtle cinema letterbox bars]" : ""}.`
                         );
                       } catch (err) {
-                        notes.push(
+                        bucket.notes.push(
                           `Scout failed for "${t.query}": ${err instanceof Error ? err.message : String(err)}`
                         );
                       }
+                    };
+
+                    // Bounded concurrency (up to 3 tasks in flight) for 2-3x faster multi-clip scouting
+                    let nextIdx = 0;
+                    const workerCount = Math.min(3, Math.max(1, tasks.length));
+                    await Promise.all(
+                      Array.from({ length: workerCount }, async () => {
+                        while (!controller.signal.aborted) {
+                          const idx = nextIdx++;
+                          if (idx >= tasks.length) break;
+                          await processTask(idx);
+                        }
+                      })
+                    );
+                    await mutationQueue;
+
+                    const imported: SourcedResourceSummary[] = [];
+                    const notes: string[] = [];
+                    for (const r of taskResults) {
+                      if (r.imported) imported.push(r.imported);
+                      notes.push(...r.notes);
                     }
                     return { project: latestProj, imported, notes };
                   }
@@ -6005,6 +6118,9 @@ export default function App() {
           let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
           let finalCand = chosen;
           let qcReason = grp.recommendedReason || "User-selected pick";
+          let qcVisualCaption: string | undefined;
+          let qcLighting: "dark" | "balanced" | "bright" | undefined;
+          let qcHasSubtleBars = false;
 
           for (let ci = 0; ci < tryOrder.length; ci++) {
             const cand = tryOrder[ci]!;
@@ -6023,17 +6139,21 @@ export default function App() {
                 pageUrl: cand.pageUrl,
                 startSec: cand.clipStartSec,
                 endSec: cand.clipEndSec,
+                roleHint: `${grp.role} ${grp.query}`,
               });
 
               if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
-                opThinking.step(`Checking "${cand.title.slice(0, 26)}" for watermarks...`);
+                opThinking.step(`Checking "${cand.title.slice(0, 26)}" for quality...`);
+                const allKfs = attempt.asset.keyframes ?? [];
+                const visibleKfs = allKfs.filter(
+                  (kf) => kf.thumb_path && (kf.brightness ?? 0.5) >= 0.04
+                );
+                const kfPool = visibleKfs.length > 0 ? visibleKfs : allKfs;
                 const framePaths =
-                  attempt.asset.kind === "video" && (attempt.asset.keyframes?.length ?? 0) > 0
+                  attempt.asset.kind === "video" && kfPool.length > 0
                     ? [
-                        attempt.asset.keyframes![0]!.thumb_path,
-                        attempt.asset.keyframes![
-                          Math.min(2, attempt.asset.keyframes!.length - 1)
-                        ]!.thumb_path,
+                        kfPool[0]!.thumb_path,
+                        kfPool[Math.min(2, kfPool.length - 1)]!.thumb_path,
                       ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
                     : attempt.asset.thumb_path
                     ? [attempt.asset.thumb_path]
@@ -6070,6 +6190,9 @@ export default function App() {
                   continue;
                 }
                 qcReason = `QC ${qc.qualityScore}/10 · ${qc.reason}`;
+                qcVisualCaption = qc.visualCaption;
+                qcLighting = qc.lighting;
+                qcHasSubtleBars = Boolean(qc.hasSubtleBars);
               }
 
               importedResult = attempt;
@@ -6083,29 +6206,47 @@ export default function App() {
           if (importedResult?.asset) {
             const liveProj = projectRef.current;
             if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
+            const enrichedAsset: MediaAsset = {
+              ...importedResult.asset,
+              signals: {
+                ...importedResult.asset.signals,
+                visual_caption: qcVisualCaption || importedResult.asset.signals.visual_caption,
+                lighting: qcLighting ?? importedResult.asset.signals.lighting,
+                visual_indexed:
+                  Boolean(qcVisualCaption) || importedResult.asset.signals.visual_indexed,
+                tags: qcHasSubtleBars
+                  ? Array.from(
+                      new Set([...(importedResult.asset.signals.tags || []), "letterboxed"])
+                    )
+                  : importedResult.asset.signals.tags,
+              },
+            };
             workingProjInit = {
               ...liveProj,
-              assets: appendAssetIfMissing(liveProj.assets, importedResult.asset),
+              assets: appendAssetIfMissing(liveProj.assets, enrichedAsset),
             };
             await persistProject(workingProjInit, false);
             const creditText = formatAssetAttribution(
-              importedResult.asset,
+              enrichedAsset,
               isZh ? "zh" : "en"
             );
             sourcedResources.push({
-              assetId: importedResult.asset.id,
+              assetId: enrichedAsset.id,
               kind: finalCand.kind,
               role: grp.role,
               title: finalCand.title,
               source: finalCand.source,
               license: finalCand.license,
               reason: qcReason,
+              visualCaption: qcVisualCaption,
+              lighting: qcLighting,
+              hasSubtleBars: qcHasSubtleBars || undefined,
               thumbnailUrl: finalCand.thumbnailUrl,
-              durationSec: importedResult.asset.duration_sec,
+              durationSec: enrichedAsset.duration_sec,
               alternates: grp.candidates.filter((c) => c.id !== finalCand.id).slice(0, 3),
             });
             scoutNotes.push(
-              `- Imported ${importedResult.asset.id} (${importedResult.asset.kind}, ${importedResult.asset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
+              `- Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${qcVisualCaption ? ` — visual: ${qcVisualCaption}` : ""}${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
             );
           }
         }

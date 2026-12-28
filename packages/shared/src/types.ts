@@ -710,6 +710,9 @@ export interface SourcedResourceSummary {
   source: string;
   license: string;
   reason?: string;
+  visualCaption?: string;
+  lighting?: "dark" | "balanced" | "bright";
+  hasSubtleBars?: boolean;
   thumbnailUrl?: string;
   durationSec?: number;
   alternates?: ResourceCandidate[];
