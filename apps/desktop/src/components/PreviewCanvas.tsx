@@ -1716,11 +1716,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         off.width = capW;
         off.height = capH;
 
-        // Composite a crisp HD 2x2 Contact Sheet so small PiP typography & shadows stay razor-sharp for the VLM Critic!
-        const cols = 2;
-        const rows = Math.max(1, Math.ceil(moments.length / 2));
-        const tileW = isVert ? 360 : 720;
-        const tileH = isVert ? 640 : 405;
+        // Composite a crisp HD 2x2 / 3x2 / 3x3 Contact Sheet so typography, framing & multi-act flow stay sharp for the VLM Critic!
+        const cols = moments.length <= 4 ? 2 : 3;
+        const rows = Math.max(1, Math.ceil(moments.length / cols));
+        const tileW = isVert ? (cols === 2 ? 360 : 300) : cols === 2 ? 720 : 520;
+        const tileH = isVert ? (cols === 2 ? 640 : 534) : cols === 2 ? 405 : 292;
         const gap = 8;
         const sheet = document.createElement("canvas");
         sheet.width = cols * tileW + (cols + 1) * gap;

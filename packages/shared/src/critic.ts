@@ -18,11 +18,10 @@ export interface InspectionMoment {
 }
 
 /**
- * Pick 4 strategic timestamps to render and visually inspect.
- * - If a recent diff added/edited a `custom_canvas` or kinetic overlay, samples 4 moments
- *   spanning that overlay so the VLM critic sees true temporal motion progression (t0 -> t1 -> t2 -> t3).
- * - If the timeline features a 3D scene (e.g. Travel Globe), inspects Intro, Early Journey, Mid Flight, and Outro.
- * - Otherwise inspects Hook, Early/Graphic beat, Mid Peak, and Closing shot.
+ * Pick 4–9 strategic timestamps to render and visually inspect, scaling dynamically with video length & complexity:
+ * - Short/4-scene timelines: 4 crisp frames (2x2 contact sheet).
+ * - Medium multi-clip/multi-scene videos (>=35s with >=6 clips or >=5 hero graphics): 6 frames (3x2).
+ * - Long multi-clip videos (>=75s with >=9 clips or >=7 hero graphics): 9 frames (3x3) so late acts are never blind!
  */
 export function pickInspectionTimestamps(
   timeline: Timeline,
@@ -32,6 +31,10 @@ export function pickInspectionTimestamps(
   const total = Math.max(0.5, timelineDuration(timeline));
   const clampT = (t: number) =>
     Math.round(Math.max(0.1, Math.min(total - 0.1, t)) * 100) / 100;
+  const v1Clips = timeline.video_clips
+    .filter((c) => c.track === 1 && !c.is_adjustment_layer)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
 
   // 1. Check if a custom_canvas or newly changed overlay is the hero of this edit
   const changedOverlayIds = new Set(
@@ -73,32 +76,37 @@ export function pickInspectionTimestamps(
     );
     const stingerOvs = customOverlays.filter((o) => isStinger(o));
 
-    // Spread 4 inspection slots evenly across ALL hero scenes (e.g. Scene 1, 2, 3, 4 across the full video!)
+    const targetSlots =
+      total >= 75 && (heroCards.length >= 7 || v1Clips.length >= 9)
+        ? 9
+        : total >= 35 && (heroCards.length >= 5 || v1Clips.length >= 6)
+        ? 6
+        : 4;
+
+    // Spread inspection slots evenly across ALL hero scenes across the full video!
     const prioritized: Array<{ ov: Timeline["overlays"][number]; frac: number }> = [];
-    if (heroCards.length <= 4) {
+    if (heroCards.length <= targetSlots) {
       for (const ov of heroCards) {
         prioritized.push({ ov, frac: 0.58 });
       }
     } else {
-      const pickedIndices = new Set<number>([
-        0,
-        Math.floor((heroCards.length - 1) / 3),
-        Math.floor(((heroCards.length - 1) * 2) / 3),
-        heroCards.length - 1,
-      ]);
+      const pickedIndices = new Set<number>();
+      for (let i = 0; i < targetSlots; i++) {
+        pickedIndices.add(Math.round((i * (heroCards.length - 1)) / Math.max(1, targetSlots - 1)));
+      }
       for (const idx of Array.from(pickedIndices).sort((a, b) => a - b)) {
         prioritized.push({ ov: heroCards[idx]!, frac: 0.58 });
       }
     }
-    if (prioritized.length < 4 && stingerOvs.length > 0) {
+    if (prioritized.length < targetSlots && stingerOvs.length > 0) {
       prioritized.push({ ov: stingerOvs[0]!, frac: 0.5 });
     }
-    if (prioritized.length < 4 && ambientOvs.length > 0) {
+    if (prioritized.length < targetSlots && ambientOvs.length > 0) {
       prioritized.push({ ov: ambientOvs[0]!, frac: 0.25 });
     }
     prioritized.sort((a, b) => a.ov.timeline_start - b.ov.timeline_start);
 
-    // Deduplicate overlapping overlay midpoints so all 4 review panels inspect genuinely distinct moments!
+    // Deduplicate overlapping overlay midpoints so every review panel inspects a genuinely distinct moment!
     const deduped: InspectionMoment[] = [];
     for (const { ov, frac } of prioritized) {
       const t = clampT(ov.timeline_start + ov.duration * frac);
@@ -109,21 +117,20 @@ export function pickInspectionTimestamps(
           ? `Scene ${deduped.length + 1}: ${ov.text.trim().slice(0, 22)}`
           : `Scene ${deduped.length + 1}`,
       });
-      if (deduped.length >= 4) break;
+      if (deduped.length >= targetSlots) break;
     }
 
-    // Backfill any remaining slots (up to 4) with well-spaced moments across the full timeline
-    if (deduped.length < 4 && total >= 3) {
-      const fallbacks: Array<[number, string]> = [
-        [clampT(Math.min(1.2, total * 0.08)), "Opening Hook"],
-        [clampT(total * 0.36), "Early Beat"],
-        [clampT(total * 0.66), "Mid Peak"],
-        [clampT(total * 0.9), "Closing Beat"],
-      ];
-      for (const [ft, flabel] of fallbacks) {
-        if (deduped.length >= 4) break;
+    // Backfill any remaining slots with evenly distributed moments (preferring uncovered V1 clips!)
+    if (deduped.length < targetSlots && total >= 3) {
+      for (let i = 0; i < targetSlots && deduped.length < targetSlots; i++) {
+        const frac = 0.08 + (0.84 * i) / Math.max(1, targetSlots - 1);
+        const ft = clampT(total * frac);
         if (deduped.some((m) => Math.abs(m.timeSec - ft) < 0.9)) continue;
-        deduped.push({ timeSec: ft, label: flabel });
+        const hitClip = v1Clips.find((c) => ft >= c.timeline_start && ft <= c.timeline_start + c.duration);
+        deduped.push({
+          timeSec: ft,
+          label: hitClip?.label ? `Shot: ${hitClip.label.slice(0, 18)}` : `Beat ${deduped.length + 1}`,
+        });
       }
       deduped.sort((a, b) => a.timeSec - b.timeSec);
     }
@@ -184,7 +191,29 @@ export function pickInspectionTimestamps(
     ];
   }
 
-  // 3. General timeline: sample Hook, Early Graphic/Transition, Mid Peak, Closing
+  // 3. General footage-driven timeline: scale 4 -> 6 -> 9 slots across distinct clips so long cuts are fully inspected!
+  const targetGeneralSlots =
+    total >= 75 && v1Clips.length >= 9
+      ? 9
+      : total >= 35 && v1Clips.length >= 6
+      ? 6
+      : 4;
+
+  if (targetGeneralSlots > 4 && v1Clips.length >= targetGeneralSlots) {
+    const picks: InspectionMoment[] = [];
+    for (let i = 0; i < targetGeneralSlots; i++) {
+      const cIdx = Math.round((i * (v1Clips.length - 1)) / (targetGeneralSlots - 1));
+      const c = v1Clips[cIdx]!;
+      const t = clampT(c.timeline_start + Math.min(c.duration * 0.5, Math.max(0.4, c.duration * 0.45)));
+      if (picks.some((p) => Math.abs(p.timeSec - t) < 0.9)) continue;
+      picks.push({
+        timeSec: t,
+        label: c.label ? `Shot ${i + 1}: ${c.label.slice(0, 18)}` : `Shot ${i + 1}`,
+      });
+    }
+    if (picks.length >= 4) return picks.sort((a, b) => a.timeSec - b.timeSec);
+  }
+
   const firstOverlay = timeline.overlays[0];
   const earlyT = firstOverlay
     ? clampT(firstOverlay.timeline_start + firstOverlay.duration * 0.5)
@@ -238,11 +267,14 @@ export function isHeroSceneOverlay(o: Timeline["overlays"][number]): boolean {
 }
 
 /**
- * Deterministic timeline table pairing every hero graphic scene `[start..end]` with
- * every overlapping spoken subtitle cue so the Reviewer can immediately spot semantic
- * page-vs-narration mismatches across the entire video (not just 4 sampled frames).
+ * Deterministic timeline table pairing BOTH hero graphic scenes AND V1 video shots
+ * with every overlapping spoken subtitle cue so the Reviewer catches semantic visual-vs-narration
+ * mismatches on slide explainers AND footage-driven vlogs/documentaries alike!
  */
-export function buildSceneCaptionAlignmentSummary(timeline: Timeline): string {
+export function buildSceneCaptionAlignmentSummary(
+  timeline: Timeline,
+  assets: MediaAsset[] = []
+): string {
   const subs = timeline.overlays
     .filter(isSubtitleOverlay)
     .slice()
@@ -252,44 +284,282 @@ export function buildSceneCaptionAlignmentSummary(timeline: Timeline): string {
     .slice()
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
-  if (subs.length === 0 || scenes.length === 0) return "";
+  if (subs.length === 0) return "";
 
   const lines: string[] = [];
-  for (const sc of scenes) {
-    const scStart = sc.timeline_start;
-    const scEnd = sc.timeline_start + sc.duration;
-    const overlapping = subs.filter((sub) => {
-      const subStart = sub.timeline_start;
-      const subEnd = sub.timeline_start + sub.duration;
-      const overlap = Math.min(scEnd, subEnd) - Math.max(scStart, subStart);
-      return overlap >= 0.35;
-    });
-    const label = (sc.text || sc.id).replace(/\s+/g, " ").slice(0, 42);
-    lines.push(`- Scene ${sc.id} "${label}" [${scStart.toFixed(1)}s..${scEnd.toFixed(1)}s]:`);
-    if (overlapping.length === 0) {
-      lines.push(`    (no spoken caption active during this scene)`);
-    } else {
-      for (const sub of overlapping) {
+  if (scenes.length > 0) {
+    for (const sc of scenes) {
+      const scStart = sc.timeline_start;
+      const scEnd = sc.timeline_start + sc.duration;
+      const overlapping = subs.filter((sub) => {
         const subStart = sub.timeline_start;
         const subEnd = sub.timeline_start + sub.duration;
-        const splitFlag =
-          subStart < scStart - 0.8 || subEnd > scEnd + 0.8 ? " [BOUNDARY SPLIT]" : "";
-        lines.push(
-          `    · [${subStart.toFixed(1)}s..${subEnd.toFixed(1)}s] "${(sub.text || "").replace(/\s+/g, " ").slice(0, 64)}"${splitFlag}`
-        );
+        const overlap = Math.min(scEnd, subEnd) - Math.max(scStart, subStart);
+        return overlap >= 0.35;
+      });
+      const label = (sc.text || sc.id).replace(/\s+/g, " ").slice(0, 42);
+      lines.push(`- Scene ${sc.id} "${label}" [${scStart.toFixed(1)}s..${scEnd.toFixed(1)}s]:`);
+      if (overlapping.length === 0) {
+        lines.push(`    (no spoken caption active during this scene)`);
+      } else {
+        for (const sub of overlapping) {
+          const subStart = sub.timeline_start;
+          const subEnd = sub.timeline_start + sub.duration;
+          const splitFlag =
+            subStart < scStart - 0.8 || subEnd > scEnd + 0.8 ? " [BOUNDARY SPLIT]" : "";
+          lines.push(
+            `    · [${subStart.toFixed(1)}s..${subEnd.toFixed(1)}s] "${(sub.text || "").replace(/\s+/g, " ").slice(0, 64)}"${splitFlag}`
+          );
+        }
+      }
+    }
+
+    const maxSceneEnd = Math.max(...scenes.map((s) => s.timeline_start + s.duration));
+    const maxSubEnd = Math.max(...subs.map((s) => s.timeline_start + s.duration));
+    if (maxSubEnd - maxSceneEnd > 2.2) {
+      lines.push(
+        `! TIMELINE TAIL DRIFT: Last hero scene ends at ${maxSceneEnd.toFixed(1)}s while spoken captions continue until ${maxSubEnd.toFixed(1)}s (${(maxSubEnd - maxSceneEnd).toFixed(1)}s uncovered tail — likely unwarped scene durations vs real TTS duration!).`
+      );
+    }
+  } else {
+    // Footage-driven cut (V1 clips + narration, no custom_canvas slides): pair V1 visual shots against spoken captions!
+    const v1 = timeline.video_clips
+      .filter((c) => c.track === 1 && !c.is_adjustment_layer)
+      .slice()
+      .sort((a, b) => a.timeline_start - b.timeline_start);
+    for (const c of v1.slice(0, 24)) {
+      const cStart = c.timeline_start;
+      const cEnd = c.timeline_start + c.duration;
+      const overlapping = subs.filter((sub) => {
+        const overlap = Math.min(cEnd, sub.timeline_start + sub.duration) - Math.max(cStart, sub.timeline_start);
+        return overlap >= 0.35;
+      });
+      if (overlapping.length === 0) continue;
+      const asset = assetById(assets, c.asset_id);
+      const visDesc = (asset?.signals.visual_caption || c.label || asset?.filename || c.asset_id)
+        .replace(/\s+/g, " ")
+        .slice(0, 56);
+      const spokenJoined = overlapping
+        .map((s) => (s.text || "").replace(/\s+/g, " ").slice(0, 48))
+        .join(" / ");
+      lines.push(
+        `- V1 ${c.id} [${cStart.toFixed(1)}s..${cEnd.toFixed(1)}s] visual="${visDesc}" <-> speech="${spokenJoined.slice(0, 120)}"`
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Compact Editorial Pacing & Shot-Flow Ledger so the Critic sees the ENTIRE V1/V2 cut rhythm,
+ * transitions, shot scale/role variety, lighting continuity, and beat-drop sync (not just overlays!).
+ */
+export function buildEditorialFlowSummary(timeline: Timeline, assets: MediaAsset[]): string {
+  const v1 = timeline.video_clips
+    .filter((c) => c.track === 1 && !c.is_adjustment_layer)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const v2 = timeline.video_clips
+    .filter((c) => c.track >= 2 && !c.is_adjustment_layer)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  if (v1.length === 0 && v2.length === 0) return "";
+
+  const canvasOrient =
+    timeline.width > timeline.height * 1.05
+      ? "landscape"
+      : timeline.height > timeline.width * 1.05
+      ? "portrait"
+      : "square";
+  const durs = v1.map((c) => c.duration);
+  const avgDur = durs.length > 0 ? durs.reduce((a, b) => a + b, 0) / durs.length : 0;
+  const minDur = durs.length > 0 ? Math.min(...durs) : 0;
+  const maxDur = durs.length > 0 ? Math.max(...durs) : 0;
+
+  // Check beat alignment of V1 cuts against A2 BGM beats when available
+  const bgm = timeline.audio_clips.find((a) => a.track === 2);
+  const bgmAsset = bgm ? assetById(assets, bgm.asset_id) : undefined;
+  const beats = bgmAsset?.signals.beats ?? [];
+  let beatAlignedCuts = 0;
+  if (beats.length > 0 && v1.length > 1) {
+    for (let i = 1; i < v1.length; i++) {
+      const cutT = v1[i]!.timeline_start;
+      if (beats.some((b) => Math.abs(b - cutT) <= 0.16)) beatAlignedCuts++;
+    }
+  }
+
+  const lines: string[] = [
+    `V1 Rhythm: ${v1.length} clips, avg ${avgDur.toFixed(1)}s (min ${minDur.toFixed(1)}s, max ${maxDur.toFixed(1)}s), canvas=${canvasOrient}${
+      beats.length > 0 && v1.length > 1
+        ? `, beat-synced cuts=${beatAlignedCuts}/${v1.length - 1}`
+        : ""
+    }${v2.length > 0 ? `, V2+ layers=${v2.length}` : ""}`,
+  ];
+
+  for (const c of v1.slice(0, 24)) {
+    const a = assetById(assets, c.asset_id);
+    const metaParts: string[] = [];
+    if (a?.signals.editorial_role) metaParts.push(a.signals.editorial_role);
+    if (a?.signals.shot_scale) metaParts.push(a.signals.shot_scale);
+    if (a?.signals.lighting) metaParts.push(a.signals.lighting);
+    if (a?.signals.orientation && a.signals.orientation !== canvasOrient) {
+      metaParts.push(`ORIENT_MISMATCH:${a.signals.orientation}`);
+    }
+    if (typeof a?.signals.camera_stability === "number" && a.signals.camera_stability < 45 && !c.stabilize) {
+      metaParts.push(`SHAKY(${Math.round(a.signals.camera_stability)})`);
+    }
+    const tr = c.transition_in && c.transition_in !== "cut" ? ` tr=${c.transition_in}` : "";
+    const spd = c.speed_ramp?.points?.length ? " ramp" : c.speed !== 1 ? ` ${c.speed}x` : "";
+    lines.push(
+      `- ${c.id} [${c.timeline_start.toFixed(1)}s..${(c.timeline_start + c.duration).toFixed(1)}s, ${c.duration.toFixed(1)}s] ${c.asset_id} S${a?.signals.scene_group ?? 0}${tr}${spd}${
+        metaParts.length ? ` (${metaParts.join(", ")})` : ""
+      } "${(c.label || a?.filename || c.asset_id).slice(0, 32)}"`
+    );
+  }
+  return lines.join("\n");
+}
+
+const GIMMICKY_TRANSITIONS = new Set([
+  "pixelize",
+  "radial",
+  "circle_open",
+  "wipe_right",
+  "flash_white",
+  "slide_up",
+  "slide_left",
+]);
+
+/**
+ * Deterministic Editorial Pacing, Shot-Flow & Overlay Legibility Auditor:
+ * catches reading-speed overload, same-region graphic collisions, jump-cut scene repetition,
+ * gimmicky transition spam, and unstabilized shaky footage without relying on 4 sampled stills!
+ */
+export function auditEditorialPacingAndOverlays(
+  timeline: Timeline,
+  assets: MediaAsset[]
+): VisualCritiqueIssue[] {
+  const issues: VisualCritiqueIssue[] = [];
+
+  // 1. Reading-speed legibility check on text/title/lower_third overlays
+  for (const ov of timeline.overlays) {
+    if (isSubtitleOverlay(ov) || ov.kind === "stinger_wipe" || ov.kind === "viewfinder") continue;
+    const rawText = `${ov.text || ""} ${ov.subtext || ""}`.trim();
+    if (!rawText) continue;
+    const cjkChars = (rawText.match(/[\u4e00-\u9fff]/g) ?? []).length;
+    const latinWords = rawText
+      .replace(/[\u4e00-\u9fff]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean).length;
+    const effectiveWords = latinWords + cjkChars * 0.6;
+    if (effectiveWords >= 6 && ov.duration > 0) {
+      const wps = effectiveWords / ov.duration;
+      if (wps > 5.5) {
+        issues.push({
+          severity: "high",
+          timestamp_sec: Math.round(ov.timeline_start * 100) / 100,
+          axis: "pacing_flow",
+          observation: `Overlay ${ov.id} ("${ov.text.slice(0, 28)}") shows ~${Math.round(effectiveWords)} words in only ${ov.duration.toFixed(1)}s (${wps.toFixed(1)} wps — too fast to read).`,
+          fix_directive: `Extend ${ov.id} duration to at least ${Math.ceil(effectiveWords / 3.5)}s or tighten the copy to <=5 concise words.`,
+        });
       }
     }
   }
 
-  const maxSceneEnd = Math.max(...scenes.map((s) => s.timeline_start + s.duration));
-  const maxSubEnd = Math.max(...subs.map((s) => s.timeline_start + s.duration));
-  if (maxSubEnd - maxSceneEnd > 2.2) {
-    lines.push(
-      `! TIMELINE TAIL DRIFT: Last hero scene ends at ${maxSceneEnd.toFixed(1)}s while spoken captions continue until ${maxSubEnd.toFixed(1)}s (${(maxSubEnd - maxSceneEnd).toFixed(1)}s uncovered tail — likely unwarped scene durations vs real TTS duration!).`
-    );
+  // 2. Same-region simultaneous non-subtitle overlay collision check
+  const nonSub = timeline.overlays
+    .filter((o) => !isSubtitleOverlay(o) && o.kind !== "custom_canvas")
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  for (let i = 0; i < nonSub.length; i++) {
+    for (let j = i + 1; j < nonSub.length; j++) {
+      const a = nonSub[i]!;
+      const b = nonSub[j]!;
+      if (b.timeline_start >= a.timeline_start + a.duration - 0.15) break;
+      const dist = Math.hypot((a.x ?? 0.5) - (b.x ?? 0.5), (a.y ?? 0.5) - (b.y ?? 0.5));
+      if (dist < 0.14) {
+        issues.push({
+          severity: "high",
+          timestamp_sec: Math.round(b.timeline_start * 100) / 100,
+          axis: "composition",
+          observation: `Overlays ${a.id} and ${b.id} overlap simultaneously at nearly identical coordinates (${(b.x ?? 0.5).toFixed(2)}, ${(b.y ?? 0.5).toFixed(2)}).`,
+          fix_directive: `Separate ${a.id} and ${b.id} in time or vertically reposition one into an open safe margin.`,
+        });
+      }
+    }
   }
 
-  return lines.join("\n");
+  // 3. Adjacent same-scene_group jump cuts & gimmicky transition spam on V1
+  const v1 = timeline.video_clips
+    .filter((c) => c.track === 1 && !c.is_adjustment_layer)
+    .slice()
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  let consecutiveSameScene = 0;
+  let firstSameSceneT = 0;
+  let gimmickyCount = 0;
+  let firstGimmickT = 0;
+  const shakyUnstabilized: Array<{ id: string; t: number }> = [];
+
+  for (let i = 0; i < v1.length; i++) {
+    const cur = v1[i]!;
+    const curAsset = assetById(assets, cur.asset_id);
+    if (cur.transition_in && GIMMICKY_TRANSITIONS.has(cur.transition_in)) {
+      if (gimmickyCount === 0) firstGimmickT = cur.timeline_start;
+      gimmickyCount++;
+    }
+    if (
+      typeof curAsset?.signals.camera_stability === "number" &&
+      curAsset.signals.camera_stability < 45 &&
+      !cur.stabilize
+    ) {
+      shakyUnstabilized.push({ id: cur.id, t: cur.timeline_start });
+    }
+    if (i > 0) {
+      const prev = v1[i - 1]!;
+      const prevAsset = assetById(assets, prev.asset_id);
+      if (
+        prevAsset &&
+        curAsset &&
+        prevAsset.id !== curAsset.id &&
+        prevAsset.signals.scene_group > 0 &&
+        prevAsset.signals.scene_group === curAsset.signals.scene_group
+      ) {
+        if (consecutiveSameScene === 0) firstSameSceneT = cur.timeline_start;
+        consecutiveSameScene++;
+      }
+    }
+  }
+
+  if (consecutiveSameScene >= 2) {
+    issues.push({
+      severity: "polish",
+      timestamp_sec: Math.round(firstSameSceneT * 100) / 100,
+      axis: "pacing_flow",
+      observation: `${consecutiveSameScene} consecutive V1 cuts jump between shots from the same scene_group, creating visual jump-cut monotony.`,
+      fix_directive: `Interleave contrasting shot scales or distinct scene_groups between repeated angles via edit_video_clips.`,
+    });
+  }
+  if (gimmickyCount >= 4 && v1.length > 0 && gimmickyCount / v1.length > 0.45) {
+    issues.push({
+      severity: "high",
+      timestamp_sec: Math.round(firstGimmickT * 100) / 100,
+      axis: "pacing_flow",
+      observation: `${gimmickyCount} of ${v1.length} cuts use flashy transitions (wipe/pixelize/radial/flash), breaking editorial restraint.`,
+      fix_directive: `Replace most transitions with clean 'cut' or subtle 'crossfade' (0.35s) via edit_video_clips, reserving 1–2 accents for chapter shifts.`,
+    });
+  }
+  if (shakyUnstabilized.length > 0) {
+    const ids = shakyUnstabilized.slice(0, 4).map((x) => x.id).join(", ");
+    issues.push({
+      severity: "polish",
+      timestamp_sec: Math.round(shakyUnstabilized[0]!.t * 100) / 100,
+      axis: "motion_flow",
+      observation: `Handheld clips (${ids}) have low measured camera stability (<45/100) with stabilization disabled.`,
+      fix_directive: `Enable stabilize: true via edit_video_clips on ${ids} to smooth handheld camera shake.`,
+    });
+  }
+
+  return issues;
 }
 
 /**
@@ -485,7 +755,9 @@ export function buildAudioMixSummary(timeline: Timeline, assets: MediaAsset[]): 
     lines.push(
       `- A${au.track} ${au.id} "${asset?.filename ?? au.asset_id}" [${au.timeline_start.toFixed(1)}s..${(
         au.timeline_start + au.duration
-      ).toFixed(1)}s] vol=${Math.round(au.volume * 100)}% duck=${au.duck_under_speech ? "on" : "off"}${
+      ).toFixed(1)}s] vol=${Math.round(au.volume * 100)}% fade=${(au.fade_in || 0).toFixed(1)}s/${(au.fade_out || 0).toFixed(1)}s duck=${au.duck_under_speech ? "on" : "off"}${
+        asset?.signals.bgm_has_vocals ? " [VOCAL_BGM]" : ""
+      }${asset?.signals.audio_mood ? ` mood=${asset.signals.audio_mood}` : ""}${
         trackMuted ? " [TRACK MUTED]" : ""
       }`
     );
@@ -569,20 +841,42 @@ export function auditAudioMix(timeline: Timeline, assets: MediaAsset[]): VisualC
       issues.push({
         severity: loudCount >= 2 ? "critical" : "high",
         timestamp_sec: Math.round(clashingSourced[0]!.start * 100) / 100,
-        axis: "prompt_fidelity",
+        axis: "audio_mix",
         observation: `${clashingSourced.length} unmuted sourced B-roll clip${
           clashingSourced.length === 1 ? "" : "s"
         } (${sampleIds}${more}) play embedded audio/music on top of your soundtrack/voiceover.`,
-        fix_directive: `Set volume: 0 via edit_video_clips on sourced B-roll clips (${sampleIds}${more}) so their baked-in audio does not clash with A2 BGM or A1 VO.`,
+        fix_directive: `Set volume: 0 via edit_video_clips (batch_update with filter="sourced_broll") on ${sampleIds}${more} so baked-in audio never clashes with A2 BGM or A1 VO.`,
       });
     } else if (clashingAmbient.length > 0) {
       const sampleIds = clashingAmbient.slice(0, 5).map((c) => c.id).join(", ");
       issues.push({
         severity: "high",
         timestamp_sec: Math.round(clashingAmbient[0]!.start * 100) / 100,
-        axis: "prompt_fidelity",
+        axis: "audio_mix",
         observation: `Loud non-speech clip audio (${sampleIds}) competes with A2 BGM / A1 voiceover.`,
         fix_directive: `Mute (volume: 0) or lower non-speech B-roll clips (${sampleIds}) to <= 0.18 ambient level so the soundtrack and voiceover stay clean.`,
+      });
+    }
+  }
+
+  // 2. Dual-speech collision: A1 VO talking simultaneously on top of an unmuted talking-head V1/V2 clip!
+  if (voClips.length > 0) {
+    const dualSpeech = timeline.video_clips.filter((c) => {
+      if (c.is_adjustment_layer || c.volume <= 0.25) return false;
+      if (timeline.track_states?.[`V${c.track}`]?.muted) return false;
+      const asset = assetById(assets, c.asset_id);
+      if (!asset || asset.kind !== "video" || !asset.has_audio) return false;
+      if (!hasDetectedSpeech(asset) && asset.signals.audio_class !== "speech") return false;
+      return overlapsAny(voClips, c.timeline_start, c.timeline_start + c.duration);
+    });
+    if (dualSpeech.length > 0) {
+      const ids = dualSpeech.slice(0, 4).map((c) => c.id).join(", ");
+      issues.push({
+        severity: "critical",
+        timestamp_sec: Math.round(dualSpeech[0]!.timeline_start * 100) / 100,
+        axis: "audio_mix",
+        observation: `Dual speech collision: A1 voiceover talks directly over unmuted spoken dialogue on V${dualSpeech[0]!.track} (${ids}).`,
+        fix_directive: `Mute (${ids}) or shift A1 voiceover so two voices never talk simultaneously.`,
       });
     }
   }
@@ -599,10 +893,77 @@ export function auditAudioMix(timeline: Timeline, assets: MediaAsset[]): VisualC
       issues.push({
         severity: "high",
         timestamp_sec: Math.round(unducked[0]!.timeline_start * 100) / 100,
-        axis: "prompt_fidelity",
+        axis: "audio_mix",
         observation: `Background music (${ids}) overlaps A1 voiceover at high volume with duck_under_speech disabled.`,
         fix_directive: `Enable duck_under_speech: true (or lower volume <= 0.35) on ${ids} via edit_audio_and_style so voiceover stays crisp.`,
       });
+    }
+    const vocalBgm = bgmClips.filter((bgm) => {
+      const asset = assetById(assets, bgm.asset_id);
+      return (
+        asset?.signals.bgm_has_vocals === true &&
+        bgm.volume > 0.28 &&
+        overlapsAny(voClips, bgm.timeline_start, bgm.timeline_start + bgm.duration)
+      );
+    });
+    if (vocalBgm.length > 0) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: Math.round(vocalBgm[0]!.timeline_start * 100) / 100,
+        axis: "audio_mix",
+        observation: `Vocal-heavy BGM (${vocalBgm[0]!.id}) plays under A1 narration, risking lyrics clashing with spoken voiceover.`,
+        fix_directive: `Swap to an instrumental BGM track or lower ${vocalBgm[0]!.id} volume <= 0.22 with duck_under_speech: true.`,
+      });
+    }
+  }
+
+  // 3. Abrupt BGM segment joins (0s fade between sequential A2 music clips) & mid-video dead-silence voids
+  const sortedBgm = bgmClips.slice().sort((a, b) => a.timeline_start - b.timeline_start);
+  for (let i = 1; i < sortedBgm.length; i++) {
+    const prev = sortedBgm[i - 1]!;
+    const cur = sortedBgm[i]!;
+    const gap = cur.timeline_start - (prev.timeline_start + prev.duration);
+    if (Math.abs(gap) <= 0.5 && (prev.fade_out || 0) < 0.15 && (cur.fade_in || 0) < 0.15) {
+      issues.push({
+        severity: "high",
+        timestamp_sec: Math.round(cur.timeline_start * 100) / 100,
+        axis: "audio_mix",
+        observation: `Abrupt music splice between ${prev.id} and ${cur.id} at ${cur.timeline_start.toFixed(1)}s with 0s fade-out/fade-in.`,
+        fix_directive: `Add fade_out: 0.6 on ${prev.id} and fade_in: 0.5 on ${cur.id} via edit_audio_and_style for a smooth musical bridge.`,
+      });
+      break;
+    }
+  }
+
+  const totalDur = timelineDuration(timeline);
+  if (totalDur >= 8 && activeAudio.length > 0) {
+    const intervals = [
+      ...activeAudio.map((a) => [a.timeline_start, a.timeline_start + a.duration] as [number, number]),
+      ...timeline.video_clips
+        .filter((c) => !c.is_adjustment_layer && c.volume > 0.15 && !timeline.track_states?.[`V${c.track}`]?.muted && assetById(assets, c.asset_id)?.has_audio)
+        .map((c) => [c.timeline_start, c.timeline_start + c.duration] as [number, number]),
+    ].sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const [s, e] of intervals) {
+      if (merged.length === 0 || s > merged[merged.length - 1]![1]) {
+        merged.push([s, e]);
+      } else {
+        merged[merged.length - 1]![1] = Math.max(merged[merged.length - 1]![1], e);
+      }
+    }
+    for (let i = 1; i < merged.length; i++) {
+      const voidStart = merged[i - 1]![1];
+      const voidEnd = merged[i]![0];
+      if (voidEnd - voidStart >= 2.5) {
+        issues.push({
+          severity: "high",
+          timestamp_sec: Math.round(voidStart * 100) / 100,
+          axis: "audio_mix",
+          observation: `${(voidEnd - voidStart).toFixed(1)}s dead-silence void from ${voidStart.toFixed(1)}s to ${voidEnd.toFixed(1)}s where all audio drops out.`,
+          fix_directive: `Extend A2 BGM or bridge the audio gap across ${voidStart.toFixed(1)}s..${voidEnd.toFixed(1)}s via edit_audio_and_style.`,
+        });
+        break;
+      }
     }
   }
 
@@ -679,62 +1040,71 @@ export async function critiqueRenderedFrames(
   const staticIssues = [
     ...auditCustomCanvasCode(timeline),
     ...auditAudioMix(timeline, project.assets),
+    ...auditEditorialPacingAndOverlays(timeline, project.assets),
   ];
   const staticAlertBlock =
     staticIssues.length > 0
-      ? `\nSTATIC CODE & AUDIO MIX AUDIT ALERTS (CONFIRMED BUGS — MUST BE PENALIZED & FIXED):\n${staticIssues
-          .map((s) => `- [${s.severity.toUpperCase()} @ ${s.timestamp_sec}s] ${s.observation}`)
+      ? `\nSTATIC CODE, PACING & AUDIO MIX AUDIT ALERTS (CONFIRMED BUGS — MUST BE PENALIZED & FIXED):\n${staticIssues
+          .map((s) => `- [${s.severity.toUpperCase()} · ${s.axis} @ ${s.timestamp_sec}s] ${s.observation}`)
           .join("\n")}\n`
       : "";
 
-  const audioMixSummary = buildAudioMixSummary(timeline, project.assets);
-  const audioMixBlock = audioMixSummary
-    ? `\nAUDIO MIX LEDGER (CHECK FOR CLASHING B-ROLL AUDIO OR UNDUCKED MUSIC UNDER VOICEOVER!):\n${audioMixSummary}\n`
+  const editorialFlowSummary = buildEditorialFlowSummary(timeline, project.assets);
+  const editorialFlowBlock = editorialFlowSummary
+    ? `\nEDITORIAL SHOT LIST & PACING FLOW (CHECK RHYTHM, SHOT VARIETY, TRANSITIONS, ORIENTATION & BEAT SYNC!):\n${editorialFlowSummary}\n`
     : "";
 
-  const alignmentSummary = buildSceneCaptionAlignmentSummary(timeline);
+  const audioMixSummary = buildAudioMixSummary(timeline, project.assets);
+  const audioMixBlock = audioMixSummary
+    ? `\nAUDIO MIX LEDGER (CHECK FOR CLASHING B-ROLL AUDIO, DUAL SPEECH, DEAD SILENCE, ABRUPT SPLICES OR UNDUCKED MUSIC!):\n${audioMixSummary}\n`
+    : "";
+
+  const alignmentSummary = buildSceneCaptionAlignmentSummary(timeline, project.assets);
   const alignmentBlock = alignmentSummary
-    ? `\nSCENE ↔ CAPTION ALIGNMENT MAP (CHECK EVERY SCENE TITLE/TOPIC AGAINST ITS SPOKEN CAPTIONS!):\n${alignmentSummary}\n`
+    ? `\nVISUAL ↔ CAPTION ALIGNMENT MAP (CHECK EVERY GRAPHIC OR V1 SHOT AGAINST ITS SPOKEN CAPTIONS!):\n${alignmentSummary}\n`
     : "";
 
   const memoryBlock = projectMemory?.trim()
     ? `\nPROJECT MEMORY (PERSISTENT CREATIVE RULES FOR THIS PROJECT):\n${projectMemory.trim().slice(0, 2400)}\n`
     : "";
 
+  const gridLabel = frames.length <= 4 ? "2x2" : frames.length <= 6 ? "3x2" : "3x3";
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a Ruthless Cinema Art Director & VFX Supervisor reviewing ACTUAL RENDERED OUTPUT FRAMES of a video edited in OpenVideo.
-Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary broadcast quality — NEVER grade leniently!
+      text: `You are a Ruthless Cinema Art Director, Sound Designer & Lead Film Editor reviewing ACTUAL RENDERED OUTPUT FRAMES plus the full Shot-Flow and Audio Mix ledgers of a video edited in OpenVideo.
+Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary broadcast quality — NEVER grade leniently, and ONLY emit actionable in-NLE fixes (never complain about inherent camera quality the editor cannot reshoot)!
 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
-PANELS IN 2x2 CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
-ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${audioMixBlock}${alignmentBlock}${memoryBlock}${staticAlertBlock}
+PANELS IN ${gridLabel} CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
+ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${editorialFlowBlock}${audioMixBlock}${alignmentBlock}${memoryBlock}${staticAlertBlock}
 
-NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, or layout adjustments — never suggest generating new AI artwork or stock photos.
+NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, audio mix controls, or layout adjustments — never suggest generating new AI artwork or stock photos.
 
 STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
 2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
 3. Texture / Map Pixelation, Cheap Gradients, or Unnecessary Opaque Backdrops: blurry low-res terrain, dated glossy cylinder gradients, awkward hand-coded cards/charts/splits when built-in fx.* helpers exist, OR opaque fx.paperBg/fx.auroraBg completely covering real user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74).
 4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
-5. Static / Lifeless Progression: minimal visual evolution across Panels #1 -> #4 -> mark severity "high" on motion_flow.
-6. Caption / Narration vs. On-Screen Graphic Desync (CRITICAL): Compare the visible subtitle text (and Active Caption in the panel legend) against the chart/map/slide shown in that exact panel! If the caption is still talking about the PREVIOUS topic while the visual already jumped ahead, OR talking about the NEXT topic before its visual appears -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & motion_flow (<55), verdict "refine", and specify the exact overlay timeline_start/duration adjustment needed to lock graphics to the matching caption cues!
-7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number, axis label, and diagram card! If step numbers or badges look tiny/speck-sized relative to their container, OR if cards are huge mostly-empty boxes (>65% dead space around a small label) -> IMMEDIATELY mark severity "high" on typography (<70) & composition (<72), verdict "refine", and require bold larger badges/titles and tighter proportional card sizing!
-8. Poor Page Harmony or Low Legibility (HIGH): Step back and judge EACH frame as a cohesive cinema/editorial layout! Penalize ANY element that is hard to read at a glance (low-contrast text over bright or busy footage without a soft scrim, muted dark text on dark panels, truncated/clipped words, crowded spacing) OR feels visually uncoordinated (clashing accent colors, lopsided margins, mismatched card widths/heights, inconsistent style between scenes) -> mark severity "high" on composition/typography (<72), verdict "refine", and prescribe concrete contrast, scrim, proportion, or palette alignment fixes!
-9. Audio Mix Clash (HIGH/CRITICAL): Check the AUDIO MIX LEDGER! If sourced stock/YouTube B-roll clips are left unmuted (vol > 25%) on top of A2 BGM or A1 voiceover, OR if A2 music overlaps A1 voiceover with duck=off at high volume -> IMMEDIATELY flag it and require muting the B-roll (volume: 0) or enabling duck_under_speech so the final audio mix is broadcast-clean!
+5. Static / Lifeless Progression or Broken Editorial Pacing: minimal visual evolution across panels, monotonous identical clip durations, repeated same-scene jump cuts, gimmicky transition spam, or text disappearing too fast to read -> mark severity "high" on motion_flow/pacing_flow (<72).
+6. Visual / Narration Desync (CRITICAL): Compare visible subtitles & the VISUAL ↔ CAPTION ALIGNMENT MAP against both graphics AND V1 footage! If narration talks about one subject/chapter while the visual already jumped ahead or shows an unrelated clip -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & pacing_flow (<55), verdict "refine", and specify the exact clip/overlay timing or swap needed!
+7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number, axis label, and diagram card! Tiny speck-sized numbers or huge mostly-empty boxes (>65% dead space) -> mark severity "high" on typography (<70) & composition (<72), verdict "refine".
+8. Poor Page Harmony, Watermarks, or Low Legibility (HIGH): Penalize low-contrast text over busy footage without a scrim, truncated words, uncoordinated palettes, or stock watermarks visible in any panel -> mark severity "high" on composition/typography (<72), verdict "refine".
+9. Audio Mix, Continuity & Balance (HIGH/CRITICAL): Check the AUDIO MIX LEDGER! Penalize unmuted sourced B-roll clashing with BGM/VO, dual simultaneous speech, vocal BGM clashing with narration, unducked music under VO, abrupt 0s music splices, or >2.5s dead-silence voids -> score audio_mix (<65) and prescribe exact edit_video_clips / edit_audio_and_style fixes!
 
-Score 5 axes (0-100):
-- "typography": razor-sharp crispness (ZERO double/ghosted text or hard drop-shadow bleed!), effortless legibility at a glance (strong contrast over every background, generous readable sizes — zero tiny specks!), editorial hierarchy, safe margins, zero clipping/overlap (NOTE: if the user requested purely visual footage/VFX without text, score typography >= 88 and do NOT demand unwanted text!)
-- "composition": overall visual harmony (视觉协调), balanced proportions & breathing room, cohesive color palette between footage and graphics, focal clarity, clean upper/lower separation, zero hollow bloated boxes or HUD clutter
-- "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale (penalize tiny <5% specks or faint invisible ripples!), zero additive blowout, clean vector pins/icons (ZERO double-ring shadow clones!)
-- "motion_flow": cross-panel progression (#1 -> #2 -> #3 -> #4), smooth animation & pacing
-- "prompt_fidelity": how impressively the rendered output delivers the user's vision
+Score 7 axes (0-100):
+- "typography": razor-sharp crispness (ZERO ghosted text!), effortless legibility, strong contrast, readable sizes, safe margins (if purely visual cut without text, score >= 88)
+- "composition": overall visual harmony (视觉协调), balanced proportions & breathing room, cohesive color palette between footage and graphics, focal clarity, zero watermarks or clutter
+- "graphics_craft": cinema lighting & color grade, sharp detail, bold hero scale, clean vector motion design
+- "motion_flow": cross-panel visual progression, smooth animation & camera motion
+- "pacing_flow": shot rhythm, cut cadence, shot-scale variety, restrained transitions, beat alignment, comfortable reading speed
+- "audio_mix": clean BGM/VO balance, muted B-roll hygiene, smooth fades/bridges, zero dual-speech or dead-silence voids (if intentionally silent cut with 0 audio tracks, score >= 85)
+- "prompt_fidelity": how impressively the rendered output delivers the user's creative vision
 
 Keep strings concise (<20 words each, max 4 issues, max 3 strengths) so the JSON is crisp and complete.
 Return ONLY raw valid JSON (no markdown fences):
-{"subscores":{"typography":88,"composition":85,"graphics_craft":82,"motion_flow":84,"prompt_fidelity":86},"overall_score":85,"verdict":"refine","summary":"Concise 1-sentence verdict.","strengths":["Strength 1","Strength 2"],"issues":[{"severity":"high","timestamp_sec":2.1,"axis":"graphics_craft","observation":"Specific flaw seen in panel","fix_directive":"Specific actionable fix"}]}`,
+{"subscores":{"typography":88,"composition":85,"graphics_craft":82,"motion_flow":84,"pacing_flow":84,"audio_mix":86,"prompt_fidelity":86},"overall_score":85,"verdict":"refine","summary":"Concise 1-sentence verdict.","strengths":["Strength 1","Strength 2"],"issues":[{"severity":"high","timestamp_sec":2.1,"axis":"graphics_craft","observation":"Specific flaw seen in panel","fix_directive":"Specific actionable fix"}]}`,
     },
   ];
 
@@ -787,15 +1157,19 @@ Return ONLY raw valid JSON (no markdown fences):
     composition: clampScore(raw.subscores?.composition, 80),
     graphics_craft: clampScore(raw.subscores?.graphics_craft, 78),
     motion_flow: clampScore(raw.subscores?.motion_flow, 80),
+    pacing_flow: clampScore(raw.subscores?.pacing_flow, clampScore(raw.subscores?.motion_flow, 80)),
+    audio_mix: clampScore(raw.subscores?.audio_mix, 85),
     prompt_fidelity: clampScore(raw.subscores?.prompt_fidelity, 80),
   };
 
   const weighted = Math.round(
-    subscores.graphics_craft * 0.28 +
-      subscores.composition * 0.22 +
-      subscores.typography * 0.18 +
-      subscores.motion_flow * 0.16 +
-      subscores.prompt_fidelity * 0.16
+    subscores.graphics_craft * 0.21 +
+      subscores.composition * 0.18 +
+      subscores.typography * 0.14 +
+      subscores.motion_flow * 0.12 +
+      (subscores.pacing_flow ?? 80) * 0.12 +
+      (subscores.audio_mix ?? 85) * 0.11 +
+      subscores.prompt_fidelity * 0.12
   );
   const overall_score = clampScore(raw.overall_score ?? weighted, weighted);
 
@@ -804,6 +1178,8 @@ Return ONLY raw valid JSON (no markdown fences):
     "composition",
     "graphics_craft",
     "motion_flow",
+    "pacing_flow",
+    "audio_mix",
     "prompt_fidelity",
   ]);
   const vlmIssues: VisualCritiqueIssue[] = (raw.issues ?? [])
@@ -824,14 +1200,33 @@ Return ONLY raw valid JSON (no markdown fences):
       fix_directive: String(i.fix_directive || "Improve visual clarity and polish.").trim(),
     }));
 
-  // Merge deterministic static Canvas2D code-audit issues first so VLM can never overlook shadow leaks, state bugs, or scene/caption desync!
-  const issues: VisualCritiqueIssue[] = [...staticIssues, ...vlmIssues].slice(0, 5);
+  // Non-starving merge: preserve top deterministic static alerts AND VLM visual findings so static alerts never drown out visual critique!
+  const sevRank = (s: VisualCritiqueIssue["severity"]) => (s === "critical" ? 0 : s === "high" ? 1 : 2);
+  const sortedStatic = staticIssues.slice().sort((a, b) => sevRank(a.severity) - sevRank(b.severity));
+  const mergedIssues: VisualCritiqueIssue[] = [];
+  const pushUnique = (iss: VisualCritiqueIssue) => {
+    const dup = mergedIssues.some(
+      (e) => e.axis === iss.axis && Math.abs(e.timestamp_sec - iss.timestamp_sec) <= 1.2
+    );
+    if (!dup) mergedIssues.push(iss);
+  };
+  for (const s of sortedStatic.slice(0, 3)) pushUnique(s);
+  for (const v of vlmIssues) {
+    if (mergedIssues.length >= 6) break;
+    pushUnique(v);
+  }
+  for (const s of sortedStatic.slice(3)) {
+    if (mergedIssues.length >= 6) break;
+    pushUnique(s);
+  }
+  const issues = mergedIssues;
   const hasCriticalStatic = staticIssues.some((s) => s.severity === "critical");
   if (hasCriticalStatic) {
     const hasTypoStatic = staticIssues.some((s) => s.severity === "critical" && s.axis === "typography");
     const hasSyncStatic = staticIssues.some(
-      (s) => s.severity === "critical" && (s.axis === "prompt_fidelity" || s.axis === "motion_flow")
+      (s) => s.severity === "critical" && (s.axis === "prompt_fidelity" || s.axis === "motion_flow" || s.axis === "pacing_flow")
     );
+    const hasAudioStatic = staticIssues.some((s) => s.severity === "critical" && s.axis === "audio_mix");
     if (hasTypoStatic) {
       subscores.typography = Math.min(subscores.typography, 52);
       subscores.graphics_craft = Math.min(subscores.graphics_craft, 58);
@@ -839,6 +1234,12 @@ Return ONLY raw valid JSON (no markdown fences):
     if (hasSyncStatic) {
       subscores.prompt_fidelity = Math.min(subscores.prompt_fidelity, 54);
       subscores.motion_flow = Math.min(subscores.motion_flow, 54);
+      if (typeof subscores.pacing_flow === "number") {
+        subscores.pacing_flow = Math.min(subscores.pacing_flow, 54);
+      }
+    }
+    if (hasAudioStatic && typeof subscores.audio_mix === "number") {
+      subscores.audio_mix = Math.min(subscores.audio_mix, 48);
     }
   }
   const adjustedOverall = hasCriticalStatic ? Math.min(overall_score, 62) : overall_score;

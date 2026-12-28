@@ -203,7 +203,10 @@ export interface AssetSignals {
   editorial_role?: EditorialRole | null;
   shot_scale?: ShotScale | null;
   camera_motion?: CameraMotion | null;
+  camera_stability?: number | null;
   audio_class?: AudioClass | null;
+  bgm_has_vocals?: boolean | null;
+  audio_mood?: string | null;
   take_group?: string | null;
   recommended_subclips?: RecommendedSubclip[];
 }
@@ -608,6 +611,8 @@ export interface CraftSubscores {
   graphics_craft: number;
   motion_flow: number;
   prompt_fidelity: number;
+  audio_mix?: number;
+  pacing_flow?: number;
 }
 
 export interface VisualCritiqueIssue {

@@ -202,7 +202,10 @@ pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
                 + (fi.rgb_mean[2] - fj.rgb_mean[2]).powi(2))
             .sqrt();
             let close_seq = j.saturating_sub(i) <= 4;
-            if hamming <= 10 || (close_seq && hamming <= 16 && color_dist < 0.14) {
+            // Cluster either close sequential burst shots OR non-adjacent multi-camera duplicates of the same scene
+            if (hamming <= 8 && color_dist < 0.12)
+                || (close_seq && hamming <= 16 && color_dist < 0.14)
+            {
                 union(&mut parent, i, j);
             }
         }
@@ -320,6 +323,30 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
             asset.signals.saturation = round3(best_m.saturation);
             asset.signals.quality_score = round2(agg_quality);
             asset.signals.dominant_hex = dominant_hex;
+
+            // Objective camera stability score (0..100) from frame-to-frame motion delta & intermittent motion-blur dips
+            let deltas: Vec<f64> = asset
+                .keyframes
+                .iter()
+                .filter_map(|k| k.motion_delta)
+                .collect();
+            let mean_delta = if deltas.is_empty() {
+                0.0
+            } else {
+                deltas.iter().sum::<f64>() / deltas.len() as f64
+            };
+            let min_sharp = measured
+                .iter()
+                .map(|(_, m)| m.sharpness)
+                .fold(best_m.sharpness, f64::min);
+            let sharp_drop = (best_m.sharpness - min_sharp).max(0.0);
+            let blur_dip_penalty = if best_m.sharpness > 20.0 && sharp_drop > 25.0 {
+                ((sharp_drop - 25.0) * 0.45).min(28.0)
+            } else {
+                0.0
+            };
+            let stability = (100.0 - mean_delta * 72.0 - blur_dip_penalty).clamp(10.0, 100.0);
+            asset.signals.camera_stability = Some(round2(stability));
 
             let bad_count = measured.iter().filter(|(_, m)| m.severely_bad).count();
             if !asset.signals.visual_indexed && (bad_count as f64 / n) > 0.80 {
@@ -527,6 +554,43 @@ pub fn analyze_audio_signals(
     // Only populate speech_segments when audio actually resembles speech (prevents wind/traffic false positives)
     signals.speech_segments = if audio_class == "speech" { segs } else { Vec::new() };
 
+    // Voice-band (300..3400Hz) simple 1-pole HP + LP energy & modulation analysis for BGM vocal detection
+    let mut hp_prev_x = 0.0f64;
+    let mut hp_prev_y = 0.0f64;
+    let mut lp_prev_y = 0.0f64;
+    // At 16kHz: HP rc ~300Hz (alpha ~0.89), LP rc ~3400Hz (alpha ~0.57)
+    let hp_alpha = 0.89f64;
+    let lp_alpha = 0.57f64;
+    let mut vb_env: Vec<f64> = Vec::with_capacity(env.len());
+    let mut full_sq_total = 0.0f64;
+    let mut vb_sq_total = 0.0f64;
+    for ch in samples.chunks(hop) {
+        let mut vb_sq = 0.0f64;
+        for &s_f32 in ch {
+            let x = s_f32 as f64;
+            full_sq_total += x * x;
+            let hp = hp_alpha * (hp_prev_y + x - hp_prev_x);
+            hp_prev_x = x;
+            hp_prev_y = hp;
+            let bp = lp_prev_y + lp_alpha * (hp - lp_prev_y);
+            lp_prev_y = bp;
+            vb_sq += bp * bp;
+        }
+        vb_sq_total += vb_sq;
+        vb_env.push((vb_sq / ch.len().max(1) as f64).sqrt());
+    }
+    let voice_band_ratio = (vb_sq_total / full_sq_total.max(1e-9)).sqrt();
+    let vb_mean = vb_env.iter().sum::<f64>() / vb_env.len().max(1) as f64;
+    let vb_var = vb_env.iter().map(|&v| (v - vb_mean).powi(2)).sum::<f64>() / vb_env.len().max(1) as f64;
+    let vb_cv = vb_var.sqrt() / vb_mean.max(1e-6);
+
+    if audio_class == "music" {
+        let has_vocals = voice_band_ratio > 0.62 && vb_cv > 0.34 && mean_zcr >= 0.05 && mean_zcr <= 0.24;
+        signals.bgm_has_vocals = Some(has_vocals);
+    } else {
+        signals.bgm_has_vocals = Some(false);
+    }
+
     // 3. Onset / Beat grid + BPM estimation for music tracks
     if detect_beats && env.len() > 25 {
         let mut flux: Vec<f64> = vec![0.0; env.len()];
@@ -585,6 +649,20 @@ pub fn analyze_audio_signals(
             beats = grid;
         }
         signals.beats = beats;
+
+        // Classify musical mood for smarter soundtrack selection & pacing
+        let mood = if signals.bgm_has_vocals == Some(true) {
+            "vocal_track"
+        } else if bpm >= 118.0 && mean_env >= 0.42 {
+            "upbeat_energetic"
+        } else if bpm <= 92.0 && env_cv < 0.38 {
+            "ambient_minimal"
+        } else if env_cv >= 0.45 {
+            "cinematic_dramatic"
+        } else {
+            "warm_chill"
+        };
+        signals.audio_mood = Some(mood.to_string());
     }
 
     Ok(())

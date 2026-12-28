@@ -108,12 +108,14 @@ import {
 import {
   addAudioUrl,
   analyzeReferenceVideo,
+  browseLocalFolder,
   buildAssetContactSheet,
   callMcpToolApi,
   createBlankProject,
   exportFcpxml,
   getHealth,
   getStudioSettings,
+  importLocalMediaPaths,
   importOnlineResource,
   importProjectFilePaths,
   indexFolder,
@@ -122,6 +124,7 @@ import {
   listConnectors,
   loadProject,
   loadProjectWorkspaceState,
+  readProjectDataAsset,
   readThumbBase64,
   removeProjectAsset,
   renderMp4,
@@ -2492,6 +2495,33 @@ export default function App() {
                     ? "No untranscribed speech clips found."
                     : `Transcribed ${transcribedCount} clip(s)${takeGroups.size > 0 ? ` and grouped ${takeGroups.size} repeated takes` : ""}.`,
               };
+            },
+            readDataAsset: async ({ assetId, startLine, limit, query, parseSubtitles }) => {
+              const curProj = projectRef.current ?? projForHost;
+              return readProjectDataAsset({
+                projectDir: curProj.project_dir,
+                assetId,
+                startLine,
+                limit,
+                query,
+                parseSubtitles,
+              });
+            },
+            browseLocalFolder: async ({ dirPath }) => {
+              stepThinking(`Browsing local folder ${dirPath}...`);
+              return browseLocalFolder({ dirPath });
+            },
+            importLocalMedia: async ({ paths }) => {
+              const curProj = projectRef.current ?? projForHost;
+              stepThinking(`Importing ${paths.length} local file${paths.length === 1 ? "" : "s"}...`);
+              const res = await importLocalMediaPaths({
+                projectDir: curProj.project_dir,
+                paths,
+              });
+              if (res.project) {
+                await persistProject(res.project, false);
+              }
+              return res;
             },
             synthesizeVoiceover: async (voReq) => {
               const ttsCfg = getActiveTtsConfig(effectiveSettingsRef.current.audio);

@@ -76,7 +76,7 @@ import type {
   TransitionKind,
   VideoClip,
 } from "./types";
-import type { VoiceoverRequest } from "./agent";
+import { parseSubtitleCues, type VoiceoverRequest } from "./agent";
 
 export interface ScoutMediaTaskInput {
   kind: "audio_bgm" | "audio_sfx" | "video" | "photo";
@@ -131,6 +131,40 @@ export interface DirectorHostHooks {
     project: Project;
     transcribedCount: number;
     summary: string;
+  }>;
+  /** Read, search, paginate, or parse subtitles from a full local data/document asset (CSV/MD/PDF/DOCX/SRT/VTT). */
+  readDataAsset?: (opts: {
+    assetId: string;
+    startLine?: number;
+    limit?: number;
+    query?: string;
+    parseSubtitles?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    filename: string;
+    totalLines: number;
+    startLine: number;
+    endLine: number;
+    content: string;
+    matchedLines?: number;
+    cues?: Array<{ start: number; end: number; text: string }>;
+  }>;
+  /** Read-only listing of supported media/data files in a user-named local folder (blocks sensitive OS/key dirs). */
+  browseLocalFolder?: (opts: {
+    dirPath: string;
+  }) => Promise<{
+    ok: boolean;
+    dirPath: string;
+    files: Array<{ name: string; path: string; kind: string; sizeBytes: number; mtimeIso?: string }>;
+    truncated?: boolean;
+  }>;
+  /** Import specific user-requested local files into the active project via unified Rust ingestion. */
+  importLocalMedia?: (opts: {
+    paths: string[];
+  }) => Promise<{
+    ok: boolean;
+    project: Project;
+    assets: MediaAsset[];
   }>;
   /** Search and import verified royalty-free online media into the project's Media Bin. */
   scoutMedia?: (tasks: ScoutMediaTaskInput[]) => Promise<{
@@ -830,6 +864,18 @@ function mcpSafeToolName(connectorId: string, toolName: string): string {
  * Designed to be crisp, non-overlapping, and intuitive so the LLM picks the right tool on pass 1.
  */
 export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefinition[] {
+  const hasSpeechOrTranscript = ctx.project.assets.some(
+    (a) =>
+      (a.signals.transcript_words && a.signals.transcript_words.length > 0) ||
+      Boolean(a.signals.transcript && a.signals.transcript.trim().length > 0) ||
+      a.signals.speech_segments.length > 0 ||
+      a.signals.audio_class === "speech"
+  );
+  const hasVisualAssets = ctx.project.assets.some(
+    (a) => (a.kind === "video" || a.kind === "photo" || a.kind === "scene_3d") && !a.signals.culled
+  );
+  const hasDataAssets = ctx.project.assets.some((a) => a.kind === "data");
+
   const tools: ToolDefinition[] = [
     // ── 1. INSPECT & VERIFY ─────────────────────────────────────────────────
     {
@@ -903,68 +949,74 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
         },
       },
     },
-    // ── 2. EXISTING DETERMINISTIC STUDIO TOOLS ──────────────────────────────
-    {
-      type: "function",
-      function: {
-        name: "remove_filler_words",
-        description:
-          "One-click remove all detected spoken filler words ('um', 'uh', 'er', 'basically', '嗯', '呃', etc.) from V1/A1 clips with frame-accurate ripple and overlay sync. ALWAYS prefer this tool when the user asks to remove filler words or clean up ums/uhs.",
-        parameters: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "cut_transcript_or_silences",
-        description:
-          "Edit talking-head / narrated video by speech: either remove all dead silences automatically (mode='remove_silences', adds subtle punch-in cuts & Studio Voice EQ) OR cut a specific spoken time range [start_sec, end_sec] with frame-accurate ripple across V1, A1, and overlays (mode='delete_range').",
-        parameters: {
-          type: "object",
-          properties: {
-            mode: {
-              type: "string",
-              enum: ["remove_silences", "delete_range"],
-              description: "'remove_silences' tightens pauses automatically; 'delete_range' cuts [start_sec, end_sec].",
-            },
-            start_sec: {
-              type: "number",
-              description: "Required for mode='delete_range': start timeline timestamp in seconds.",
-            },
-            end_sec: {
-              type: "number",
-              description: "Required for mode='delete_range': end timeline timestamp in seconds.",
+    // ── 2. CONTEXT-AWARE DETERMINISTIC STUDIO TOOLS ─────────────────────────
+    ...(hasSpeechOrTranscript
+      ? [
+          {
+            type: "function" as const,
+            function: {
+              name: "remove_filler_words",
+              description:
+                "One-click remove all detected spoken filler words ('um', 'uh', 'er', 'basically', '嗯', '呃', etc.) from V1/A1 clips with frame-accurate ripple and overlay sync. ALWAYS prefer this tool when the user asks to remove filler words or clean up ums/uhs.",
+              parameters: {
+                type: "object",
+                properties: {},
+                additionalProperties: false,
+              },
             },
           },
-          required: ["mode"],
-          additionalProperties: false,
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "generate_word_captions",
-        description:
-          "Generate crisp, word-synced animated captions (versioned fx.wordCaption overlays) directly from the timeline's A1 voiceover or V1 video transcripts. Replaces any prior auto-captions cleanly. ALWAYS prefer this over manually hand-coding word caption overlays.",
-        parameters: {
-          type: "object",
-          properties: {
-            style: {
-              type: "string",
-              enum: ["clean", "pop", "cinema", "bilingual"],
-              description: "Caption visual style: 'clean' (minimal broadcast), 'pop' (energetic creator highlight), 'cinema' (soft editorial), or 'bilingual'.",
+          {
+            type: "function" as const,
+            function: {
+              name: "cut_transcript_or_silences",
+              description:
+                "Edit talking-head / narrated video by speech: either remove all dead silences automatically (mode='remove_silences', adds subtle punch-in cuts & Studio Voice EQ) OR cut a specific spoken time range [start_sec, end_sec] with frame-accurate ripple across V1, A1, and overlays (mode='delete_range').",
+              parameters: {
+                type: "object",
+                properties: {
+                  mode: {
+                    type: "string",
+                    enum: ["remove_silences", "delete_range"],
+                    description:
+                      "'remove_silences' tightens pauses automatically; 'delete_range' cuts [start_sec, end_sec].",
+                  },
+                  start_sec: {
+                    type: "number",
+                    description: "Required for mode='delete_range': start timeline timestamp in seconds.",
+                  },
+                  end_sec: {
+                    type: "number",
+                    description: "Required for mode='delete_range': end timeline timestamp in seconds.",
+                  },
+                },
+                required: ["mode"],
+                additionalProperties: false,
+              },
             },
           },
-          required: ["style"],
-          additionalProperties: false,
-        },
-      },
-    },
+          {
+            type: "function" as const,
+            function: {
+              name: "generate_word_captions",
+              description:
+                "Generate crisp, word-synced animated captions (versioned fx.wordCaption overlays) directly from the timeline's A1 voiceover or V1 video transcripts. Replaces any prior auto-captions cleanly. ALWAYS prefer this over manually hand-coding word caption overlays.",
+              parameters: {
+                type: "object",
+                properties: {
+                  style: {
+                    type: "string",
+                    enum: ["clean", "pop", "cinema", "bilingual"],
+                    description:
+                      "Caption visual style: 'clean' (minimal broadcast), 'pop' (energetic creator highlight), 'cinema' (soft editorial), or 'bilingual'.",
+                  },
+                },
+                required: ["style"],
+                additionalProperties: false,
+              },
+            },
+          },
+        ]
+      : []),
     {
       type: "function",
       function: {
@@ -985,77 +1037,84 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
         },
       },
     },
-    {
-      type: "function",
-      function: {
-        name: "auto_color_match",
-        description:
-          "Normalize exposure, contrast, and saturation across all V1 clips using real photometric asset signals so shots cut together cohesively. Optionally anchor to a specific reference_clip_id.",
-        parameters: {
-          type: "object",
-          properties: {
-            reference_clip_id: {
-              type: "string",
-              description: "Optional clip ID whose brightness/contrast/saturation serves as the hero look.",
+    ...(hasVisualAssets
+      ? [
+          {
+            type: "function" as const,
+            function: {
+              name: "auto_color_match",
+              description:
+                "Normalize exposure, contrast, and saturation across all V1 clips using real photometric asset signals so shots cut together cohesively. Optionally anchor to a specific reference_clip_id.",
+              parameters: {
+                type: "object",
+                properties: {
+                  reference_clip_id: {
+                    type: "string",
+                    description:
+                      "Optional clip ID whose brightness/contrast/saturation serves as the hero look.",
+                  },
+                },
+                additionalProperties: false,
+              },
             },
           },
-          additionalProperties: false,
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "auto_match_broll",
-        description:
-          "Semantically match spoken transcript segments on V1/A1 to visually indexed Media Bin photos/videos and automatically place timed V2 B-roll cutaways (never covering the same asset twice).",
-        parameters: {
-          type: "object",
-          properties: {
-            layout: {
-              type: "string",
-              enum: ["full", "pip"],
-              description: "How V2 B-roll clips display over V1 (default 'full' cutaway).",
-            },
-            max_cutaways: {
-              type: "number",
-              description: "Maximum number of V2 B-roll clips to insert (1..8, default 5).",
-            },
-          },
-          additionalProperties: false,
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "find_and_fork_highlights",
-        description:
-          "Analyze the timeline to rank the top 2–3 highlight windows by speech hooks, audio energy peaks, and visual quality. Optionally fork the top (or chosen) highlight immediately into a new timeline branch (e.g., a 9:16 vertical Short).",
-        parameters: {
-          type: "object",
-          properties: {
-            count: {
-              type: "number",
-              description: "Number of highlight candidates to find (1..4, default 3).",
-            },
-            target_duration_sec: {
-              type: "number",
-              description: "Ideal length of each highlight window in seconds (default 15).",
-            },
-            fork_top_as_short: {
-              type: "boolean",
-              description: "If true, immediately fork the #1 ranked highlight into a new branch.",
-            },
-            vertical_9x16: {
-              type: "boolean",
-              description: "When forking, auto-reframe the forked branch to 1080x1920 vertical 9:16 (default true).",
+          {
+            type: "function" as const,
+            function: {
+              name: "auto_match_broll",
+              description:
+                "Semantically match spoken transcript segments on V1/A1 to visually indexed Media Bin photos/videos and automatically place timed V2 B-roll cutaways (never covering the same asset twice).",
+              parameters: {
+                type: "object",
+                properties: {
+                  layout: {
+                    type: "string",
+                    enum: ["full", "pip"],
+                    description: "How V2 B-roll clips display over V1 (default 'full' cutaway).",
+                  },
+                  max_cutaways: {
+                    type: "number",
+                    description: "Maximum number of V2 B-roll clips to insert (1..8, default 5).",
+                  },
+                },
+                additionalProperties: false,
+              },
             },
           },
-          additionalProperties: false,
-        },
-      },
-    },
+          {
+            type: "function" as const,
+            function: {
+              name: "find_and_fork_highlights",
+              description:
+                "Analyze the timeline to rank the top 2–3 highlight windows by speech hooks, audio energy peaks, and visual quality. Optionally fork the top (or chosen) highlight immediately into a new timeline branch (e.g., a 9:16 vertical Short).",
+              parameters: {
+                type: "object",
+                properties: {
+                  count: {
+                    type: "number",
+                    description: "Number of highlight candidates to find (1..4, default 3).",
+                  },
+                  target_duration_sec: {
+                    type: "number",
+                    description: "Ideal length of each highlight window in seconds (default 15).",
+                  },
+                  fork_top_as_short: {
+                    type: "boolean",
+                    description:
+                      "If true, immediately fork the #1 ranked highlight into a new branch.",
+                  },
+                  vertical_9x16: {
+                    type: "boolean",
+                    description:
+                      "When forking, auto-reframe the forked branch to 1080x1920 vertical 9:16 (default true).",
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        ]
+      : []),
     {
       type: "function",
       function: {
@@ -1378,7 +1437,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "add_or_update_motion_template",
         description:
-          "Create or update a typed MOGRT-style Motion Graphic Template (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on vector Trim-Path animation). ALWAYS prefer this over writing raw custom_canvas JS — it uses 5x fewer tokens, has zero syntax/shadow bugs, and stays 100% human-editable in the Inspector!",
+          "Create or update one or many typed MOGRT-style Motion Graphic Templates (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on) in a SINGLE call. Pass either single-template fields OR an `ops` array to batch multiple templates at once!",
         parameters: {
           type: "object",
           properties: {
@@ -1407,8 +1466,24 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               type: "object",
               description: "Template properties (e.g. {num, title, eyebrow, accentColor} for chapter_card; {title, items:[{label,value,unit,highlight}]} for comparison_bars; {title, lat, lon, zoom, mapStyle, points} for map_route; {label, sublabel, strokeColor, paths} for svg_draw_on).",
             },
+            ops: {
+              type: "array",
+              description: "Batch mode: create or update multiple motion templates in one tool call.",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  template_id: { type: "string" },
+                  timeline_start: { type: "number" },
+                  duration: { type: "number" },
+                  text: { type: "string" },
+                  accent_color: { type: "string" },
+                  props: { type: "object" },
+                },
+                required: ["template_id"],
+              },
+            },
           },
-          required: ["template_id"],
           additionalProperties: false,
         },
       },
@@ -1709,6 +1784,77 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               description: "Optional subset of video/audio asset_ids to transcribe; omit to transcribe all untranstcribed speech clips.",
             },
           },
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.readDataAsset && hasDataAssets) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "read_data_asset",
+        description:
+          "Read, paginate, search, or parse subtitle cues from the FULL contents of an attached data/document asset (CSV, JSON, MD, TXT, PDF, DOCX, SRT, VTT) without 4KB truncation.",
+        parameters: {
+          type: "object",
+          properties: {
+            asset_id: { type: "string", description: "Data asset ID (e.g. 'd01')." },
+            start_line: { type: "integer", description: "1-based start line (default 1)." },
+            limit: { type: "integer", description: "Max lines to return (default 120, max 300)." },
+            query: { type: "string", description: "Optional case-insensitive filter substring to search matching lines." },
+            parse_subtitles: {
+              type: "boolean",
+              description: "If true (or if file is .srt/.vtt), also parse and return timed subtitle cues [{start, end, text}].",
+            },
+          },
+          required: ["asset_id"],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.browseLocalFolder) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "browse_local_folder",
+        description:
+          "List supported media & document files inside a local folder path the user explicitly mentioned (read-only; blocks sensitive OS/key directories). Follow up with import_local_media to bring chosen files into the project.",
+        parameters: {
+          type: "object",
+          properties: {
+            dir_path: {
+              type: "string",
+              description: "Absolute or ~/ folder path (e.g. '~/Downloads/BerlinTrip').",
+            },
+          },
+          required: ["dir_path"],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.importLocalMedia) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "import_local_media",
+        description:
+          "Import specific local video, photo, audio, or document files (from browse_local_folder or user-given paths) into the active project with full Rust signal & keyframe indexing. Returns the newly created asset IDs.",
+        parameters: {
+          type: "object",
+          properties: {
+            paths: {
+              type: "array",
+              items: { type: "string" },
+              description: "Up to 20 local file paths to import into the project.",
+            },
+          },
+          required: ["paths"],
           additionalProperties: false,
         },
       },
@@ -2122,8 +2268,11 @@ export async function executeDirectorTool(
             editorial_role: a.signals.editorial_role ?? null,
             shot_scale: a.signals.shot_scale ?? null,
             camera_motion: a.signals.camera_motion ?? null,
+            camera_stability: a.signals.camera_stability ?? null,
             hook_score: a.signals.hook_score ?? null,
             audio_class: a.signals.audio_class ?? null,
+            bgm_has_vocals: a.signals.bgm_has_vocals ?? null,
+            audio_mood: a.signals.audio_mood ?? null,
             take_group: a.signals.take_group ?? null,
             recommended_subclips: a.signals.recommended_subclips ?? [],
             photometry: {
@@ -2416,6 +2565,126 @@ export async function executeDirectorTool(
             note: "Contact sheet attached in the next message with burned-in #N timestamp badges.",
           },
           frames: [sample],
+        });
+      }
+
+      case "read_data_asset": {
+        const assetId = String(rawArgs.asset_id || "").trim();
+        const asset = assetById(ctx.project.assets, assetId);
+        if (!asset) {
+          return finish({
+            ok: false,
+            label: `Data asset ${assetId} not found`,
+            summary: "Unknown asset_id",
+            data: { ok: false, error: `Asset '${assetId}' not found.` },
+          });
+        }
+        const startLine = Math.max(1, Math.round(coerceFiniteNum(rawArgs.start_line) ?? 1));
+        const limit = Math.max(1, Math.min(300, Math.round(coerceFiniteNum(rawArgs.limit) ?? 120)));
+        const query = typeof rawArgs.query === "string" && rawArgs.query.trim() ? rawArgs.query.trim() : undefined;
+        const wantSubs = coerceBool(rawArgs.parse_subtitles) ?? /\.(srt|vtt)$/i.test(asset.filename);
+        if (ctx.hosts?.readDataAsset) {
+          const res = await ctx.hosts.readDataAsset({
+            assetId: asset.id,
+            startLine,
+            limit,
+            query,
+            parseSubtitles: wantSubs,
+          });
+          return finish({
+            ok: res.ok,
+            label: `Read ${asset.filename} (L${res.startLine}–${res.endLine}/${res.totalLines})`,
+            summary: res.cues?.length ? `${res.cues.length} subtitle cues` : `${res.totalLines} lines`,
+            data: res,
+          });
+        }
+        const rawText = asset.data_preview ?? "";
+        const allLines = rawText.split("\n");
+        const filtered = query
+          ? allLines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))
+          : allLines;
+        const slice = filtered.slice(startLine - 1, startLine - 1 + limit);
+        const cues = wantSubs ? parseSubtitleCues(rawText) : undefined;
+        return finish({
+          ok: true,
+          label: `Read ${asset.filename}`,
+          summary: cues?.length ? `${cues.length} subtitle cues` : `${slice.length} lines`,
+          data: {
+            ok: true,
+            filename: asset.filename,
+            totalLines: allLines.length,
+            startLine,
+            endLine: startLine + slice.length - 1,
+            content: slice.join("\n"),
+            cues,
+          },
+        });
+      }
+
+      case "browse_local_folder": {
+        if (!ctx.hosts?.browseLocalFolder) {
+          return finish({
+            ok: false,
+            label: "Local folder browse unavailable",
+            summary: "Host hook unavailable",
+            data: { ok: false, error: "browse_local_folder is unavailable in this environment." },
+          });
+        }
+        const dirPath = String(rawArgs.dir_path || "").trim();
+        if (!dirPath) {
+          return finish({
+            ok: false,
+            label: "Missing folder path",
+            summary: "dir_path required",
+            data: { ok: false, error: "dir_path is required." },
+          });
+        }
+        const res = await ctx.hosts.browseLocalFolder({ dirPath });
+        return finish({
+          ok: res.ok,
+          label: `Listed ${res.files.length} file${res.files.length === 1 ? "" : "s"} in folder`,
+          summary: res.dirPath,
+          data: res,
+        });
+      }
+
+      case "import_local_media": {
+        if (!ctx.hosts?.importLocalMedia) {
+          return finish({
+            ok: false,
+            label: "Local media import unavailable",
+            summary: "Host hook unavailable",
+            data: { ok: false, error: "import_local_media is unavailable in this environment." },
+          });
+        }
+        const paths = Array.isArray(rawArgs.paths)
+          ? rawArgs.paths.map((p) => String(p || "").trim()).filter(Boolean).slice(0, 20)
+          : [];
+        if (paths.length === 0) {
+          return finish({
+            ok: false,
+            label: "No paths provided",
+            summary: "paths array empty",
+            data: { ok: false, error: "Provide at least one file path in paths." },
+          });
+        }
+        const res = await ctx.hosts.importLocalMedia({ paths });
+        if (res.project) ctx.project = res.project;
+        return finish({
+          ok: res.ok,
+          label: `Imported ${res.assets.length} local file${res.assets.length === 1 ? "" : "s"}`,
+          summary: res.assets.map((a) => `${a.id}:${a.filename}`).join(", "),
+          data: {
+            ok: res.ok,
+            imported: res.assets.map((a) => ({
+              id: a.id,
+              filename: a.filename,
+              kind: a.kind,
+              duration_sec: round2(a.duration_sec),
+              quality_score: Math.round(a.signals.quality_score),
+              audio_class: a.signals.audio_class ?? null,
+            })),
+          },
         });
       }
 
@@ -3291,9 +3560,69 @@ export async function executeDirectorTool(
             if (existingIdx >= 0) overlays[existingIdx] = ov;
             else overlays.push(ov);
             changedIds.push(ov.id);
+          } else if (op === "import_subtitles") {
+            let rawCues: Array<{ start: number; end: number; text: string }> = [];
+            if (Array.isArray(opObj.cues)) {
+              rawCues = (opObj.cues as Array<Record<string, unknown>>)
+                .map((c) => ({
+                  start: coerceFiniteNum(c.start) ?? 0,
+                  end: coerceFiniteNum(c.end) ?? 0,
+                  text: String(c.text || "").trim(),
+                }))
+                .filter((c) => c.text.length > 0 && c.end > c.start);
+            } else if (typeof opObj.asset_id === "string") {
+              if (ctx.hosts?.readDataAsset) {
+                try {
+                  const fullRes = await ctx.hosts.readDataAsset({
+                    assetId: opObj.asset_id,
+                    startLine: 1,
+                    limit: 5,
+                    parseSubtitles: true,
+                  });
+                  if (Array.isArray(fullRes.cues) && fullRes.cues.length > 0) {
+                    rawCues = fullRes.cues;
+                  }
+                } catch {
+                  // fall back to data_preview
+                }
+              }
+              if (rawCues.length === 0) {
+                rawCues = parseSubtitleCues(assetById(ctx.project.assets, opObj.asset_id)?.data_preview ?? "");
+              }
+            }
+            if (rawCues.length === 0) {
+              warnings.push("import_subtitles found 0 valid cues (pass cues[] or an .srt/.vtt asset_id).");
+              continue;
+            }
+            if (coerceBool(opObj.replace_existing) !== false) {
+              for (let k = overlays.length - 1; k >= 0; k--) {
+                if (overlays[k]!.kind === "subtitle") overlays.splice(k, 1);
+              }
+            }
+            const usedIds = new Set(overlays.map((o) => o.id));
+            for (const cue of rawCues.slice(0, 240)) {
+              const cid = nextUniqueId(usedIds, "sub");
+              usedIds.add(cid);
+              overlays.push({
+                id: cid,
+                kind: "subtitle",
+                timeline_start: round2(Math.max(0, cue.start)),
+                duration: clamp(round2(cue.end - cue.start), 0.4, 30),
+                text: cue.text.slice(0, 240),
+                subtext: null,
+                x: 0.5,
+                y: 0.86,
+                font_size: 36,
+                color: "#FFFFFF",
+                bg_color: "rgba(10,12,18,0.68)",
+                animation: "fade",
+                accent_color: null,
+              });
+              changedIds.push(cid);
+            }
           } else {
             warnings.push(
-              `Unknown overlay op '${String(opObj.op)}'. Supported ops: add, update, remove, duplicate, clear.`
+              `Unknown overlay op '${String(opObj.op)}'. Supported ops: add, update, remove, duplicate, clear, import_subtitles.`
             );
           }
         }
@@ -3391,100 +3720,137 @@ export async function executeDirectorTool(
       }
 
       case "add_or_update_motion_template": {
-        const tid = rawArgs.template_id;
-        if (!isMotionTemplateId(tid)) {
+        const batchItems: Array<Record<string, unknown>> =
+          Array.isArray(rawArgs.ops) && rawArgs.ops.length > 0
+            ? (rawArgs.ops as Array<Record<string, unknown>>)
+            : [rawArgs];
+        const overlays = [...ctx.timeline.overlays];
+        const applied: Array<{
+          id: string;
+          template_id: string;
+          label: string;
+          timeline_start: number;
+          duration: number;
+        }> = [];
+        const tplWarnings: string[] = [];
+
+        for (const item of batchItems) {
+          const tid = item.template_id;
+          if (!isMotionTemplateId(tid)) {
+            tplWarnings.push(`Unknown template_id '${String(tid)}'.`);
+            continue;
+          }
+          const def = MOTION_TEMPLATES[tid];
+          const existingIdx =
+            typeof item.id === "string"
+              ? overlays.findIndex((o) => o.id === item.id)
+              : -1;
+          const existing = existingIdx >= 0 ? overlays[existingIdx] : undefined;
+          const ids = new Set(overlays.map((o) => o.id));
+          const id =
+            existing?.id ??
+            (typeof item.id === "string" && item.id.trim() && !ids.has(item.id.trim())
+              ? item.id.trim()
+              : nextUniqueId(ids, "tpl"));
+
+          const incomingProps =
+            item.props && typeof item.props === "object"
+              ? (item.props as Record<string, unknown>)
+              : {};
+          const mergedProps: Record<string, unknown> = {
+            ...def.defaultProps,
+            ...(existing?.template_id === tid ? existing.template_props ?? {} : {}),
+            ...incomingProps,
+          };
+          const compiledCode = compileMotionTemplateToCode(tid as MotionTemplateId, mergedProps);
+          const labelText =
+            typeof item.text === "string" && item.text.trim()
+              ? item.text.trim().slice(0, 80)
+              : String(
+                  mergedProps.title ??
+                    mergedProps.headline ??
+                    mergedProps.label ??
+                    existing?.text ??
+                    def.label
+                ).slice(0, 80);
+
+          const nextOv: OverlayClip = {
+            id,
+            kind: "custom_canvas",
+            timeline_start: Math.max(
+              0,
+              round2(coerceFiniteNum(item.timeline_start) ?? existing?.timeline_start ?? 0)
+            ),
+            duration: clamp(
+              round2(coerceFiniteNum(item.duration) ?? existing?.duration ?? def.defaultDuration),
+              0.4,
+              60
+            ),
+            text: labelText,
+            subtext: existing?.subtext ?? null,
+            x: existing?.x ?? 0.5,
+            y: existing?.y ?? 0.5,
+            font_size: existing?.font_size ?? 46,
+            color: existing?.color ?? "#FFFFFF",
+            bg_color: existing?.bg_color ?? "rgba(10,12,18,0.58)",
+            animation: existing?.animation ?? "fade",
+            accent_color:
+              typeof item.accent_color === "string"
+                ? item.accent_color
+                : typeof mergedProps.accentColor === "string"
+                ? mergedProps.accentColor
+                : typeof mergedProps.strokeColor === "string"
+                ? mergedProps.strokeColor
+                : existing?.accent_color ?? "#6ea8fe",
+            box_width: existing?.box_width ?? null,
+            box_height: existing?.box_height ?? null,
+            render_code: compiledCode,
+            template_id: tid,
+            template_props: mergedProps,
+          };
+
+          if (existingIdx >= 0) overlays[existingIdx] = nextOv;
+          else overlays.push(nextOv);
+          applied.push({
+            id,
+            template_id: tid,
+            label: labelText,
+            timeline_start: nextOv.timeline_start,
+            duration: nextOv.duration,
+          });
+        }
+
+        if (applied.length === 0) {
           return finish({
             ok: false,
             label: "Unknown motion template",
-            summary: `Invalid template_id '${String(tid)}'`,
-            data: { ok: false, error: `Unknown template_id '${String(tid)}'.` },
+            summary: tplWarnings[0] ?? "Invalid template_id",
+            data: { ok: false, error: tplWarnings.join(" ") || "No valid motion templates." },
           });
         }
-        const def = MOTION_TEMPLATES[tid];
-        const overlays = [...ctx.timeline.overlays];
-        const existingIdx =
-          typeof rawArgs.id === "string"
-            ? overlays.findIndex((o) => o.id === rawArgs.id)
-            : -1;
-        const existing = existingIdx >= 0 ? overlays[existingIdx] : undefined;
-        const ids = new Set(overlays.map((o) => o.id));
-        const id =
-          existing?.id ??
-          (typeof rawArgs.id === "string" && rawArgs.id.trim() && !ids.has(rawArgs.id.trim())
-            ? rawArgs.id.trim()
-            : nextUniqueId(ids, "tpl"));
 
-        const incomingProps =
-          rawArgs.props && typeof rawArgs.props === "object"
-            ? (rawArgs.props as Record<string, unknown>)
-            : {};
-        const mergedProps: Record<string, unknown> = {
-          ...def.defaultProps,
-          ...(existing?.template_id === tid ? existing.template_props ?? {} : {}),
-          ...incomingProps,
-        };
-        const compiledCode = compileMotionTemplateToCode(tid as MotionTemplateId, mergedProps);
-        const labelText =
-          typeof rawArgs.text === "string" && rawArgs.text.trim()
-            ? rawArgs.text.trim().slice(0, 80)
-            : String(
-                mergedProps.title ??
-                  mergedProps.headline ??
-                  mergedProps.label ??
-                  existing?.text ??
-                  def.label
-              ).slice(0, 80);
-
-        const nextOv: OverlayClip = {
-          id,
-          kind: "custom_canvas",
-          timeline_start: Math.max(
-            0,
-            round2(Number(rawArgs.timeline_start ?? existing?.timeline_start ?? 0) || 0)
-          ),
-          duration: clamp(
-            round2(Number(rawArgs.duration ?? existing?.duration ?? def.defaultDuration) || def.defaultDuration),
-            0.4,
-            60
-          ),
-          text: labelText,
-          subtext: existing?.subtext ?? null,
-          x: existing?.x ?? 0.5,
-          y: existing?.y ?? 0.5,
-          font_size: existing?.font_size ?? 46,
-          color: existing?.color ?? "#FFFFFF",
-          bg_color: existing?.bg_color ?? "rgba(10,12,18,0.58)",
-          animation: existing?.animation ?? "fade",
-          accent_color:
-            typeof rawArgs.accent_color === "string"
-              ? rawArgs.accent_color
-              : typeof mergedProps.accentColor === "string"
-              ? mergedProps.accentColor
-              : typeof mergedProps.strokeColor === "string"
-              ? mergedProps.strokeColor
-              : existing?.accent_color ?? "#6ea8fe",
-          box_width: existing?.box_width ?? null,
-          box_height: existing?.box_height ?? null,
-          render_code: compiledCode,
-          template_id: tid,
-          template_props: mergedProps,
-        };
-
-        if (existingIdx >= 0) overlays[existingIdx] = nextOv;
-        else overlays.push(nextOv);
         overlays.sort((a, b) => a.timeline_start - b.timeline_start);
         ctx.timeline = { ...ctx.timeline, overlays };
 
+        const first = applied[0]!;
         return finish({
           ok: true,
-          label: `${existing ? "Updated" : "Added"} ${def.label} template`,
-          summary: `${id} (${nextOv.timeline_start}s–${round2(nextOv.timeline_start + nextOv.duration)}s)`,
+          label:
+            applied.length === 1
+              ? `Motion template: ${first.label}`
+              : `Applied ${applied.length} motion templates`,
+          summary:
+            applied.length === 1
+              ? `${first.id} (${first.timeline_start}s–${round2(first.timeline_start + first.duration)}s)`
+              : applied.map((a) => `${a.id}:${a.template_id}`).join(", "),
           data: {
             ok: true,
-            id,
-            template_id: tid,
-            timeline_start: nextOv.timeline_start,
-            duration: nextOv.duration,
+            id: first.id,
+            template_id: first.template_id,
+            timeline_start: first.timeline_start,
+            duration: first.duration,
+            applied,
+            warnings: tplWarnings.length > 0 ? tplWarnings : undefined,
           },
         });
       }

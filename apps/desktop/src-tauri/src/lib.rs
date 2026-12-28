@@ -359,6 +359,218 @@ struct ContactSheetResponse {
     height: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DataAssetReadResponse {
+    ok: bool,
+    filename: String,
+    total_lines: usize,
+    start_line: usize,
+    end_line: usize,
+    content: String,
+    matched_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalFolderEntry {
+    name: String,
+    path: String,
+    kind: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseFolderResponse {
+    ok: bool,
+    dir_path: String,
+    files: Vec<LocalFolderEntry>,
+    truncated: bool,
+}
+
+fn is_blocked_sensitive_path(p: &Path) -> bool {
+    let norm = p.to_string_lossy().to_lowercase();
+    let home = std::env::var("HOME").unwrap_or_default().to_lowercase();
+    let mut blocked = vec![
+        "/etc".to_string(),
+        "/private/etc".to_string(),
+        "/system".to_string(),
+        "/sbin".to_string(),
+        "/usr/sbin".to_string(),
+        "/var/db".to_string(),
+    ];
+    if !home.is_empty() {
+        blocked.push(format!("{home}/.ssh"));
+        blocked.push(format!("{home}/.aws"));
+        blocked.push(format!("{home}/.gnupg"));
+        blocked.push(format!("{home}/.kube"));
+        blocked.push(format!("{home}/library/keychains"));
+    }
+    blocked
+        .iter()
+        .any(|b| norm == *b || norm.starts_with(&format!("{b}/")))
+}
+
+#[tauri::command]
+fn read_project_data_asset(
+    project_dir: String,
+    asset_id: String,
+    start_line: Option<usize>,
+    limit: Option<usize>,
+    query: Option<String>,
+) -> Result<DataAssetReadResponse, String> {
+    let pdir = PathBuf::from(&project_dir);
+    let proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    let asset = proj
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| format!("Asset '{asset_id}' not found"))?;
+    let extracted_path = pdir.join("uploads").join(format!("{}_extracted.txt", asset.id));
+    let full_text = if extracted_path.exists() {
+        fs::read_to_string(&extracted_path).unwrap_or_default()
+    } else if !asset.path.is_empty() && Path::new(&asset.path).exists() {
+        let ext = Path::new(&asset.path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "pdf" {
+            Command::new("pdftotext")
+                .args(["-enc", "UTF-8", &asset.path, "-"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| asset.data_preview.clone().unwrap_or_default())
+        } else if cfg!(target_os = "macos") && matches!(ext.as_str(), "docx" | "doc" | "rtf" | "odt") {
+            Command::new("textutil")
+                .args(["-convert", "txt", "-stdout", &asset.path])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_else(|| asset.data_preview.clone().unwrap_or_default())
+        } else {
+            fs::read_to_string(&asset.path).unwrap_or_else(|_| asset.data_preview.clone().unwrap_or_default())
+        }
+    } else {
+        asset.data_preview.clone().unwrap_or_default()
+    };
+
+    let all_lines: Vec<&str> = full_text.lines().collect();
+    let total_lines = all_lines.len();
+    let s_line = start_line.unwrap_or(1).max(1);
+    let lim = limit.unwrap_or(120).clamp(1, 300);
+    let q_lower = query
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let filtered: Vec<(usize, &str)> = all_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            q_lower
+                .as_deref()
+                .map(|q| line.to_lowercase().contains(q))
+                .unwrap_or(true)
+        })
+        .map(|(i, l)| (i + 1, *l))
+        .collect();
+    let matched_lines = q_lower.as_ref().map(|_| filtered.len());
+    let slice: Vec<(usize, &str)> = filtered.into_iter().skip(s_line - 1).take(lim).collect();
+    let end_line = s_line + slice.len().saturating_sub(1);
+    let content: String = slice
+        .iter()
+        .map(|(num, line)| {
+            if q_lower.is_some() {
+                format!("{num}: {line}")
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(16000)
+        .collect();
+
+    Ok(DataAssetReadResponse {
+        ok: true,
+        filename: asset.filename.clone(),
+        total_lines,
+        start_line: s_line,
+        end_line,
+        content,
+        matched_lines,
+    })
+}
+
+#[tauri::command]
+fn browse_local_folder(dir_path: String) -> Result<BrowseFolderResponse, String> {
+    let expanded = if let Some(rest) = dir_path.trim().strip_prefix('~') {
+        let home = std::env::var("HOME").map_err(|_| "HOME directory unavailable".to_string())?;
+        format!("{home}{rest}")
+    } else {
+        dir_path.trim().to_string()
+    };
+    let resolved = PathBuf::from(&expanded)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&expanded));
+    if is_blocked_sensitive_path(&resolved) {
+        return Err("Access to sensitive system/credential directory is blocked.".to_string());
+    }
+    if !resolved.is_dir() {
+        return Err(format!("Folder not found: {}", resolved.display()));
+    }
+    let mut files = Vec::new();
+    let entries = fs::read_dir(&resolved).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|s| s.to_str()) {
+            Some(n) if !n.starts_with('.') => n.to_string(),
+            _ => continue,
+        };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let Some(kind) = classify_file_ext(&ext) else {
+            continue;
+        };
+        let kind_str = match kind {
+            MediaKind::Video => "video",
+            MediaKind::Photo => "photo",
+            MediaKind::Audio => "audio",
+            MediaKind::Data => "data",
+            MediaKind::Scene3d => "scene_3d",
+        };
+        let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        files.push(LocalFolderEntry {
+            name,
+            path: path.to_string_lossy().to_string(),
+            kind: kind_str.to_string(),
+            size_bytes,
+        });
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    let truncated = files.len() > 120;
+    files.truncate(120);
+    Ok(BrowseFolderResponse {
+        ok: true,
+        dir_path: resolved.to_string_lossy().to_string(),
+        files,
+        truncated,
+    })
+}
+
 #[tauri::command]
 fn build_asset_contact_sheet(
     project_dir: String,
@@ -1533,6 +1745,8 @@ pub fn run() {
             write_project,
             read_file_base64,
             build_asset_contact_sheet,
+            read_project_data_asset,
+            browse_local_folder,
             add_audio_url,
             add_audio_file,
             upload_project_file,

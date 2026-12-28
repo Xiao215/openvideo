@@ -4,8 +4,16 @@ import {
   detectRepeatedTakeGroups,
   isPlaceholderVisualCaption,
   needsVisualDailiesIndex,
+  parseSubtitleCues,
   summarizeMediaForPrompt,
 } from "./agent";
+import {
+  auditAudioMix,
+  auditEditorialPacingAndOverlays,
+  buildEditorialFlowSummary,
+  buildSceneCaptionAlignmentSummary,
+  pickInspectionTimestamps,
+} from "./critic";
 import {
   buildCompactTimelineOverview,
   buildDirectorToolDefinitions,
@@ -1290,5 +1298,195 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     const trRes = await executeDirectorTool(ctx, "transcribe_assets", {});
     expect(trRes.ok).toBe(true);
     expect((trRes.data as { transcribed_count: number }).transcribed_count).toBe(2);
+  });
+
+  it("supports batch MOGRT ops, dynamic tool filtering, SRT parsing/import, read_data_asset, and holistic Critic audits", async () => {
+    const proj = makeTestProject();
+    // 1. Dynamic tool filtering: when a project has 0 speech/transcripts and 0 visual clips, niche tools are omitted
+    const emptyProj: Project = {
+      ...proj,
+      assets: [proj.assets.find((a) => a.kind === "audio")!],
+    };
+    const emptyCtx: DirectorToolContext = {
+      project: emptyProj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+    const emptyToolNames = buildDirectorToolDefinitions(emptyCtx).map((t) => t.function.name);
+    expect(emptyToolNames).not.toContain("remove_filler_words");
+    expect(emptyToolNames).not.toContain("auto_color_match");
+
+    // 2. Batch add_or_update_motion_template ops creates multiple MOGRTs in ONE call
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+    const batchTpl = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      ops: [
+        { template_id: "chapter_card", timeline_start: 0, duration: 3, props: { title: "Act I" } },
+        { template_id: "chapter_card", timeline_start: 4, duration: 3, props: { title: "Act II" } },
+      ],
+    });
+    expect(batchTpl.ok).toBe(true);
+    expect(ctx.timeline.overlays.filter((o) => o.template_id === "chapter_card").length).toBe(2);
+
+    // 3. SRT parsing + edit_overlays op="import_subtitles"
+    const srtSample = `1\n00:00:00,500 --> 00:00:02,800\nWelcome to Berlin.\n\n2\n00:00:03,000 --> 00:00:05,500\nLet us explore Brandenburg Gate.`;
+    const parsedCues = parseSubtitleCues(srtSample);
+    expect(parsedCues.length).toBe(2);
+    expect(parsedCues[0]!.start).toBe(0.5);
+    expect(parsedCues[1]!.text).toContain("Brandenburg Gate");
+
+    ctx.project.assets.push({
+      id: "d01",
+      path: "/tmp/captions.srt",
+      filename: "captions.srt",
+      kind: "data",
+      width: 0,
+      height: 0,
+      duration_sec: 0,
+      fps: 0,
+      has_audio: false,
+      proxy_path: "",
+      thumb_path: "",
+      data_preview: srtSample,
+      signals: { ...proj.assets[0]!.signals, tags: ["data", "srt"] },
+    });
+    const impSub = await executeDirectorTool(ctx, "edit_overlays", {
+      ops: [{ op: "import_subtitles", asset_id: "d01" }],
+    });
+    expect(impSub.ok).toBe(true);
+    expect(ctx.timeline.overlays.filter((o) => o.kind === "subtitle").length).toBe(2);
+
+    // 4. Holistic Critic checks: Editorial Flow Ledger, V1<->Caption map, reading-speed, dual-speech, abrupt splice, vocal BGM, dynamic 9-frame inspection
+    const reviewTl: Timeline = {
+      ...proj.branches.main!,
+      video_clips: Array.from({ length: 10 }, (_, idx) => ({
+        ...proj.branches.main!.video_clips[0]!,
+        id: `c${idx + 1}`,
+        timeline_start: idx * 9,
+        duration: 9,
+        volume: idx === 0 ? 0.9 : 0,
+        transition_in: idx % 2 === 0 ? "pixelize" : "radial",
+      })),
+      audio_clips: [
+        {
+          id: "vo1",
+          asset_id: "a_vo",
+          track: 1,
+          timeline_start: 0,
+          duration: 12,
+          source_in: 0,
+          volume: 1.0,
+          fade_in: 0.1,
+          fade_out: 0.2,
+          duck_under_speech: false,
+        },
+        {
+          id: "bgm1",
+          asset_id: "a01",
+          track: 2,
+          timeline_start: 0,
+          duration: 30,
+          source_in: 0,
+          volume: 0.65,
+          fade_in: 0.5,
+          fade_out: 0,
+          duck_under_speech: true,
+        },
+        {
+          id: "bgm2",
+          asset_id: "a01",
+          track: 2,
+          timeline_start: 30,
+          duration: 30,
+          source_in: 0,
+          volume: 0.65,
+          fade_in: 0,
+          fade_out: 1.0,
+          duck_under_speech: true,
+        },
+      ],
+      overlays: [
+        {
+          id: "ov_fast",
+          kind: "title",
+          timeline_start: 0.5,
+          duration: 1.2,
+          text: "This title has way too many words to possibly read in one second",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          animation: "fade",
+        },
+        {
+          id: "sub1",
+          kind: "subtitle",
+          timeline_start: 1.0,
+          duration: 3.0,
+          text: "Exploring Brandenburg Gate at sunset",
+          x: 0.5,
+          y: 0.86,
+          font_size: 36,
+          color: "#fff",
+          bg_color: "transparent",
+          animation: "fade",
+        },
+      ],
+    };
+    const reviewAssets: MediaAsset[] = [
+      {
+        ...proj.assets[0]!,
+        signals: {
+          ...proj.assets[0]!.signals,
+          visual_caption: "Aerial view of Brandenburg Gate",
+          camera_stability: 32,
+          audio_class: "speech",
+        },
+      },
+      {
+        ...proj.assets.find((a) => a.kind === "audio")!,
+        signals: {
+          ...proj.assets.find((a) => a.kind === "audio")!.signals,
+          bgm_has_vocals: true,
+          audio_mood: "vocal_track",
+        },
+      },
+      {
+        ...proj.assets.find((a) => a.kind === "audio")!,
+        id: "a_vo",
+        filename: "voiceover.mp3",
+      },
+    ];
+
+    expect(pickInspectionTimestamps(reviewTl, { ...proj, assets: reviewAssets }).length).toBe(9);
+    const flowLedger = buildEditorialFlowSummary(reviewTl, reviewAssets);
+    expect(flowLedger).toContain("V1 Rhythm: 10 clips");
+    expect(flowLedger).toContain("SHAKY(32)");
+
+    const v1CapMap = buildSceneCaptionAlignmentSummary(reviewTl, reviewAssets);
+    expect(v1CapMap).toContain("Aerial view of Brandenburg Gate");
+    expect(v1CapMap).toContain("Exploring Brandenburg Gate at sunset");
+
+    const audioIssues = auditAudioMix(reviewTl, reviewAssets);
+    expect(audioIssues.some((i) => i.observation.includes("Dual speech collision"))).toBe(true);
+    expect(audioIssues.some((i) => i.observation.includes("Vocal-heavy BGM"))).toBe(true);
+    expect(audioIssues.some((i) => i.observation.includes("Abrupt music splice"))).toBe(true);
+
+    const pacingIssues = auditEditorialPacingAndOverlays(reviewTl, reviewAssets);
+    expect(pacingIssues.some((i) => i.observation.includes("too fast to read"))).toBe(true);
+    expect(pacingIssues.some((i) => i.observation.includes("flashy transitions"))).toBe(true);
+    expect(pacingIssues.some((i) => i.observation.includes("low measured camera stability"))).toBe(true);
   });
 });

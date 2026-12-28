@@ -506,6 +506,54 @@ function inferLightingTag(a: MediaAsset): "dark" | "balanced" | "bright" {
   return "balanced";
 }
 
+/**
+ * Parse `.srt` or `.vtt` subtitle text into clean timed cues `{ start, end, text }`.
+ * Handles both comma (`00:00:01,200`) and dot (`00:01.200`) decimal separators and strips HTML tags.
+ */
+export function parseSubtitleCues(
+  raw: string
+): Array<{ start: number; end: number; text: string }> {
+  const normalized = (raw || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+  const parseTs = (ts: string): number => {
+    const clean = ts.trim().replace(",", ".");
+    const parts = clean.split(":").map(Number);
+    if (parts.some((n) => !Number.isFinite(n))) return NaN;
+    if (parts.length === 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+    if (parts.length === 2) return parts[0]! * 60 + parts[1]!;
+    return parts[0] ?? NaN;
+  };
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+  for (const block of blocks) {
+    const lines = block
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+    const tcIdx = lines.findIndex((l) => l.includes("-->"));
+    if (tcIdx < 0) continue;
+    const [rawStart, rawEndPart] = lines[tcIdx]!.split("-->");
+    if (!rawStart || !rawEndPart) continue;
+    const start = parseTs(rawStart);
+    const end = parseTs(rawEndPart.trim().split(/\s+/)[0] || "");
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const text = lines
+      .slice(tcIdx + 1)
+      .join(" ")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text) continue;
+    cues.push({
+      start: Math.round(start * 100) / 100,
+      end: Math.round(end * 100) / 100,
+      text,
+    });
+  }
+  return cues;
+}
+
 export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
   const takeGroups = detectRepeatedTakeGroups(assets);
   const visualRaw = assets.filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled);
@@ -553,6 +601,10 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
       role: a.signals.editorial_role || undefined,
       scale: a.signals.shot_scale || undefined,
       motion: a.signals.camera_motion || undefined,
+      stability:
+        typeof a.signals.camera_stability === "number"
+          ? Math.round(a.signals.camera_stability)
+          : undefined,
       hook: a.signals.hook_score ?? undefined,
       color: a.signals.dominant_hex,
       lighting: inferLightingTag(a),
@@ -594,6 +646,8 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
         file: a.filename,
         dur: Number(a.duration_sec.toFixed(1)),
         audio_class: a.signals.audio_class || undefined,
+        audio_mood: a.signals.audio_mood || undefined,
+        bgm_has_vocals: a.signals.bgm_has_vocals === true ? true : undefined,
         bpm: a.signals.bpm,
         beat_count: a.signals.beats.length,
         sample_beats: a.signals.beats.slice(0, 8),

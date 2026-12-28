@@ -167,10 +167,11 @@ TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
 12. Smooth variable Speed Ramping (fast-into-slow-mo on beat drops, hero slow-mo) -> call \`apply_speed_ramp\`.
 13. Multi-point keyframe animation (multi-stop screen-demo zooms, fade-ins, floating PiP paths, or music volume swells) -> call \`set_keyframes\`.
 14. Act-wide mood/flashback/color grade over multiple clips -> call \`add_adjustment_layer\` (creates a clean Pr/Ae Adjustment Layer on V3 without mutating every V1 clip!).
-15. Broadcast Motion Graphic Templates (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on vector Trim-Path logo/icon reveal) -> ALWAYS prefer \`add_or_update_motion_template\` first (zero JS syntax bugs, 5x faster, human-editable in Inspector!). Use \`edit_overlays\` for simple built-in titles/lower_thirds/stingers/VFX or truly bespoke custom_canvas animations.
-16. Music/audio tracks (A1 VO, A2 BGM, A3+ SFX), global look, Film LUT (\`kodak_2383\`, \`fuji_eternal\`, \`cine_teal\`, \`muted_doc\`, \`pastel_film\`, \`high_contrast_bw\`), letterbox, vignette, grain, SFX, Voice EQ, or markers -> call \`edit_audio_and_style\`.
-17. Quality check: after making multi-clip or graphic edits, call \`run_timeline_linter\` (and \`inspect_preview_frames\` if available and you built complex graphics) to verify & fix any warnings before your final concise reply!
-18. Connected MCP tools (prefixed \`mcp__*\`): use them whenever the user asks to pull briefs, notes, assets, or context from connected external services.
+15. Broadcast Motion Graphic Templates (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on vector Trim-Path logo/icon reveal) -> ALWAYS prefer \`add_or_update_motion_template\` first (supports batch \`ops: [...]\` to create multiple chapter/chart cards in ONE call, zero JS syntax bugs, 5x faster, human-editable in Inspector!). Use \`edit_overlays\` for built-in titles/lower_thirds/stingers/VFX, importing timed cues from an attached \`.srt\`/\`.vtt\` file (\`op: "import_subtitles"\`), or bespoke custom_canvas animations.
+16. Music/audio tracks (A1 VO, A2 BGM, A3+ SFX), global look, Film LUT (\`kodak_2383\`, \`fuji_eternal\`, \`cine_teal\`, \`muted_doc\`, \`pastel_film\`, \`high_contrast_bw\`), letterbox, vignette, grain, SFX, Voice EQ, or markers -> call \`edit_audio_and_style\`. Avoid vocal-heavy BGM (\`bgm_has_vocals: true\`) at high volume under narration; enable \`stabilize: true\` on handheld clips with low \`stability\` (<45).
+17. Attached documents & local files: call \`read_data_asset\` to search, paginate, or parse \`.srt\`/\`.vtt\` cues from any attached CSV, JSON, MD, TXT, PDF, or DOCX file (never guess truncated rows!). If the user explicitly names a local folder/file path to pull footage from, call \`browse_local_folder\` and \`import_local_media\`.
+18. Quality check & efficiency: batch independent tool calls in parallel when possible. After making multi-clip or graphic edits, call \`run_timeline_linter\` (and \`inspect_preview_frames\` if available and you built complex graphics) to verify & fix any warnings before your final concise reply!
+19. Connected MCP tools (prefixed \`mcp__*\`): use them whenever the user asks to pull briefs, notes, assets, or context from connected external services.
 
 ${COMPACT_FX_GUIDE}${jsonModeBlock}`;
 }
@@ -332,7 +333,7 @@ export async function runDirectorAgentLoop(
   const builtInToolNames = new Set(
     tools.map((t) => t.function.name).filter((n) => !n.startsWith("mcp__"))
   );
-  const maxSteps = Math.max(2, Math.min(16, options?.maxSteps ?? 10));
+  const maxSteps = Math.max(2, Math.min(20, options?.maxSteps ?? 16));
 
   const cacheKey = `${normalizeBaseUrl(cfg.baseUrl)}::${cfg.model}`;
   let useJsonMode =

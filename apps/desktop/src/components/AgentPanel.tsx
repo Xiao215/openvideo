@@ -1467,7 +1467,7 @@ export const AgentPanel = memo(function AgentPanel({
                     );
                   })()}
 
-                  {/* 5-Axis Cinema Craft Subscores */}
+                  {/* 7-Axis Holistic Cinema Craft Subscores */}
                   <div className="vr-axes-grid">
                     {(
                       [
@@ -1475,8 +1475,14 @@ export const AgentPanel = memo(function AgentPanel({
                         ["Framing", m.visual_review.subscores.composition],
                         ["Type", m.visual_review.subscores.typography],
                         ["Motion", m.visual_review.subscores.motion_flow],
+                        ...(typeof m.visual_review.subscores.pacing_flow === "number"
+                          ? ([["Pacing", m.visual_review.subscores.pacing_flow]] as const)
+                          : []),
+                        ...(typeof m.visual_review.subscores.audio_mix === "number"
+                          ? ([["Audio", m.visual_review.subscores.audio_mix]] as const)
+                          : []),
                         ["Prompt", m.visual_review.subscores.prompt_fidelity],
-                      ] as const
+                      ] as Array<readonly [string, number]>
                     ).map(([label, val]) => (
                       <div key={label} className="vr-axis-row">
                         <span className="vr-axis-label">{label}</span>

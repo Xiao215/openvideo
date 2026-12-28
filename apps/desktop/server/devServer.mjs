@@ -1,6 +1,8 @@
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -67,6 +69,161 @@ async function runCli(args) {
 }
 
 const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Real document text extraction for PDF (pdftotext -> Python pypdf/fitz -> pure-Node FlateDecode stream decoder)
+ * and Office/RTF docs (macOS textutil), avoiding garbled Latin-1 regex stubs!
+ */
+async function extractDocumentText(filePath, ext, buf) {
+  const lower = String(ext || "").toLowerCase();
+  if (lower === "pdf") {
+    try {
+      const { stdout } = await execFileAsync("pdftotext", ["-enc", "UTF-8", filePath, "-"], {
+        timeout: 12000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      if (stdout && stdout.trim().length >= 20) return stdout.trim();
+    } catch {
+      // fall through
+    }
+    try {
+      const pyScript = `
+import sys
+p = sys.argv[1]
+txt = ""
+try:
+    import pypdf
+    r = pypdf.PdfReader(p)
+    txt = "\\n".join((pg.extract_text() or "") for pg in r.pages)
+except Exception:
+    try:
+        import fitz
+        doc = fitz.open(p)
+        txt = "\\n".join(pg.get_text() for pg in doc)
+    except Exception:
+        pass
+sys.stdout.write(txt)
+`;
+      const { stdout } = await execFileAsync("python3", ["-c", pyScript, filePath], {
+        timeout: 12000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      if (stdout && stdout.trim().length >= 20) return stdout.trim();
+    } catch {
+      // fall through to pure-Node FlateDecode PDF extractor
+    }
+
+    const extractedRuns = [];
+    const extractTjText = (str) => {
+      const literalMatches = str.match(/\((?:\\.|[^\\()])+\)/g) || [];
+      for (const m of literalMatches) {
+        const inner = m
+          .slice(1, -1)
+          .replace(/\\n/g, "\n")
+          .replace(/\\r/g, "")
+          .replace(/\\t/g, " ")
+          .replace(/\\\(/g, "(")
+          .replace(/\\\)/g, ")")
+          .replace(/\\\\/g, "\\");
+        if (/[a-zA-Z0-9\u4e00-\u9fff]{2}/.test(inner)) extractedRuns.push(inner);
+      }
+    };
+    let pos = 0;
+    const streamToken = Buffer.from("stream");
+    const endStreamToken = Buffer.from("endstream");
+    while (pos < buf.length && extractedRuns.length < 2500) {
+      const sIdx = buf.indexOf(streamToken, pos);
+      if (sIdx < 0) break;
+      let dataStart = sIdx + streamToken.length;
+      if (buf[dataStart] === 0x0d && buf[dataStart + 1] === 0x0a) dataStart += 2;
+      else if (buf[dataStart] === 0x0a) dataStart += 1;
+      const eIdx = buf.indexOf(endStreamToken, dataStart);
+      if (eIdx < 0) break;
+      const slice = buf.subarray(dataStart, eIdx);
+      try {
+        const inflated = zlib.inflateSync(slice).toString("latin1");
+        if (inflated.includes("BT") || inflated.includes("Tj") || inflated.includes("TJ")) {
+          extractTjText(inflated);
+        }
+      } catch {
+        // non-deflate or image stream
+      }
+      pos = eIdx + endStreamToken.length;
+    }
+    if (extractedRuns.length === 0) {
+      extractTjText(buf.toString("latin1"));
+    }
+    const joined = extractedRuns.join(" ").replace(/\s+/g, " ").trim();
+    return joined || `[PDF Document: ${path.basename(filePath)}, ${(buf.length / 1024).toFixed(1)} KB]`;
+  }
+
+  if (["docx", "doc", "rtf", "odt"].includes(lower) && process.platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync("textutil", ["-convert", "txt", "-stdout", filePath], {
+        timeout: 12000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      if (stdout && stdout.trim().length > 0) return stdout.trim();
+    } catch {
+      // fall through
+    }
+  }
+
+  return buf.toString("utf8");
+}
+
+function isBlockedSensitivePath(resolvedPath) {
+  const norm = path.resolve(resolvedPath).toLowerCase();
+  const home = os.homedir().toLowerCase();
+  const blockedPrefixes = [
+    "/etc",
+    "/private/etc",
+    "/system",
+    "/sbin",
+    "/usr/sbin",
+    "/var/db",
+    path.join(home, ".ssh"),
+    path.join(home, ".aws"),
+    path.join(home, ".gnupg"),
+    path.join(home, ".kube"),
+    path.join(home, "library", "keychains"),
+  ];
+  return blockedPrefixes.some((p) => norm === p || norm.startsWith(`${p}${path.sep}`));
+}
+
+function classifyLocalFileKind(ext) {
+  const e = String(ext || "").toLowerCase().replace(/^\./, "");
+  if (["mp4", "mov", "m4v", "mkv", "webm", "avi"].includes(e)) return "video";
+  if (["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"].includes(e)) return "photo";
+  if (["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus"].includes(e)) return "audio";
+  if (["csv", "json", "md", "txt", "pdf", "docx", "doc", "rtf", "srt", "vtt"].includes(e)) return "data";
+  return null;
+}
+
+function parseSrtVttCues(raw) {
+  const normalized = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+  const parseTs = (ts) => {
+    const parts = ts.trim().replace(",", ".").split(":").map(Number);
+    if (parts.some((n) => !Number.isFinite(n))) return NaN;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return parts[0];
+  };
+  const cues = [];
+  for (const block of normalized.split(/\n{2,}/)) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    const tcIdx = lines.findIndex((l) => l.includes("-->"));
+    if (tcIdx < 0) continue;
+    const [sRaw, ePart] = lines[tcIdx].split("-->");
+    const start = parseTs(sRaw || "");
+    const end = parseTs((ePart || "").trim().split(/\s+/)[0] || "");
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const text = lines.slice(tcIdx + 1).join(" ").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+    if (text) cues.push({ start: Math.round(start * 100) / 100, end: Math.round(end * 100) / 100, text });
+  }
+  return cues;
+}
 
 function resolveCorsOrigin(req) {
   const origin = req?.headers?.origin;
@@ -1398,29 +1555,20 @@ const server = http.createServer(async (req, res) => {
           },
         };
       } else {
-        // Document / Data file (.csv, .md, .txt, .json, .pdf, .srt, etc.)
+        // Document / Data file (.csv, .md, .txt, .json, .pdf, .docx, .srt, .vtt, etc.)
         const id = nextUniqueAssetId("d");
-        let decoded = "";
-        if (ext === "pdf") {
-          // Extract readable ASCII/UTF-8 text runs from PDF cleanly without external binary deps
-          const latin = buf.toString("latin1");
-          const chunks = latin.match(/\(([^()\\]{4,160})\)/g) || [];
-          decoded = chunks
-            .map((c) => c.slice(1, -1))
-            .filter((s) => /[a-zA-Z0-9\u4e00-\u9fff]{3}/.test(s))
-            .slice(0, 120)
-            .join(" ");
-          if (!decoded.trim()) {
-            decoded = `[PDF Document: ${rawName}, ${(buf.length / 1024).toFixed(1)} KB]`;
-          }
-        } else {
-          decoded = buf.toString("utf8");
+        const decoded = await extractDocumentText(filePath, ext, buf);
+        if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
+          fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
         }
         const totalLines = decoded.split("\n").length;
         textExcerpt = decoded.slice(0, 6000);
+        const srtCues = ext === "srt" || ext === "vtt" ? parseSrtVttCues(decoded) : [];
         const caption =
           ext === "csv"
             ? `CSV dataset (${Math.max(0, totalLines - 1)} rows, ${(buf.length / 1024).toFixed(1)} KB)`
+            : srtCues.length > 0
+            ? `${ext.toUpperCase()} subtitles (${srtCues.length} cues)`
             : `${(ext || "DOC").toUpperCase()} document (${totalLines} lines, ${(buf.length / 1024).toFixed(1)} KB)`;
         asset = {
           id,
@@ -1848,6 +1996,207 @@ const server = http.createServer(async (req, res) => {
         pixabayKey: body.pixabayKey || "",
       });
       return sendJson(res, 200, { ok: true, ...resSearch }, req);
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/read-data-asset") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const assetId = String(body.assetId || "").trim();
+      const startLine = Math.max(1, Math.round(Number(body.startLine) || 1));
+      const limit = Math.max(1, Math.min(300, Math.round(Number(body.limit) || 120)));
+      const query = typeof body.query === "string" && body.query.trim() ? body.query.trim().toLowerCase() : "";
+      const pfile = path.join(projectDir, "project.json");
+      if (!projectDir || !assetId || !fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
+      }
+      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const asset = (proj.assets || []).find((a) => a.id === assetId);
+      if (!asset) return sendJson(res, 404, { error: `Asset ${assetId} not found` }, req);
+
+      const extractedPath = path.join(projectDir, "uploads", `${asset.id}_extracted.txt`);
+      let fullText = "";
+      if (fs.existsSync(extractedPath)) {
+        fullText = fs.readFileSync(extractedPath, "utf8");
+      } else if (asset.path && fs.existsSync(asset.path)) {
+        const ext = path.extname(asset.path).replace(/^\./, "").toLowerCase();
+        const buf = fs.readFileSync(asset.path);
+        fullText = ["pdf", "docx", "doc", "rtf", "odt"].includes(ext)
+          ? await extractDocumentText(asset.path, ext, buf)
+          : buf.toString("utf8");
+      } else {
+        fullText = String(asset.data_preview || "");
+      }
+
+      const allLines = fullText.split(/\r?\n/);
+      const filtered = query
+        ? allLines
+            .map((line, i) => ({ line, num: i + 1 }))
+            .filter((x) => x.line.toLowerCase().includes(query))
+        : allLines.map((line, i) => ({ line, num: i + 1 }));
+      const slice = filtered.slice(startLine - 1, startLine - 1 + limit);
+      const wantSubs = Boolean(body.parseSubtitles) || /\.(srt|vtt)$/i.test(asset.filename || "");
+      const cues = wantSubs ? parseSrtVttCues(fullText).slice(0, 240) : undefined;
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          filename: asset.filename,
+          totalLines: allLines.length,
+          matchedLines: query ? filtered.length : undefined,
+          startLine,
+          endLine: startLine + Math.max(0, slice.length - 1),
+          content: slice.map((x) => (query ? `${x.num}: ${x.line}` : x.line)).join("\n").slice(0, 16000),
+          cues,
+        },
+        req
+      );
+    }
+
+    if (req.method === "POST" && pathname === "/api/local/browse-folder") {
+      const body = await readJsonBody(req);
+      let rawDir = String(body.dirPath || "").trim();
+      if (!rawDir) return sendJson(res, 400, { error: "Missing dirPath" }, req);
+      if (rawDir.startsWith("~")) rawDir = path.join(os.homedir(), rawDir.slice(1));
+      const resolved = path.resolve(rawDir);
+      if (isBlockedSensitivePath(resolved)) {
+        return sendJson(res, 403, { error: "Access to sensitive system/credential directory is blocked." }, req);
+      }
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        return sendJson(res, 404, { error: `Folder not found: ${resolved}` }, req);
+      }
+      const entries = fs.readdirSync(resolved, { withFileTypes: true });
+      const files = [];
+      for (const ent of entries) {
+        if (ent.name.startsWith(".") || !ent.isFile()) continue;
+        const kind = classifyLocalFileKind(path.extname(ent.name));
+        if (!kind) continue;
+        const full = path.join(resolved, ent.name);
+        try {
+          const st = fs.statSync(full);
+          files.push({
+            name: ent.name,
+            path: full,
+            kind,
+            sizeBytes: st.size,
+            mtimeIso: st.mtime.toISOString(),
+          });
+        } catch {
+          // ignore unreadable entry
+        }
+      }
+      files.sort((a, b) => a.name.localeCompare(b.name));
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          dirPath: resolved,
+          files: files.slice(0, 120),
+          truncated: files.length > 120,
+        },
+        req
+      );
+    }
+
+    if (req.method === "POST" && pathname === "/api/project/import-local-media") {
+      const body = await readJsonBody(req);
+      const projectDir = String(body.projectDir || "");
+      const rawPaths = Array.isArray(body.paths) ? body.paths.map(String).slice(0, 20) : [];
+      const pfile = path.join(projectDir, "project.json");
+      if (!projectDir || !fs.existsSync(pfile) || rawPaths.length === 0) {
+        return sendJson(res, 400, { error: "Missing projectDir or paths" }, req);
+      }
+      const uploadDir = path.join(projectDir, "uploads");
+      fs.mkdirSync(uploadDir, { recursive: true });
+      const addedAssets = [];
+      let latestProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+
+      for (const rawP of rawPaths) {
+        const expanded = rawP.startsWith("~") ? path.join(os.homedir(), rawP.slice(1)) : rawP;
+        const resolved = path.resolve(expanded);
+        if (isBlockedSensitivePath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+          continue;
+        }
+        const origName = path.basename(resolved);
+        const ext = path.extname(origName).replace(/^\./, "").toLowerCase();
+        const kind = classifyLocalFileKind(ext);
+        if (!kind) continue;
+        const safeName = origName.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const dest = path.join(uploadDir, `${Date.now()}_${safeName}`);
+        fs.copyFileSync(resolved, dest);
+
+        if (kind === "data") {
+          const buf = fs.readFileSync(dest);
+          const decoded = await extractDocumentText(dest, ext, buf);
+          const takenIds = new Set((latestProj.assets || []).map((a) => a.id));
+          let n = 1;
+          let id = `d01`;
+          while (takenIds.has(id)) {
+            n += 1;
+            id = `d${String(n).padStart(2, "0")}`;
+          }
+          if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
+            fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
+          }
+          const dataAsset = {
+            id,
+            path: dest,
+            filename: origName,
+            kind: "data",
+            width: 0,
+            height: 0,
+            duration_sec: 0,
+            fps: 0,
+            has_audio: false,
+            proxy_path: "",
+            thumb_path: "",
+            keyframes: [],
+            captured_at: null,
+            data_preview: decoded.slice(0, 6000),
+            scene_config: null,
+            signals: {
+              sharpness: 100,
+              brightness: 0.5,
+              contrast: 0.5,
+              saturation: 0.5,
+              quality_score: 100,
+              orientation: "landscape",
+              scene_group: 0,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: `${ext.toUpperCase()} document (${decoded.split("\n").length} lines)`,
+              tags: ["data", ext],
+            },
+          };
+          latestProj.assets.push(dataAsset);
+          fs.writeFileSync(pfile, JSON.stringify(latestProj, null, 2));
+          addedAssets.push(dataAsset);
+        } else {
+          const ingested = await runCli([
+            "ingest-media",
+            "--file",
+            dest,
+            "--project",
+            projectDir,
+            "--filename",
+            origName,
+            "--kind",
+            kind,
+          ]);
+          if (ingested?.asset && ingested?.project) {
+            addedAssets.push(ingested.asset);
+            latestProj = ingested.project;
+          }
+        }
+      }
+      return sendJson(res, 200, { ok: true, assets: addedAssets, project: latestProj }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/media/contact-sheet") {

@@ -322,6 +322,59 @@ export async function buildAssetContactSheet(params: {
   return postJson("/api/media/contact-sheet", params);
 }
 
+export async function readProjectDataAsset(params: {
+  projectDir: string;
+  assetId: string;
+  startLine?: number;
+  limit?: number;
+  query?: string;
+  parseSubtitles?: boolean;
+}): Promise<{
+  ok: boolean;
+  filename: string;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  content: string;
+  matchedLines?: number;
+  cues?: Array<{ start: number; end: number; text: string }>;
+}> {
+  if (isTauri()) {
+    return invoke("read_project_data_asset", {
+      projectDir: params.projectDir,
+      assetId: params.assetId,
+      startLine: params.startLine ?? 1,
+      limit: params.limit ?? 120,
+      query: params.query ?? null,
+    });
+  }
+  return postJson("/api/project/read-data-asset", params);
+}
+
+export async function browseLocalFolder(params: {
+  dirPath: string;
+}): Promise<{
+  ok: boolean;
+  dirPath: string;
+  files: Array<{ name: string; path: string; kind: string; sizeBytes: number; mtimeIso?: string }>;
+  truncated?: boolean;
+}> {
+  if (isTauri()) {
+    return invoke("browse_local_folder", { dirPath: params.dirPath });
+  }
+  return postJson("/api/local/browse-folder", params);
+}
+
+export async function importLocalMediaPaths(params: {
+  projectDir: string;
+  paths: string[];
+}): Promise<{ ok: boolean; assets: MediaAsset[]; project: Project }> {
+  if (isTauri()) {
+    return importProjectFilePaths(params);
+  }
+  return postJson("/api/project/import-local-media", params);
+}
+
 export async function uploadProjectFile(params: {
   projectDir: string;
   filename: string;

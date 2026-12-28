@@ -115,7 +115,13 @@ pub struct AssetSignals {
     #[serde(default)]
     pub camera_motion: Option<String>,
     #[serde(default)]
+    pub camera_stability: Option<f64>,
+    #[serde(default)]
     pub audio_class: Option<String>,
+    #[serde(default)]
+    pub bgm_has_vocals: Option<bool>,
+    #[serde(default)]
+    pub audio_mood: Option<String>,
     #[serde(default)]
     pub take_group: Option<String>,
     #[serde(default)]
@@ -153,7 +159,10 @@ impl Default for AssetSignals {
             editorial_role: None,
             shot_scale: None,
             camera_motion: None,
+            camera_stability: None,
             audio_class: None,
+            bgm_has_vocals: None,
+            audio_mood: None,
             take_group: None,
             recommended_subclips: Vec::new(),
         }
