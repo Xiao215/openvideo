@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
-import type { AudioClip, MediaAsset, Project, Timeline, VideoClip } from "@video-editor/shared";
+import { describe, expect, it, vi } from "vitest";
+import type { AudioClip, MediaAsset, Project, Timeline, TimelineDiff, VideoClip } from "@video-editor/shared";
 import {
   appendAssetIfMissing,
   appendAssetsIfMissing,
   createBusyOpTracker,
+  createScopedThinkingCallbacks,
   findLockedTrackForClipMove,
   isTrackLocked,
   mergeAssetTranscriptIntoProject,
@@ -15,6 +16,7 @@ import {
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
   resolveConnectorImportAction,
+  resolvePosterTimeline,
   shouldApplyAsyncProjectMutation,
   shouldReleaseBusyOp,
   swapAssetReferencesInTimeline,
@@ -507,5 +509,160 @@ describe("Busy-op ownership tracker & connector import routing", () => {
 
     // Started from Gallery (null), user opened project B mid-import -> ignore (do not hijack B)
     expect(resolveConnectorImportAction("/proj/b", null, "/proj/new")).toBe("ignore");
+  });
+
+  it("drains pending steer prompt on current op release, ignores superseded ops, and clears on reset/cancel", () => {
+    type SteerItem = { text: string; projectDir: string | null };
+    const tracker = createBusyOpTracker<SteerItem>();
+
+    // Non-executePromptNow busy op (e.g., handleCritiqueCut / handleVisualIndex / stableConfirmResourcePicker)
+    const op1 = tracker.begin();
+    expect(tracker.hasPending()).toBe(false);
+    expect(tracker.isInterruptedForSteer()).toBe(false);
+
+    // User steers while op1 is busy
+    tracker.queuePending({ text: "Switch to warmer grade", projectDir: "/proj/a" });
+    expect(tracker.hasPending()).toBe(true);
+    expect(tracker.isInterruptedForSteer()).toBe(true);
+
+    // Releasing op1 drains the queued steer and resets interruptedForSteer centrally
+    const res1 = tracker.endAndDrain(op1);
+    expect(res1).toEqual({
+      released: true,
+      pending: { text: "Switch to warmer grade", projectDir: "/proj/a" },
+    });
+    expect(tracker.isActive()).toBe(false);
+    expect(tracker.hasPending()).toBe(false);
+    expect(tracker.isInterruptedForSteer()).toBe(false);
+
+    // Superseded op finishing late must NOT drain a newer op's pending steer or reset interruptedForSteer
+    const oldOp = tracker.begin();
+    const newOp = tracker.begin();
+    tracker.queuePending({ text: "Make intro punchier", projectDir: "/proj/a" });
+
+    expect(tracker.endAndDrain(oldOp)).toEqual({ released: false, pending: null });
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.hasPending()).toBe(true);
+    expect(tracker.isInterruptedForSteer()).toBe(true);
+
+    expect(tracker.endAndDrain(newOp)).toEqual({
+      released: true,
+      pending: { text: "Make intro punchier", projectDir: "/proj/a" },
+    });
+    expect(tracker.isActive()).toBe(false);
+    expect(tracker.hasPending()).toBe(false);
+    expect(tracker.isInterruptedForSteer()).toBe(false);
+
+    // Project switch reset clears pending steer and invalidates the previous op
+    const opBeforeSwitch = tracker.begin();
+    tracker.queuePending({ text: "Should not bleed into next project", projectDir: "/proj/a" });
+    tracker.reset();
+    expect(tracker.isActive()).toBe(false);
+    expect(tracker.hasPending()).toBe(false);
+    expect(tracker.isInterruptedForSteer()).toBe(false);
+    expect(tracker.endAndDrain(opBeforeSwitch)).toEqual({ released: false, pending: null });
+
+    // Explicit cancel clears pending steer without releasing the op prematurely
+    const opCancel = tracker.begin();
+    tracker.queuePending({ text: "Will be cancelled", projectDir: "/proj/b" });
+    tracker.clearPending();
+    expect(tracker.hasPending()).toBe(false);
+    expect(tracker.isInterruptedForSteer()).toBe(false);
+    expect(tracker.endAndDrain(opCancel)).toEqual({ released: true, pending: null });
+  });
+
+  it("blocks stale thinking-trace mutations after busy-op reset or superseding op", () => {
+    const tracker = createBusyOpTracker();
+    const raw = {
+      start: vi.fn(),
+      step: vi.fn(),
+      streamText: vi.fn(),
+      reasoning: vi.fn(),
+      finalize: vi.fn(() => ({
+        durationMs: 120,
+        steps: [{ label: "Done", status: "done" as const }],
+      })),
+    };
+
+    const op1 = tracker.begin();
+    const scoped1 = createScopedThinkingCallbacks(() => tracker.isCurrent(op1), raw);
+
+    // While op1 is current, all thinking callbacks forward cleanly
+    scoped1.start("Thinking...");
+    scoped1.step("Editing timeline...", "2 clips");
+    scoped1.streamText("Applying cuts");
+    scoped1.reasoning("Trimming dead air");
+    expect(scoped1.finalize("2 edits")).toEqual({
+      durationMs: 120,
+      steps: [{ label: "Done", status: "done" }],
+    });
+    expect(raw.start).toHaveBeenCalledTimes(1);
+    expect(raw.step).toHaveBeenCalledTimes(1);
+    expect(raw.streamText).toHaveBeenCalledTimes(1);
+    expect(raw.reasoning).toHaveBeenCalledTimes(1);
+    expect(raw.finalize).toHaveBeenCalledTimes(1);
+
+    // After project switch (reset), stale op1 callbacks must be completely ignored
+    tracker.reset();
+    scoped1.start("Stale start");
+    scoped1.step("Stale step");
+    scoped1.streamText("Stale stream");
+    scoped1.reasoning("Stale reasoning");
+    expect(scoped1.finalize("Stale finalize")).toBeUndefined();
+    expect(raw.start).toHaveBeenCalledTimes(1);
+    expect(raw.step).toHaveBeenCalledTimes(1);
+    expect(raw.streamText).toHaveBeenCalledTimes(1);
+    expect(raw.reasoning).toHaveBeenCalledTimes(1);
+    expect(raw.finalize).toHaveBeenCalledTimes(1);
+
+    // Superseded op2 is also blocked once op3 begins
+    const op2 = tracker.begin();
+    const scoped2 = createScopedThinkingCallbacks(() => tracker.isCurrent(op2), raw);
+    const op3 = tracker.begin();
+    const scoped3 = createScopedThinkingCallbacks(() => tracker.isCurrent(op3), raw);
+
+    scoped2.step("Late step from op2");
+    expect(raw.step).toHaveBeenCalledTimes(1);
+
+    scoped3.step("Current step from op3");
+    expect(raw.step).toHaveBeenCalledTimes(2);
+    expect(raw.step).toHaveBeenLastCalledWith("Current step from op3", undefined, undefined);
+  });
+
+  it("materializes pending_diff in resolvePosterTimeline so review_diffs mode captures edited visuals", () => {
+    const addedClip = makeVideoClip({ id: "clip-new", asset_id: "v01", track: 1 });
+    const pendingDiff: TimelineDiff = {
+      id: "diff-1",
+      prompt: "Add opening hero shot",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h-1",
+          kind: "add_clip",
+          summary: "Add hero clip",
+          reason: "Open with establishing shot",
+          time_range: { start: 0, end: 4 },
+          status: "pending",
+          after_clip: addedClip,
+        },
+      ],
+    };
+
+    // review_diffs mode: base branch is empty, pending_diff adds the clip
+    const reviewProj = makeProject({
+      pending_diff: pendingDiff,
+    });
+    const reviewPosterTl = resolvePosterTimeline(reviewProj);
+    expect(reviewPosterTl?.video_clips.map((c) => c.id)).toEqual(["clip-new"]);
+
+    // auto_apply / committed mode: no pending_diff, returns active branch directly
+    const committedProj = makeProject({
+      branches: {
+        main: { ...makeTimeline(), video_clips: [addedClip] },
+      },
+      pending_diff: null,
+    });
+    const committedPosterTl = resolvePosterTimeline(committedProj);
+    expect(committedPosterTl?.video_clips.map((c) => c.id)).toEqual(["clip-new"]);
   });
 });

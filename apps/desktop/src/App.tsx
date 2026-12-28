@@ -69,6 +69,7 @@ import {
   tightenSpeechTimeline,
   timelineDuration,
   type AgentMessage,
+  type AgentThinkingTrace,
   type AppSettings,
   type AudioClip,
   type AutonomyMode,
@@ -95,6 +96,7 @@ import {
   type SourcedResourceSummary,
   type SpatialPin,
   type Timeline,
+  type TokenUsage,
   type TransitionKind,
   type UpdateChannel,
   type VideoClip,
@@ -499,18 +501,37 @@ export function shouldReleaseBusyOp(currentSeq: number, opSeq: number): boolean 
   return currentSeq === opSeq;
 }
 
-export interface BusyOpTracker {
+export interface BusyOpTracker<TPending = unknown> {
   begin: () => number;
   end: (opSeq: number) => boolean;
+  endAndDrain: (opSeq: number) => { released: boolean; pending: TPending | null };
   reset: () => number;
+  queuePending: (item: TPending) => void;
+  clearPending: () => void;
+  hasPending: () => boolean;
+  isInterruptedForSteer: () => boolean;
   isActive: () => boolean;
   isCurrent: (opSeq: number) => boolean;
   currentSeq: () => number;
 }
 
-export function createBusyOpTracker(): BusyOpTracker {
+export function createBusyOpTracker<TPending = unknown>(): BusyOpTracker<TPending> {
   let seq = 0;
   let active = false;
+  let pending: TPending | null = null;
+  let interruptedForSteer = false;
+
+  const endAndDrain = (opSeq: number): { released: boolean; pending: TPending | null } => {
+    if (!shouldReleaseBusyOp(seq, opSeq)) {
+      return { released: false, pending: null };
+    }
+    active = false;
+    const drained = pending;
+    pending = null;
+    interruptedForSteer = false;
+    return { released: true, pending: drained };
+  };
+
   return {
     begin() {
       seq += 1;
@@ -518,14 +539,29 @@ export function createBusyOpTracker(): BusyOpTracker {
       return seq;
     },
     end(opSeq: number) {
-      if (!shouldReleaseBusyOp(seq, opSeq)) return false;
-      active = false;
-      return true;
+      return endAndDrain(opSeq).released;
     },
+    endAndDrain,
     reset() {
       seq += 1;
       active = false;
+      pending = null;
+      interruptedForSteer = false;
       return seq;
+    },
+    queuePending(item: TPending) {
+      pending = item;
+      interruptedForSteer = true;
+    },
+    clearPending() {
+      pending = null;
+      interruptedForSteer = false;
+    },
+    hasPending() {
+      return pending !== null;
+    },
+    isInterruptedForSteer() {
+      return interruptedForSteer;
     },
     isActive() {
       return active;
@@ -537,6 +573,57 @@ export function createBusyOpTracker(): BusyOpTracker {
       return seq;
     },
   };
+}
+
+export interface ScopedThinkingCallbacks {
+  start: (initialLabel: string) => void;
+  step: (nextLabel: string, detail?: string, status?: "running" | "done" | "error") => void;
+  streamText: (textSoFar: string) => void;
+  reasoning: (text: string) => void;
+  finalize: (finalDetail?: string, usage?: TokenUsage) => AgentThinkingTrace | undefined;
+}
+
+/**
+ * Wraps thinking-trace mutators with an ownership predicate so a stale/superseded
+ * async op resolving after resetBusyOp() or a project switch can never resurrect
+ * liveThinking or busyLabel in the active workspace.
+ */
+export function createScopedThinkingCallbacks(
+  isCurrent: () => boolean,
+  raw: ScopedThinkingCallbacks
+): ScopedThinkingCallbacks {
+  return {
+    start: (initialLabel) => {
+      if (!isCurrent()) return;
+      raw.start(initialLabel);
+    },
+    step: (nextLabel, detail, status) => {
+      if (!isCurrent()) return;
+      raw.step(nextLabel, detail, status);
+    },
+    streamText: (textSoFar) => {
+      if (!isCurrent()) return;
+      raw.streamText(textSoFar);
+    },
+    reasoning: (text) => {
+      if (!isCurrent()) return;
+      raw.reasoning(text);
+    },
+    finalize: (finalDetail, usage) => {
+      if (!isCurrent()) return undefined;
+      return raw.finalize(finalDetail, usage);
+    },
+  };
+}
+
+/**
+ * Resolves the timeline to render for a project's gallery poster, materializing
+ * pending_diff when present so "review_diffs" edits capture the newly edited visual frame.
+ */
+export function resolvePosterTimeline(proj: Project): Timeline | null {
+  const baseTl = proj.branches[proj.active_branch] ?? Object.values(proj.branches)[0] ?? null;
+  if (!baseTl) return null;
+  return proj.pending_diff ? materializeDiff(baseTl, proj.pending_diff, true) : baseTl;
 }
 
 /**
@@ -746,11 +833,30 @@ export default function App() {
   const [connectorsModalTab, setConnectorsModalTab] = useState<
     "gdrive" | "gmail" | "mcp" | null
   >(null);
+  type PendingImmediatePrompt = {
+    text: string;
+    attachments?: ChatAttachment[];
+    autonomyOverride?: AutonomyMode;
+    projectDir: string | null;
+  };
   const busyRef = useRef(false);
-  const busyOpSeqRef = useRef(0);
+  const busyOpTrackerRef = useRef<BusyOpTracker<PendingImmediatePrompt>>(
+    createBusyOpTracker<PendingImmediatePrompt>()
+  );
+  const executePromptNowRef = useRef<
+    | ((
+        prompt: string,
+        forceExecute?: boolean,
+        attachments?: ChatAttachment[],
+        autonomyOverride?: AutonomyMode,
+        opts?: { skipPushUserMsg?: boolean }
+      ) => Promise<void>)
+    | null
+  >(null);
+  const projectRef = useRef<Project | null>(null);
   const beginBusyOp = useCallback(
     (label: string): number => {
-      const opSeq = ++busyOpSeqRef.current;
+      const opSeq = busyOpTrackerRef.current.begin();
       busyRef.current = true;
       setBusy(true);
       setBusyLabel(label);
@@ -760,31 +866,60 @@ export default function App() {
   );
   const endBusyOp = useCallback(
     (opSeq: number): boolean => {
-      if (!shouldReleaseBusyOp(busyOpSeqRef.current, opSeq)) return false;
+      const { released, pending: nextImmediate } = busyOpTrackerRef.current.endAndDrain(opSeq);
+      if (!released) return false;
       busyRef.current = false;
       setBusy(false);
       setBusyLabel("");
+      thinkingRef.current = null;
+      setLiveThinking(null);
+      if (nextImmediate) {
+        const steerProjectDir = nextImmediate.projectDir;
+        const canRunSteer = () =>
+          steerProjectDir === null ||
+          shouldApplyAsyncProjectMutation(projectRef.current, steerProjectDir);
+        if (canRunSteer()) {
+          queueMicrotask(() => {
+            if (!canRunSteer() || busyRef.current) return;
+            void executePromptNowRef.current?.(
+              nextImmediate.text,
+              false,
+              nextImmediate.attachments,
+              nextImmediate.autonomyOverride
+            );
+          });
+        }
+      }
       return true;
     },
-    [setBusy, setBusyLabel]
+    [setBusy, setBusyLabel, setLiveThinking, thinkingRef]
   );
   const resetBusyOp = useCallback(() => {
-    busyOpSeqRef.current += 1;
+    busyOpTrackerRef.current.reset();
     busyRef.current = false;
     setBusy(false);
     setBusyLabel("");
     thinkingRef.current = null;
     setLiveThinking(null);
   }, [setBusy, setBusyLabel, setLiveThinking, thinkingRef]);
+  const createOpThinking = useCallback(
+    (opSeq: number, targetDir?: string | null): ScopedThinkingCallbacks =>
+      createScopedThinkingCallbacks(
+        () =>
+          busyOpTrackerRef.current.isCurrent(opSeq) &&
+          (!targetDir || shouldApplyAsyncProjectMutation(projectRef.current, targetDir)),
+        {
+          start: startThinking,
+          step: stepThinking,
+          streamText: setThinkingStreamText,
+          reasoning: addThinkingReasoning,
+          finalize: finalizeThinking,
+        }
+      ),
+    [startThinking, stepThinking, setThinkingStreamText, addThinkingReasoning, finalizeThinking]
+  );
   const abortRef = useRef<AbortController | null>(null);
   const activeRunPromptRef = useRef<{ projectDir: string; prompt: string } | null>(null);
-  const interruptedForSteerRef = useRef(false);
-  const pendingImmediatePromptRef = useRef<{
-    text: string;
-    attachments?: ChatAttachment[];
-    autonomyOverride?: AutonomyMode;
-  } | null>(null);
-  const projectRef = useRef<Project | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
   const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
 
@@ -1445,7 +1580,7 @@ export default function App() {
       displayTimeline.video_clips.length > 0 || displayTimeline.overlays.length > 0;
     if (!hasVisualTracks) return;
     const timer = window.setTimeout(() => {
-      if (projectRef.current?.project_dir !== pdir) return;
+      if (!shouldApplyAsyncProjectMutation(projectRef.current, pdir)) return;
       const dataUrl = previewCanvasRef.current?.capturePosterDataUrl(displayTimeline);
       if (dataUrl) {
         void saveProjectPoster(pdir, dataUrl);
@@ -1509,8 +1644,6 @@ export default function App() {
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
       void projectSaverRef.current?.flush();
-      pendingImmediatePromptRef.current = null;
-      interruptedForSteerRef.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
       resetBusyOp();
@@ -2440,7 +2573,8 @@ export default function App() {
     const targetDir = startProj.project_dir;
 
     const busyOp = beginBusyOp("Capturing 4 composited preview frames...");
-    startThinking("Capturing 4 composited preview frames...");
+    const opThinking = createOpThinking(busyOp, targetDir);
+    opThinking.start("Capturing 4 composited preview frames...");
     try {
       const lastUserMsg = [...messagesRef.current]
         .reverse()
@@ -2452,7 +2586,7 @@ export default function App() {
       if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
 
       if (captured && captured.frames.length > 0) {
-        stepThinking("Inspecting frames across 5 craft dimensions...", `${captured.frames.length} frames`);
+        opThinking.step("Inspecting frames across 5 craft dimensions...", `${captured.frames.length} frames`);
         const report = await critiqueRenderedFrames(
           aiConfig,
           startProj,
@@ -2466,14 +2600,14 @@ export default function App() {
         );
         if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
         if (report.issues.length > 0) {
-          addThinkingReasoning(
+          opThinking.reasoning(
             report.issues
               .slice(0, 3)
               .map((iss) => `[${iss.axis} @ ${iss.timestamp_sec.toFixed(1)}s] ${iss.observation}`)
               .join("\n")
           );
         }
-        const trace = finalizeThinking(`${report.overall_score}/100`);
+        const trace = opThinking.finalize(`${report.overall_score}/100`);
         pushMsg("assistant", report.summary, undefined, {
           thinking: trace,
           visual_review: report,
@@ -2525,10 +2659,7 @@ export default function App() {
         );
       }
     } finally {
-      if (endBusyOp(busyOp)) {
-        thinkingRef.current = null;
-        setLiveThinking(null);
-      }
+      endBusyOp(busyOp);
     }
   };
 
@@ -2777,7 +2908,7 @@ export default function App() {
         onProgress: (lbl) => {
           if (
             shouldApplyAsyncProjectMutation(projectRef.current, targetDir) &&
-            shouldReleaseBusyOp(busyOpSeqRef.current, busyOp)
+            busyOpTrackerRef.current.isCurrent(busyOp)
           ) {
             setBusyLabel(lbl);
           }
@@ -3255,13 +3386,14 @@ export default function App() {
           ? `Capturing ${turnPins.length} pinned frame${turnPins.length === 1 ? "" : "s"}...`
           : "Thinking...";
       const busyOp = beginBusyOp(initialThinkingLabel);
+      const opThinking = createOpThinking(busyOp, targetDir);
       activeRunPromptRef.current = { projectDir: targetDir, prompt };
       saveActiveRunSnapshot(targetDir, {
         prompt,
         startedAt: Date.now(),
         steps: [{ label: initialThinkingLabel, status: "running" }],
       });
-      startThinking(initialThinkingLabel);
+      opThinking.start(initialThinkingLabel);
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -3278,7 +3410,7 @@ export default function App() {
           );
           if (refUrlMatch && !controller.signal.aborted) {
             try {
-              stepThinking("Inspecting reference link...");
+              opThinking.step("Inspecting reference link...");
               const refInfo = await analyzeReferenceVideo(refUrlMatch[0]);
               if (refInfo.ok && refInfo.title) {
                 const chapterStr =
@@ -3341,7 +3473,7 @@ export default function App() {
               : "";
           const directorPrompt = [prompt, pinNotes].filter(Boolean).join("\n\n");
 
-          stepThinking(forceExecute ? "Building approved cut..." : "Thinking...");
+          opThinking.step(forceExecute ? "Building approved cut..." : "Thinking...");
 
           // Exclude the just-pushed current user turn from history/compaction so the LLM sees
           // clean alternating turns ending with the assistant's previous reply (not a duplicate user turn!).
@@ -3361,7 +3493,7 @@ export default function App() {
             activeSessionMem
           );
           if (turnsToAutoCompact.length > 0 && !controller.signal.aborted) {
-            stepThinking(
+            opThinking.step(
               `Compacting ${turnsToAutoCompact.length} earlier turns into session memory...`
             );
             activeSessionMem = aiConnected
@@ -3409,7 +3541,7 @@ export default function App() {
                     assetIds,
                     includeKeyframes,
                     signal: controller.signal,
-                    onProgress: (lbl) => stepThinking(lbl),
+                    onProgress: (lbl) => opThinking.step(lbl),
                   })
               : undefined,
             inspectAssetFrames: async ({ assetId, startSec = 0, endSec = 0, count = 6 }) => {
@@ -3418,7 +3550,7 @@ export default function App() {
                 : projForHost;
               const asset = curProj.assets.find((a) => a.id === assetId);
               if (!asset) return null;
-              stepThinking(
+              opThinking.step(
                 `Source Monitor: inspecting ${asset.id}${endSec > startSec ? ` (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s)` : ""}...`
               );
               if (asset.kind === "photo") {
@@ -3463,7 +3595,7 @@ export default function App() {
                 if (controller.signal.aborted) break;
                 if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
                 const target = candidates[i]!;
-                stepThinking(`Transcribing ${target.id} (${i + 1}/${candidates.length})...`);
+                opThinking.step(`Transcribing ${target.id} (${i + 1}/${candidates.length})...`);
                 try {
                   const tr = await transcribeAsset({
                     projectDir: targetDir,
@@ -3526,11 +3658,11 @@ export default function App() {
               });
             },
             browseLocalFolder: async ({ dirPath }) => {
-              stepThinking(`Browsing local folder ${dirPath}...`);
+              opThinking.step(`Browsing local folder ${dirPath}...`);
               return browseLocalFolder({ dirPath });
             },
             importLocalMedia: async ({ paths }) => {
-              stepThinking(`Importing ${paths.length} local file${paths.length === 1 ? "" : "s"}...`);
+              opThinking.step(`Importing ${paths.length} local file${paths.length === 1 ? "" : "s"}...`);
               await projectSaverRef.current?.flush();
               const res = await importLocalMediaPaths({
                 projectDir: targetDir,
@@ -3671,12 +3803,12 @@ export default function App() {
                           picked.retryQuery.toLowerCase() !== activeQuery.toLowerCase() &&
                           !controller.signal.aborted
                         ) {
-                          addThinkingReasoning(
+                          opThinking.reasoning(
                             `Initial search for "${activeQuery}" was off-topic (${picked.reason}) — retrying with "${picked.retryQuery}".`
                           );
                           activeQuery = picked.retryQuery;
                           activeMode = "named_subject";
-                          stepThinking(`Scouting: retrying "${activeQuery.slice(0, 32)}"...`);
+                          opThinking.step(`Scouting: retrying "${activeQuery.slice(0, 32)}"...`);
                           searchRes = await searchOnlineResources({
                             kind: t.kind,
                             query: activeQuery,
@@ -3699,7 +3831,7 @@ export default function App() {
 
                         if (!picked || picked.rejectedAll || !picked.best) {
                           const why = picked?.reason || "candidates did not match the requested subject";
-                          addThinkingReasoning(
+                          opThinking.reasoning(
                             `Skipped "${t.role}" (${why}) — avoided importing unrelated footage.`
                           );
                           notes.push(
@@ -3718,7 +3850,7 @@ export default function App() {
                           const cand = tryOrder[ci]!;
                           if (controller.signal.aborted) break;
                           if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
-                          stepThinking(`Scouting: downloading "${cand.title.slice(0, 30)}"...`);
+                          opThinking.step(`Scouting: downloading "${cand.title.slice(0, 30)}"...`);
                           try {
                             const attempt = await importOnlineResource({
                               projectDir: targetDir,
@@ -3738,7 +3870,7 @@ export default function App() {
                               aiConnected &&
                               (attempt.asset.kind === "video" || attempt.asset.kind === "photo")
                             ) {
-                              stepThinking(
+                              opThinking.step(
                                 `Checking "${cand.title.slice(0, 26)}" for quality & subject match...`
                               );
                               const allKfs = attempt.asset.keyframes ?? [];
@@ -3772,7 +3904,7 @@ export default function App() {
                               const hardFail =
                                 qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
                               if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
-                                addThinkingReasoning(
+                                opThinking.reasoning(
                                   `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
                                 );
                                 rejectedIds.add(cand.id);
@@ -3877,15 +4009,15 @@ export default function App() {
               forceExecute: forceExecute || effectiveAutonomy === "autopilot",
               fullTimeline: true,
               attachments: effectiveAttachments,
-              onReasoning: addThinkingReasoning,
-              onTextDelta: setThinkingStreamText,
-              onToolStep: (label, detail, status) => stepThinking(label, detail, status),
+              onReasoning: opThinking.reasoning,
+              onTextDelta: opThinking.streamText,
+              onToolStep: (label, detail, status) => opThinking.step(label, detail, status),
               hosts: buildHostsForTurn(workingProjInit),
             }
           );
 
           if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
-          if (res.thought) addThinkingReasoning(res.thought);
+          if (res.thought) opThinking.reasoning(res.thought);
 
           if (res.mode === "answer") {
             if (res.project && res.project !== workingProjInit) {
@@ -3901,16 +4033,16 @@ export default function App() {
               }
             }
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("answered", res.usage),
+              thinking: opThinking.finalize("answered", res.usage),
             });
           } else if (res.mode === "clarify" && res.clarify) {
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("confirming direction", res.usage),
+              thinking: opThinking.finalize("confirming direction", res.usage),
               clarify: res.clarify,
             });
           } else if (res.mode === "propose" && res.proposal) {
             pushMsg("assistant", res.reply, undefined, {
-              thinking: finalizeThinking("plan ready", res.usage),
+              thinking: opThinking.finalize("plan ready", res.usage),
               proposal: res.proposal,
             });
           } else {
@@ -3989,11 +4121,10 @@ export default function App() {
 
             if (hasVisualDiffChange && finalProj.project_dir) {
               const posterDir = finalProj.project_dir;
-              const posterTl =
-                finalProj.branches[finalProj.active_branch] ??
-                Object.values(finalProj.branches)[0];
-              if (posterTl) {
+              const posterTl = resolvePosterTimeline(finalProj);
+              if (posterTl && shouldApplyAsyncProjectMutation(projectRef.current, posterDir)) {
                 requestAnimationFrame(() => {
+                  if (!shouldApplyAsyncProjectMutation(projectRef.current, posterDir)) return;
                   const dataUrl = previewCanvasRef.current?.capturePosterDataUrl(posterTl);
                   if (dataUrl) {
                     void saveProjectPoster(posterDir, dataUrl);
@@ -4012,7 +4143,7 @@ export default function App() {
                 : `Completed ${finalRes.toolLog.length} tool step${finalRes.toolLog.length === 1 ? "" : "s"}.`,
             ];
             pushMsg("assistant", finalRes.reply, steps, {
-              thinking: finalizeThinking(
+              thinking: opThinking.finalize(
                 finalRes.toolLog.length > 0
                   ? `${finalRes.toolLog.length} tools · ${finalRes.diff.hunks.length} edits`
                   : `${finalRes.diff.hunks.length} edits`,
@@ -4029,8 +4160,8 @@ export default function App() {
         if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
           // User switched away from this project while the turn was aborting/running
         } else if (controller.signal.aborted || (e instanceof Error && e.name === "AbortError")) {
-          if (!interruptedForSteerRef.current) {
-            const cancelledTrace = finalizeThinking("Cancelled");
+          if (!busyOpTrackerRef.current.isInterruptedForSteer()) {
+            const cancelledTrace = opThinking.finalize("Cancelled");
             pushMsg("assistant", "", undefined, {
               run_status: "cancelled",
               retry_prompt: prompt,
@@ -4051,27 +4182,7 @@ export default function App() {
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
-        if (endBusyOp(busyOp)) {
-          thinkingRef.current = null;
-          setLiveThinking(null);
-        }
-        const nextImmediate = pendingImmediatePromptRef.current;
-        if (nextImmediate) {
-          pendingImmediatePromptRef.current = null;
-          interruptedForSteerRef.current = false;
-          if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
-            queueMicrotask(() => {
-              void executePromptNow(
-                nextImmediate.text,
-                false,
-                nextImmediate.attachments,
-                nextImmediate.autonomyOverride
-              );
-            });
-          }
-        } else {
-          interruptedForSteerRef.current = false;
-        }
+        endBusyOp(busyOp);
       }
     },
     [
@@ -4087,12 +4198,14 @@ export default function App() {
       capturePinnedFrameAttachments,
       beginBusyOp,
       endBusyOp,
+      createOpThinking,
     ]
   );
+  executePromptNowRef.current = executePromptNow;
 
   // Queue runner: automatically runs the next queued follow-up on top of the latest state!
   useEffect(() => {
-    if (busy || pendingImmediatePromptRef.current || queuedPrompts.length === 0) return;
+    if (busy || busyOpTrackerRef.current.hasPending() || queuedPrompts.length === 0) return;
     const [nextItem, ...rest] = queuedPrompts;
     if (!nextItem) return;
     setQueuedPrompts(rest);
@@ -4122,12 +4235,12 @@ export default function App() {
           return;
         }
         // Enter while busy: interrupt current in-flight generation and steer immediately!
-        pendingImmediatePromptRef.current = {
+        busyOpTrackerRef.current.queuePending({
           text: prompt,
           attachments,
           autonomyOverride,
-        };
-        interruptedForSteerRef.current = true;
+          projectDir: projectRef.current?.project_dir ?? null,
+        });
         abortRef.current?.abort();
         return;
       }
@@ -4270,8 +4383,7 @@ export default function App() {
   );
 
   const handleCancelCurrent = useCallback(() => {
-    pendingImmediatePromptRef.current = null;
-    interruptedForSteerRef.current = false;
+    busyOpTrackerRef.current.clearPending();
     abortRef.current?.abort();
   }, []);
 
@@ -4379,11 +4491,29 @@ export default function App() {
     const liveProj = projectRef.current;
     if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
     const nextAssets = appendAssetsIfMissing(linted.project.assets, liveProj.assets);
+    const finalProj =
+      nextAssets !== linted.project.assets
+        ? { ...linted.project, assets: nextAssets }
+        : linted.project;
     if (nextAssets !== linted.project.assets) {
-      await persistProject({ ...linted.project, assets: nextAssets }, false);
+      await persistProject(finalProj, false);
     } else {
-      projectRef.current = linted.project;
-      setProject(linted.project);
+      projectRef.current = finalProj;
+      setProject(finalProj);
+    }
+    const posterTl = resolvePosterTimeline(finalProj);
+    if (
+      posterTl &&
+      (posterTl.video_clips.length > 0 || posterTl.overlays.length > 0) &&
+      shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
+    ) {
+      requestAnimationFrame(() => {
+        if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
+        const dataUrl = previewCanvasRef.current?.capturePosterDataUrl(posterTl);
+        if (dataUrl) {
+          void saveProjectPoster(targetDir, dataUrl);
+        }
+      });
     }
     pushMsg(
       "assistant",
@@ -5829,7 +5959,8 @@ export default function App() {
       );
 
       const busyOp = beginBusyOp("Importing your picked media...");
-      startThinking("Importing your picked media...");
+      const opThinking = createOpThinking(busyOp, targetDir);
+      opThinking.start("Importing your picked media...");
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -5854,7 +5985,7 @@ export default function App() {
             const cand = tryOrder[ci]!;
             if (controller.signal.aborted) break;
             if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
-            stepThinking(`Downloading "${cand.title.slice(0, 30)}"...`);
+            opThinking.step(`Downloading "${cand.title.slice(0, 30)}"...`);
             try {
               const attempt = await importOnlineResource({
                 projectDir: targetDir,
@@ -5870,7 +6001,7 @@ export default function App() {
               });
 
               if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
-                stepThinking(`Checking "${cand.title.slice(0, 26)}" for watermarks...`);
+                opThinking.step(`Checking "${cand.title.slice(0, 26)}" for watermarks...`);
                 const framePaths =
                   attempt.asset.kind === "video" && (attempt.asset.keyframes?.length ?? 0) > 0
                     ? [
@@ -5896,7 +6027,7 @@ export default function App() {
                   picker.prompt
                 );
                 if (!qc.passed && qc.hasWatermark && ci < tryOrder.length - 1) {
-                  addThinkingReasoning(
+                  opThinking.reasoning(
                     `Detected watermark on "${cand.title}" (${qc.reason}) — switching to clean alternate.`
                   );
                   try {
@@ -5959,7 +6090,7 @@ export default function App() {
         if (!shouldApplyAsyncProjectMutation(liveBeforeDir, targetDir)) return;
         workingProjInit = liveBeforeDir;
 
-        stepThinking("Directing timeline with your picked media...");
+        opThinking.step("Directing timeline with your picked media...");
         const baseTl = workingProjInit.branches[workingProjInit.active_branch]!;
         const workingTl = workingProjInit.pending_diff
           ? materializeDiff(baseTl, workingProjInit.pending_diff, true)
@@ -5983,9 +6114,9 @@ export default function App() {
             autonomy: "autopilot",
             forceExecute: true,
             fullTimeline: true,
-            onReasoning: addThinkingReasoning,
-            onTextDelta: setThinkingStreamText,
-            onToolStep: (label, detail, status) => stepThinking(label, detail, status),
+            onReasoning: opThinking.reasoning,
+            onTextDelta: opThinking.streamText,
+            onToolStep: (label, detail, status) => opThinking.step(label, detail, status),
           }
         );
 
@@ -6007,12 +6138,15 @@ export default function App() {
             `${res.diff.hunks.length} proposed ${res.diff.hunks.length === 1 ? "change" : "changes"} ready — preview Before/After or click Apply All.`,
           ],
           {
-            thinking: finalizeThinking(`${res.diff.hunks.length} edits`, res.usage),
+            thinking: opThinking.finalize(`${res.diff.hunks.length} edits`, res.usage),
             sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
           }
         );
       } catch (err) {
-        if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
+        if (
+          shouldApplyAsyncProjectMutation(projectRef.current, targetDir) &&
+          !(controller.signal.aborted || (err instanceof Error && err.name === "AbortError"))
+        ) {
           pushMsg(
             "assistant",
             `Resource import error: ${err instanceof Error ? err.message : String(err)}`
@@ -6022,10 +6156,7 @@ export default function App() {
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
-        if (endBusyOp(busyOp)) {
-          thinkingRef.current = null;
-          setLiveThinking(null);
-        }
+        endBusyOp(busyOp);
       }
     }
   );

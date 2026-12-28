@@ -2684,14 +2684,25 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }
         };
 
-        // Prefer the live preview canvas when the user has already scrubbed onto a non-black frame.
-        if (!targetTimeline && canvasRef.current && !isMostlyBlankBlack(canvasRef.current)) {
+        const isSplitPreview = hasPendingDiff && diffPreviewMode === "split";
+        // Prefer the live preview canvas when the user has already scrubbed onto a non-black frame
+        // (skip live canvas during Before/After split wipes so the wipe bar is never baked into posters).
+        if (
+          !targetTimeline &&
+          !isSplitPreview &&
+          canvasRef.current &&
+          !isMostlyBlankBlack(canvasRef.current)
+        ) {
           return downscaleToPosterDataUrl(canvasRef.current);
         }
 
         const renderFn = renderSceneRef.current;
         if (!renderFn) {
-          return canvasRef.current ? downscaleToPosterDataUrl(canvasRef.current) : null;
+          return !isSplitPreview &&
+            canvasRef.current &&
+            !isMostlyBlankBlack(canvasRef.current)
+            ? downscaleToPosterDataUrl(canvasRef.current)
+            : null;
         }
 
         const { width: capW, height: capH } = computePreviewCanvasSize(tl.width, tl.height);
@@ -2717,13 +2728,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         let chosenDataUrl: string | null = null;
         for (const t of candidates) {
           try {
-            renderFn(off, tl, t, false);
+            renderFn(off, tl, t, true);
             if (!isMostlyBlankBlack(off)) {
               chosenDataUrl = downscaleToPosterDataUrl(off);
               break;
-            }
-            if (!chosenDataUrl) {
-              chosenDataUrl = downscaleToPosterDataUrl(off);
             }
           } catch {
             // try next candidate timestamp
@@ -2745,7 +2753,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         return nextMuted;
       },
     }),
-    [assets, timeline, currentTime]
+    [assets, timeline, currentTime, hasPendingDiff, diffPreviewMode]
   );
 
   const { width: canvasW, height: canvasH } = computePreviewCanvasSize(
