@@ -8,6 +8,7 @@ import {
   FileText,
   FlipHorizontal,
   Layers,
+  Loader2,
   Lock,
   Magnet,
   MapPin,
@@ -97,6 +98,7 @@ interface TimelinePanelProps {
   timeline: Timeline | null;
   assets: MediaAsset[];
   pendingDiff: TimelineDiff | null;
+  agentBusy?: boolean;
   lintReport: LintReport | null;
   currentTime: number;
   selectedClipId: string | null;
@@ -181,6 +183,7 @@ export function TimelinePanel({
   timeline,
   assets,
   pendingDiff,
+  agentBusy = false,
   lintReport,
   currentTime,
   selectedClipId,
@@ -1580,39 +1583,59 @@ export function TimelinePanel({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {pendingHunks.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                background: "rgba(48, 209, 136, 0.08)",
-                border: "1px solid rgba(48, 209, 136, 0.35)",
-                borderRadius: 7,
-                padding: "2px 7px",
-              }}
-              data-testid="diff-banner"
-            >
-              <span style={{ fontSize: 11.5, color: "var(--green)", fontWeight: 600 }}>
-                {pendingHunks.length} {pendingHunks.length === 1 ? "edit" : "edits"}
-              </span>
-              <button
-                className="btn btn-green btn-sm"
-                onClick={onAcceptAllDiff}
-                data-testid="accept-all-diff-btn"
+          {pendingHunks.length > 0 &&
+            (agentBusy ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  background: "rgba(110, 168, 254, 0.08)",
+                  border: "1px solid rgba(110, 168, 254, 0.28)",
+                  borderRadius: 7,
+                  padding: "3px 8px",
+                }}
+                title="AI Director is still refining this cut — Accept & Discard appear once finished"
+                data-testid="diff-drafting-pill"
               >
-                <Check size={11} /> Accept
-              </button>
-              <button
-                className="btn btn-red btn-sm"
-                onClick={onRejectAllDiff}
-                aria-label="Discard proposed edits"
-                title="Discard proposed edits"
+                <Loader2 size={11} className="spin" color="#93c5fd" />
+                <span style={{ fontSize: 11.5, color: "#bfdbfe", fontWeight: 500 }}>
+                  Drafting {pendingHunks.length} {pendingHunks.length === 1 ? "edit" : "edits"}…
+                </span>
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  background: "rgba(48, 209, 136, 0.08)",
+                  border: "1px solid rgba(48, 209, 136, 0.35)",
+                  borderRadius: 7,
+                  padding: "2px 7px",
+                }}
+                data-testid="diff-banner"
               >
-                <X size={11} />
-              </button>
-            </div>
-          )}
+                <span style={{ fontSize: 11.5, color: "var(--green)", fontWeight: 600 }}>
+                  {pendingHunks.length} {pendingHunks.length === 1 ? "edit" : "edits"}
+                </span>
+                <button
+                  className="btn btn-green btn-sm"
+                  onClick={onAcceptAllDiff}
+                  data-testid="accept-all-diff-btn"
+                >
+                  <Check size={11} /> Accept
+                </button>
+                <button
+                  className="btn btn-red btn-sm"
+                  onClick={onRejectAllDiff}
+                  aria-label="Discard proposed edits"
+                  title="Discard proposed edits"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
 
           {timeline && (v1.length > 0 || (timeline.overlays?.length ?? 0) > 0) && (
             <>
@@ -4192,7 +4215,7 @@ export function TimelinePanel({
                           }}
                         />
                       )}
-                      {hunk && clipWidthPx >= 54 && (
+                      {hunk && !agentBusy && clipWidthPx >= 54 && (
                         <div
                           className="hunk-actions"
                           onClick={(e) => e.stopPropagation()}
@@ -4258,20 +4281,24 @@ export function TimelinePanel({
                       }}
                     >
                       <span className="clip-name">− {bc.label || bc.asset_id}</span>
-                      <button
-                        className="btn btn-green btn-sm"
-                        style={{ padding: "2px 4px" }}
-                        onClick={() => onResolveHunk(h.id, "accepted")}
-                      >
-                        <Check size={10} />
-                      </button>
-                      <button
-                        className="btn btn-red btn-sm"
-                        style={{ padding: "2px 4px" }}
-                        onClick={() => onResolveHunk(h.id, "rejected")}
-                      >
-                        <X size={10} />
-                      </button>
+                      {!agentBusy && (
+                        <>
+                          <button
+                            className="btn btn-green btn-sm"
+                            style={{ padding: "2px 4px" }}
+                            onClick={() => onResolveHunk(h.id, "accepted")}
+                          >
+                            <Check size={10} />
+                          </button>
+                          <button
+                            className="btn btn-red btn-sm"
+                            style={{ padding: "2px 4px" }}
+                            onClick={() => onResolveHunk(h.id, "rejected")}
+                          >
+                            <X size={10} />
+                          </button>
+                        </>
+                      )}
                     </div>
                   );
                 })}

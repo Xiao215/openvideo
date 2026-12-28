@@ -5197,6 +5197,7 @@ export default function App() {
       timeline={displayTimeline}
       assets={project?.assets ?? []}
       pendingDiff={project?.pending_diff ?? null}
+      agentBusy={busy}
       lintReport={project?.lint_report ?? null}
       currentTime={currentTime}
       selectedClipId={selectedClipId}
