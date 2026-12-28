@@ -1014,7 +1014,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                       "glitch",
                     ],
                     description:
-                      "Foley voice: bounce/boing (elastic squash impact), thump/sub_hit (deep bass hit), pop/morph (shape morph bubble), tick/click (frame ruler / rhythm beat), key_tap/ui_click (macOS keycap or cursor click), whoosh/wipe (transition sweep), riser/swell (particle vortex build), chime/resolve (studio resolve chord), glitch (digital micro-burst).",
+                      "Acoustic voice: bounce/boing (elastic impact), thump/sub_hit (deep sub impact), pop/morph (soft resonant pop), tick/click (crisp percussive click), key_tap/ui_click (tactile tap/click), whoosh/wipe (air sweep), riser/swell (ascending tension swell), chime/resolve (harmonic resolve chord), glitch (digital micro-burst).",
                   },
                   pitch: { type: "number", description: "Pitch multiplier 0.5..2.0 (default 1.0; increase slightly on successive smaller bounces)." },
                   gain: { type: "number", description: "Cue loudness 0.1..1.2 (default 0.85; decrease on damped bounces)." },
