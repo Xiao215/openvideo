@@ -29,13 +29,8 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
     let mut v1: Vec<&_> = timeline.video_clips.iter().filter(|c| c.track == 1).collect();
     v1.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
 
-    // Find music beats if an audio clip with beats is present
-    let beats: Vec<f64> = timeline
-        .audio_clips
-        .iter()
-        .find_map(|ac| asset_map.get(ac.asset_id.as_str()))
-        .map(|a| a.signals.beats.clone())
-        .unwrap_or_default();
+    // Find music beats from the first audio clip whose asset has beats, shifted to timeline coordinates
+    let (beats, _) = timeline_music_beats(timeline, &asset_map);
 
     let mut prev_end = 0.0f64;
     let mut prev_scene: Option<u32> = None;
@@ -167,6 +162,48 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
         prev_source_in = clip.source_in;
     }
 
+    // Validate MISSING_ASSET & CULLED_ASSET_USED on upper video tracks (V2+) as well
+    for clip in timeline
+        .video_clips
+        .iter()
+        .filter(|c| c.track != 1 && !c.is_adjustment_layer)
+    {
+        let Some(asset) = asset_map.get(clip.asset_id.as_str()) else {
+            issues.push(LintIssue {
+                code: "MISSING_ASSET".to_string(),
+                severity: LintSeverity::Error,
+                message: format!(
+                    "Clip '{}' on V{} references unknown asset '{}'.",
+                    clip.id, clip.track, clip.asset_id
+                ),
+                time: Some(clip.timeline_start),
+                clip_id: Some(clip.id.clone()),
+                auto_fixable: false,
+            });
+            continue;
+        };
+        if asset.signals.culled {
+            issues.push(LintIssue {
+                code: "CULLED_ASSET_USED".to_string(),
+                severity: LintSeverity::Warning,
+                message: format!(
+                    "Clip '{}' on V{} uses culled asset '{}' ({}).",
+                    clip.id,
+                    clip.track,
+                    asset.filename,
+                    asset
+                        .signals
+                        .cull_reason
+                        .as_deref()
+                        .unwrap_or("low quality")
+                ),
+                time: Some(clip.timeline_start),
+                clip_id: Some(clip.id.clone()),
+                auto_fixable: false,
+            });
+        }
+    }
+
     // Audio checks
     for au in &timeline.audio_clips {
         if !asset_map.contains_key(au.asset_id.as_str()) {
@@ -203,10 +240,14 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
     }
 
     // Overlay bounds, collision & safe-zone checks
-    let total_dur = timeline.total_duration();
+    let v_end = timeline
+        .video_clips
+        .iter()
+        .map(|c| c.timeline_start + c.duration)
+        .fold(0.0_f64, f64::max);
     let is_vertical = timeline.height > timeline.width;
     for (idx, ov) in timeline.overlays.iter().enumerate() {
-        if ov.timeline_start + ov.duration > total_dur + 0.2 {
+        if !timeline.video_clips.is_empty() && ov.timeline_start + ov.duration > v_end + 0.2 {
             issues.push(LintIssue {
                 code: "OVERLAY_OUT_OF_BOUNDS".to_string(),
                 severity: LintSeverity::Warning,
@@ -216,8 +257,12 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
                 auto_fixable: true,
             });
         }
-        // Check 9:16 social safe zones (avoid TikTok/Reels/Shorts top/bottom chrome)
-        if is_vertical && (ov.y > 0.84 || ov.y < 0.14 || ov.x < 0.18 || ov.x > 0.82) {
+        // Check 9:16 social safe zones (avoid TikTok/Reels/Shorts top/bottom chrome),
+        // skipping full-frame canvas/stinger/bumper/viewfinder overlays.
+        if is_vertical
+            && !is_full_frame_overlay(ov.kind)
+            && (ov.y > 0.84 || ov.y < 0.14 || ov.x < 0.18 || ov.x > 0.82)
+        {
             issues.push(LintIssue {
                 code: "SAFE_ZONE_MARGIN".to_string(),
                 severity: LintSeverity::Warning,
@@ -294,12 +339,7 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         assets.iter().map(|a| (a.id.as_str(), a)).collect();
     let mut fixes = 0usize;
 
-    let (beats, bpm) = timeline
-        .audio_clips
-        .iter()
-        .find_map(|ac| asset_map.get(ac.asset_id.as_str()))
-        .map(|a| (a.signals.beats.clone(), a.signals.bpm.unwrap_or(110.0)))
-        .unwrap_or_else(|| (Vec::new(), 110.0));
+    let (beats, bpm) = timeline_music_beats(timeline, &asset_map);
     // Half-beat tolerance scales with tempo (e.g. 79 BPM -> 0.76s beat -> 0.45s snap window)
     let snap_tol = (35.0 / bpm.clamp(65.0, 160.0)).clamp(0.32, 0.55);
 
@@ -403,6 +443,32 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         cursor = round2(clip.timeline_start + clip.duration);
     }
 
+    let has_video_clips = !timeline.video_clips.is_empty();
+    let v_end = timeline
+        .video_clips
+        .iter()
+        .map(|c| c.timeline_start + c.duration)
+        .fold(0.0_f64, f64::max);
+    let is_vertical = timeline.height > timeline.width;
+    for ov in &mut timeline.overlays {
+        if has_video_clips && ov.timeline_start + ov.duration > v_end {
+            if ov.timeline_start > (v_end - 0.5).max(0.0) {
+                ov.timeline_start = round2((v_end - 0.5).max(0.0));
+            }
+            ov.duration = round2((v_end - ov.timeline_start).max(0.5));
+            fixes += 1;
+        }
+        if is_vertical && !is_full_frame_overlay(ov.kind) {
+            let clamped_x = ov.x.clamp(0.22, 0.78);
+            let clamped_y = ov.y.clamp(0.16, 0.80);
+            if (clamped_x - ov.x).abs() > 0.01 || (clamped_y - ov.y).abs() > 0.01 {
+                ov.x = round2(clamped_x);
+                ov.y = round2(clamped_y);
+                fixes += 1;
+            }
+        }
+    }
+
     let total_dur = timeline.total_duration();
     for au in &mut timeline.audio_clips {
         // Never truncate or slap slow music fades onto A1 voiceover/dialogue tracks!
@@ -420,23 +486,6 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         if au.fade_out < 0.8 {
             au.fade_out = 1.4_f64.min(total_dur * 0.25);
             fixes += 1;
-        }
-    }
-
-    let is_vertical = timeline.height > timeline.width;
-    for ov in &mut timeline.overlays {
-        if ov.timeline_start + ov.duration > total_dur {
-            ov.duration = (total_dur - ov.timeline_start).max(0.5);
-            fixes += 1;
-        }
-        if is_vertical {
-            let clamped_x = ov.x.clamp(0.22, 0.78);
-            let clamped_y = ov.y.clamp(0.16, 0.80);
-            if (clamped_x - ov.x).abs() > 0.01 || (clamped_y - ov.y).abs() > 0.01 {
-                ov.x = round2(clamped_x);
-                ov.y = round2(clamped_y);
-                fixes += 1;
-            }
         }
     }
 
@@ -466,6 +515,51 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
     }
 
     fixes
+}
+
+fn is_full_frame_overlay(kind: crate::schema::OverlayKind) -> bool {
+    matches!(
+        kind,
+        crate::schema::OverlayKind::CustomCanvas
+            | crate::schema::OverlayKind::StingerWipe
+            | crate::schema::OverlayKind::Viewfinder
+            | crate::schema::OverlayKind::KineticIntro
+            | crate::schema::OverlayKind::ChapterBumper
+    )
+}
+
+fn timeline_music_beats(
+    timeline: &Timeline,
+    asset_map: &HashMap<&str, &MediaAsset>,
+) -> (Vec<f64>, f64) {
+    timeline
+        .audio_clips
+        .iter()
+        .find_map(|ac| {
+            let asset = asset_map.get(ac.asset_id.as_str())?;
+            if asset.signals.beats.is_empty() {
+                return None;
+            }
+            let shift = ac.timeline_start - ac.source_in;
+            let clip_start = ac.timeline_start.max(0.0);
+            let clip_end = if ac.duration > 0.0 {
+                clip_start + ac.duration
+            } else {
+                f64::INFINITY
+            };
+            let shifted: Vec<f64> = asset
+                .signals
+                .beats
+                .iter()
+                .map(|&b| round2(b + shift))
+                .filter(|&t| t >= clip_start - 0.05 && t <= clip_end + 0.05)
+                .collect();
+            if shifted.is_empty() {
+                return None;
+            }
+            Some((shifted, asset.signals.bpm.unwrap_or(110.0)))
+        })
+        .unwrap_or_else(|| (Vec::new(), 110.0))
 }
 
 fn nearest_beat_distance(beats: &[f64], t: f64) -> Option<f64> {
@@ -746,5 +840,420 @@ mod tests {
         let fixes = auto_fix_timeline(&mut tl, &assets);
         assert!(fixes > 0);
         assert!(tl.overlays[0].x >= 0.22 && tl.overlays[0].y <= 0.80);
+    }
+
+    #[test]
+    fn linter_detects_and_trims_overlay_out_of_bounds_but_skips_pure_motion() {
+        use crate::schema::{OverlayAnimation, OverlayClip, OverlayKind};
+
+        let asset = MediaAsset {
+            id: "p01".into(),
+            path: "".into(),
+            filename: "p01.jpg".into(),
+            kind: MediaKind::Photo,
+            width: 1920,
+            height: 1080,
+            duration_sec: 4.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        let mut tl = Timeline::new("bounds", 1920, 1080, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p01".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 4.0,
+            ..VideoClip::default()
+        });
+        tl.overlays.push(OverlayClip {
+            id: "ov_long".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 2.0,
+            duration: 5.0, // ends at 7.0s, past v_end 4.0s
+            text: "LONG TITLE".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#FFFFFF".into(),
+            bg_color: "rgba(0,0,0,0.5)".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+
+        let before = lint_timeline(&tl, std::slice::from_ref(&asset));
+        assert!(before.issues.iter().any(|i| i.code == "OVERLAY_OUT_OF_BOUNDS"));
+
+        let fixes = auto_fix_timeline(&mut tl, std::slice::from_ref(&asset));
+        assert!(fixes > 0);
+        assert!((tl.overlays[0].timeline_start + tl.overlays[0].duration - 4.0).abs() < 0.02);
+
+        let after = lint_timeline(&tl, std::slice::from_ref(&asset));
+        assert!(!after.issues.iter().any(|i| i.code == "OVERLAY_OUT_OF_BOUNDS"));
+
+        // Pure-motion 0-video-clip timeline must NOT trigger OVERLAY_OUT_OF_BOUNDS
+        let mut motion_tl = Timeline::new("motion", 1920, 1080, 30);
+        motion_tl.overlays.push(OverlayClip {
+            id: "ov_m".into(),
+            kind: OverlayKind::CustomCanvas,
+            timeline_start: 0.0,
+            duration: 6.0,
+            text: "MOTION".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        let motion_report = lint_timeline(&motion_tl, &[]);
+        assert!(!motion_report.issues.iter().any(|i| i.code == "OVERLAY_OUT_OF_BOUNDS"));
+    }
+
+    #[test]
+    fn linter_validates_v2_missing_and_culled_assets() {
+        let mut tl = Timeline::new("multitrack", 1920, 1080, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p01".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 4.0,
+            ..VideoClip::default()
+        });
+        tl.video_clips.push(VideoClip {
+            id: "v2_missing".into(),
+            asset_id: "does_not_exist".into(),
+            track: 2,
+            timeline_start: 0.5,
+            duration: 2.0,
+            ..VideoClip::default()
+        });
+        tl.video_clips.push(VideoClip {
+            id: "v3_culled".into(),
+            asset_id: "p_bad".into(),
+            track: 3,
+            timeline_start: 1.0,
+            duration: 2.0,
+            ..VideoClip::default()
+        });
+        // Adjustment layer on V2 without a real asset should NOT trigger MISSING_ASSET
+        tl.video_clips.push(VideoClip {
+            id: "v2_adj".into(),
+            asset_id: "".into(),
+            track: 2,
+            timeline_start: 0.0,
+            duration: 4.0,
+            is_adjustment_layer: true,
+            ..VideoClip::default()
+        });
+
+        let assets = vec![
+            MediaAsset {
+                id: "p01".into(),
+                path: "".into(),
+                filename: "p01.jpg".into(),
+                kind: MediaKind::Photo,
+                width: 1920,
+                height: 1080,
+                duration_sec: 4.0,
+                fps: 30.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "p_bad".into(),
+                path: "".into(),
+                filename: "blurry.jpg".into(),
+                kind: MediaKind::Photo,
+                width: 1920,
+                height: 1080,
+                duration_sec: 4.0,
+                fps: 30.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    culled: true,
+                    cull_reason: Some("Severe blur".into()),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let report = lint_timeline(&tl, &assets);
+        assert!(!report.passed);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_ASSET" && i.clip_id.as_deref() == Some("v2_missing")));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.code == "CULLED_ASSET_USED" && i.clip_id.as_deref() == Some("v3_culled")));
+        assert!(!report
+            .issues
+            .iter()
+            .any(|i| i.clip_id.as_deref() == Some("v2_adj")));
+    }
+
+    #[test]
+    fn linter_finds_music_beats_past_voiceover_and_applies_offset() {
+        let mut tl = Timeline::new("beat-offset", 1920, 1080, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p01".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 2.35, // off shifted beat (beats at 1.0, 2.0, 3.0 -> 2.35 is 0.35s off!)
+            ..VideoClip::default()
+        });
+        tl.video_clips.push(VideoClip {
+            id: "c2".into(),
+            asset_id: "p02".into(),
+            track: 1,
+            timeline_start: 2.35,
+            duration: 2.0,
+            ..VideoClip::default()
+        });
+        // Put A1 voiceover (no beats) FIRST, then A2 music with source_in=10.0 and timeline_start=1.0
+        tl.audio_clips.push(AudioClip {
+            id: "vo1".into(),
+            asset_id: "a_vo".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 4.0,
+            source_in: 0.0,
+            volume: 1.0,
+            fade_in: 0.05,
+            fade_out: 0.05,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+        tl.audio_clips.push(AudioClip {
+            id: "bgm1".into(),
+            asset_id: "a_bgm".into(),
+            track: 2,
+            timeline_start: 1.0,
+            duration: 10.0,
+            source_in: 10.0, // shift = 1.0 - 10.0 = -9.0 -> source beats 10,11,12,13 -> timeline 1,2,3,4
+            volume: 0.6,
+            fade_in: 0.5,
+            fade_out: 0.8,
+            duck_under_speech: true,
+            volume_keyframes: None,
+        });
+
+        let assets = vec![
+            MediaAsset {
+                id: "p01".into(),
+                path: "".into(),
+                filename: "p01.jpg".into(),
+                kind: MediaKind::Photo,
+                width: 1920,
+                height: 1080,
+                duration_sec: 4.0,
+                fps: 30.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    scene_group: 1,
+                    ..Default::default()
+                },
+            },
+            MediaAsset {
+                id: "p02".into(),
+                path: "".into(),
+                filename: "p02.jpg".into(),
+                kind: MediaKind::Photo,
+                width: 1920,
+                height: 1080,
+                duration_sec: 4.0,
+                fps: 30.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    scene_group: 2,
+                    ..Default::default()
+                },
+            },
+            MediaAsset {
+                id: "a_vo".into(),
+                path: "".into(),
+                filename: "vo.wav".into(),
+                kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                duration_sec: 4.0,
+                fps: 0.0,
+                has_audio: true,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    beats: vec![],
+                    tags: vec!["voiceover".into()],
+                    ..Default::default()
+                },
+            },
+            MediaAsset {
+                id: "a_bgm".into(),
+                path: "".into(),
+                filename: "bgm.mp3".into(),
+                kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                duration_sec: 30.0,
+                fps: 0.0,
+                has_audio: true,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    beats: vec![10.0, 11.0, 12.0, 13.0, 14.0],
+                    bpm: Some(120.0),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let report = lint_timeline(&tl, &assets);
+        assert!(
+            report.issues.iter().any(|i| i.code == "OFF_BEAT_CUT"),
+            "Expected OFF_BEAT_CUT against shifted BGM beats despite VO clip appearing first"
+        );
+
+        // Moving cut onto shifted beat (2.0s) clears OFF_BEAT_CUT
+        tl.video_clips[0].duration = 2.0;
+        tl.video_clips[1].timeline_start = 2.0;
+        let on_beat = lint_timeline(&tl, &assets);
+        assert!(!on_beat.issues.iter().any(|i| i.code == "OFF_BEAT_CUT"));
+    }
+
+    #[test]
+    fn linter_exempts_full_frame_overlays_from_vertical_safe_zone() {
+        use crate::schema::{OverlayAnimation, OverlayClip, OverlayKind};
+
+        let mut tl = Timeline::new("shorts-fullframe", 1080, 1920, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p01".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 6.0,
+            ..VideoClip::default()
+        });
+        for (idx, kind) in [
+            OverlayKind::CustomCanvas,
+            OverlayKind::StingerWipe,
+            OverlayKind::Viewfinder,
+            OverlayKind::KineticIntro,
+            OverlayKind::ChapterBumper,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tl.overlays.push(OverlayClip {
+                id: format!("ff_{idx}"),
+                kind,
+                timeline_start: idx as f64,
+                duration: 0.8,
+                text: "FULL".into(),
+                subtext: None,
+                x: 0.05,
+                y: 0.95,
+                font_size: 48,
+                color: "#FFFFFF".into(),
+                bg_color: "transparent".into(),
+                animation: OverlayAnimation::Fade,
+                accent_color: None,
+                box_width: None,
+                box_height: None,
+                render_code: None,
+                template_id: None,
+                template_props: None,
+            });
+        }
+        let assets = vec![MediaAsset {
+            id: "p01".into(),
+            path: "".into(),
+            filename: "p01.jpg".into(),
+            kind: MediaKind::Photo,
+            width: 1080,
+            height: 1920,
+            duration_sec: 6.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        }];
+
+        let report = lint_timeline(&tl, &assets);
+        assert!(!report.issues.iter().any(|i| i.code == "SAFE_ZONE_MARGIN"));
+
+        let _ = auto_fix_timeline(&mut tl, &assets);
+        for ov in &tl.overlays {
+            assert!((ov.x - 0.05).abs() < 1e-6 && (ov.y - 0.95).abs() < 1e-6);
+        }
     }
 }

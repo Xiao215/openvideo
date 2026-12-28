@@ -542,7 +542,7 @@ pub fn analyze_audio_signals(
         } else {
             "music"
         }
-    } else if env_cv >= 0.42 && quiet_frac >= 0.10 && active_ratio >= 0.10 && mean_zcr >= 0.02 && mean_zcr <= 0.28 {
+    } else if env_cv >= 0.42 && quiet_frac >= 0.10 && active_ratio >= 0.10 && (0.02..=0.28).contains(&mean_zcr) {
         "speech"
     } else if env_cv < 0.32 && active_ratio > 0.78 && mean_env > 0.32 {
         // Steady loud background bed (either baked-in music or heavy wind/traffic)
@@ -585,7 +585,7 @@ pub fn analyze_audio_signals(
     let vb_cv = vb_var.sqrt() / vb_mean.max(1e-6);
 
     if audio_class == "music" {
-        let has_vocals = voice_band_ratio > 0.62 && vb_cv > 0.34 && mean_zcr >= 0.05 && mean_zcr <= 0.24;
+        let has_vocals = voice_band_ratio > 0.62 && vb_cv > 0.34 && (0.05..=0.24).contains(&mean_zcr);
         signals.bgm_has_vocals = Some(has_vocals);
     } else {
         signals.bgm_has_vocals = Some(false);

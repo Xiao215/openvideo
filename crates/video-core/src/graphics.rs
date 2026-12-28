@@ -76,7 +76,9 @@ pub fn render_animated_overlay_mov(
     let (bx, by, bw, bh) = if is_full_frame {
         (0i32, 0i32, even_dim(canvas_w), even_dim(canvas_h))
     } else if ov.kind == OverlayKind::RouteProgress {
-        let box_w = even_dim(((canvas_w as f32 * 0.82).round() as u32).clamp(420, canvas_w));
+        let box_w = even_dim(
+            ((canvas_w as f32 * 0.82).round() as u32).clamp(420.min(canvas_w), canvas_w),
+        );
         let box_h = even_dim((116.0 * scale).round() as u32);
         let x0 = ((canvas_w as i32 - box_w as i32) / 2).max(0);
         let cy = (ov.y.clamp(0.14, 0.86) * canvas_h as f64) as i32;
@@ -126,76 +128,39 @@ pub fn render_animated_overlay_mov(
         None
     };
 
-    // Render all frames in parallel in pure Rust!
-    let frames: Vec<Vec<u8>> = (0..total_frames)
-        .into_par_iter()
-        .map(|f_idx| {
-            let t = f_idx as f64 / fps as f64;
-            let remain = (dur - t).max(0.0);
-            let out_alpha = ease_out_cubic((remain / 0.30).clamp(0.0, 1.0));
-            let mut img = image::RgbaImage::from_pixel(bw, bh, image::Rgba([0, 0, 0, 0]));
+    // Stream frames to FFmpeg in bounded parallel batches to prevent multi-GB RAM spikes.
+    stream_rgba_frames_to_mov(total_frames, bw, bh, fps, out_path, |f_idx| {
+        let t = f_idx as f64 / fps as f64;
+        let remain = (dur - t).max(0.0);
+        let out_alpha = ease_out_cubic((remain / 0.30).clamp(0.0, 1.0));
+        let mut img = image::RgbaImage::from_pixel(bw, bh, image::Rgba([0, 0, 0, 0]));
 
-            if is_full_frame {
-                match ov.kind {
-                    OverlayKind::Spotlight => draw_spotlight_frame(
-                        &mut img,
-                        &font,
-                        ov,
-                        px,
-                        scale,
-                        t,
-                        out_alpha,
-                        accent_rgba,
-                    ),
-                    OverlayKind::KineticIntro => draw_kinetic_intro_frame(
-                        &mut img,
-                        &font,
-                        &ov.text,
-                        sub_text,
-                        px,
-                        sub_px,
-                        scale,
-                        t,
-                        dur,
-                        out_alpha,
-                        accent_rgba,
-                    ),
-                    OverlayKind::StingerWipe => draw_stinger_wipe_frame(
-                        &mut img,
-                        &font,
-                        &ov.text,
-                        px,
-                        scale,
-                        t,
-                        dur,
-                        accent_rgba,
-                    ),
-                    OverlayKind::ChapterBumper => draw_chapter_bumper_frame(
-                        &mut img,
-                        &font,
-                        &ov.text,
-                        sub_text,
-                        px,
-                        sub_px,
-                        scale,
-                        t,
-                        dur,
-                        out_alpha,
-                        accent_rgba,
-                    ),
-                    OverlayKind::Viewfinder => draw_viewfinder_hud_frame(
-                        &mut img,
-                        &font,
-                        &ov.text,
-                        scale,
-                        t + ov.timeline_start,
-                        out_alpha,
-                        accent_rgba,
-                    ),
-                    _ => {}
-                }
-            } else if ov.kind == OverlayKind::RouteProgress {
-                draw_route_progress_frame(
+        if is_full_frame {
+            match ov.kind {
+                OverlayKind::Spotlight => draw_spotlight_frame(
+                    &mut img,
+                    &font,
+                    ov,
+                    px,
+                    scale,
+                    t,
+                    out_alpha,
+                    accent_rgba,
+                ),
+                OverlayKind::KineticIntro => draw_kinetic_intro_frame(
+                    &mut img,
+                    &font,
+                    &ov.text,
+                    sub_text,
+                    px,
+                    sub_px,
+                    scale,
+                    t,
+                    dur,
+                    out_alpha,
+                    accent_rgba,
+                ),
+                OverlayKind::StingerWipe => draw_stinger_wipe_frame(
                     &mut img,
                     &font,
                     &ov.text,
@@ -203,23 +168,61 @@ pub fn render_animated_overlay_mov(
                     scale,
                     t,
                     dur,
+                    accent_rgba,
+                ),
+                OverlayKind::ChapterBumper => draw_chapter_bumper_frame(
+                    &mut img,
+                    &font,
+                    &ov.text,
+                    sub_text,
+                    px,
+                    sub_px,
+                    scale,
+                    t,
+                    dur,
                     out_alpha,
                     accent_rgba,
-                );
-            } else {
-                let frame_text: String = if let Some((pre, target, decimals, suf)) = &stat_parts {
-                    let prog = ease_out_cubic((t / 0.95).clamp(0.0, 1.0));
-                    let val = target * prog;
-                    let num_str = if *decimals > 0 {
-                        format!("{val:.prec$}", prec = *decimals)
-                    } else {
-                        format!("{}", val.round() as i64)
-                    };
-                    format!("{pre}{num_str}{suf}")
-                } else if ov.animation == OverlayAnimation::Typewriter {
+                ),
+                OverlayKind::Viewfinder => draw_viewfinder_hud_frame(
+                    &mut img,
+                    &font,
+                    &ov.text,
+                    scale,
+                    t + ov.timeline_start,
+                    out_alpha,
+                    accent_rgba,
+                ),
+                _ => {}
+            }
+        } else if ov.kind == OverlayKind::RouteProgress {
+            draw_route_progress_frame(
+                &mut img,
+                &font,
+                &ov.text,
+                px,
+                scale,
+                t,
+                dur,
+                out_alpha,
+                accent_rgba,
+            );
+        } else {
+            let frame_text: String = if let Some((pre, target, decimals, suf)) = &stat_parts {
+                let prog = ease_out_cubic((t / 0.95).clamp(0.0, 1.0));
+                let val = target * prog;
+                let num_str = if *decimals > 0 {
+                    format!("{val:.prec$}", prec = *decimals)
+                } else {
+                    format!("{}", val.round() as i64)
+                };
+                format!("{pre}{num_str}{suf}")
+            } else if ov.animation == OverlayAnimation::Typewriter {
+                let chars: Vec<char> = ov.text.chars().collect();
+                if chars.is_empty() {
+                    String::new()
+                } else {
                     let reveal_d = (dur * 0.42).clamp(0.45, 1.15);
                     let p = (t / reveal_d).clamp(0.0, 1.0);
-                    let chars: Vec<char> = ov.text.chars().collect();
                     let n = ((chars.len() as f64 * p).ceil() as usize).clamp(1, chars.len());
                     let shown: String = chars[..n].iter().collect();
                     let blink = ((t * 3.2) as u32).is_multiple_of(2);
@@ -228,82 +231,80 @@ pub fn render_animated_overlay_mov(
                     } else {
                         shown
                     }
-                } else {
-                    ov.text.clone()
-                };
-
-                match ov.kind {
-                    OverlayKind::Title | OverlayKind::StatCounter => {
-                        draw_cinematic_title_frame(
-                            &mut img,
-                            &font,
-                            &frame_text,
-                            sub_text,
-                            px,
-                            sub_px,
-                            scale,
-                            t,
-                            out_alpha,
-                            ov.animation,
-                            accent_rgba,
-                        );
-                    }
-                    OverlayKind::LowerThird => {
-                        draw_kinetic_lower_third_frame(
-                            &mut img,
-                            &font,
-                            &frame_text,
-                            sub_text,
-                            px,
-                            sub_px,
-                            scale,
-                            t,
-                            out_alpha,
-                            ov.kind,
-                            accent_rgba,
-                        );
-                    }
-                    OverlayKind::Callout => {
-                        draw_vector_callout_frame(
-                            &mut img,
-                            &font,
-                            &frame_text,
-                            sub_text,
-                            px,
-                            sub_px,
-                            scale,
-                            t,
-                            out_alpha,
-                            accent_rgba,
-                        );
-                    }
-                    OverlayKind::Subtitle => {
-                        draw_creator_subtitle_frame(
-                            &mut img,
-                            &font,
-                            &frame_text,
-                            px,
-                            scale,
-                            t,
-                            out_alpha,
-                            accent_rgba,
-                        );
-                    }
-                    OverlayKind::Spotlight
-                    | OverlayKind::KineticIntro
-                    | OverlayKind::StingerWipe
-                    | OverlayKind::ChapterBumper
-                    | OverlayKind::RouteProgress
-                    | OverlayKind::Viewfinder
-                    | OverlayKind::CustomCanvas => {}
                 }
+            } else {
+                ov.text.clone()
+            };
+
+            match ov.kind {
+                OverlayKind::Title | OverlayKind::StatCounter => {
+                    draw_cinematic_title_frame(
+                        &mut img,
+                        &font,
+                        &frame_text,
+                        sub_text,
+                        px,
+                        sub_px,
+                        scale,
+                        t,
+                        out_alpha,
+                        ov.animation,
+                        accent_rgba,
+                    );
+                }
+                OverlayKind::LowerThird => {
+                    draw_kinetic_lower_third_frame(
+                        &mut img,
+                        &font,
+                        &frame_text,
+                        sub_text,
+                        px,
+                        sub_px,
+                        scale,
+                        t,
+                        out_alpha,
+                        ov.kind,
+                        accent_rgba,
+                    );
+                }
+                OverlayKind::Callout => {
+                    draw_vector_callout_frame(
+                        &mut img,
+                        &font,
+                        &frame_text,
+                        sub_text,
+                        px,
+                        sub_px,
+                        scale,
+                        t,
+                        out_alpha,
+                        accent_rgba,
+                    );
+                }
+                OverlayKind::Subtitle => {
+                    draw_creator_subtitle_frame(
+                        &mut img,
+                        &font,
+                        &frame_text,
+                        px,
+                        scale,
+                        t,
+                        out_alpha,
+                        accent_rgba,
+                    );
+                }
+                OverlayKind::Spotlight
+                | OverlayKind::KineticIntro
+                | OverlayKind::StingerWipe
+                | OverlayKind::ChapterBumper
+                | OverlayKind::RouteProgress
+                | OverlayKind::Viewfinder
+                | OverlayKind::CustomCanvas => {}
             }
+        }
 
-            img.into_raw()
-        })
-        .collect();
-
-    encode_rgba_frames_to_mov(&frames, bw, bh, fps, out_path)?;
+        img.into_raw()
+    })?;
 
     Ok(AnimatedGraphicAsset {
         path: out_path.to_path_buf(),
@@ -347,53 +348,48 @@ pub fn render_chapter_progress_mov(
         .map(|&ct| margin_x + ((ct / total_dur.max(0.1)) * track_w as f64).round() as i32)
         .collect();
 
-    let frames: Vec<Vec<u8>> = (0..total_frames)
-        .into_par_iter()
-        .map(|f_idx| {
-            let progress = (f_idx as f64 / (total_frames - 1).max(1) as f64).clamp(0.0, 1.0);
-            let fill_x = margin_x + (progress * track_w as f64).round() as i32;
-            let mut img = image::RgbaImage::from_pixel(bw, bh, image::Rgba([0, 0, 0, 0]));
+    stream_rgba_frames_to_mov(total_frames, bw, bh, bar_fps, out_path, |f_idx| {
+        let progress = (f_idx as f64 / (total_frames - 1).max(1) as f64).clamp(0.0, 1.0);
+        let fill_x = margin_x + (progress * track_w as f64).round() as i32;
+        let mut img = image::RgbaImage::from_pixel(bw, bh, image::Rgba([0, 0, 0, 0]));
 
-            // Base translucent track + glowing progress fill
-            for y in track_y0..=track_y1 {
-                for x in margin_x..(margin_x + track_w) {
-                    let col = if x <= fill_x {
-                        image::Rgba([116, 152, 255, 225])
-                    } else {
-                        image::Rgba([255, 255, 255, 58])
-                    };
-                    img.put_pixel(x as u32, y as u32, col);
+        // Base translucent track + glowing progress fill
+        for y in track_y0..=track_y1 {
+            for x in margin_x..(margin_x + track_w) {
+                let col = if x <= fill_x {
+                    image::Rgba([116, 152, 255, 225])
+                } else {
+                    image::Rgba([255, 255, 255, 58])
+                };
+                img.put_pixel(x as u32, y as u32, col);
+            }
+        }
+
+        // Chapter divider ticks
+        for &cx in &cut_xs {
+            for y in (track_y0 - 2)..=(track_y1 + 2) {
+                for dx in -1..=1 {
+                    let px_x = (cx + dx).clamp(0, bw as i32 - 1) as u32;
+                    img.put_pixel(px_x, y as u32, image::Rgba([10, 12, 18, 210]));
                 }
             }
+        }
 
-            // Chapter divider ticks
-            for &cx in &cut_xs {
-                for y in (track_y0 - 2)..=(track_y1 + 2) {
-                    for dx in -1..=1 {
-                        let px_x = (cx + dx).clamp(0, bw as i32 - 1) as u32;
-                        img.put_pixel(px_x, y as u32, image::Rgba([10, 12, 18, 210]));
-                    }
+        // Glowing circular playhead dot
+        let dot_r = 5i32;
+        let dot_cy = (track_y0 + track_y1) / 2;
+        for dy in -dot_r..=dot_r {
+            for dx in -dot_r..=dot_r {
+                if dx * dx + dy * dy <= dot_r * dot_r {
+                    let px_x = (fill_x + dx).clamp(0, bw as i32 - 1) as u32;
+                    let px_y = (dot_cy + dy).clamp(0, bh as i32 - 1) as u32;
+                    img.put_pixel(px_x, px_y, image::Rgba([255, 255, 255, 245]));
                 }
             }
+        }
 
-            // Glowing circular playhead dot
-            let dot_r = 5i32;
-            let dot_cy = (track_y0 + track_y1) / 2;
-            for dy in -dot_r..=dot_r {
-                for dx in -dot_r..=dot_r {
-                    if dx * dx + dy * dy <= dot_r * dot_r {
-                        let px_x = (fill_x + dx).clamp(0, bw as i32 - 1) as u32;
-                        let px_y = (dot_cy + dy).clamp(0, bh as i32 - 1) as u32;
-                        img.put_pixel(px_x, px_y, image::Rgba([255, 255, 255, 245]));
-                    }
-                }
-            }
-
-            img.into_raw()
-        })
-        .collect();
-
-    encode_rgba_frames_to_mov(&frames, bw, bh, bar_fps, out_path)?;
+        img.into_raw()
+    })?;
 
     Ok(AnimatedGraphicAsset {
         path: out_path.to_path_buf(),
@@ -1399,13 +1395,17 @@ fn draw_spotlight_frame(
     }
 }
 
-fn encode_rgba_frames_to_mov(
-    frames: &[Vec<u8>],
+fn stream_rgba_frames_to_mov<F>(
+    total_frames: usize,
     w: u32,
     h: u32,
     fps: u32,
     out_path: &Path,
-) -> Result<()> {
+    render_frame: F,
+) -> Result<()>
+where
+    F: Fn(usize) -> Vec<u8> + Sync,
+{
     let mut child = Command::new("ffmpeg")
         .args([
             "-y",
@@ -1432,9 +1432,26 @@ fn encode_rgba_frames_to_mov(
         .spawn()
         .context("Failed to spawn ffmpeg for programmatic motion graphic")?;
 
+    const BATCH_SIZE: usize = 16;
+    let mut write_err: Option<std::io::Error> = None;
     if let Some(mut stdin) = child.stdin.take() {
-        for frame in frames {
-            stdin.write_all(frame)?;
+        let mut start = 0usize;
+        while start < total_frames {
+            let end = (start + BATCH_SIZE).min(total_frames);
+            let batch: Vec<Vec<u8>> = (start..end)
+                .into_par_iter()
+                .map(&render_frame)
+                .collect();
+            for frame in batch {
+                if let Err(e) = stdin.write_all(&frame) {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+            if write_err.is_some() {
+                break;
+            }
+            start = end;
         }
     }
 
@@ -1444,6 +1461,9 @@ fn encode_rgba_frames_to_mov(
             "Programmatic graphic encode failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
+    }
+    if let Some(e) = write_err {
+        return Err(e.into());
     }
     Ok(())
 }
@@ -1626,27 +1646,55 @@ pub fn find_system_font() -> Option<String> {
 }
 
 pub fn find_system_font_for(needs_unicode: bool) -> Option<String> {
-    let unicode_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    let win_fonts = std::env::var("WINDIR")
+        .map(|d| PathBuf::from(d).join("Fonts"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\Fonts"));
+
+    let mut unicode_candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
     ];
-    let latin_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    for name in [
+        "msyhbd.ttc",
+        "msyh.ttc",
+        "simhei.ttf",
+        "YuGothB.ttc",
+        "malgunbd.ttf",
+        "arialuni.ttf",
+    ] {
+        unicode_candidates.push(win_fonts.join(name));
+    }
+
+    let mut latin_candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+        PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+        PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
     ];
+    for name in [
+        "segoeuib.ttf",
+        "segoeui.ttf",
+        "arialbd.ttf",
+        "arial.ttf",
+        "calibrib.ttf",
+        "calibri.ttf",
+        "msyh.ttc",
+        "simhei.ttf",
+    ] {
+        latin_candidates.push(win_fonts.join(name));
+    }
+
     if needs_unicode {
-        if let Some(hit) = unicode_candidates.iter().find(|p| Path::new(p).exists()) {
-            return Some((*hit).to_string());
+        if let Some(hit) = unicode_candidates.iter().find(|p| p.exists()) {
+            return Some(hit.to_string_lossy().to_string());
         }
     }
     latin_candidates
         .iter()
-        .find(|p| Path::new(p).exists())
-        .map(|s| s.to_string())
+        .find(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
 }
 
 #[cfg(test)]
@@ -1731,5 +1779,33 @@ mod tests {
         };
         let stinger = render_animated_overlay_mov(&stinger_ov, 1280, 720, 12, &stinger_mov).unwrap();
         assert!(fs::metadata(&stinger.path).unwrap().len() > 2000);
+    }
+
+    #[test]
+    fn typewriter_with_empty_text_does_not_panic() {
+        let dir = tempdir().unwrap();
+        let out_mov = dir.path().join("empty_typewriter.mov");
+        let ov = OverlayClip {
+            id: "ov_empty".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.0,
+            duration: 0.6,
+            text: String::new(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#FFFFFF".into(),
+            bg_color: "rgba(10,12,18,0.6)".into(),
+            animation: OverlayAnimation::Typewriter,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        };
+        let asset = render_animated_overlay_mov(&ov, 640, 360, 12, &out_mov).unwrap();
+        assert!(fs::metadata(&asset.path).unwrap().len() > 500);
     }
 }

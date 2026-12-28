@@ -585,7 +585,7 @@ pub fn build_contact_sheet_jpeg(
     } else {
         3
     };
-    let rows: u32 = ((count as u32) + cols - 1) / cols;
+    let rows: u32 = (count as u32).div_ceil(cols);
     let gap: u32 = 4;
     let tile_w: u32 = if cols == 1 {
         640

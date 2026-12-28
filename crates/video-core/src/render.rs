@@ -192,13 +192,15 @@ pub fn render_timeline_to_mp4(
         let gap = desired_start - v1_cursor;
         if gap > 0.05 {
             let gap_dur = (gap * 1000.0).round() / 1000.0;
-            let mut gap_clip = VideoClip::default();
-            gap_clip.id = format!("__gap_{idx}");
-            gap_clip.track = 1;
-            gap_clip.timeline_start = v1_cursor;
-            gap_clip.duration = gap_dur;
-            gap_clip.transition_in = TransitionKind::Cut;
-            gap_clip.transition_sec = 0.0;
+            let gap_clip = VideoClip {
+                id: format!("__gap_{idx}"),
+                track: 1,
+                timeline_start: v1_cursor,
+                duration: gap_dur,
+                transition_in: TransitionKind::Cut,
+                transition_sec: 0.0,
+                ..VideoClip::default()
+            };
             owned_stitch_clips.push(gap_clip);
             v1_cursor += gap_dur;
         }
@@ -644,7 +646,7 @@ pub fn render_timeline_to_mp4(
                         BlendMode::Normal => "normal",
                     };
                     filter_parts.push(format!(
-                        "{current_v}{layer_ref}blend=all_mode={bmode}:all_opacity={eff_op:.3}:enable='between(t,{st:.3},{en:.3})'{extra}{out_v}"
+                        "{current_v}{layer_ref}blend=all_mode={bmode}:all_opacity={eff_op:.3}:enable='between(t,{st:.3},{en:.3})':eof_action=pass{extra}{out_v}"
                     ));
                 } else {
                     filter_parts.push(format!(
@@ -739,11 +741,11 @@ pub fn render_timeline_to_mp4(
                 chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
             }
             chain.push_str(&format!(
-                ",atrim=0:{dur:.3},asetpts=PTS-STARTPTS,volume={:.3},afade=t=in:st=0:d={fade:.3},afade=t=out:st={fade_out_st:.3}:d={fade:.3}",
+                ",atrim=0:{dur:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume={:.3},afade=t=in:st=0:d={fade:.3},afade=t=out:st={fade_out_st:.3}:d={fade:.3}",
                 clip.volume.clamp(0.05, 1.5)
             ));
             if delay_ms > 0 {
-                chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+                chain.push_str(&format!(",adelay={delay_ms}:all=1"));
             }
             chain.push_str(&format!("[{label}]"));
             filter_parts.push(chain);
@@ -751,7 +753,7 @@ pub fn render_timeline_to_mp4(
         }
 
         for (i, (in_idx, au)) in valid_audio.iter().enumerate() {
-            let dur = au.duration.min(total_dur).max(0.2);
+            let dur = clamp_audio_clip_duration(au.duration, au.timeline_start, total_dur);
             let fade_in = au.fade_in.clamp(0.0, dur * 0.4);
             let fade_out = au.fade_out.clamp(0.0, dur * 0.4);
             let fade_out_start = (dur - fade_out).max(0.0);
@@ -780,7 +782,7 @@ pub fn render_timeline_to_mp4(
                 format!("volume={base_vol:.3}")
             };
             let mut chain = format!(
-                "[{in_idx}:a]atrim=0:{dur:.3},asetpts=PTS-STARTPTS,{vol_filter}"
+                "[{in_idx}:a]atrim=0:{dur:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,{vol_filter}"
             );
             if au.track == 1 && timeline.voice_enhance {
                 chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
@@ -792,7 +794,7 @@ pub fn render_timeline_to_mp4(
                 chain.push_str(&format!(",afade=t=out:st={fade_out_start:.3}:d={fade_out:.3}"));
             }
             if delay_ms > 0 {
-                chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+                chain.push_str(&format!(",adelay={delay_ms}:all=1"));
             }
             chain.push_str(&format!("[{label}]"));
             filter_parts.push(chain);
@@ -809,9 +811,9 @@ pub fn render_timeline_to_mp4(
                 _ => "aevalsrc='0.18*sin(2*PI*(620+240*t/0.12)*t)*exp(-24*t)':d=0.12:s=48000,pan=stereo|c0=c0|c1=c0",
             };
             let chain = if delay_ms > 0 {
-                format!("{synth},adelay={delay_ms}|{delay_ms}[{label}]")
+                format!("{synth},aformat=sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}:all=1[{label}]")
             } else {
-                format!("{synth}[{label}]")
+                format!("{synth},aformat=sample_rates=48000:channel_layouts=stereo[{label}]")
             };
             filter_parts.push(chain);
             mixed_labels.push(format!("[{label}]"));
@@ -1294,8 +1296,23 @@ fn transition_overlap_sec(clip: &VideoClip) -> f64 {
         | TransitionKind::FlashWhite
         | TransitionKind::CircleOpen
         | TransitionKind::Radial
-        | TransitionKind::Pixelize => clip.transition_sec.clamp(0.14, (clip.duration * 0.35).min(0.8)),
+        | TransitionKind::Pixelize => {
+            let max_overlap = (clip.duration.max(0.1) * 0.35).clamp(0.04, 0.8);
+            clip.transition_sec
+                .clamp(0.04_f64.min(max_overlap), max_overlap)
+        }
     }
+}
+
+fn clamp_audio_clip_duration(duration: f64, timeline_start: f64, total_dur: f64) -> f64 {
+    let remaining = (total_dur - timeline_start.max(0.0)).max(0.2);
+    duration.min(remaining).max(0.2)
+}
+
+fn escape_ffmpeg_filter_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "'\\''")
 }
 
 fn xfade_name(kind: TransitionKind) -> &'static str {
@@ -1563,7 +1580,7 @@ fn build_color_grade_filter(c: &ColorGrade) -> Option<String> {
     if let Some(lp) = &c.lut_path {
         let trimmed = lp.trim();
         if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            let escaped = trimmed.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+            let escaped = escape_ffmpeg_filter_path(trimmed);
             parts.push(format!("lut3d=file='{escaped}'"));
         }
     }
@@ -1597,7 +1614,7 @@ fn build_finishing_filter(timeline: &Timeline, h: u32) -> Option<String> {
     if let Some(lp) = timeline.lut_path.as_deref() {
         let trimmed = lp.trim();
         if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            let escaped = trimmed.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+            let escaped = escape_ffmpeg_filter_path(trimmed);
             parts.push(format!("lut3d=file='{escaped}'"));
         }
     }
@@ -1677,7 +1694,10 @@ fn stitch_segments(
         let list_path = out_path.with_extension("txt");
         let list_content: String = segments
             .iter()
-            .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', "'\\''")))
+            .map(|p| {
+                let norm = p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+                format!("file '{norm}'\n")
+            })
             .collect();
         fs::write(&list_path, list_content)?;
         let out = Command::new("ffmpeg")
@@ -1790,6 +1810,11 @@ fn stitch_segments(
 
 /// Export a clean Final Cut Pro XML (FCPXML 1.9) for lossless handoff to Resolve / FCP / Premiere.
 pub fn export_fcpxml(timeline: &Timeline, assets: &[MediaAsset], out_path: &Path) -> Result<()> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
     let asset_map: HashMap<&str, &MediaAsset> =
         assets.iter().map(|a| (a.id.as_str(), a)).collect();
     let fps = timeline.fps.max(24);
@@ -1803,16 +1828,24 @@ pub fn export_fcpxml(timeline: &Timeline, assets: &[MediaAsset], out_path: &Path
         timeline.height, fps, fps, timeline.width, timeline.height
     ));
 
-    for (i, a) in assets.iter().enumerate() {
-        let r_id = format!("r{}", i + 2);
+    let mut asset_ref_map: HashMap<&str, String> = HashMap::new();
+    let mut next_r_idx = 2usize;
+    for a in assets {
+        if matches!(a.kind, MediaKind::Data | MediaKind::Scene3d) {
+            continue;
+        }
+        let r_id = format!("r{next_r_idx}");
+        next_r_idx += 1;
         let dur_f = (a.duration_sec * fps as f64).round() as u64;
+        let uri = path_to_file_uri(&a.path);
         xml.push_str(&format!(
-            "    <asset id=\"{r_id}\" name=\"{}\" src=\"file://{}\" duration=\"{dur_f}/{fps}s\" hasVideo=\"{}\" hasAudio=\"{}\"/>\n",
+            "    <asset id=\"{r_id}\" name=\"{}\" src=\"{}\" duration=\"{dur_f}/{fps}s\" hasVideo=\"{}\" hasAudio=\"{}\"/>\n",
             xml_escape(&a.filename),
-            xml_escape(&a.path),
+            xml_escape(&uri),
             if a.kind == MediaKind::Audio { 0 } else { 1 },
             if a.has_audio { 1 } else { 0 }
         ));
+        asset_ref_map.insert(a.id.as_str(), r_id);
     }
     xml.push_str("  </resources>\n  <library>\n    <event name=\"OpenVideo Export\">\n");
     xml.push_str(&format!(
@@ -1822,26 +1855,64 @@ pub fn export_fcpxml(timeline: &Timeline, assets: &[MediaAsset], out_path: &Path
 
     let mut v1: Vec<&VideoClip> = timeline.video_clips.iter().filter(|c| c.track == 1).collect();
     v1.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+    let mut cursor_f: u64 = 0;
     for clip in v1 {
-        if let Some(pos) = assets.iter().position(|a| a.id == clip.asset_id) {
-            let r_id = format!("r{}", pos + 2);
-            let offset_f = (clip.timeline_start * fps as f64).round() as u64;
-            let start_f = (clip.source_in * fps as f64).round() as u64;
-            let dur_f = (clip.duration * fps as f64).round() as u64;
-            let name = asset_map
-                .get(clip.asset_id.as_str())
-                .map(|a| a.filename.as_str())
-                .unwrap_or(&clip.asset_id);
+        let Some(r_id) = asset_ref_map.get(clip.asset_id.as_str()) else {
+            continue;
+        };
+        let offset_f = (clip.timeline_start.max(0.0) * fps as f64).round() as u64;
+        if offset_f > cursor_f {
+            let gap_f = offset_f - cursor_f;
             xml.push_str(&format!(
-                "            <asset-clip name=\"{}\" ref=\"{r_id}\" offset=\"{offset_f}/{fps}s\" start=\"{start_f}/{fps}s\" duration=\"{dur_f}/{fps}s\"/>\n",
-                xml_escape(name)
+                "            <gap name=\"Gap\" offset=\"{cursor_f}/{fps}s\" duration=\"{gap_f}/{fps}s\"/>\n"
             ));
+            cursor_f = offset_f;
         }
+        let clip_offset_f = offset_f.max(cursor_f);
+        let start_f = (clip.source_in.max(0.0) * fps as f64).round() as u64;
+        let dur_f = ((clip.duration.max(0.0) * fps as f64).round() as u64).max(1);
+        let name = asset_map
+            .get(clip.asset_id.as_str())
+            .map(|a| a.filename.as_str())
+            .unwrap_or(&clip.asset_id);
+        xml.push_str(&format!(
+            "            <asset-clip name=\"{}\" ref=\"{r_id}\" offset=\"{clip_offset_f}/{fps}s\" start=\"{start_f}/{fps}s\" duration=\"{dur_f}/{fps}s\"/>\n",
+            xml_escape(name)
+        ));
+        cursor_f = clip_offset_f + dur_f;
     }
 
     xml.push_str("          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n");
     fs::write(out_path, xml)?;
     Ok(())
+}
+
+fn path_to_file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let is_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let (prefix, rest) = if let Some(unc) = normalized.strip_prefix("//") {
+        ("file://", unc)
+    } else if is_win_drive {
+        ("file:///", normalized.as_str())
+    } else {
+        ("file://", normalized.as_str())
+    };
+
+    let mut out = String::with_capacity(prefix.len() + rest.len() + 16);
+    out.push_str(prefix);
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        let is_drive_colon = is_win_drive && i == 1 && b == b':';
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+            || is_drive_colon;
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn effective_j_cut_lead(clip: &VideoClip, speed: f64) -> f64 {
@@ -1895,6 +1966,12 @@ fn collect_speech_duck_windows(
                     }
                     continue;
                 }
+                if matches!(
+                    asset.signals.audio_class.as_deref(),
+                    Some("ambient" | "silent" | "music")
+                ) {
+                    continue;
+                }
             }
             raw.push((a_start, a_end));
         }
@@ -1945,7 +2022,10 @@ fn collect_speech_duck_windows(
                     raw.push((s, e));
                 }
             }
-        } else {
+        } else if !matches!(
+            asset.signals.audio_class.as_deref(),
+            Some("ambient" | "silent" | "music")
+        ) {
             raw.push((tl_base, clip.timeline_start + clip.duration));
         }
     }
@@ -1979,6 +2059,10 @@ fn build_dynamic_duck_volume_filter(
     audio_dur: f64,
     windows: &[(f64, f64)],
 ) -> String {
+    let base_vol = base_vol.max(0.0);
+    if base_vol <= 0.05 {
+        return format!("volume={base_vol:.3}");
+    }
     let duck_vol = (base_vol * duck_ratio).clamp(0.05, base_vol);
     let drop_amt = base_vol - duck_vol;
     if drop_amt <= 0.01 {
@@ -2341,5 +2425,247 @@ mod tests {
             },
         );
         assert!(collect_speech_duck_windows(&tl, &[], &assets).is_empty());
+    }
+
+    #[test]
+    fn clamp_edge_cases_never_panic_and_audio_offset_clamps_cleanly() {
+        // Former panic #1: muted / very quiet audio clip in build_dynamic_duck_volume_filter
+        assert_eq!(
+            build_dynamic_duck_volume_filter(0.0, 0.28, 0.0, 10.0, &[(1.0, 3.0)]),
+            "volume=0.000"
+        );
+        assert_eq!(
+            build_dynamic_duck_volume_filter(0.05, 0.28, 0.0, 10.0, &[(1.0, 3.0)]),
+            "volume=0.050"
+        );
+
+        // Former panic #2: short clip (< 0.4s) with non-Cut transition in transition_overlap_sec
+        let short_xfade = mk_clip("short", 0.2, TransitionKind::Crossfade, 0.5);
+        let ov = transition_overlap_sec(&short_xfade);
+        assert!((0.04..=0.071).contains(&ov));
+
+        let tiny_dip = mk_clip("tiny", 0.05, TransitionKind::DipBlack, 0.3);
+        let ov_tiny = transition_overlap_sec(&tiny_dip);
+        assert!((ov_tiny - 0.04).abs() < 1e-6);
+
+        // Audio clip duration offset clamping so clips starting after 0s fade out before timeline end
+        assert!((clamp_audio_clip_duration(8.0, 6.0, 10.0) - 4.0).abs() < 1e-6);
+        assert!((clamp_audio_clip_duration(8.0, 0.0, 10.0) - 8.0).abs() < 1e-6);
+        assert!((clamp_audio_clip_duration(8.0, 10.5, 10.0) - 0.2).abs() < 1e-6);
+
+        // FFmpeg lut3d single-quote escaping
+        assert_eq!(
+            escape_ffmpeg_filter_path(r"C:\LUTs\O'Brien's\film.cube"),
+            r"C\:/LUTs/O'\''Brien'\''s/film.cube"
+        );
+    }
+
+    #[test]
+    fn ambient_silent_music_audio_class_does_not_trigger_fallback_ducking() {
+        let mut tl = Timeline::new("duck-class", 1920, 1080, 30);
+        let mut v_amb = mk_clip("v_amb", 5.0, TransitionKind::Cut, 0.0);
+        v_amb.asset_id = "v1".into();
+        v_amb.volume = 1.0;
+        let mut v_speech = mk_clip("v_sp", 4.0, TransitionKind::Cut, 0.0);
+        v_speech.asset_id = "v2".into();
+        v_speech.timeline_start = 6.0;
+        v_speech.volume = 1.0;
+        tl.video_clips.push(v_amb);
+        tl.video_clips.push(v_speech);
+        tl.audio_clips.push(crate::schema::AudioClip {
+            id: "a_amb".into(),
+            asset_id: "au_amb".into(),
+            track: 1,
+            timeline_start: 0.0,
+            source_in: 0.0,
+            duration: 5.0,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+
+        let a_v1 = MediaAsset {
+            id: "v1".into(),
+            path: "/tmp/v1.mp4".into(),
+            filename: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            duration_sec: 5.0,
+            fps: 30.0,
+            has_audio: true,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                audio_class: Some("ambient".into()),
+                ..Default::default()
+            },
+        };
+        let a_v2 = MediaAsset {
+            id: "v2".into(),
+            path: "/tmp/v2.mp4".into(),
+            filename: "v2.mp4".into(),
+            kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            duration_sec: 4.0,
+            fps: 30.0,
+            has_audio: true,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                audio_class: Some("speech".into()),
+                ..Default::default()
+            },
+        };
+        let a_au = MediaAsset {
+            id: "au_amb".into(),
+            path: "/tmp/wind.wav".into(),
+            filename: "wind.wav".into(),
+            kind: MediaKind::Audio,
+            width: 0,
+            height: 0,
+            duration_sec: 5.0,
+            fps: 0.0,
+            has_audio: true,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                audio_class: Some("music".into()),
+                ..Default::default()
+            },
+        };
+
+        let mut asset_map: HashMap<&str, &MediaAsset> = HashMap::new();
+        asset_map.insert("v1", &a_v1);
+        asset_map.insert("v2", &a_v2);
+        asset_map.insert("au_amb", &a_au);
+
+        let v1_refs: Vec<&VideoClip> = tl.video_clips.iter().collect();
+        let windows = collect_speech_duck_windows(&tl, &v1_refs, &asset_map);
+        assert_eq!(windows.len(), 1);
+        assert!((windows[0].0 - 6.0).abs() < 1e-6);
+        assert!((windows[0].1 - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fcpxml_creates_parent_dir_encodes_uris_emits_gaps_and_skips_non_media() {
+        let dir = tempdir().unwrap();
+        let nested_xml = dir.path().join("exports").join("sub").join("project.fcpxml");
+
+        let mut tl = Timeline::new("gap-export", 1920, 1080, 30);
+        let mut c1 = mk_clip("c1", 2.0, TransitionKind::Cut, 0.0);
+        c1.asset_id = "v01".into();
+        c1.timeline_start = 1.0; // leading 1s gap
+        let mut c2 = mk_clip("c2", 2.0, TransitionKind::Cut, 0.0);
+        c2.asset_id = "v02".into();
+        c2.timeline_start = 5.0; // interior 2s gap (3.0 -> 5.0)
+        tl.video_clips.push(c1);
+        tl.video_clips.push(c2);
+
+        let assets = vec![
+            MediaAsset {
+                id: "v01".into(),
+                path: "/Users/test/My Clips/shot #1?take=2.mp4".into(),
+                filename: "shot #1?take=2.mp4".into(),
+                kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                duration_sec: 10.0,
+                fps: 30.0,
+                has_audio: true,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "v02".into(),
+                path: r"C:\Users\Alice Smith\clip #2.mp4".into(),
+                filename: "clip #2.mp4".into(),
+                kind: MediaKind::Video,
+                width: 1920,
+                height: 1080,
+                duration_sec: 10.0,
+                fps: 30.0,
+                has_audio: true,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "d01".into(),
+                path: "/tmp/metrics.csv".into(),
+                filename: "metrics.csv".into(),
+                kind: MediaKind::Data,
+                width: 0,
+                height: 0,
+                duration_sec: 0.0,
+                fps: 0.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "s01".into(),
+                path: "/tmp/scene.json".into(),
+                filename: "scene.json".into(),
+                kind: MediaKind::Scene3d,
+                width: 1080,
+                height: 1920,
+                duration_sec: 10.0,
+                fps: 60.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+        ];
+
+        export_fcpxml(&tl, &assets, &nested_xml).unwrap();
+        let xml = fs::read_to_string(&nested_xml).unwrap();
+        assert!(xml.contains("file:///Users/test/My%20Clips/shot%20%231%3Ftake%3D2.mp4"));
+        assert!(xml.contains("file:///C:/Users/Alice%20Smith/clip%20%232.mp4"));
+        assert!(xml.contains("<gap name=\"Gap\" offset=\"0/30s\" duration=\"30/30s\"/>"));
+        assert!(xml.contains("<gap name=\"Gap\" offset=\"90/30s\" duration=\"60/30s\"/>"));
+        assert!(!xml.contains("metrics.csv"));
+        assert!(!xml.contains("scene.json"));
     }
 }
