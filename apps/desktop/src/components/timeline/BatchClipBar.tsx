@@ -8,6 +8,9 @@ export interface BatchClipBarProps {
   onDeleteClip: (clipId: string) => void;
   onBatchUpdateClips?: (clipIds: string[], patch: Partial<VideoClip>) => void;
   onBatchDeleteClips?: (clipIds: string[]) => void;
+  copiedAttrLabel?: string | null;
+  onCopyClipAttributes?: (clip: VideoClip) => void;
+  onPasteClipAttributes?: (clipIds: string[]) => void;
   onClearSelection: () => void;
 }
 
@@ -18,6 +21,9 @@ export function BatchClipBar({
   onDeleteClip,
   onBatchUpdateClips,
   onBatchDeleteClips,
+  copiedAttrLabel,
+  onCopyClipAttributes,
+  onPasteClipAttributes,
   onClearSelection,
 }: BatchClipBarProps) {
   if (selectedClips.length < 2) return null;
@@ -71,6 +77,28 @@ export function BatchClipBar({
       >
         Stabilize
       </button>
+      {onCopyClipAttributes && selectedClips[0] && (
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => onCopyClipAttributes(selectedClips[0]!)}
+          title="Copy color, LUT, opacity & stabilization from first selected clip (⌥⌘C)"
+        >
+          Copy Look
+        </button>
+      )}
+      {onPasteClipAttributes && copiedAttrLabel && unlockedIds.length > 0 && (
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
+          onClick={() => onPasteClipAttributes(unlockedIds)}
+          title={`Paste attributes from ${copiedAttrLabel} onto ${unlockedIds.length} clips (⌥⌘V)`}
+          data-testid="batch-paste-look-btn"
+        >
+          Paste Look
+        </button>
+      )}
       <button
         type="button"
         className="btn btn-red btn-sm"

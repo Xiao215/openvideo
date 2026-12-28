@@ -42,6 +42,7 @@ import {
   renderOverlayOnCanvas,
 } from "../scene3d/renderOverlayOnCanvas";
 import { getCachedWaveform } from "../utils/audioWaveformCache";
+import { webAudioPreviewBus } from "../utils/webAudioPreviewBus";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 
 export interface CapturedStripResult {
@@ -68,6 +69,8 @@ interface PreviewCanvasProps {
   assets: MediaAsset[];
   currentTime: number;
   isPlaying: boolean;
+  playbackRate?: number;
+  onPlaybackRateChange?: (rate: number) => void;
   isScrubbing?: boolean;
   seekSeq?: number;
   onTimeChange: (t: number) => void;
@@ -153,6 +156,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     assets,
     currentTime,
     isPlaying,
+    playbackRate = 1,
+    onPlaybackRateChange,
     isScrubbing = false,
     seekSeq = 0,
     onTimeChange,
@@ -252,6 +257,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   mutedRef.current = muted;
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
   const isScrubbingRef = useRef(isScrubbing);
   isScrubbingRef.current = isScrubbing;
   const seekSeqRef = useRef(seekSeq);
@@ -517,7 +524,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (!isPlaying || !timeline || totalDur <= 0.1) return;
     let raf = 0;
     let last = performance.now();
-    let localTime = currentTimeRef.current >= totalDur - 0.08 ? 0 : currentTimeRef.current;
+    const startRate = playbackRateRef.current || 1;
+    let localTime =
+      startRate > 0 && currentTimeRef.current >= totalDur - 0.08
+        ? 0
+        : currentTimeRef.current;
     lastTickTimeRef.current = localTime;
     lastHandledSeekSeqRef.current = seekSeqRef.current;
 
@@ -543,10 +554,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         lastHandledSeekSeqRef.current = seekSeqRef.current;
       }
 
-      localTime += dt;
-      if (localTime >= totalDur) {
+      const rate = playbackRateRef.current || 1;
+      localTime += dt * rate;
+      if (rate < 0 && localTime <= 0) {
         lastTickTimeRef.current = 0;
         onTimeChange(0);
+        onPlaybackRateChange?.(1);
+        onTogglePlay();
+        return;
+      }
+      if (rate > 0 && localTime >= totalDur) {
+        lastTickTimeRef.current = 0;
+        onTimeChange(0);
+        onPlaybackRateChange?.(1);
         onTogglePlay();
         return;
       }
@@ -558,6 +578,33 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, totalDur]);
+
+  // Sync live Web Audio API Voice Enhance EQ + master limiter with timeline settings
+  useEffect(() => {
+    webAudioPreviewBus.setVoiceEnhance(Boolean(timeline?.voice_enhance));
+    webAudioPreviewBus.setMasterLimiter(true);
+  }, [timeline?.voice_enhance]);
+
+  // Attach `<audio>` elements to Web Audio processing bus once unlocked
+  useEffect(() => {
+    if (!isPlaying) return;
+    webAudioPreviewBus.unlock();
+    webAudioPreviewBus.attachElement(audioRef.current, "music");
+    webAudioPreviewBus.attachElement(voiceAudioRef.current, "voice");
+    for (const eel of extraAudioRefs.current.values()) {
+      webAudioPreviewBus.attachElement(eel, "sfx");
+    }
+  }, [isPlaying, primaryAudioAsset?.path, voiceAudioAsset?.path, extraLanePlayers.length]);
+
+  useEffect(() => {
+    return () => {
+      webAudioPreviewBus.detachElement(audioRef.current);
+      webAudioPreviewBus.detachElement(voiceAudioRef.current);
+      for (const eel of extraAudioRefs.current.values()) {
+        webAudioPreviewBus.detachElement(eel);
+      }
+    };
+  }, []);
 
   // Bug-bash fix: cleanly stop & reset audio/video whenever switching projects!
   useEffect(() => {
@@ -658,8 +705,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const relTime = currentTime - clip.timeline_start;
       const inWindow = relTime >= 0 && relTime <= clip.duration;
       const targetT = Math.max(0, relTime + clip.source_in);
-      if (isPlaying && !isScrubbing && inWindow) {
-        if (Math.abs(el.currentTime - targetT) > 0.25) {
+      if (isPlaying && playbackRate > 0 && !isScrubbing && inWindow) {
+        const clampedRate = Math.max(0.5, Math.min(4, playbackRate));
+        if (Math.abs(el.playbackRate - clampedRate) > 0.01) {
+          try {
+            el.playbackRate = clampedRate;
+          } catch {
+            // ignore
+          }
+        }
+        if (Math.abs(el.currentTime - targetT) > 0.25 * clampedRate) {
           try {
             el.currentTime = targetT;
           } catch {
@@ -706,12 +761,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         vid.muted = true;
       }
     }
-  }, [isPlaying, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, activeClipAsset]);
+  }, [isPlaying, playbackRate, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, activeClipAsset]);
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
     const nextPlaying = !isPlaying;
     if (nextPlaying) {
+      webAudioPreviewBus.unlock();
+      webAudioPreviewBus.attachElement(audioRef.current, "music");
+      webAudioPreviewBus.attachElement(voiceAudioRef.current, "voice");
+      for (const eel of extraAudioRefs.current.values()) {
+        webAudioPreviewBus.attachElement(eel, "sfx");
+      }
+      if (playbackRate !== 1) onPlaybackRateChange?.(1);
       const tPlay = currentTime >= totalDur ? 0 : currentTime;
       const el = audioRef.current;
       if (el && primaryAudio && primaryAudioAsset) {
@@ -910,17 +972,25 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               : targetClip.reverse
               ? Math.max(0, targetClip.source_in + (targetClip.duration - localElapsed) * speed)
               : targetClip.source_in + rampedOffset;
-            const liveInstSpeed = targetClip.speed_ramp?.points?.length
-              ? Math.max(0.25, Math.min(4.0, evaluateKeyframeTrack(targetClip.speed_ramp.points, localElapsed, speed)))
-              : speed;
+            const shuttleRate = playbackRateRef.current || 1;
+            const isReverseShuttle = isPlaying && shuttleRate < 0;
+            const liveInstSpeed = Math.max(
+              0.25,
+              Math.min(
+                4.0,
+                (targetClip.speed_ramp?.points?.length
+                  ? evaluateKeyframeTrack(targetClip.speed_ramp.points, localElapsed, speed)
+                  : speed) * Math.abs(shuttleRate)
+              )
+            );
             // Frame-accurate (~1 frame) seek when paused/scrubbing; gentle tolerance during smooth playback
             const seekTol = !isPlaying
               ? 0.03
-              : targetClip.reverse || targetClip.freeze_frame
+              : targetClip.reverse || targetClip.freeze_frame || isReverseShuttle
               ? 0.08
-              : 0.28;
+              : 0.28 * Math.max(1, Math.abs(shuttleRate));
             scheduleVideoSeek(vSrc, vid, targetT, seekTol);
-            if (targetClip.freeze_frame || targetClip.reverse) {
+            if (targetClip.freeze_frame || targetClip.reverse || isReverseShuttle) {
               if (!vid.paused) vid.pause();
               vid.muted = true;
             } else if (isPlaying && vid.paused) {
@@ -1397,14 +1467,27 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               : v2Clip.reverse
               ? Math.max(0, v2Clip.source_in + (v2Clip.duration - localT) * v2Spd)
               : v2Clip.source_in + v2RampedOffset;
-            scheduleVideoSeek(vSrc, vid, v2Target, isPlaying ? 0.28 : 0.04);
-            if (v2Clip.freeze_frame || v2Clip.reverse) {
+            const shuttleRate = playbackRateRef.current || 1;
+            const isReverseShuttle = isPlaying && shuttleRate < 0;
+            scheduleVideoSeek(
+              vSrc,
+              vid,
+              v2Target,
+              !isPlaying ? 0.04 : isReverseShuttle ? 0.08 : 0.28 * Math.max(1, Math.abs(shuttleRate))
+            );
+            if (v2Clip.freeze_frame || v2Clip.reverse || isReverseShuttle) {
               if (!vid.paused) vid.pause();
               vid.muted = true;
             } else if (isPlaying) {
-              const v2InstSpeed = v2Clip.speed_ramp?.points?.length
-                ? Math.max(0.25, Math.min(4.0, evaluateKeyframeTrack(v2Clip.speed_ramp.points, localT, v2Spd)))
-                : v2Spd;
+              const v2InstSpeed = Math.max(
+                0.25,
+                Math.min(
+                  4.0,
+                  (v2Clip.speed_ramp?.points?.length
+                    ? evaluateKeyframeTrack(v2Clip.speed_ramp.points, localT, v2Spd)
+                    : v2Spd) * Math.abs(shuttleRate)
+                )
+              );
               if (Math.abs(vid.playbackRate - v2InstSpeed) > 0.08) {
                 vid.playbackRate = v2InstSpeed;
               }
@@ -2210,6 +2293,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       {primaryAudioAsset && (
         <audio
           ref={audioRef}
+          crossOrigin="anonymous"
           src={mediaUrl(primaryAudioAsset.path)}
           preload="auto"
         />
@@ -2217,6 +2301,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       {voiceAudioAsset && (
         <audio
           ref={voiceAudioRef}
+          crossOrigin="anonymous"
           src={mediaUrl(voiceAudioAsset.path)}
           preload="auto"
         />
@@ -2225,9 +2310,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         lp.asset ? (
           <audio
             key={`extra-audio-lane-${lp.track}`}
+            crossOrigin="anonymous"
             ref={(el) => {
-              if (el) extraAudioRefs.current.set(lp.track, el);
-              else extraAudioRefs.current.delete(lp.track);
+              if (el) {
+                extraAudioRefs.current.set(lp.track, el);
+              } else {
+                const prev = extraAudioRefs.current.get(lp.track);
+                if (prev) webAudioPreviewBus.detachElement(prev);
+                extraAudioRefs.current.delete(lp.track);
+              }
             }}
             src={mediaUrl(lp.asset.path)}
             preload="auto"
@@ -2542,6 +2633,23 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           >
             <SkipForward size={14} />
           </button>
+          {isPlaying && playbackRate !== 1 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{
+                padding: "2px 7px",
+                fontSize: 11,
+                fontWeight: 600,
+                color: playbackRate < 0 ? "var(--amber)" : "var(--accent)",
+              }}
+              onClick={() => onPlaybackRateChange?.(1)}
+              title="Shuttle speed (J reverse · K pause · L forward) — click to reset to 1×"
+              data-testid="shuttle-rate-badge"
+            >
+              {playbackRate < 0 ? `◀ ${Math.abs(playbackRate)}×` : `${playbackRate}×`}
+            </button>
+          )}
         </div>
 
         <div className="transport-right">
@@ -2629,6 +2737,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                   }
                 }
                 level = Math.min(1, level * masterVol);
+                if (playbackRate > 0) {
+                  const liveBusPeak = webAudioPreviewBus.readLivePeakLinear();
+                  if (liveBusPeak > level) level = liveBusPeak;
+                }
               }
               const db = level > 0.001 ? Math.max(-48, Math.round(20 * Math.log10(level))) : -Infinity;
               const dbLabel = Number.isFinite(db) ? `${db}dB` : "−∞";

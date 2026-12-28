@@ -1091,3 +1091,50 @@ export function normalizeProjectDetachedAudioTracks(project: Project): Project {
   }
   return changed ? { ...project, branches: nextBranches } : project;
 }
+
+/**
+ * Delete one or more clips from a timeline.
+ * - `ripple = true` (magnetic/ripple delete): removes clips and shifts downstream V1 clips
+ *   left to close any V1 gap cleanly while leaving V2+ tracks untouched.
+ * - `ripple = false` (lift delete): removes clips in place, preserving downstream timestamps
+ *   for synced voiceover, music, and graphics.
+ */
+export function deleteClipsFromTimeline(
+  tl: Timeline,
+  clipIds: string[],
+  ripple = true
+): Timeline {
+  if (clipIds.length === 0) return tl;
+  const idSet = new Set(clipIds);
+  const removedV1 = tl.video_clips
+    .filter((c) => c.track === 1 && idSet.has(c.id))
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const remaining = tl.video_clips.filter((c) => !idSet.has(c.id));
+  if (!ripple || removedV1.length === 0) {
+    return { ...tl, video_clips: remaining };
+  }
+
+  // Ripple only surviving V1 clips downstream of each deleted V1 clip by that deleted clip's
+  // duration, preserving upstream timing AND any pre-existing intentional Lift gaps!
+  const remainingV1 = remaining
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start)
+    .map((clip) => {
+      let shift = 0;
+      for (const del of removedV1) {
+        if (clip.timeline_start >= del.timeline_start + del.duration - 0.02) {
+          shift += Math.max(0, del.duration);
+        }
+      }
+      if (shift <= 0) return clip;
+      return {
+        ...clip,
+        timeline_start: Math.max(0, Math.round((clip.timeline_start - shift) * 1000) / 1000),
+      };
+    });
+  const otherTracks = remaining.filter((c) => c.track !== 1);
+  return {
+    ...tl,
+    video_clips: [...remainingV1, ...otherTracks],
+  };
+}

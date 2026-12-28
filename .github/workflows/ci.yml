@@ -20,7 +20,7 @@ jobs:
         run: cargo test -p video-core
 
   typescript:
-    name: Typecheck, Unit Tests, Director Eval & Desktop Build
+    name: Typecheck, Unit Tests, Director Eval, Build & E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +33,8 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Check server route syntax
+        run: node --check apps/desktop/server/devServer.mjs apps/desktop/server/routes/*.mjs
       - name: Typecheck
         run: pnpm typecheck
       - name: Unit tests
@@ -41,3 +43,7 @@ jobs:
         run: pnpm eval:director
       - name: Production desktop bundle
         run: pnpm build:desktop
+      - name: Ensure Chromium for Playwright E2E
+        run: which google-chrome || which chromium || pnpm exec playwright-core install chromium
+      - name: Self-contained Headless Chrome E2E
+        run: pnpm test:e2e

@@ -117,9 +117,14 @@ interface TimelinePanelProps {
   onMoveClipTrack?: (clipId: string, targetTrack: 1 | 2, atTime: number) => void;
   onUpdateAudio: (audio: AudioClip) => void;
   onDeleteAudio: (audioId: string) => void;
-  onDeleteClip: (clipId: string) => void;
+  onDeleteClip: (clipId: string, forceRipple?: boolean) => void;
   onBatchUpdateClips?: (clipIds: string[], patch: Partial<VideoClip>) => void;
-  onBatchDeleteClips?: (clipIds: string[]) => void;
+  onBatchDeleteClips?: (clipIds: string[], forceRipple?: boolean) => void;
+  rippleEnabled?: boolean;
+  onToggleRipple?: () => void;
+  copiedAttrLabel?: string | null;
+  onCopyClipAttributes?: (clip: VideoClip) => void;
+  onPasteClipAttributes?: (clipIds: string[]) => void;
   onSplitAtPlayhead: () => void;
   onDetachAudio?: (clipId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
@@ -199,6 +204,11 @@ export function TimelinePanel({
   onDeleteClip,
   onBatchUpdateClips,
   onBatchDeleteClips,
+  rippleEnabled = true,
+  onToggleRipple,
+  copiedAttrLabel,
+  onCopyClipAttributes,
+  onPasteClipAttributes,
   onSplitAtPlayhead,
   onDetachAudio,
   onAddGraphic,
@@ -809,6 +819,11 @@ export function TimelinePanel({
         );
         return;
       }
+      if (key === "r" && !e.metaKey && !e.ctrlKey && !e.altKey && onToggleRipple) {
+        e.preventDefault();
+        onToggleRipple();
+        return;
+      }
       if (e.shiftKey && key === "z" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         const actualDur = timeline ? timelineDuration(timeline) : 0;
@@ -842,16 +857,18 @@ export function TimelinePanel({
           });
           if (unlockedIds.length > 0) {
             e.preventDefault();
+            e.stopImmediatePropagation();
+            const forceRipple = e.shiftKey ? true : undefined;
             if (onBatchDeleteClips) {
-              onBatchDeleteClips(unlockedIds);
+              onBatchDeleteClips(unlockedIds, forceRipple);
             } else {
-              for (const id of unlockedIds) onDeleteClip(id);
+              for (const id of unlockedIds) onDeleteClip(id, forceRipple);
             }
             setMultiSelectedClipIds([]);
             onSelectClip(null);
             window.dispatchEvent(
               new CustomEvent("cutgraph:toast", {
-                detail: `Removed ${unlockedIds.length} selected clips`,
+                detail: `${e.shiftKey || rippleEnabled ? "Ripple-deleted" : "Removed"} ${unlockedIds.length} selected clips`,
               })
             );
             return;
@@ -859,6 +876,7 @@ export function TimelinePanel({
         }
         if (selectedOverlayId) {
           e.preventDefault();
+          e.stopImmediatePropagation();
           onDeleteOverlay(selectedOverlayId);
           setSelectedOverlayId(null);
           window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Deleted graphic" }));
@@ -873,6 +891,7 @@ export function TimelinePanel({
             const aKey = `A${targetClip.track}`;
             if (timeline?.track_states?.[aKey]?.locked) {
               e.preventDefault();
+              e.stopImmediatePropagation();
               window.dispatchEvent(
                 new CustomEvent("cutgraph:toast", {
                   detail: `Track ${aKey} is locked — right-click ${aKey} header to unlock`,
@@ -881,6 +900,7 @@ export function TimelinePanel({
               return;
             }
             e.preventDefault();
+            e.stopImmediatePropagation();
             onDeleteAudio(targetClip.id);
             setAudioSelected(false);
             setSelectedAudioId(null);
@@ -900,7 +920,7 @@ export function TimelinePanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, multiSelectedClipIds, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay, onBatchDeleteClips, onDeleteClip, onSelectClip]);
+  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, rippleEnabled, onToggleRipple, multiSelectedClipIds, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay, onBatchDeleteClips, onDeleteClip, onSelectClip]);
 
   const contentDur = useMemo(
     () => (timeline ? timelineDuration(timeline) : 0),
@@ -1540,6 +1560,22 @@ export function TimelinePanel({
               Snap
             </button>
           )}
+          {viewMode === "tracks" && onToggleRipple && (
+            <button
+              type="button"
+              className={`btn btn-sm ${rippleEnabled ? "snap-active" : ""}`}
+              onClick={onToggleRipple}
+              title={
+                rippleEnabled
+                  ? "Ripple Edit: ON (R) — deleting V1 clips closes gaps automatically"
+                  : "Ripple Edit: OFF (R) — Lift delete keeps gaps & downstream timing intact"
+              }
+              data-testid="timeline-ripple-btn"
+              aria-pressed={rippleEnabled}
+            >
+              Ripple
+            </button>
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1775,6 +1811,9 @@ export function TimelinePanel({
         onDeleteClip={onDeleteClip}
         onBatchUpdateClips={onBatchUpdateClips}
         onBatchDeleteClips={onBatchDeleteClips}
+        copiedAttrLabel={copiedAttrLabel}
+        onCopyClipAttributes={onCopyClipAttributes}
+        onPasteClipAttributes={onPasteClipAttributes}
         onClearSelection={() => {
           setMultiSelectedClipIds([]);
           onSelectClip(null);

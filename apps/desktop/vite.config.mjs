@@ -43,5 +43,21 @@ export default {
   },
   build: {
     target: "es2022",
+    chunkSizeWarningLimit: 650,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/three/")) return "vendor-three";
+          if (id.includes("node_modules/react-dom/") || id.includes("node_modules/react/")) {
+            return "vendor-react";
+          }
+          if (id.includes("node_modules/lucide-react/")) return "vendor-icons";
+          if (id.includes("node_modules/acorn/")) return "vendor-acorn";
+          if (id.includes("/packages/shared/src/")) return "shared-engine";
+          if (id.includes("/apps/desktop/src/scene3d/")) return "studio-canvas";
+          return undefined;
+        },
+      },
+    },
   },
 };

@@ -8,7 +8,10 @@ import {
   validateCustomCanvasSandbox,
 } from "./canvasSandbox";
 import { auditCustomCanvasCode } from "./critic";
-import { normalizeProjectDetachedAudioTracks } from "./diffUtils";
+import {
+  deleteClipsFromTimeline,
+  normalizeProjectDetachedAudioTracks,
+} from "./diffUtils";
 import { compileMotionTemplateToCode, MOTION_TEMPLATES } from "./motionTemplates";
 import { exportTimelineToSrt, smartAutoReframeTimeline } from "./studioFeatures";
 import type { MediaAsset, Project, Timeline } from "./types";
@@ -58,11 +61,44 @@ describe("CustomCanvas static security sandbox", () => {
     const customOk = `
       const top = 48;
       const title = "Open Window & Fetch Coffee";
+      const pts = [1, 2, 3].map((v, i) => ({ x: i * 10, y: v * 20 }));
+      const inc = (x) => (x + 1);
+      const curried = (a) => (b) => a + b;
       ctx.save();
-      fx.kineticTitle([title, "Berlin 2026"], w * 0.5, top + 120, t, { accentColor: accent });
+      fx.kineticTitle([title, "Berlin " + curried(2020)(inc(5)), String(pts.length)], w * 0.5, top + 120, t, { accentColor: accent });
       ctx.restore();
     `;
     expect(validateCustomCanvasSandbox(customOk)).toEqual({ ok: true });
+    const customInst = instrumentCustomCanvasCode(customOk);
+    expect(customInst.ok).toBe(true);
+    if (customInst.ok) {
+      const fn = new Function(
+        "ctx",
+        "w",
+        "h",
+        "t",
+        "dur",
+        "p",
+        "accent",
+        "fx",
+        SANDBOX_KEY_GUARD_PARAM,
+        ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${customInst.code}`
+      );
+      let capturedTitle: string[] = [];
+      fn(
+        { save() {}, restore() {} },
+        1920,
+        1080,
+        1,
+        3,
+        0.3,
+        "#fff",
+        { kineticTitle: (lines: string[]) => { capturedTitle = lines; } },
+        assertSafeSandboxKey
+      );
+      expect(capturedTitle).toEqual(["Open Window & Fetch Coffee", "Berlin 2026", "3"]);
+    }
   });
 
   it("blocks DOM, network, Tauri IPC, eval, dynamic import, Unicode/regex bypasses, and computed constructor escapes", () => {
@@ -128,6 +164,36 @@ describe("CustomCanvas static security sandbox", () => {
       },
     };
     expect(() => assertSafeSandboxKey(toctouKey)).toThrow(/constructor/);
+
+    // Loop & recursion execution budget prevents UI main-thread DoS freezes
+    for (const dosCode of [
+      "let s = 0; for (let i = 0; i < 1e9; i++) { s += i; }",
+      "let i = 0; while (i < 1e9) i++;",
+      "let i = 0; do i++; while (i < 1e9);",
+      "function f(n) { if (n > 0) { f(n - 1); f(n - 1); } } f(30);",
+      "const g = (n) => n > 0 ? g(n - 1) + g(n - 1) : 1; g(30);",
+    ]) {
+      const loopInst = instrumentCustomCanvasCode(dosCode);
+      expect(loopInst.ok).toBe(true);
+      if (loopInst.ok) {
+        const fn = new Function(
+          "ctx",
+          "w",
+          "h",
+          "t",
+          "dur",
+          "p",
+          "accent",
+          "fx",
+          SANDBOX_KEY_GUARD_PARAM,
+          ...SANDBOX_SHADOWED_GLOBALS,
+          `"use strict";\n${loopInst.code}`
+        );
+        expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).toThrow(
+          /Loop iteration limit exceeded|Execution budget exceeded/
+        );
+      }
+    }
   });
 
   it("validates `const progress = ...` overlays cleanly in auditCustomCanvasCode without false positives", () => {
@@ -219,6 +285,53 @@ describe("CustomCanvas static security sandbox", () => {
     };
     const migrated = normalizeProjectDetachedAudioTracks(proj);
     expect(migrated.branches.main!.audio_clips[0]!.track).toBe(3);
+  });
+
+  it("supports both Ripple Delete (gap closing) and Lift Delete (gap preserving) in deleteClipsFromTimeline", () => {
+    const mkClip = (id: string, start: number, dur: number) => ({
+      id,
+      asset_id: "v01",
+      track: 1,
+      timeline_start: start,
+      duration: dur,
+      source_in: 0,
+      motion: { start_scale: 1, end_scale: 1, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "linear" as const },
+      transition_in: "cut" as const,
+      transition_sec: 0,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: 1,
+      label: id,
+      alternatives: [],
+    });
+    const tl: Timeline = {
+      id: "tl_ripple",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [mkClip("c1", 0, 4), mkClip("c2", 4, 3), mkClip("c3", 7, 5)],
+      audio_clips: [],
+      overlays: [],
+      markers: [],
+    };
+    const rippled = deleteClipsFromTimeline(tl, ["c2"], true);
+    expect(rippled.video_clips.map((c) => [c.id, c.timeline_start])).toEqual([
+      ["c1", 0],
+      ["c3", 4],
+    ]);
+
+    const lifted = deleteClipsFromTimeline(tl, ["c2"], false);
+    expect(lifted.video_clips.map((c) => [c.id, c.timeline_start])).toEqual([
+      ["c1", 0],
+      ["c3", 7],
+    ]);
+
+    // Ripple-deleting c1 after an intentional lift gap (4..7) MUST preserve that 3s gap (c3 moves 7 -> 3, not 0!)
+    const ripplePreservesGap = deleteClipsFromTimeline(lifted, ["c1"], true);
+    expect(ripplePreservesGap.video_clips.map((c) => [c.id, c.timeline_start])).toEqual([
+      ["c3", 3],
+    ]);
   });
 
   it("scales large Media Bins (>24 assets) cleanly and retrieves exact clips via searchProjectMedia", () => {

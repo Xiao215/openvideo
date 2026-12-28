@@ -29,6 +29,7 @@
     "site": "python3 -m http.server 4173 --directory docs",
     "benchmark": "node eval/run_benchmark.mjs",
     "eval:director": "pnpm --filter @video-editor/shared exec vitest run src/directorEval.test.ts",
+    "eval:live": "OPENVIDEO_LIVE_EVAL=1 pnpm --filter @video-editor/shared exec vitest run src/directorLiveEval.test.ts",
     "test:e2e": "node tests/e2e/studio.spec.mjs"
   },
   "devDependencies": {

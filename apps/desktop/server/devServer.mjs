@@ -46,6 +46,7 @@ import {
 import { handleAiProxyRoute } from "./routes/aiProxyRoute.mjs";
 import { handleConnectorRoutes } from "./routes/connectorRoutes.mjs";
 import { handleLocalMediaRoutes } from "./routes/localMediaRoutes.mjs";
+import { handleProjectStateRoutes } from "./routes/projectStateRoutes.mjs";
 import { handleSettingsAndUtilityRoutes } from "./routes/settingsRoutes.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -604,9 +605,15 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === "GET" && pathname === "/api/health") {
+      let cli = null;
+      try {
+        cli = resolveCliBinary();
+      } catch {
+        // Optional in pure-web / CI environments where Rust video-cli isn't compiled
+      }
       return sendJson(res, 200, {
         ok: true,
-        cli: resolveCliBinary(),
+        cli,
         defaultProjectDir: discoverDefaultProject(),
         projects: listAvailableProjects(),
       });
@@ -675,193 +682,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, project);
     }
 
-    if (req.method === "POST" && pathname === "/api/project/load") {
-      const body = await readJsonBody(req);
-      if (!isAllowedProjectDir(body.projectDir, true)) {
-        return sendJson(res, 403, { error: "Invalid or forbidden project directory" }, req);
-      }
-      const pfile = path.join(resolveRealPathSafe(body.projectDir), "project.json");
-      if (!fs.existsSync(pfile)) {
-        return sendJson(res, 404, { error: "project.json not found" }, req);
-      }
-      const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      return sendJson(res, 200, project, req);
-    }
-
-    if (req.method === "POST" && pathname === "/api/project/create-blank") {
-      const body = await readJsonBody(req);
-      const rawName = String(body.name || "Untitled Cut").trim() || "Untitled Cut";
-      const slug = rawName
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "") || "untitled";
-      const projectDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${Date.now()}.vproj`);
-      fs.mkdirSync(path.join(projectDir, "uploads"), { recursive: true });
-      fs.mkdirSync(path.join(projectDir, "exports"), { recursive: true });
-      const project = {
-        version: 1,
-        id: `proj_${Date.now()}`,
-        name: rawName,
-        root_dir: path.join(projectDir, "uploads"),
-        project_dir: projectDir,
-        assets: [],
-        branches: {
-          main: {
-            id: "tl-main",
-            name: "main",
-            width: Number(body.width) || 1920,
-            height: Number(body.height) || 1080,
-            fps: [24, 30, 60].includes(Number(body.fps)) ? Number(body.fps) : 30,
-            video_clips: [],
-            audio_clips: [],
-            overlays: [],
-            markers: [],
-          },
-        },
-        active_branch: "main",
-        story_plan: null,
-        pending_diff: null,
-        duel_cards: [],
-        lint_report: null,
-      };
-      fs.writeFileSync(path.join(projectDir, "project.json"), safeJsonStringify(project, 2));
-      return sendJson(res, 200, project);
-    }
-
-    if (req.method === "POST" && pathname === "/api/project/save") {
-      const body = await readJsonBody(req);
-      const proj = body.project;
-      if (!proj?.project_dir) {
-        return sendJson(res, 400, { error: "Missing project.project_dir" }, req);
-      }
-      if (!isAllowedProjectDir(proj.project_dir)) {
-        return sendJson(res, 403, { error: "Forbidden project save path" }, req);
-      }
-      const safeDir = resolveRealPathSafe(proj.project_dir);
-      fs.mkdirSync(safeDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(safeDir, "project.json"),
-        safeJsonStringify(proj, 2)
-      );
-      return sendJson(res, 200, { ok: true }, req);
-    }
-
-    if (req.method === "GET" && pathname === "/api/project/state") {
-      const projectDir = String(url.searchParams.get("projectDir") || "").trim();
-      if (!projectDir) {
-        return sendJson(res, 400, { error: "Missing projectDir" }, req);
-      }
-      if (!isAllowedProjectDir(projectDir)) {
-        return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
-      }
-      const safeDir = resolveRealPathSafe(projectDir);
-      const chatPath = path.join(safeDir, "chat_history.json");
-      const memoryPath = path.join(safeDir, "OPENVIDEO.md");
-      const sessionMemoryPath = path.join(safeDir, "session_memory.json");
-      let messages = [];
-      let memory = "";
-      let sessionMemory = null;
-      try {
-        if (fs.existsSync(chatPath)) {
-          const parsed = JSON.parse(fs.readFileSync(chatPath, "utf8"));
-          if (Array.isArray(parsed)) messages = parsed;
-        }
-      } catch {
-        messages = [];
-      }
-      try {
-        if (fs.existsSync(memoryPath)) {
-          memory = fs.readFileSync(memoryPath, "utf8");
-        }
-      } catch {
-        memory = "";
-      }
-      try {
-        if (fs.existsSync(sessionMemoryPath)) {
-          const parsed = JSON.parse(fs.readFileSync(sessionMemoryPath, "utf8"));
-          if (parsed && typeof parsed === "object") sessionMemory = parsed;
-        }
-      } catch {
-        sessionMemory = null;
-      }
-      return sendJson(res, 200, { messages, memory, sessionMemory, memoryPath, chatPath });
-    }
-
-    if (req.method === "POST" && pathname === "/api/project/state") {
-      const body = await readJsonBody(req);
-      const rawProjectDir = String(body.projectDir || "").trim();
-      if (!rawProjectDir) {
-        return sendJson(res, 400, { error: "Missing projectDir" }, req);
-      }
-      if (!isAllowedProjectDir(rawProjectDir)) {
-        return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
-      }
-      const projectDir = resolveRealPathSafe(rawProjectDir);
-      fs.mkdirSync(projectDir, { recursive: true });
-      const chatPath = path.join(projectDir, "chat_history.json");
-      const memoryPath = path.join(projectDir, "OPENVIDEO.md");
-      if (Array.isArray(body.messages)) {
-        const sanitized = body.messages.slice(-100).map((m) => {
-          if (!m || typeof m !== "object") return m;
-          const copy = { ...m };
-          if (Array.isArray(copy.attachments)) {
-            copy.attachments = copy.attachments.map((att) =>
-              att && typeof att === "object" && typeof att.dataUrl === "string" && att.dataUrl.length > 2048
-                ? { ...att, dataUrl: undefined }
-                : att
-            );
-          }
-          if (copy.visual_review && typeof copy.visual_review === "object") {
-            const safeMsgId = String(copy.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
-            const reviewDir = path.join(projectDir, "review_frames");
-            copy.visual_review = {
-              ...copy.visual_review,
-              sampled_frames: Array.isArray(copy.visual_review.sampled_frames)
-                ? copy.visual_review.sampled_frames.map((f, idx) => {
-                    const rawUrl = typeof f?.data_url === "string" ? f.data_url : "";
-                    const dataMatch = rawUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i);
-                    if (dataMatch) {
-                      try {
-                        fs.mkdirSync(reviewDir, { recursive: true });
-                        const ext = dataMatch[1].toLowerCase() === "png" ? "png" : dataMatch[1].toLowerCase() === "webp" ? "webp" : "jpg";
-                        const outFile = path.join(reviewDir, `rv_${safeMsgId}_${idx}.${ext}`);
-                        fs.writeFileSync(outFile, Buffer.from(dataMatch[2], "base64"));
-                        return { ...f, data_url: outFile };
-                      } catch {
-                        return { ...f, data_url: "" };
-                      }
-                    }
-                    return {
-                      ...f,
-                      data_url: rawUrl.length > 2048 ? "" : rawUrl,
-                    };
-                  })
-                : [],
-            };
-          }
-          if (Array.isArray(copy.review_history)) {
-            copy.review_history = copy.review_history.map((rep) => ({
-              ...rep,
-              sampled_frames: Array.isArray(rep?.sampled_frames)
-                ? rep.sampled_frames.map((f) => ({
-                    ...f,
-                    data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
-                  }))
-                : [],
-            }));
-          }
-          return copy;
-        });
-        fs.writeFileSync(chatPath, safeJsonStringify(sanitized, 2));
-      }
-      if (typeof body.memory === "string") {
-        fs.writeFileSync(memoryPath, body.memory, "utf8");
-      }
-      if (body.sessionMemory && typeof body.sessionMemory === "object") {
-        const sessionMemoryPath = path.join(projectDir, "session_memory.json");
-        fs.writeFileSync(sessionMemoryPath, safeJsonStringify(body.sessionMemory, 2));
-      }
-      return sendJson(res, 200, { ok: true, memoryPath, chatPath });
+    if (
+      await handleProjectStateRoutes(req, res, url, pathname, {
+        readJsonBody,
+        sendJson,
+        safeJsonStringify,
+        REPO_ROOT,
+        isAllowedProjectDir,
+        resolveRealPathSafe,
+      })
+    ) {
+      return;
     }
 
     if (req.method === "POST" && pathname === "/api/audio/url") {

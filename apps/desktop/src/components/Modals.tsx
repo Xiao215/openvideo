@@ -562,8 +562,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
     {
       title: "Playback & Navigation",
       rows: [
-        ["Space / K", "Play / Pause live canvas & audio"],
-        ["J / L", "Jump back / forward 2s (hold Shift for 5s)"],
+        ["Space / K", "Play / Pause live canvas & audio (resets shuttle to 1×)"],
+        ["J / L", "Shuttle Reverse (−1×/−2×/−4×) · Forward (1×/2×/4×)"],
         ["← / →  or  , / .", "Step exact 1 frame (hold Shift for ±1.0s)"],
         ["↑ / ↓", "Jump to Previous / Next cut"],
         ["Home / 0  ·  End", "Jump to start (00:00) / end of timeline"],
@@ -574,10 +574,13 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       title: "Timeline & Direct Editing",
       rows: [
         ["⌘B / S", "Blade — Split clip cleanly at playhead"],
-        ["⌥⌘B", "Detach Audio from selected video clip to A1"],
+        ["⌥⌘B", "Detach Audio from selected video clip to A3+"],
+        ["⌥⌘C / ⌥⌘V", "Copy / Paste Clip Attributes (color, LUT, opacity, stabilize)"],
         ["⌘D", "Duplicate selected clip or FX graphic"],
         ["[ / ]  ·  Edge Drag", "Trim selected clip left/right edges (±0.2s)"],
-        ["Delete / ⌫", "Remove selected clip, FX graphic, or soundtrack"],
+        ["⌫  ·  ⇧⌫", "Delete clip (or Force Ripple Delete to close gap)"],
+        ["R", "Toggle Ripple Edit mode (close gaps vs. lift in place)"],
+        ["⇧Click / ⇧Drag", "Multi-select clips for batch edit (Esc to clear)"],
         ["+ / −  ·  ⌘Wheel", "Zoom timeline in / out (or trackpad pinch)"],
         ["⇧Z", "Zoom to Fit entire timeline"],
         ["N", "Toggle Magnetic Snap (beats, cuts & playhead)"],

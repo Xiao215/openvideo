@@ -25,6 +25,7 @@ import {
   createTimelineBranch,
   critiqueRenderedFrames,
   critiqueTimelineWithVlm,
+  deleteClipsFromTimeline,
   deleteTranscriptRange,
   detachAudioFromClip,
   exportTimelineToSrt,
@@ -149,6 +150,9 @@ import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { useThinkingTrace } from "./hooks/useThinkingTrace";
+import { useProjectHistory } from "./hooks/useProjectHistory";
+import { useClipAttributes } from "./hooks/useClipAttributes";
+import { webAudioPreviewBus } from "./utils/webAudioPreviewBus";
 import {
   createAppUpdaterController,
   type AppUpdateState,
@@ -172,12 +176,34 @@ function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
 export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
-  const [undoStack, setUndoStack] = useState<Project[]>([]);
-  const [redoStack, setRedoStack] = useState<Project[]>([]);
-  const undoStackRef = useRef<Project[]>([]);
-  const redoStackRef = useRef<Project[]>([]);
-  undoStackRef.current = undoStack;
-  redoStackRef.current = redoStack;
+  const projectHistory = useProjectHistory(project?.project_dir);
+  const clipAttrs = useClipAttributes();
+  const [rippleEnabled, setRippleEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("openvideo.rippleEnabled");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+  const toggleRippleMode = useCallback(() => {
+    setRippleEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("openvideo.rippleEnabled", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: next
+            ? "Ripple Edit: On (R) — closes gaps on delete"
+            : "Ripple Edit: Off (R) — lift delete preserves timing",
+        })
+      );
+      return next;
+    });
+  }, []);
   const [appSettings, setAppSettings] = useState<AppSettings>(loadInitialSettingsFromStorage);
   const [projectSettingsOverride, setProjectSettingsOverride] = useState<ProjectSettingsOverride>({});
   const [settingsPath, setSettingsPath] = useState<string>("~/.cutgraph/settings.json");
@@ -223,6 +249,11 @@ export default function App() {
   currentTimeRef.current = currentTime;
   const getCurrentTime = useCallback(() => currentTimeRef.current, []);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const playbackRateRef = useRef(1);
+  playbackRateRef.current = playbackRate;
+  const isPlayingRef = useRef(false);
+  isPlayingRef.current = isPlaying;
   const [isScrubbingTimeline, setIsScrubbingTimeline] = useState(false);
   const [seekSeq, setSeekSeq] = useState(0);
   const handleUserSeek = useCallback((t: number) => {
@@ -727,11 +758,7 @@ export default function App() {
     async (next: Project, recordUndo = true) => {
       const prev = projectRef.current;
       if (recordUndo && prev) {
-        const nextUndo = [...undoStackRef.current.slice(-19), prev];
-        undoStackRef.current = nextUndo;
-        redoStackRef.current = [];
-        setUndoStack(nextUndo);
-        setRedoStack([]);
+        projectHistory.pushUndoSnapshot(prev);
       }
       projectRef.current = next;
       setProject(next);
@@ -741,38 +768,20 @@ export default function App() {
         // non-fatal during local preview
       }
     },
-    []
+    [projectHistory.pushUndoSnapshot]
   );
 
   const handleUndo = useCallback(() => {
-    const stack = undoStackRef.current;
-    if (stack.length === 0) return;
-    const previous = stack[stack.length - 1]!;
-    const nextUndo = stack.slice(0, -1);
-    undoStackRef.current = nextUndo;
-    setUndoStack(nextUndo);
-    if (projectRef.current) {
-      const nextRedo = [...redoStackRef.current.slice(-19), projectRef.current];
-      redoStackRef.current = nextRedo;
-      setRedoStack(nextRedo);
-    }
+    const previous = projectHistory.popUndo(projectRef.current);
+    if (!previous) return;
     void persistProject(previous, false);
-  }, [persistProject]);
+  }, [projectHistory.popUndo, persistProject]);
 
   const handleRedo = useCallback(() => {
-    const stack = redoStackRef.current;
-    if (stack.length === 0) return;
-    const nextProj = stack[stack.length - 1]!;
-    const nextRedo = stack.slice(0, -1);
-    redoStackRef.current = nextRedo;
-    setRedoStack(nextRedo);
-    if (projectRef.current) {
-      const nextUndo = [...undoStackRef.current.slice(-19), projectRef.current];
-      undoStackRef.current = nextUndo;
-      setUndoStack(nextUndo);
-    }
+    const nextProj = projectHistory.popRedo(projectRef.current);
+    if (!nextProj) return;
     void persistProject(nextProj, false);
-  }, [persistProject]);
+  }, [projectHistory.popRedo, persistProject]);
 
   const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
 
@@ -965,6 +974,31 @@ export default function App() {
 
       if (isInput) return;
 
+      // Option+Cmd+C: Copy Clip Attributes (color, LUT, opacity, stabilization)
+      if (mod && e.altKey && (e.code === "KeyC" || key === "c") && selectedClipId && activeBaseTimeline) {
+        const target = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+        if (target) {
+          e.preventDefault();
+          const copied = clipAttrs.copyFromClip(target);
+          flashToast(`Copied look from ${copied.sourceLabel} (⌥⌘C)`);
+        }
+        return;
+      }
+
+      // Option+Cmd+V: Paste Clip Attributes onto selected clip
+      if (mod && e.altKey && (e.code === "KeyV" || key === "v") && selectedClipId && project && activeBaseTimeline) {
+        const applied = clipAttrs.applyToTimeline(activeBaseTimeline, [selectedClipId]);
+        if (applied) {
+          e.preventDefault();
+          void persistProject({
+            ...project,
+            branches: { ...project.branches, [project.active_branch]: applied.next },
+          });
+          flashToast(`Pasted clip attributes onto ${applied.count} clip (⌥⌘V)`);
+        }
+        return;
+      }
+
       // Option+Cmd+B / Alt+Ctrl+B: Detach Audio from selected video clip (iMovie / FCPX shortcut!)
       if (mod && e.altKey && (e.code === "KeyB" || key === "b")) {
         e.preventDefault();
@@ -1007,16 +1041,58 @@ export default function App() {
 
       if (e.code === "Space") {
         e.preventDefault();
-        setIsPlaying((p) => !p);
+        webAudioPreviewBus.unlock();
+        playbackRateRef.current = 1;
+        setPlaybackRate(1);
+        const nextPlaying = !isPlayingRef.current;
+        isPlayingRef.current = nextPlaying;
+        setIsPlaying(nextPlaying);
       } else if (key === "k") {
         e.preventDefault();
+        playbackRateRef.current = 1;
+        isPlayingRef.current = false;
+        setPlaybackRate(1);
         setIsPlaying(false);
       } else if (key === "j") {
+        // Premiere/FCP/DaVinci J-K-L variable-speed reverse shuttle (−1× → −2× → −4×)
         e.preventDefault();
-        handleUserSeek(Math.max(0, currentTimeRef.current - (e.shiftKey ? 5 : 2)));
+        webAudioPreviewBus.unlock();
+        const curRate = playbackRateRef.current;
+        if (isPlayingRef.current && curRate > 1) {
+          const nextR = curRate >= 4 ? 2 : 1;
+          playbackRateRef.current = nextR;
+          setPlaybackRate(nextR);
+          flashToast(`▶ Shuttle ${nextR}× (J)`);
+        } else {
+          const nextR =
+            !isPlayingRef.current || curRate >= 0
+              ? -1
+              : curRate === -1
+              ? -2
+              : -4;
+          playbackRateRef.current = nextR;
+          isPlayingRef.current = true;
+          setPlaybackRate(nextR);
+          setIsPlaying(true);
+          flashToast(`◀ Shuttle ${Math.abs(nextR)}× (J)`);
+        }
       } else if (key === "l") {
+        // Premiere/FCP/DaVinci J-K-L variable-speed forward shuttle (1× → 2× → 4×)
         e.preventDefault();
-        handleUserSeek(Math.min(total, currentTimeRef.current + (e.shiftKey ? 5 : 2)));
+        webAudioPreviewBus.unlock();
+        const curRate = playbackRateRef.current;
+        if (!isPlayingRef.current || curRate < 0) {
+          playbackRateRef.current = 1;
+          isPlayingRef.current = true;
+          setPlaybackRate(1);
+          setIsPlaying(true);
+          flashToast("▶ Play 1× (L)");
+        } else {
+          const nextR = curRate < 2 ? 2 : 4;
+          playbackRateRef.current = nextR;
+          setPlaybackRate(nextR);
+          flashToast(`▶ Shuttle ${nextR}× (L)`);
+        }
       } else if (e.key === "ArrowLeft" || e.key === ",") {
         e.preventDefault();
         handleUserSeek(Math.max(0, currentTimeRef.current - (e.shiftKey ? 1.0 : frameStep)));
@@ -1124,21 +1200,25 @@ export default function App() {
         handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
         flashToast(`✦ Added title at ${tStart.toFixed(1)}s (T)`);
-      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedClipId && project && activeBaseTimeline) {
+      } else if ((e.key === "Delete" || e.key === "Backspace") && !e.defaultPrevented && selectedClipId && project && activeBaseTimeline) {
+        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+        if (targetClip && activeBaseTimeline.track_states?.[`V${targetClip.track}`]?.locked) {
+          e.preventDefault();
+          flashToast(`Track V${targetClip.track} is locked — unlock header to delete`);
+          return;
+        }
         e.preventDefault();
         const idToRemove = selectedClipId;
+        const doRipple = e.shiftKey ? true : rippleEnabled;
         setSelectedClipId(null);
         void persistProject({
           ...project,
           branches: {
             ...project.branches,
-            [project.active_branch]: repackV1Timeline({
-              ...activeBaseTimeline,
-              video_clips: activeBaseTimeline.video_clips.filter((c) => c.id !== idToRemove),
-            }),
+            [project.active_branch]: deleteClipsFromTimeline(activeBaseTimeline, [idToRemove], doRipple),
           },
         });
-        flashToast("Removed clip");
+        flashToast(doRipple ? "Ripple-deleted clip" : "Lifted clip (gap preserved)");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1152,6 +1232,9 @@ export default function App() {
     selectedClipId,
     project,
     persistProject,
+    rippleEnabled,
+    clipAttrs.copyFromClip,
+    clipAttrs.applyToTimeline,
     showUpdateModal,
     updateState.phase,
     showShortcutsModal,
@@ -1229,8 +1312,7 @@ export default function App() {
       setProject(proj);
       setCurrentTime(0);
       setSelectedClipId(null);
-      setUndoStack([]);
-      setRedoStack([]);
+      projectHistory.resetHistory(proj.project_dir);
       setAvailableProjects((prev) => [
         { name: proj.name, projectDir: proj.project_dir, assetCount: 0 },
         ...prev.filter((p) => p.projectDir !== proj.project_dir),
@@ -3799,10 +3881,10 @@ export default function App() {
   const stableSwitchProject = useStableCallback((dir: string) => {
     abortRef.current?.abort();
     setIsPlaying(false);
+    setPlaybackRate(1);
     setCurrentTime(0);
     setQueuedPrompts([]);
-    setUndoStack([]);
-    setRedoStack([]);
+    projectHistory.resetHistory(dir);
     setSelectedClipId(null);
     setVlmCritique(null);
     void loadProject(dir).then((loaded) => {
@@ -4462,10 +4544,15 @@ export default function App() {
       assets={project?.assets ?? []}
       currentTime={currentTime}
       isPlaying={isPlaying}
+      playbackRate={playbackRate}
+      onPlaybackRateChange={setPlaybackRate}
       isScrubbing={isScrubbingTimeline}
       seekSeq={seekSeq}
       onTimeChange={setCurrentTime}
-      onTogglePlay={() => setIsPlaying((p) => !p)}
+      onTogglePlay={() => {
+        setPlaybackRate(1);
+        setIsPlaying((p) => !p);
+      }}
       hasPendingDiff={Boolean(project?.pending_diff)}
       diffPreviewMode={diffPreviewMode}
       onDiffPreviewModeChange={setDiffPreviewMode}
@@ -4589,7 +4676,7 @@ export default function App() {
       onOpenSettings={stableOpenStudioSettings}
       defaultCaptionStyle={effectiveSettings.audio.defaultCaptionStyle}
       onUndo={handleUndo}
-      canUndo={undoStack.length > 0}
+      canUndo={projectHistory.canUndo}
       onCreateBranch={stableCreateBranch}
       onGenerateCaptions={stableGenerateCaptions}
       onSmartReframe={stableCreateVerticalBranch}
@@ -4857,14 +4944,10 @@ export default function App() {
           audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
         }))
       }
-      onDeleteClip={(clipId) => {
+      onDeleteClip={(clipId, forceRipple) => {
         setSelectedClipId(null);
-        void updateActiveTimeline((tl) =>
-          repackV1Timeline({
-            ...tl,
-            video_clips: tl.video_clips.filter((c) => c.id !== clipId),
-          })
-        );
+        const doRipple = forceRipple !== undefined ? forceRipple : rippleEnabled;
+        void updateActiveTimeline((tl) => deleteClipsFromTimeline(tl, [clipId], doRipple));
       }}
       onBatchUpdateClips={(clipIds, patch) => {
         const idSet = new Set(clipIds);
@@ -4873,15 +4956,27 @@ export default function App() {
           video_clips: tl.video_clips.map((c) => (idSet.has(c.id) ? { ...c, ...patch } : c)),
         }));
       }}
-      onBatchDeleteClips={(clipIds) => {
-        const idSet = new Set(clipIds);
+      onBatchDeleteClips={(clipIds, forceRipple) => {
         setSelectedClipId(null);
-        void updateActiveTimeline((tl) =>
-          repackV1Timeline({
-            ...tl,
-            video_clips: tl.video_clips.filter((c) => !idSet.has(c.id)),
-          })
-        );
+        const doRipple = forceRipple !== undefined ? forceRipple : rippleEnabled;
+        void updateActiveTimeline((tl) => deleteClipsFromTimeline(tl, clipIds, doRipple));
+      }}
+      rippleEnabled={rippleEnabled}
+      onToggleRipple={toggleRippleMode}
+      copiedAttrLabel={clipAttrs.copiedAttrs?.sourceLabel ?? null}
+      onCopyClipAttributes={(clip) => {
+        const copied = clipAttrs.copyFromClip(clip);
+        flashToast(`Copied look from ${copied.sourceLabel} (⌥⌘C)`);
+      }}
+      onPasteClipAttributes={(clipIds) => {
+        if (!activeBaseTimeline) return;
+        const applied = clipAttrs.applyToTimeline(activeBaseTimeline, clipIds);
+        if (!applied) return;
+        void updateActiveTimeline((tl) => {
+          const res = clipAttrs.applyToTimeline(tl, clipIds);
+          return res ? res.next : tl;
+        });
+        flashToast(`Pasted clip attributes onto ${applied.count} clip${applied.count === 1 ? "" : "s"}`);
       }}
       onSplitAtPlayhead={handleSplitAtPlayhead}
       onDetachAudio={(clipId) => handleDetachAudio(clipId)}
@@ -5351,7 +5446,7 @@ export default function App() {
         }
         break;
       case "menu.undo_timeline":
-        if (undoStackRef.current.length > 0) {
+        if (projectHistory.canUndo) {
           handleUndo();
           flashToast("↩ Undid edit");
         } else {
@@ -5359,7 +5454,7 @@ export default function App() {
         }
         break;
       case "menu.redo_timeline":
-        if (redoStackRef.current.length > 0) {
+        if (projectHistory.canRedo) {
           handleRedo();
           flashToast("↪ Redid edit");
         } else {

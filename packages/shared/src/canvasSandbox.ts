@@ -25,6 +25,9 @@ export interface SandboxValidationResult {
 }
 
 export const SANDBOX_KEY_GUARD_PARAM = "__ovk" as const;
+export const SANDBOX_LOOP_GUARD_VAR = "__ovl" as const;
+export const SANDBOX_BUDGET_FN_VAR = "__ovb" as const;
+export const SANDBOX_MAX_LOOP_ITERATIONS = 25_000;
 
 export const SANDBOX_SHADOWED_GLOBALS = [
   "window",
@@ -89,6 +92,8 @@ const CONTEXTUAL_WINDOW_GLOBALS = new Set<string>([
 const FORBIDDEN_HOST_IDENTIFIERS = new Set<string>([
   ...SANDBOX_SHADOWED_GLOBALS,
   SANDBOX_KEY_GUARD_PARAM,
+  SANDBOX_LOOP_GUARD_VAR,
+  SANDBOX_BUDGET_FN_VAR,
   "eval",
   "AsyncFunction",
   "GeneratorFunction",
@@ -209,7 +214,7 @@ function isNonReferenceIdentifier(parent: AnyAstNode | null, key: string | null)
 }
 
 function validateAndCollectEdits(trimmed: string):
-  | { ok: true; edits: CodeEdit[] }
+  | { ok: true; edits: CodeEdit[]; hasLoop: boolean }
   | { ok: false; reason: string } {
   const wrapped = `${WRAP_PREFIX}${trimmed}${WRAP_SUFFIX}`;
   let ast: AnyAstNode;
@@ -224,8 +229,49 @@ function validateAndCollectEdits(trimmed: string):
   }
 
   const edits: CodeEdit[] = [];
+  let hasLoop = false;
   let failureReason: string | null = null;
   const offset = WRAP_PREFIX.length;
+
+  const instrumentFunctionBody = (body: AnyAstNode | null | undefined, isExpressionBody: boolean) => {
+    if (!body || typeof body !== "object") return;
+    hasLoop = true;
+    const guardStmt = `if(++${SANDBOX_LOOP_GUARD_VAR}>${SANDBOX_MAX_LOOP_ITERATIONS})throw new Error("Execution budget exceeded");`;
+    if (!isExpressionBody && body.type === "BlockStatement") {
+      const insertPos = body.start - offset + 1;
+      if (insertPos >= 0 && insertPos <= trimmed.length) {
+        edits.push({ pos: insertPos, order: 1, text: guardStmt });
+      }
+    } else {
+      // Keep concise expression-body arrows as pure expressions via comma operator so
+      // parenthesized object returns `(v, i) => ({ x: i, y: v })` always stay valid JS!
+      const bStart = body.start - offset;
+      const bEnd = body.end - offset;
+      if (bStart >= 0 && bEnd <= trimmed.length && bStart <= bEnd) {
+        edits.push({ pos: bStart, order: 1, text: `(${SANDBOX_BUDGET_FN_VAR}(),(` });
+        edits.push({ pos: bEnd, order: 0, text: "))" });
+      }
+    }
+  };
+
+  const instrumentLoopBody = (body: AnyAstNode | null | undefined) => {
+    if (!body || typeof body !== "object") return;
+    hasLoop = true;
+    const guardStmt = `if(++${SANDBOX_LOOP_GUARD_VAR}>${SANDBOX_MAX_LOOP_ITERATIONS})throw new Error("Loop iteration limit exceeded");`;
+    if (body.type === "BlockStatement") {
+      const insertPos = body.start - offset + 1;
+      if (insertPos >= 0 && insertPos <= trimmed.length) {
+        edits.push({ pos: insertPos, order: 1, text: guardStmt });
+      }
+    } else {
+      const bStart = body.start - offset;
+      const bEnd = body.end - offset;
+      if (bStart >= 0 && bEnd <= trimmed.length && bStart <= bEnd) {
+        edits.push({ pos: bStart, order: 1, text: `{${guardStmt}` });
+        edits.push({ pos: bEnd, order: 0, text: "}" });
+      }
+    }
+  };
 
   // Walk the inner FunctionExpression body only (ast.body[0].expression.body)
   const wrapperBody = ast.body?.[0]?.expression?.body as AnyAstNode | undefined;
@@ -344,6 +390,7 @@ function validateAndCollectEdits(trimmed: string):
           failureReason = "Blocked async/generator function in custom_canvas sandbox";
           return;
         }
+        instrumentFunctionBody(node.body, Boolean(node.expression));
         break;
 
       case "WhileStatement":
@@ -352,6 +399,7 @@ function validateAndCollectEdits(trimmed: string):
           failureReason = "Blocked unbounded while(true) loop in custom_canvas sandbox";
           return;
         }
+        instrumentLoopBody(node.body);
         break;
 
       case "ForStatement":
@@ -359,6 +407,12 @@ function validateAndCollectEdits(trimmed: string):
           failureReason = "Blocked unbounded for(;;) loop in custom_canvas sandbox";
           return;
         }
+        instrumentLoopBody(node.body);
+        break;
+
+      case "ForInStatement":
+      case "ForOfStatement":
+        instrumentLoopBody(node.body);
         break;
 
       case "Identifier": {
@@ -368,8 +422,12 @@ function validateAndCollectEdits(trimmed: string):
           return;
         }
         const name: string = node.name;
-        if (name === SANDBOX_KEY_GUARD_PARAM) {
-          failureReason = `Blocked reserved sandbox identifier '${SANDBOX_KEY_GUARD_PARAM}'`;
+        if (
+          name === SANDBOX_KEY_GUARD_PARAM ||
+          name === SANDBOX_LOOP_GUARD_VAR ||
+          name === SANDBOX_BUDGET_FN_VAR
+        ) {
+          failureReason = `Blocked reserved sandbox identifier '${name}'`;
           return;
         }
         // Check dangerous property names everywhere (both dot-access & destructuring)
@@ -503,7 +561,7 @@ function validateAndCollectEdits(trimmed: string):
   if (failureReason) {
     return { ok: false, reason: failureReason };
   }
-  return { ok: true, edits };
+  return { ok: true, edits, hasLoop };
 }
 
 /**
@@ -543,8 +601,11 @@ export function instrumentCustomCanvasCode(
   }
   const res = validateAndCollectEdits(trimmed);
   if (!res.ok) return res;
+  const loopDecl = res.hasLoop
+    ? `let ${SANDBOX_LOOP_GUARD_VAR}=0;const ${SANDBOX_BUDGET_FN_VAR}=()=>{if(++${SANDBOX_LOOP_GUARD_VAR}>${SANDBOX_MAX_LOOP_ITERATIONS})throw new Error("Execution budget exceeded");};\n`
+    : "";
   if (res.edits.length === 0) {
-    return { ok: true, code: trimmed };
+    return { ok: true, code: `${loopDecl}${trimmed}` };
   }
   // Apply edits from end to start so byte offsets remain exact
   const sorted = res.edits
@@ -554,5 +615,5 @@ export function instrumentCustomCanvasCode(
   for (const e of sorted) {
     out = out.slice(0, e.pos) + e.text + out.slice(e.pos);
   }
-  return { ok: true, code: out };
+  return { ok: true, code: `${loopDecl}${out}` };
 }
