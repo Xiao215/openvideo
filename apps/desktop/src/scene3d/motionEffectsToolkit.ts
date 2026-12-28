@@ -1,3 +1,5 @@
+import { withAlpha } from "./motionPhysicsToolkit";
+
 const CJK_SANS =
   '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
 const MONO_FONT =
@@ -550,7 +552,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
             : "#f8fafc";
         const g = ctx.createRadialGradient(px, py, 0, px, py, rad);
         g.addColorStop(0, pCol);
-        g.addColorStop(0.55, mode === "bokeh" ? `${pCol}55` : `${pCol}88`);
+        g.addColorStop(0.55, withAlpha(pCol, mode === "bokeh" ? 0.33 : 0.53));
         g.addColorStop(1, "rgba(0,0,0,0)");
         ctx.globalAlpha = intensity * twinkle * (mode === "bokeh" ? 0.36 : 0.78);
         ctx.fillStyle = g;
@@ -701,7 +703,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       ctx.fillRect(lx, bodyY, sideW, bodyH);
       for (let i = 0; i < 5; i++) {
         drawRoundedRectPath(ctx, lx + 16 * s, bodyY + (22 + i * 32) * s, sideW - 32 * s, 16 * s, 5 * s);
-        ctx.fillStyle = i === 1 ? `${ac}44` : isLight ? "#d8dee8" : "rgba(255,255,255,0.06)";
+        ctx.fillStyle = i === 1 ? withAlpha(ac, 0.27) : isLight ? "#d8dee8" : "rgba(255,255,255,0.06)";
         ctx.fill();
       }
       // Hero workspace card inside mockup
@@ -709,11 +711,11 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       const mw = cw - sideW - 44 * s;
       drawRoundedRectPath(ctx, mx, bodyY + 22 * s, mw, bodyH * 0.48, 12 * s);
       const hg = ctx.createLinearGradient(mx, bodyY + 22 * s, mx + mw, bodyY + bodyH * 0.5);
-      hg.addColorStop(0, `${ac}33`);
+      hg.addColorStop(0, withAlpha(ac, 0.2));
       hg.addColorStop(1, isLight ? "#e0e7ff" : "rgba(168,85,247,0.16)");
       ctx.fillStyle = hg;
       ctx.fill();
-      ctx.strokeStyle = `${ac}66`;
+      ctx.strokeStyle = withAlpha(ac, 0.4);
       ctx.lineWidth = 1.2 * s;
       ctx.stroke();
 
@@ -738,7 +740,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         // Mini bar sparkline inside card
         for (let b = 0; b < 5; b++) {
           const bh = (12 + hash01(c * 13 + b * 7) * (cardH * 0.48));
-          ctx.fillStyle = b === 4 ? ac : `${ac}55`;
+          ctx.fillStyle = b === 4 ? ac : withAlpha(ac, 0.33);
           drawRoundedRectPath(ctx, cx + (14 + b * 14) * s, cardY + cardH - 14 * s - bh, 8 * s, bh, 3 * s);
           ctx.fill();
         }
@@ -958,7 +960,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       drawRoundedRectPath(ctx, cx, cy, cellW, cellH, 18 * s);
       if (card.highlight) {
         const g = ctx.createLinearGradient(cx, cy, cx + cellW, cy + cellH);
-        g.addColorStop(0, isLight ? "#eef2ff" : `${cardAccent}28`);
+        g.addColorStop(0, isLight ? "#eef2ff" : withAlpha(cardAccent, 0.16));
         g.addColorStop(1, isLight ? "#ffffff" : "rgba(18, 22, 34, 0.94)");
         ctx.fillStyle = g;
       } else {
@@ -967,7 +969,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       ctx.fill();
 
       ctx.strokeStyle = card.highlight
-        ? `${cardAccent}aa`
+        ? withAlpha(cardAccent, 0.67)
         : isLight
         ? "rgba(15,23,42,0.09)"
         : "rgba(255,255,255,0.11)";
@@ -988,7 +990,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
         const bw = Math.min(textMaxW, ctx.measureText(cardBadge).width + 24 * s);
         drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 32 * s, 14 * s);
-        ctx.fillStyle = `${cardAccent}26`;
+        ctx.fillStyle = withAlpha(cardAccent, 0.15);
         ctx.fill();
         ctx.fillStyle = cardAccent;
         ctx.textAlign = "left";
@@ -1069,7 +1071,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
             const wordW = ctx.measureText(line.highlightWord).width;
             const startX =
               align === "center" ? x - fullW / 2 : align === "right" ? x - fullW : x;
-            ctx.fillStyle = line.highlightColor || `${ruleCol}55`;
+            ctx.fillStyle = line.highlightColor || withAlpha(ruleCol, 0.33);
             drawRoundedRectPath(
               ctx,
               startX + beforeW - 6 * s,
@@ -1129,11 +1131,13 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         ctx.scale(popScale, popScale);
         const padX = 12 * s;
         const padY = 7 * s;
+        ctx.save();
         drawRoundedRectPath(ctx, -ww / 2 - padX, -fontSize / 2 - padY, ww + padX * 2, fontSize + padY * 2, 11 * s);
         ctx.fillStyle = ac;
-        ctx.shadowColor = `${ac}88`;
+        ctx.shadowColor = withAlpha(ac, 0.53);
         ctx.shadowBlur = 18 * s;
         ctx.fill();
+        ctx.restore();
       }
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -1157,9 +1161,9 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     opts = {}
   ) => {
     if (!items.length) return;
-    const cw = opts.cardW ?? 340 * s;
-    const ch = opts.cardH ?? 410 * s;
-    const spread = opts.spread ?? 210 * s;
+    const cw = (opts.cardW ?? 340) * s;
+    const ch = (opts.cardH ?? 410) * s;
+    const spread = (opts.spread ?? 210) * s;
     const n = items.length;
 
     ctx.save();
@@ -1393,7 +1397,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
 
     // Animated moving traveler beacon at head of route
     ctx.save();
-    ctx.fillStyle = `${ac}38`;
+    ctx.fillStyle = withAlpha(ac, 0.22);
     ctx.beginPath();
     ctx.arc(headX, headY, 16 * s, 0, Math.PI * 2);
     ctx.fill();

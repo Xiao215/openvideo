@@ -35,7 +35,7 @@ export function overlayZRank(ov: { kind: string; render_code?: string | null }):
     if (/fx\.stinger\s*\(/.test(ov.render_code)) return 4;
     if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(ov.render_code)) return 3;
     if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(ov.render_code)) return 2;
-    if (/fx\.(paperBg|auroraBg)\s*\(/.test(ov.render_code)) return 0;
+    if (/fx\.(paperBg|auroraBg|ambientField)\s*\(/.test(ov.render_code)) return 0;
   }
   return 1;
 }

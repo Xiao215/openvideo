@@ -1,3 +1,5 @@
+import { withAlpha } from "./motionPhysicsToolkit";
+
 const CJK_SANS =
   '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
 const EDITORIAL_SERIF =
@@ -781,7 +783,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.restore();
 
       rrect(ctx, bx, by, boxW, boxH, 14 * s);
-      ctx.strokeStyle = isDark ? `${ac}77` : "rgba(60,48,32,0.22)";
+      ctx.strokeStyle = isDark ? withAlpha(ac, 0.47) : "rgba(60,48,32,0.22)";
       ctx.lineWidth = 1.6 * s;
       ctx.stroke();
 
@@ -805,9 +807,9 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         const pillH = Math.round((isShortNum ? 44 : 38) * s);
         const pillW = Math.max(pillH, textW + 28 * s);
         rrect(ctx, centerX - pillW / 2, pillY - pillH / 2, pillW, pillH, pillH / 2);
-        ctx.fillStyle = isDark ? `${ac}26` : `${ac}1a`;
+        ctx.fillStyle = isDark ? withAlpha(ac, 0.15) : withAlpha(ac, 0.1);
         ctx.fill();
-        ctx.strokeStyle = isDark ? `${ac}88` : `${ac}66`;
+        ctx.strokeStyle = isDark ? withAlpha(ac, 0.53) : withAlpha(ac, 0.4);
         ctx.lineWidth = 1.5 * s;
         ctx.stroke();
         ctx.fillStyle = isDark ? "#f8fafc" : ac;
@@ -977,7 +979,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         const qw = Math.min(textMaxW, ctx.measureText(`“${opts.quote}”`).width + 44 * s);
         const qh = 62 * s;
         rrect(ctx, qx, qy, qw, qh, 14 * s);
-        ctx.fillStyle = isDark ? `${ac}28` : "#ffffff";
+        ctx.fillStyle = isDark ? withAlpha(ac, 0.16) : "#ffffff";
         ctx.fill();
         ctx.strokeStyle = ac;
         ctx.lineWidth = 2 * s;
@@ -1065,7 +1067,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       if (it.highlight) {
         const bg = ctx.createLinearGradient(bx, by, bx, baseY);
         bg.addColorStop(0, col);
-        bg.addColorStop(1, `${col}55`);
+        bg.addColorStop(1, withAlpha(col, 0.33));
         ctx.fillStyle = bg;
       } else {
         ctx.fillStyle = col;
@@ -1216,7 +1218,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       const r = 138 * s;
       // Soft golden halo
       const hg = ctx.createRadialGradient(0, 0, r * 0.4, 0, 0, r * 1.45);
-      hg.addColorStop(0, `${col}44`);
+      hg.addColorStop(0, withAlpha(col, 0.27));
       hg.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = hg;
       ctx.beginPath();
@@ -1233,7 +1235,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(0, 0, r - 12 * s, 0, Math.PI * 2);
-      ctx.strokeStyle = `${col}88`;
+      ctx.strokeStyle = withAlpha(col, 0.53);
       ctx.lineWidth = 1.6 * s;
       ctx.stroke();
 
@@ -1338,8 +1340,8 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
 
         // Subtle accent-tinted radial depth bloom behind title lockup
         const bloom = ctx.createRadialGradient(w * 0.56, h * 0.52, 0, w * 0.56, h * 0.52, w * 0.34);
-        bloom.addColorStop(0, `${ac}1a`);
-        bloom.addColorStop(0.55, `${ac}08`);
+        bloom.addColorStop(0, withAlpha(ac, 0.1));
+        bloom.addColorStop(0.55, withAlpha(ac, 0.03));
         bloom.addColorStop(1, "rgba(0, 0, 0, 0)");
         ctx.fillStyle = bloom;
         ctx.fillRect(0, 0, w, h);
@@ -1396,12 +1398,12 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     const lineHalfH = h * 0.21 * lineP;
     ctx.save();
     const lg = ctx.createLinearGradient(0, midY - h * 0.21, 0, midY + h * 0.21);
-    lg.addColorStop(0, `${ac}00`);
+    lg.addColorStop(0, withAlpha(ac, 0));
     lg.addColorStop(0.18, ac);
     lg.addColorStop(0.82, ac);
-    lg.addColorStop(1, `${ac}00`);
+    lg.addColorStop(1, withAlpha(ac, 0));
     if (!isLight) {
-      ctx.shadowColor = `${ac}66`;
+      ctx.shadowColor = withAlpha(ac, 0.4);
       ctx.shadowBlur = 8 * s;
     }
     ctx.strokeStyle = lg;
@@ -1487,7 +1489,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       }
       // Subtle animated golden sweep needle
       const sweepAng = a0 + (Math.PI / 2) * clamp(0.18 + 0.62 * (t / safeDur), 0, hudP);
-      ctx.strokeStyle = `${ac}bb`;
+      ctx.strokeStyle = withAlpha(ac, 0.73);
       ctx.lineWidth = 1.4 * s;
       ctx.beginPath();
       ctx.moveTo(rcx, rcy);
@@ -1839,13 +1841,13 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         // Clean modern accent-tinted bar honoring caller's palette
         ctx.save();
         if (!isLight) {
-          ctx.shadowColor = `${itemCol}44`;
+          ctx.shadowColor = withAlpha(itemCol, 0.27);
           ctx.shadowBlur = 24 * s;
           ctx.shadowOffsetY = 6 * s;
         }
         const grad = ctx.createLinearGradient(bx, by, bx, baseY);
         grad.addColorStop(0, itemCol);
-        grad.addColorStop(1, isLight ? `${itemCol}cc` : `${itemCol}99`);
+        grad.addColorStop(1, withAlpha(itemCol, isLight ? 0.8 : 0.6));
         ctx.fillStyle = grad;
         rrect(ctx, bx, by, barW, bh, 8 * s);
         ctx.fill();
@@ -2021,7 +2023,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       // Crisp border & top accent rule
       rrect(ctx, cx, yy, cardW, cardH, 14 * s);
       ctx.strokeStyle = step.highlight
-        ? `${stepAcc}99`
+        ? withAlpha(stepAcc, 0.6)
         : isLight
         ? "rgba(15, 23, 42, 0.10)"
         : "rgba(225, 235, 252, 0.24)";
@@ -2029,7 +2031,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.stroke();
 
       ctx.fillStyle = step.highlight
-        ? `${stepAcc}cc`
+        ? withAlpha(stepAcc, 0.8)
         : isLight
         ? "rgba(15, 23, 42, 0.12)"
         : "rgba(255, 255, 255, 0.32)";
@@ -2053,9 +2055,9 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       const pillH = Math.round(40 * s * cScale);
       const pillW = Math.max(pillH, pillTextW + 24 * s * cScale);
       rrect(ctx, centerX - pillW / 2, pillY - pillH / 2, pillW, pillH, pillH / 2);
-      ctx.fillStyle = isLight ? `${stepAcc}1a` : `${stepAcc}26`;
+      ctx.fillStyle = isLight ? withAlpha(stepAcc, 0.1) : withAlpha(stepAcc, 0.15);
       ctx.fill();
-      ctx.strokeStyle = `${stepAcc}88`;
+      ctx.strokeStyle = withAlpha(stepAcc, 0.53);
       ctx.lineWidth = 1.4 * s;
       ctx.stroke();
       ctx.fillStyle = isLight ? stepAcc : "#f8fafc";
@@ -2297,7 +2299,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     ctx.shadowColor = "transparent";
     ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
-    ctx.fillStyle = `${ac}88`;
+    ctx.fillStyle = withAlpha(ac, 0.53);
     const ruleW = 96 * s * ruleP;
     ctx.fillRect(w * 0.5 - ruleW / 2, blockStartY + 52 * s, ruleW, 2 * s);
     ctx.restore();
@@ -2341,7 +2343,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.shadowColor = "transparent";
       ctx.shadowBlur = 0;
       ctx.shadowOffsetY = 0;
-      ctx.fillStyle = `${ac}66`;
+      ctx.fillStyle = withAlpha(ac, 0.4);
       ctx.fillRect(dividerX, rowY + 4 * s, 2 * s, divH * easeOut(rp));
       ctx.restore();
 

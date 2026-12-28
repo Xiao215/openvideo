@@ -252,6 +252,7 @@ export class TravelGlobeRenderer {
   private regionalPatchesGroup: THREE.Group;
   private regionalPatchMats: THREE.ShaderMaterial[] = [];
   private regionalPatchPromise: Promise<void> = Promise.resolve();
+  private patchGen = 0;
   private stars: THREE.Points;
   private routesGroup: THREE.Group;
   private vehicles: Record<TravelMode, THREE.Group>;
@@ -565,14 +566,25 @@ export class TravelGlobeRenderer {
    * Japan, North America) look razor-sharp instead of blurry 2K equirectangular pixels.
    * Graceful offline fallback: if tiles cannot be fetched, silently keeps the base topology Earth.
    */
-  private async loadRegionalSentinelPatches(config: TravelGlobeSceneConfig): Promise<void> {
+  private clearRegionalPatches(): void {
     while (this.regionalPatchesGroup.children.length > 0) {
       const ch = this.regionalPatchesGroup.children[0] as THREE.Mesh;
       this.regionalPatchesGroup.remove(ch);
       ch.geometry.dispose();
     }
-    for (const m of this.regionalPatchMats) m.dispose();
+    for (const m of this.regionalPatchMats) {
+      const tileTex = m.uniforms.uTileMap?.value as THREE.Texture | undefined;
+      if (tileTex && typeof tileTex.dispose === "function") {
+        tileTex.dispose();
+      }
+      m.dispose();
+    }
     this.regionalPatchMats = [];
+  }
+
+  private async loadRegionalSentinelPatches(config: TravelGlobeSceneConfig): Promise<void> {
+    const gen = ++this.patchGen;
+    this.clearRegionalPatches();
 
     // Cluster dense ground/regional legs into ~6° geographic regions
     const buckets = new Map<string, { latSum: number; lonSum: number; count: number }>();
@@ -619,7 +631,7 @@ export class TravelGlobeRenderer {
       });
 
     for (const reg of topRegions) {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.patchGen) return;
       const cLat = reg.latSum / reg.count;
       const cLon = reg.lonSum / reg.count;
       // z=5 with 6x6 tiles = 1536x1536 covering ~67° wide (~5000km continent-scale seamless Sentinel-2!)
@@ -642,7 +654,7 @@ export class TravelGlobeRenderer {
         }
       }
       const loaded = await Promise.all(jobs);
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.patchGen) return;
       const okCount = loaded.filter((t) => t.img).length;
       if (okCount < gridN * gridN * 0.75) continue;
 
@@ -922,6 +934,12 @@ export class TravelGlobeRenderer {
 
     // 3. Active Journey Continuous Camera (5-tap Gaussian temporal smoothing -> silky cinema gimbal!)
     const sampleFocus = (ts: number): { dir: THREE.Vector3; alt: number } => {
+      if (cfg.legs.length === 0) {
+        const span = Math.max(1, cfg.outroStartSec - cfg.introEndSec);
+        const p = Math.max(0, Math.min(1, (ts - cfg.introEndSec) / span));
+        const dir = latLonToVec3(26 + Math.sin(p * Math.PI) * 8, firstCity.lon + p * 36, 1.0);
+        return { dir, alt: 2.55 * portraitFactor };
+      }
       const clamped = Math.max(cfg.introEndSec, Math.min(cfg.outroStartSec - 0.001, ts));
       let found = cfg.legs[0]!;
       for (const l of cfg.legs) {
@@ -1093,9 +1111,20 @@ export class TravelGlobeRenderer {
         if (forward.lengthSq() < 1e-8) {
           forward.copy(points[points.length - 1]!).sub(points[0]!);
         }
-        forward.normalize();
         const surfaceUp = pos.clone().normalize();
-        const right = new THREE.Vector3().crossVectors(surfaceUp, forward).normalize();
+        if (forward.lengthSq() < 1e-8) {
+          const refAxis =
+            Math.abs(surfaceUp.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+          forward.crossVectors(refAxis, surfaceUp);
+        }
+        forward.normalize();
+        const right = new THREE.Vector3().crossVectors(surfaceUp, forward);
+        if (right.lengthSq() < 1e-8) {
+          const refAxis =
+            Math.abs(surfaceUp.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+          right.crossVectors(surfaceUp, refAxis);
+        }
+        right.normalize();
         const orthoUp = new THREE.Vector3().crossVectors(forward, right).normalize();
         const basis = new THREE.Matrix4().makeBasis(right, orthoUp, forward);
         const camDist = this.camera.position.distanceTo(pos);
@@ -1226,6 +1255,53 @@ export class TravelGlobeRenderer {
 
   public dispose() {
     this.disposed = true;
+    this.patchGen++;
+    this.clearRegionalPatches();
+
+    const disposedTextures = new Set<THREE.Texture>();
+    const disposeTexture = (val: unknown) => {
+      if (val && typeof val === "object" && (val as THREE.Texture).isTexture) {
+        const tex = val as THREE.Texture;
+        if (!disposedTextures.has(tex)) {
+          disposedTextures.add(tex);
+          tex.dispose();
+        }
+      }
+    };
+    const disposeMaterial = (mat: THREE.Material) => {
+      const rec = mat as unknown as Record<string, unknown>;
+      for (const key of Object.keys(rec)) {
+        disposeTexture(rec[key]);
+      }
+      const uniforms = (mat as THREE.ShaderMaterial).uniforms;
+      if (uniforms && typeof uniforms === "object") {
+        for (const u of Object.values(uniforms)) {
+          if (u && typeof u === "object") {
+            disposeTexture((u as { value?: unknown }).value);
+          }
+        }
+      }
+      mat.dispose();
+    };
+
+    this.scene.traverse((obj) => {
+      const meshLike = obj as {
+        geometry?: THREE.BufferGeometry;
+        material?: THREE.Material | THREE.Material[];
+      };
+      if (meshLike.geometry && typeof meshLike.geometry.dispose === "function") {
+        meshLike.geometry.dispose();
+      }
+      if (Array.isArray(meshLike.material)) {
+        for (const m of meshLike.material) disposeMaterial(m);
+      } else if (meshLike.material) {
+        disposeMaterial(meshLike.material);
+      }
+    });
+    for (const u of Object.values(this.earthUniforms)) {
+      disposeTexture(u.value);
+    }
+    this.legVisuals = [];
     this.renderer.dispose();
   }
 }

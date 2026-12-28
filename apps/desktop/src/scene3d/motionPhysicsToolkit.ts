@@ -1125,7 +1125,69 @@ function sampleTextParticlePoints(text: string, fontSize: number): ParticlePoint
   return finalPts;
 }
 
-function drawRoundedRectPath(
+function parseRgbChannels(input: string): [number, number, number] | null {
+  const s = input.trim();
+  if (!s) return null;
+  const hexMatch = s.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hexMatch) {
+    const h = hexMatch[1]!;
+    if (h.length === 3 || h.length === 4) {
+      return [
+        parseInt(h[0]! + h[0]!, 16),
+        parseInt(h[1]! + h[1]!, 16),
+        parseInt(h[2]! + h[2]!, 16),
+      ];
+    }
+    return [
+      parseInt(h.slice(0, 2), 16),
+      parseInt(h.slice(2, 4), 16),
+      parseInt(h.slice(4, 6), 16),
+    ];
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*([^)]+)\s*\)$/i);
+  if (rgbMatch) {
+    const body = rgbMatch[1]!.split("/")[0] ?? "";
+    const parts = body.split(/[\s,]+/).filter(Boolean);
+    if (parts.length >= 3) {
+      const parseChannel = (token: string): number => {
+        if (token.endsWith("%")) {
+          const pct = parseFloat(token.slice(0, -1));
+          return Number.isFinite(pct)
+            ? Math.round(Math.max(0, Math.min(255, (pct / 100) * 255)))
+            : NaN;
+        }
+        const num = parseFloat(token);
+        return Number.isFinite(num) ? Math.round(Math.max(0, Math.min(255, num))) : NaN;
+      };
+      const r = parseChannel(parts[0]!);
+      const g = parseChannel(parts[1]!);
+      const b = parseChannel(parts[2]!);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [r, g, b];
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Safely apply an alpha value in [0, 1] to any CSS color string (`#rgb`, `#rgba`, `#rrggbb`,
+ * `#rrggbbaa`, `rgb(...)`, `rgba(...)`, or named/unknown CSS colors via `fallbackHex`).
+ * Guarantees a valid `rgba(r, g, b, a)` string that never throws `DOMException` in
+ * `CanvasGradient.addColorStop()`.
+ */
+export function withAlpha(color: string, alpha: number, fallbackHex = "#6ea8fe"): string {
+  const a = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+  const cleanAlpha = Number(a.toFixed(4));
+  const raw = typeof color === "string" ? color.trim() : "";
+  if (raw.toLowerCase() === "transparent") {
+    return "rgba(0, 0, 0, 0)";
+  }
+  const rgb = parseRgbChannels(raw) ?? parseRgbChannels(fallbackHex) ?? [110, 168, 254];
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${cleanAlpha})`;
+}
+
+function appendRoundedRectSubpath(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -1134,13 +1196,24 @@ function drawRoundedRectPath(
   r: number
 ) {
   const rad = Math.max(0, Math.min(r, cw / 2, ch / 2));
-  ctx.beginPath();
   ctx.moveTo(x + rad, y);
   ctx.arcTo(x + cw, y, x + cw, y + ch, rad);
   ctx.arcTo(x + cw, y + ch, x, y + ch, rad);
   ctx.arcTo(x, y + ch, x, y, rad);
   ctx.arcTo(x, y, x + cw, y, rad);
   ctx.closePath();
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  cw: number,
+  ch: number,
+  r: number
+) {
+  ctx.beginPath();
+  appendRoundedRectSubpath(ctx, x, y, cw, ch, r);
 }
 
 export function createMotionPhysicsPrimitives(deps: {
@@ -1597,7 +1670,7 @@ export function createMotionPhysicsPrimitives(deps: {
     const motionBlur = clamp(opts?.motionBlur ?? 0, 0, 1);
 
     let fontSize = (opts?.fontSize ?? 116) * s;
-    const baseTracking = (opts?.tracking ?? 0) * s;
+    let baseTracking = (opts?.tracking ?? 0) * s;
     const maxWidth = (opts?.maxWidth ?? w * 0.88);
 
     ctx.save();
@@ -1614,8 +1687,9 @@ export function createMotionPhysicsPrimitives(deps: {
     if (layout.total > maxWidth && layout.total > 0) {
       const fitScale = maxWidth / layout.total;
       fontSize *= fitScale;
+      baseTracking *= fitScale;
       ctx.font = `${weight} ${Math.round(fontSize)}px ${fontFamily}`;
-      layout = measureTotalWidth(baseTracking * fitScale);
+      layout = measureTotalWidth(baseTracking);
     }
 
     const drawPassAtTime = (sampleT: number) => {
@@ -1927,87 +2001,101 @@ export function createMotionPhysicsPrimitives(deps: {
     const pad = (opts?.padding ?? 24) * s;
 
     ctx.save();
-    ctx.globalAlpha *= opacity;
+    try {
+      ctx.globalAlpha *= opacity;
 
-    // 2-pass layered ambient + crisp contact shadow (Figma/Linear/Apple-grade elevation)
-    if (elevation > 0) {
-      const layers: Array<{ blur: number; dy: number; alpha: number }> =
-        elevation === 1
-          ? [
-              { blur: 10, dy: 3, alpha: isLight ? 0.06 : 0.24 },
-              { blur: 3, dy: 1, alpha: isLight ? 0.05 : 0.18 },
-            ]
-          : elevation === 2
+      // 2-pass layered ambient + crisp contact shadow (Figma/Linear/Apple-grade elevation).
+      // Clip strictly to the exterior via evenodd so translucent fills are painted only ONCE
+      // without 3× alpha compounding inside the card.
+      if (elevation > 0) {
+        const layers: Array<{ blur: number; dy: number; alpha: number }> =
+          elevation === 1
             ? [
-                { blur: 34, dy: 14, alpha: isLight ? 0.1 : 0.36 },
-                { blur: 8, dy: 3, alpha: isLight ? 0.06 : 0.22 },
+                { blur: 10, dy: 3, alpha: isLight ? 0.06 : 0.24 },
+                { blur: 3, dy: 1, alpha: isLight ? 0.05 : 0.18 },
               ]
-            : [
-                { blur: 58, dy: 24, alpha: isLight ? 0.14 : 0.48 },
-                { blur: 14, dy: 6, alpha: isLight ? 0.08 : 0.28 },
-              ];
-      for (const layer of layers) {
+            : elevation === 2
+              ? [
+                  { blur: 34, dy: 14, alpha: isLight ? 0.1 : 0.36 },
+                  { blur: 8, dy: 3, alpha: isLight ? 0.06 : 0.22 },
+                ]
+              : [
+                  { blur: 58, dy: 24, alpha: isLight ? 0.14 : 0.48 },
+                  { blur: 14, dy: 6, alpha: isLight ? 0.08 : 0.28 },
+                ];
+        for (const layer of layers) {
+          ctx.save();
+          const padClip = Math.ceil((layer.blur * 2 + Math.abs(layer.dy) + 16) * s);
+          const clipLeft = Math.min(0, x - padClip);
+          const clipTop = Math.min(0, y - padClip);
+          const clipRight = Math.max(w, x + cw + padClip);
+          const clipBottom = Math.max(h, y + ch + padClip);
+          ctx.beginPath();
+          ctx.rect(clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
+          appendRoundedRectSubpath(ctx, x, y, cw, ch, radius);
+          ctx.clip("evenodd");
+
+          drawRoundedRectPath(ctx, x, y, cw, ch, radius);
+          ctx.shadowColor = `rgba(0, 0, 0, ${layer.alpha})`;
+          ctx.shadowBlur = layer.blur * s;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = layer.dy * s;
+          ctx.fillStyle = bg;
+          ctx.fill();
+          ctx.shadowColor = "transparent";
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetY = 0;
+          ctx.restore();
+        }
+      }
+
+      // Main surface fill (painted once)
+      drawRoundedRectPath(ctx, x, y, cw, ch, radius);
+      ctx.fillStyle = bg;
+      ctx.fill();
+
+      // Optional clipped inner content callback
+      if (drawContent) {
         ctx.save();
         drawRoundedRectPath(ctx, x, y, cw, ch, radius);
-        ctx.shadowColor = `rgba(0, 0, 0, ${layer.alpha})`;
-        ctx.shadowBlur = layer.blur * s;
-        ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = layer.dy * s;
-        ctx.fillStyle = bg;
-        ctx.fill();
-        ctx.shadowColor = "transparent";
-        ctx.shadowBlur = 0;
-        ctx.shadowOffsetY = 0;
+        ctx.clip();
+        try {
+          drawContent({
+            x: x + pad,
+            y: y + pad,
+            w: Math.max(0, cw - pad * 2),
+            h: Math.max(0, ch - pad * 2),
+            pad,
+          });
+        } finally {
+          ctx.restore();
+        }
+      }
+
+      // Subtle specular top-edge inner highlight (gives crisp UI-card sheen without heaviness)
+      if (highlight && cw > 16 * s) {
+        ctx.save();
+        drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
+        ctx.clip();
+        ctx.beginPath();
+        ctx.moveTo(x + radius * 0.6, y + 1 * s);
+        ctx.lineTo(x + cw - radius * 0.6, y + 1 * s);
+        ctx.strokeStyle = isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.16)";
+        ctx.lineWidth = Math.max(1, 1.2 * s);
+        ctx.stroke();
         ctx.restore();
       }
-    }
 
-    // Main surface fill
-    drawRoundedRectPath(ctx, x, y, cw, ch, radius);
-    ctx.fillStyle = bg;
-    ctx.fill();
-
-    // Optional clipped inner content callback
-    if (drawContent) {
-      ctx.save();
-      drawRoundedRectPath(ctx, x, y, cw, ch, radius);
-      ctx.clip();
-      try {
-        drawContent({
-          x: x + pad,
-          y: y + pad,
-          w: Math.max(0, cw - pad * 2),
-          h: Math.max(0, ch - pad * 2),
-          pad,
-        });
-      } finally {
-        ctx.restore();
+      // Crisp outer hairline border
+      if (border && border !== "none") {
+        drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
+        ctx.strokeStyle = border;
+        ctx.lineWidth = Math.max(1, 1.1 * s);
+        ctx.stroke();
       }
-    }
-
-    // Subtle specular top-edge inner highlight (gives crisp UI-card sheen without heaviness)
-    if (highlight && cw > 16 * s) {
-      ctx.save();
-      drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
-      ctx.clip();
-      ctx.beginPath();
-      ctx.moveTo(x + radius * 0.6, y + 1 * s);
-      ctx.lineTo(x + cw - radius * 0.6, y + 1 * s);
-      ctx.strokeStyle = isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.16)";
-      ctx.lineWidth = Math.max(1, 1.2 * s);
-      ctx.stroke();
+    } finally {
       ctx.restore();
     }
-
-    // Crisp outer hairline border
-    if (border && border !== "none") {
-      drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
-      ctx.strokeStyle = border;
-      ctx.lineWidth = Math.max(1, 1.1 * s);
-      ctx.stroke();
-    }
-
-    ctx.restore();
   };
 
   const textBox: MotionPhysicsPrimitives["textBox"] = (text, x, y, maxWidth, opts) => {
@@ -2044,7 +2132,12 @@ export function createMotionPhysicsPrimitives(deps: {
       ctx.shadowBlur = 0;
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 0;
-      const drawX = align === "center" ? x + maxWidth / 2 : align === "right" ? x + maxWidth : x;
+      const drawX =
+        align === "center"
+          ? x + maxWidth / 2
+          : align === "right" || align === "end"
+            ? x + maxWidth
+            : x;
 
       for (let i = 0; i < lines.length; i++) {
         const ly = y + i * lineHeight;

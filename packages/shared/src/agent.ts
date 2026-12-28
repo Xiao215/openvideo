@@ -1495,7 +1495,7 @@ export function buildDeterministicStoryPlan(
 ): StoryPlan {
   const skill = skillId ?? recommendSkill(project.assets);
   const kept = project.assets
-    .filter((a) => a.kind !== "audio" && !a.signals.culled)
+    .filter((a) => (a.kind === "photo" || a.kind === "video") && !a.signals.culled)
     .sort((a, b) => b.signals.quality_score - a.signals.quality_score);
 
   // Pick one top asset per distinct scene group for maximum variety
@@ -1578,7 +1578,7 @@ export function buildDeterministicCut(
   // Collect runner-ups per scene group
   const byScene = new Map<number, MediaAsset[]>();
   for (const a of project.assets) {
-    if (a.kind !== "audio" && !a.signals.culled) {
+    if ((a.kind === "photo" || a.kind === "video") && !a.signals.culled) {
       const list = byScene.get(a.signals.scene_group) ?? [];
       list.push(a);
       byScene.set(a.signals.scene_group, list);
@@ -1603,7 +1603,7 @@ export function buildDeterministicCut(
 
     ids.forEach((assetId, idx) => {
       const asset = assetMap.get(assetId);
-      if (!asset) return;
+      if (!asset || (asset.kind !== "photo" && asset.kind !== "video")) return;
       let dur = baseClipDur;
       if (beats.length > 0) {
         const targetEnd = cursor + dur;
@@ -1759,7 +1759,7 @@ function resolveMotionSpec(rawMotion: unknown, index: number, isV2 = false): Mot
   return fallbackList[index % fallbackList.length]!;
 }
 
-function sanitizeProposedTimeline(
+export function sanitizeProposedTimeline(
   base: Timeline,
   assets: MediaAsset[],
   plan: StoryPlan | null,
@@ -1777,7 +1777,7 @@ function sanitizeProposedTimeline(
   }
 ): Timeline {
   const validVisual = new Set(
-    assets.filter((a) => a.kind !== "audio").map((a) => a.id)
+    assets.filter((a) => a.kind === "photo" || a.kind === "video").map((a) => a.id)
   );
   const validAudio = new Set(
     assets.filter((a) => a.kind === "audio").map((a) => a.id)

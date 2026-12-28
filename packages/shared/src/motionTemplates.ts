@@ -577,7 +577,7 @@ export function compileMotionTemplateToCode(
       const opts = JSON.stringify({
         cardW: 340,
         cardH: 410,
-        spread: 1.0,
+        spread: 210,
         showTape: props.showTape !== false,
       });
       return `fx.photoStack(${JSON.stringify(normalizedCards)}, w*0.5, h*0.5, p, ${opts});`;

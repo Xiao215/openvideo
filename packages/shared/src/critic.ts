@@ -1392,8 +1392,13 @@ export function isMajorVisualEdit(baseTimeline: Timeline, diff: TimelineDiff): b
 
   const isVisualHunk = (h: TimelineDiff["hunks"][number]): boolean => {
     if (h.kind === "add_clip" || h.kind === "remove_clip") return true;
-    if (h.kind === "add_overlay" || h.kind === "remove_overlay") {
+    if (h.kind === "add_overlay") {
       if (h.after_overlay && isSubtitleOverlay(h.after_overlay)) return false;
+      return true;
+    }
+    if (h.kind === "remove_overlay") {
+      const prevOv = baseTimeline.overlays.find((o) => o.id === h.target_id);
+      if (prevOv && isSubtitleOverlay(prevOv)) return false;
       return true;
     }
     if (h.kind === "modify_clip") {

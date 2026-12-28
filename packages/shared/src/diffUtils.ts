@@ -141,6 +141,9 @@ export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): st
   if (Boolean(oldClip.stabilize) !== Boolean(nextClip.stabilize)) {
     changes.push(nextClip.stabilize ? "+stabilize" : "-stabilize");
   }
+  if (Boolean(oldClip.smooth_slowmo) !== Boolean(nextClip.smooth_slowmo)) {
+    changes.push(nextClip.smooth_slowmo ? "+smooth slow-mo" : "-smooth slow-mo");
+  }
   if ((oldClip.label || "") !== (nextClip.label || "")) {
     changes.push(`label: "${nextClip.label || ""}"`);
   }

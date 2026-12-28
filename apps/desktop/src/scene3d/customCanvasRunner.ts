@@ -18,8 +18,10 @@ import {
 } from "./narrativeToolkit";
 import {
   createMotionPhysicsPrimitives,
+  withAlpha,
   type MotionPhysicsPrimitives,
 } from "./motionPhysicsToolkit";
+export { withAlpha };
 
 const CJK_SANS =
   '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
@@ -1098,8 +1100,8 @@ function createToolkit(
         if (ln.primary) {
           ctx.save();
           const ag = ctx.createLinearGradient(0, plotY, 0, zeroY);
-          ag.addColorStop(0, `${ln.color}3d`);
-          ag.addColorStop(1, `${ln.color}00`);
+          ag.addColorStop(0, withAlpha(ln.color, 0.24));
+          ag.addColorStop(1, withAlpha(ln.color, 0));
           ctx.fillStyle = ag;
           ctx.beginPath();
           traceCurve(pts, useSmooth);

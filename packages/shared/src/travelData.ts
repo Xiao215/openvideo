@@ -443,8 +443,8 @@ export function buildTravelGlobeConfigFromCsv(
 
     citySet.add(from.name);
     citySet.add(to.name);
-    if (!countryOrder.includes(from.country)) countryOrder.push(from.country);
-    if (!countryOrder.includes(to.country)) countryOrder.push(to.country);
+    if (from.country && !countryOrder.includes(from.country)) countryOrder.push(from.country);
+    if (to.country && !countryOrder.includes(to.country)) countryOrder.push(to.country);
     arrivalCounts.set(to.name, (arrivalCounts.get(to.name) ?? 0) + 1);
     if (distanceKm > longest.distanceKm) {
       longest = { from: from.name, to: to.name, distanceKm };
