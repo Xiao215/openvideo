@@ -8131,8 +8131,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: var(--bg-1);
 }
 
-.wide-right-drawer .agent-panel {
-  border-left: none;
+.wide-right-drawer > .panel,
+.wide-right-drawer .drawer-tab-pane > .panel {
+  flex: 1;
+  min-height: 0;
+  border: none;
 }
 
 .right-pane-tabs {
