@@ -679,13 +679,21 @@ async function run() {
       );
       console.log("✓ Untouched empty project auto-discarded on '< Projects' verified");
 
-      // Non-empty throwaway project (with a Title overlay) -> persists with rendered poster -> Delete dialog (Cancel then Confirm)
+      // Non-empty throwaway project (with a Title overlay) -> untitled exit confirmation -> persists with rendered poster -> Delete dialog (Cancel then Confirm)
       await page.locator('[data-testid="gallery-new-project-btn"]').click();
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
       await page.keyboard.press("t");
       await page.waitForTimeout(300);
       await page.locator('[data-testid="topbar-projects-btn"]').click();
+      const untitledExitDialog = page.locator('[data-testid="untitled-exit-dialog"]');
+      await untitledExitDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="untitled-exit-cancel-btn"]').click();
+      await untitledExitDialog.waitFor({ state: "hidden", timeout: 5_000 });
+      await page.locator('[data-testid="topbar-projects-btn"]').click();
+      await untitledExitDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="untitled-exit-keep-btn"]').click();
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
+      console.log("✓ Untitled project exit confirmation (Cancel + Leave as Untitled) verified");
       await page.waitForFunction(
         (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
         countBeforeGalleryTest + 1,

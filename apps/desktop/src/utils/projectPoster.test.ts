@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage, Project, Timeline } from "@video-editor/shared";
-import { isProjectCompletelyEmpty, renderTimelinePosterDataUrl } from "./projectPoster";
+import {
+  isProjectCompletelyEmpty,
+  isUntitledProjectName,
+  renderTimelinePosterDataUrl,
+} from "./projectPoster";
 
 function makeBlankProject(overrides: Partial<Project> = {}): Project {
   return {
@@ -30,6 +34,23 @@ function makeBlankProject(overrides: Partial<Project> = {}): Project {
     ...overrides,
   };
 }
+
+describe("isUntitledProjectName", () => {
+  it("recognizes blank and default untitled names case-insensitively", () => {
+    expect(isUntitledProjectName("")).toBe(true);
+    expect(isUntitledProjectName("   ")).toBe(true);
+    expect(isUntitledProjectName(null)).toBe(true);
+    expect(isUntitledProjectName(undefined)).toBe(true);
+    expect(isUntitledProjectName("Untitled Cut")).toBe(true);
+    expect(isUntitledProjectName("  untitled cut  ")).toBe(true);
+    expect(isUntitledProjectName("Untitled")).toBe(true);
+  });
+
+  it("returns false for custom project names", () => {
+    expect(isUntitledProjectName("Summer Vlog")).toBe(false);
+    expect(isUntitledProjectName("Untitled Cut 2")).toBe(false);
+  });
+});
 
 describe("isProjectCompletelyEmpty", () => {
   it("returns true for an untouched blank Untitled Cut with no chat messages", () => {

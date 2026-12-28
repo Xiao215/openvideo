@@ -8,6 +8,14 @@ import {
 import { overlayZRank, renderOverlayOnCanvas } from "../scene3d/renderOverlayOnCanvas";
 
 /**
+ * Returns true when a project name is blank or still uses the default untitled placeholder.
+ */
+export function isUntitledProjectName(name?: string | null): boolean {
+  const trimmed = (name || "").trim().toLowerCase();
+  return !trimmed || trimmed === "untitled cut" || trimmed === "untitled";
+}
+
+/**
  * Returns true when a project is an untouched blank draft (no assets, no clips,
  * no overlays, no audio, no markers, no story plan/diff, no chat messages, and
  * still using the default "Untitled Cut" name).
@@ -17,8 +25,7 @@ export function isProjectCompletelyEmpty(
   messages?: readonly AgentMessage[]
 ): boolean {
   if (!project) return false;
-  const trimmedName = (project.name || "").trim();
-  if (trimmedName && trimmedName !== "Untitled Cut") return false;
+  if (!isUntitledProjectName(project.name)) return false;
   if ((project.assets?.length ?? 0) > 0) return false;
   if (project.story_plan) return false;
   if (project.pending_diff && (project.pending_diff.hunks?.length ?? 0) > 0) return false;

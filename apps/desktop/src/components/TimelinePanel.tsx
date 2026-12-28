@@ -1103,11 +1103,12 @@ export function TimelinePanel({
       window.removeEventListener("cutgraph:toggle-snap", onToggleSnap);
     };
   }, [switchViewMode, contentDur, viewportLaneWidth]);
+  const spanDur = Math.max(contentDur, currentTime);
   const laneWidth = Math.max(
     viewportLaneWidth,
-    contentDur > 0 ? Math.ceil(contentDur * pxPerSec) + 120 : viewportLaneWidth
+    spanDur > 0 ? Math.ceil(spanDur * pxPerSec) + 120 : viewportLaneWidth
   );
-  const rulerDur = Math.max(contentDur, laneWidth / pxPerSec);
+  const rulerDur = Math.max(spanDur, laneWidth / pxPerSec);
   const totalDur = rulerDur;
 
   const skimmerSuppressed =

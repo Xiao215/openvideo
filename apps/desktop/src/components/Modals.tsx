@@ -8,6 +8,7 @@ import {
   Film,
   FolderOpen,
   Loader2,
+  Pencil,
   Plus,
   RotateCcw,
   X,
@@ -24,6 +25,7 @@ import {
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
+import { isUntitledProjectName } from "../utils/projectPoster";
 
 export function OpenFolderModal({
   onClose,
@@ -847,6 +849,158 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
             Got it
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function UntitledExitModal({
+  currentName,
+  onRenameAndExit,
+  onExitWithoutRenaming,
+  onCancel,
+}: {
+  currentName: string;
+  onRenameAndExit: (nextName: string) => Promise<void> | void;
+  onExitWithoutRenaming: () => void;
+  onCancel: () => void;
+}) {
+  const [nameDraft, setNameDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
+
+  const trimmed = nameDraft.trim();
+  const canRename = trimmed.length > 0 && !isUntitledProjectName(trimmed);
+  const displayCurrent = (currentName || "").trim() || "Untitled Cut";
+
+  const handleRenameSubmit = async () => {
+    if (!canRename || saving) return;
+    setSaving(true);
+    try {
+      await onRenameAndExit(trimmed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={() => {
+        if (!saving) onCancel();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="modal-card"
+        style={{ width: 440, maxWidth: "calc(100vw - 32px)" }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="untitled-exit-title"
+        aria-describedby="untitled-exit-desc"
+        data-testid="untitled-exit-dialog"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="artifact-title" style={{ fontSize: 15, marginBottom: 8 }}>
+          <span
+            id="untitled-exit-title"
+            style={{ display: "flex", alignItems: "center", gap: 8 }}
+          >
+            <Pencil size={15} color="var(--accent)" /> Name this project before leaving?
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={saving}
+            onClick={onCancel}
+            aria-label="Close modal"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <p
+          id="untitled-exit-desc"
+          style={{
+            margin: "0 0 14px",
+            fontSize: 12.5,
+            lineHeight: 1.5,
+            color: "var(--text-2)",
+          }}
+        >
+          You haven&apos;t renamed <strong style={{ color: "var(--text-1)" }}>{displayCurrent}</strong> yet. Give it a name so it&apos;s easy to find in your Projects library, or exit as-is.
+        </p>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleRenameSubmit();
+          }}
+        >
+          <div className="field-row" style={{ marginBottom: 16 }}>
+            <label className="field-label" htmlFor="untitled-exit-name-input">
+              Project Name
+            </label>
+            <input
+              id="untitled-exit-name-input"
+              data-autofocus
+              autoFocus
+              type="text"
+              style={{ width: "100%" }}
+              placeholder="e.g. Summer Vlog, Product Demo..."
+              value={nameDraft}
+              disabled={saving}
+              onChange={(e) => setNameDraft(e.target.value)}
+              data-testid="untitled-exit-name-input"
+            />
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ marginRight: "auto" }}
+              disabled={saving}
+              onClick={onCancel}
+              data-testid="untitled-exit-cancel-btn"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={saving}
+              onClick={onExitWithoutRenaming}
+              data-testid="untitled-exit-keep-btn"
+            >
+              Leave as Untitled
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={!canRename || saving}
+              data-testid="untitled-exit-rename-btn"
+            >
+              {saving ? (
+                <>
+                  <Loader2 size={13} className="spin" /> Saving...
+                </>
+              ) : (
+                "Rename & Exit"
+              )}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

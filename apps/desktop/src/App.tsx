@@ -155,6 +155,7 @@ import {
   ExportModal,
   OpenFolderModal,
   ShortcutsModal,
+  UntitledExitModal,
   type ExportJobState,
 } from "./components/Modals";
 import { PreviewCanvas, type PinnedTarget, type PreviewCanvasHandle } from "./components/PreviewCanvas";
@@ -185,7 +186,11 @@ import {
   type AppUpdaterController,
 } from "./utils/appUpdater";
 import { stampPinsOnImageDataUrl } from "./utils/pinStamp";
-import { isProjectCompletelyEmpty, renderTimelinePosterDataUrl } from "./utils/projectPoster";
+import {
+  isProjectCompletelyEmpty,
+  isUntitledProjectName,
+  renderTimelinePosterDataUrl,
+} from "./utils/projectPoster";
 import {
   loadInitialSettingsFromStorage,
   readStorageWithLegacyFallback,
@@ -1107,6 +1112,7 @@ export default function App() {
   const [showOpenModal, setShowOpenModal] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showUntitledExitModal, setShowUntitledExitModal] = useState(false);
   const showExportModalRef = useRef(false);
   showExportModalRef.current = showExportModal;
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
@@ -2040,6 +2046,7 @@ export default function App() {
         showUpdateModal ||
           showShortcutsModal ||
           showExportModal ||
+          showUntitledExitModal ||
           settingsModalTab ||
           showOpenModal ||
           connectorsModalTab ||
@@ -2054,6 +2061,10 @@ export default function App() {
         }
         if (showShortcutsModal) {
           setShowShortcutsModal(false);
+          return;
+        }
+        if (showUntitledExitModal) {
+          setShowUntitledExitModal(false);
           return;
         }
         if (showExportModal) {
@@ -2580,6 +2591,7 @@ export default function App() {
     updateState.phase,
     showShortcutsModal,
     showExportModal,
+    showUntitledExitModal,
     settingsModalTab,
     showOpenModal,
     connectorsModalTab,
@@ -5458,6 +5470,19 @@ export default function App() {
       });
     }
   });
+  const stableRequestOpenGallery = useStableCallback(() => {
+    const curProj = projectRef.current;
+    if (
+      curProj &&
+      !isProjectCompletelyEmpty(curProj, messagesRef.current) &&
+      isUntitledProjectName(curProj.name)
+    ) {
+      setIsPlaying(false);
+      setShowUntitledExitModal(true);
+      return;
+    }
+    stableOpenGallery();
+  });
   const stableRenameCurrentProject = useStableCallback((nextName: string) => {
     const cur = projectRef.current;
     const trimmed = nextName.trim();
@@ -7660,7 +7685,7 @@ export default function App() {
       <div className="studio-top-stack">
         <TopBar
           project={project}
-          onOpenGallery={stableOpenGallery}
+          onOpenGallery={stableRequestOpenGallery}
           onRenameProject={stableRenameCurrentProject}
           onSwitchBranch={stableSwitchBranch}
           onCreateVerticalBranch={stableCreateVerticalBranch}
@@ -7894,6 +7919,25 @@ export default function App() {
 
       {sharedModalsEl}
 
+      {showUntitledExitModal && project && (
+        <UntitledExitModal
+          currentName={project.name}
+          onRenameAndExit={async (nextName) => {
+            const cur = projectRef.current;
+            const trimmed = nextName.trim();
+            if (cur && trimmed) {
+              await persistProject({ ...cur, name: trimmed }, false);
+            }
+            setShowUntitledExitModal(false);
+            stableOpenGallery();
+          }}
+          onExitWithoutRenaming={() => {
+            setShowUntitledExitModal(false);
+            stableOpenGallery();
+          }}
+          onCancel={() => setShowUntitledExitModal(false)}
+        />
+      )}
       {showExportModal && project && (
         <ExportModal
           projectName={project.name}
