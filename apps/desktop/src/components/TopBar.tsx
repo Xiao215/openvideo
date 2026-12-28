@@ -289,56 +289,72 @@ export const TopBar = memo(function TopBar({
           <span>{aiConnected ? aiModel : "Connect AI"}</span>
         </button>
 
-        <button
-          className={`btn btn-sm topbar-export-btn${
-            exportStatus?.busy
-              ? " exporting"
-              : exportStatus?.ready
-              ? " ready"
-              : " btn-primary"
-          }`}
-          disabled={
-            !exportStatus?.busy &&
-            !exportStatus?.ready &&
-            (!activeTl ||
-              (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0))
-          }
-          onClick={onOpenExport}
-          title={
-            exportStatus?.busy
-              ? exportStatus.stage || "Export in progress — click to view progress"
-              : exportStatus?.ready
-              ? "Export ready — click to preview or download MP4"
-              : "Export Video (⌘E)"
-          }
-          aria-label={
-            exportStatus?.busy
-              ? "Export in progress"
-              : exportStatus?.ready
-              ? "Export ready"
-              : "Export MP4"
-          }
-          data-testid="export-mp4-btn"
-        >
-          {exportStatus?.busy ? (
-            <>
-              <Loader2 size={13} className="spin" />
-              <span>
-                {exportStatus.percent > 0 ? `Exporting ${exportStatus.percent}%` : "Exporting…"}
-              </span>
-            </>
-          ) : exportStatus?.ready ? (
-            <>
-              <CheckCircle2 size={13} />
-              <span>Export Ready</span>
-            </>
-          ) : (
-            <>
-              <Download size={13} strokeWidth={2.2} />
-              <span>Export</span>
-            </>
-          )}
-        </button>
+        {(() => {
+          const hasActiveContent = Boolean(
+            activeTl && (activeTl.video_clips.length > 0 || activeTl.overlays.length > 0)
+          );
+          const hasPendingDiffHunks = (project?.pending_diff?.hunks?.length ?? 0) > 0;
+          const exportDisabled = !exportStatus?.busy && !exportStatus?.ready && !hasActiveContent;
+          const exportTitle = exportStatus?.busy
+            ? exportStatus.stage || "Export in progress — click to view progress"
+            : exportStatus?.ready
+            ? "Export ready — click to preview or download MP4"
+            : exportDisabled && hasPendingDiffHunks
+            ? "Accept pending AI changes first to export"
+            : exportDisabled
+            ? "Add clips or graphics to the timeline to export"
+            : "Export Video (⌘E)";
+
+          return (
+            <span
+              className="topbar-export-wrap"
+              title={exportDisabled ? exportTitle : undefined}
+              style={{ display: "inline-flex" }}
+            >
+              <button
+                className={`btn btn-sm topbar-export-btn${
+                  exportStatus?.busy
+                    ? " exporting"
+                    : exportStatus?.ready
+                    ? " ready"
+                    : " btn-primary"
+                }`}
+                disabled={exportDisabled}
+                onClick={onOpenExport}
+                title={exportTitle}
+                aria-label={
+                  exportStatus?.busy
+                    ? "Export in progress"
+                    : exportStatus?.ready
+                    ? "Export ready"
+                    : exportDisabled && hasPendingDiffHunks
+                    ? "Accept pending AI changes first to export"
+                    : "Export MP4"
+                }
+                data-testid="export-mp4-btn"
+              >
+                {exportStatus?.busy ? (
+                  <>
+                    <Loader2 size={13} className="spin" />
+                    <span>
+                      {exportStatus.percent > 0 ? `Exporting ${exportStatus.percent}%` : "Exporting…"}
+                    </span>
+                  </>
+                ) : exportStatus?.ready ? (
+                  <>
+                    <CheckCircle2 size={13} />
+                    <span>Export Ready</span>
+                  </>
+                ) : (
+                  <>
+                    <Download size={13} strokeWidth={2.2} />
+                    <span>Export</span>
+                  </>
+                )}
+              </button>
+            </span>
+          );
+        })()}
       </div>
     </header>
   );

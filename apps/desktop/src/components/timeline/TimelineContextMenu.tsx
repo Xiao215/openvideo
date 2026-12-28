@@ -118,6 +118,11 @@ export function TimelineContextMenu({
                 type="button"
                 className="clip-context-item"
                 onClick={() => {
+                  const tKey = `V${ctxMenu.clip.track}`;
+                  if (guardTrackLock(tKey)) {
+                    onClose();
+                    return;
+                  }
                   onDetachAudio(ctxMenu.clip.id);
                   onClose();
                 }}
@@ -131,6 +136,11 @@ export function TimelineContextMenu({
             type="button"
             className="clip-context-item"
             onClick={() => {
+              const tKey = `V${ctxMenu.clip.track}`;
+              if (guardTrackLock(tKey)) {
+                onClose();
+                return;
+              }
               onSetClipVolume(ctxMenu.clip.id, ctxMenu.clip.volume > 0.05 ? 0 : 0.85);
               onClose();
             }}

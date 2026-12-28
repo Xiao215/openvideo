@@ -684,6 +684,22 @@ export function ExportModal({
   );
 }
 
+const IS_MAC_PLATFORM =
+  typeof navigator !== "undefined" &&
+  /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
+
+function formatShortcutKey(macCombo: string): string {
+  if (IS_MAC_PLATFORM) return macCombo;
+  return macCombo
+    .replace(/⌥⌘/g, "Alt+Ctrl+")
+    .replace(/⇧⌘/g, "Shift+Ctrl+")
+    .replace(/⌘⇧/g, "Ctrl+Shift+")
+    .replace(/⌘/g, "Ctrl+")
+    .replace(/⌥/g, "Alt+")
+    .replace(/⇧/g, "Shift+")
+    .replace(/⌫/g, "Del");
+}
+
 export function ShortcutsModal({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(true, dialogRef);
@@ -691,7 +707,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
     {
       title: "Playback & Navigation",
       rows: [
-        ["Space / K", "Play / Pause live canvas & audio (resets shuttle to 1×)"],
+        ["Space", "Play / Pause live canvas & audio (resets shuttle to 1×)"],
+        ["K", "Stop / Pause (reset shuttle)"],
         ["J / L", "Shuttle Reverse (−1×/−2×/−4×) · Forward (1×/2×/4×)"],
         ["← / →  or  , / .", "Step exact 1 frame (hold Shift for ±1.0s)"],
         ["↑ / ↓", "Jump to Previous / Next cut"],
@@ -817,7 +834,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
                         flexShrink: 0,
                       }}
                     >
-                      {key}
+                      {formatShortcutKey(key)}
                     </span>
                     <span style={{ color: "var(--text-2)", textAlign: "right", lineHeight: 1.3 }}>
                       {desc}

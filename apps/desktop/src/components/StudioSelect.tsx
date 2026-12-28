@@ -25,6 +25,7 @@ interface StudioSelectProps {
   align?: "left" | "right";
   direction?: "down" | "up";
   minMenuWidth?: number;
+  disabled?: boolean;
   onOpen?: () => void;
 }
 
@@ -48,6 +49,7 @@ export function StudioSelect({
   align = "left",
   direction = "down",
   minMenuWidth = 176,
+  disabled = false,
   onOpen,
 }: StudioSelectProps) {
   const [open, setOpen] = useState(false);
@@ -206,7 +208,11 @@ export function StudioSelect({
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) return;
+          setOpen((v) => !v);
+        }}
       >
         {prefix && <span style={{ color: "var(--text-3)" }}>{prefix}</span>}
         <span className="studio-select-label">{active?.label ?? value}</span>

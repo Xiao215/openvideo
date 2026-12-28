@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   Database,
   Download,
   Eye,
@@ -1388,6 +1389,21 @@ export const MediaBin = memo(function MediaBin({
                     ? "Drop videos or photos here, or use + Add above."
                     : "No matching media."}
                 </div>
+                {counts.visual === 0 && counts.audio > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: 6, fontSize: 11 }}
+                    onClick={() => selectTab("audio")}
+                    data-testid="mediabin-view-audio-shortcut"
+                  >
+                    <Music size={11} color="var(--green)" />
+                    <span>
+                      View {counts.audio} audio {counts.audio === 1 ? "track" : "tracks"}
+                    </span>
+                    <ArrowRight size={11} />
+                  </button>
+                )}
                 {counts.culled > 0 && !showCulled && (
                   <button
                     type="button"

@@ -3,6 +3,7 @@ interface StudioSwitchProps {
   onChange: () => void;
   ariaLabel: string;
   testId?: string;
+  disabled?: boolean;
 }
 
 export function StudioSwitch({
@@ -10,6 +11,7 @@ export function StudioSwitch({
   onChange,
   ariaLabel,
   testId,
+  disabled = false,
 }: StudioSwitchProps) {
   return (
     <button
@@ -18,8 +20,12 @@ export function StudioSwitch({
       aria-checked={checked}
       aria-label={ariaLabel}
       data-testid={testId}
+      disabled={disabled}
       className={`studio-switch ${checked ? "checked" : ""}`}
-      onClick={onChange}
+      onClick={() => {
+        if (disabled) return;
+        onChange();
+      }}
     >
       <span className="studio-switch-thumb" />
     </button>

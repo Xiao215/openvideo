@@ -448,15 +448,17 @@ function VoiceCombobox({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         setFilterActive(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDocDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [open]);
 
@@ -649,7 +651,90 @@ export function SettingsModal({
   const [jsonScope, setJsonScope] = useState<"user" | "project">("user");
   const [jsonText, setJsonText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
+  const [saveErr, setSaveErr] = useState("");
+  const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    | { kind: "close" }
+    | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }
+    | null
+  >(null);
+
+  const initialUserJson = useMemo(
+    () => JSON.stringify(sanitizeAppSettings(settings)),
+    [settings]
+  );
+  const initialProjJson = useMemo(
+    () => JSON.stringify(sanitizeProjectSettingsOverride(projectOverride)),
+    [projectOverride]
+  );
+
+  const isJsonTextDirty = useMemo(() => {
+    if (!jsonMode) return false;
+    try {
+      const parsed = JSON.parse(jsonText);
+      if (jsonScope === "project") {
+        return JSON.stringify(sanitizeProjectSettingsOverride(parsed)) !== initialProjJson;
+      }
+      return JSON.stringify(sanitizeAppSettings(parsed)) !== initialUserJson;
+    } catch {
+      return true;
+    }
+  }, [jsonMode, jsonText, jsonScope, initialUserJson, initialProjJson]);
+
+  const isDirty = useMemo(() => {
+    if (JSON.stringify(draft) !== initialUserJson) return true;
+    if (projectDir && JSON.stringify(projDraft) !== initialProjJson) return true;
+    return isJsonTextDirty;
+  }, [draft, projDraft, projectDir, initialUserJson, initialProjJson, isJsonTextDirty]);
+
+  useEffect(() => {
+    if (!isDirty && pendingLeaveAction) {
+      setPendingLeaveAction(null);
+    }
+  }, [isDirty, pendingLeaveAction]);
+
+  const executeLeaveAction = useCallback(
+    (action: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }) => {
+      setPendingLeaveAction(null);
+      if (action.kind === "connector") {
+        onClose();
+        onOpenConnectors(action.tab);
+      } else {
+        onClose();
+      }
+    },
+    [onClose, onOpenConnectors]
+  );
+
+  const requestLeave = useCallback(
+    (action: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }) => {
+      if (saving) return;
+      if (!isDirty) {
+        executeLeaveAction(action);
+        return;
+      }
+      setPendingLeaveAction(action);
+    },
+    [saving, isDirty, executeLeaveAction]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (e.defaultPrevented) return;
+      if (document.querySelector('[data-studio-select-portal="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (pendingLeaveAction) {
+        setPendingLeaveAction(null);
+        return;
+      }
+      requestLeave({ kind: "close" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pendingLeaveAction, requestLeave]);
 
   useEffect(() => {
     if (!confirmReset) return;
@@ -683,10 +768,10 @@ export function SettingsModal({
   const [cacheStats, setCacheStats] = useState<RenderCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState("");
-  const [saving, setSaving] = useState(false);
 
   const handleSelectTab = (nextTab: SettingsTabId) => {
     if (nextTab === activeTab) return;
+    setConfirmReset(false);
     const prevIdx = TABS.findIndex((t) => t.id === activeTab);
     const nextIdx = TABS.findIndex((t) => t.id === nextTab);
     setTabDir(nextIdx > prevIdx ? "down" : nextIdx < prevIdx ? "up" : "fade");
@@ -761,6 +846,7 @@ export function SettingsModal({
   };
 
   const handleToggleJsonMode = () => {
+    setConfirmReset(false);
     if (jsonMode) {
       const res = applyJsonDraftToState();
       if (!res.ok) return;
@@ -774,6 +860,7 @@ export function SettingsModal({
 
   const handleSwitchJsonScope = (nextScope: "user" | "project") => {
     if (nextScope === jsonScope) return;
+    setConfirmReset(false);
     const res = applyJsonDraftToState();
     if (!res.ok) return;
     setJsonScope(nextScope);
@@ -1048,13 +1135,30 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveClick = async () => {
+  const handleSaveClick = async (
+    afterSaveAction?: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }
+  ) => {
     const applied = applyJsonDraftToState();
     if (!applied.ok) return;
+    const trimmedBaseUrl = applied.user.ai.baseUrl.trim();
+    if (trimmedBaseUrl && !/^https?:\/\/.+/i.test(trimmedBaseUrl)) {
+      setSaveErr("Base URL must start with http:// or https://");
+      if (!jsonMode) {
+        setActiveTab("ai");
+      }
+      return;
+    }
+    setSaveErr("");
     setSaving(true);
     try {
       await onSave(applied.user, projectDir ? applied.proj : undefined);
-      onClose();
+      setPendingLeaveAction(null);
+      if (afterSaveAction?.kind === "connector") {
+        onClose();
+        onOpenConnectors(afterSaveAction.tab);
+      } else {
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
@@ -1078,7 +1182,7 @@ export function SettingsModal({
     : "~/.openvideo/settings.json";
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={() => requestLeave({ kind: "close" })}>
       <div
         ref={dialogRef}
         tabIndex={-1}
@@ -1091,12 +1195,20 @@ export function SettingsModal({
       >
         {/* Header */}
         <div className="settings-modal-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <Settings size={15} color="var(--accent)" />
             <span style={{ fontSize: 15, fontWeight: 600 }}>Settings</span>
             <span className="settings-path-chip" title={settingsPath}>
               {displaySettingsPath}
             </span>
+            {isDirty && (
+              <span
+                className="settings-unsaved-badge"
+                data-testid="settings-unsaved-badge"
+              >
+                Unsaved changes
+              </span>
+            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
@@ -1112,7 +1224,7 @@ export function SettingsModal({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={onClose}
+              onClick={() => requestLeave({ kind: "close" })}
               aria-label="Close settings"
             >
               <X size={15} />
@@ -1153,6 +1265,7 @@ export function SettingsModal({
               onChange={(e) => {
                 setJsonText(e.target.value);
                 setJsonErr("");
+                if (saveErr) setSaveErr("");
               }}
               spellCheck={false}
               data-testid="settings-json-textarea"
@@ -1244,13 +1357,26 @@ export function SettingsModal({
                   <div className="field-row">
                     <label className="field-label">Base URL</label>
                     <input
-                      style={{ width: "100%" }}
+                      style={{
+                        width: "100%",
+                        borderColor: saveErr ? "var(--red)" : undefined,
+                      }}
                       placeholder="https://api.openai.com/v1"
                       value={draft.ai.baseUrl}
-                      onChange={(e) =>
-                        setDraft((d) => ({ ...d, ai: { ...d.ai, baseUrl: e.target.value } }))
-                      }
+                      onChange={(e) => {
+                        if (saveErr) setSaveErr("");
+                        setDraft((d) => ({ ...d, ai: { ...d.ai, baseUrl: e.target.value } }));
+                      }}
                     />
+                    {saveErr && (
+                      <div
+                        style={{ color: "var(--red)", fontSize: 11, marginTop: 4 }}
+                        role="alert"
+                        data-testid="settings-baseurl-error"
+                      >
+                        {saveErr}
+                      </div>
+                    )}
                   </div>
 
                   <div className="field-row">
@@ -2341,10 +2467,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => {
-                        onClose();
-                        onOpenConnectors("gdrive");
-                      }}
+                      onClick={() => requestLeave({ kind: "connector", tab: "gdrive" })}
                     >
                       <HardDrive size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2357,10 +2480,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => {
-                        onClose();
-                        onOpenConnectors("gmail");
-                      }}
+                      onClick={() => requestLeave({ kind: "connector", tab: "gmail" })}
                     >
                       <Mail size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2373,10 +2493,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => {
-                        onClose();
-                        onOpenConnectors("mcp");
-                      }}
+                      onClick={() => requestLeave({ kind: "connector", tab: "mcp" })}
                     >
                       <Plug size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2633,6 +2750,55 @@ export function SettingsModal({
           </div>
         )}
 
+        {/* Inline unsaved changes confirmation bar */}
+        {pendingLeaveAction && (
+          <div
+            className="settings-discard-bar"
+            role="alert"
+            data-testid="settings-discard-confirm"
+          >
+            <span>
+              You have unsaved settings changes. Discard them before{" "}
+              {pendingLeaveAction.kind === "connector" ? "opening Connectors" : "closing"}?
+            </span>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setPendingLeaveAction(null)}
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                className="btn btn-red btn-sm"
+                onClick={() => executeLeaveAction(pendingLeaveAction)}
+                data-testid="settings-discard-confirm-btn"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={saving}
+                onClick={() => void handleSaveClick(pendingLeaveAction)}
+              >
+                Save &amp; {pendingLeaveAction.kind === "connector" ? "Continue" : "Close"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {saveErr && jsonMode && (
+          <div
+            className="settings-discard-bar error"
+            role="alert"
+            data-testid="settings-baseurl-error"
+          >
+            <span>{saveErr}</span>
+          </div>
+        )}
+
         {/* Footer */}
         <div className="settings-modal-footer">
           <button
@@ -2643,25 +2809,43 @@ export function SettingsModal({
                 setConfirmReset(true);
                 return;
               }
-              const reset = sanitizeAppSettings(DEFAULT_APP_SETTINGS);
-              setDraft(reset);
-              if (jsonMode && jsonScope === "user") {
-                setJsonText(JSON.stringify(reset, null, 2));
+              if (jsonMode && jsonScope === "project") {
+                const resetProj = sanitizeProjectSettingsOverride({});
+                setProjDraft(resetProj);
+                setJsonText(JSON.stringify(resetProj, null, 2));
+                setJsonErr("");
+              } else {
+                const reset = sanitizeAppSettings(DEFAULT_APP_SETTINGS);
+                setDraft(reset);
+                setSaveErr("");
+                if (jsonMode) {
+                  setJsonText(JSON.stringify(reset, null, 2));
+                  setJsonErr("");
+                }
               }
               setConfirmReset(false);
             }}
             title={
-              confirmReset
+              jsonMode && jsonScope === "project"
+                ? confirmReset
+                  ? "Click again to clear all project-specific overrides"
+                  : "Reset project-specific overrides to inherit user defaults"
+                : confirmReset
                 ? "Click again to confirm resetting all user settings and API keys to defaults"
                 : "Reset all user settings to OpenVideo defaults"
             }
             data-testid="settings-reset-defaults-btn"
           >
-            <RotateCcw size={12} /> {confirmReset ? "Confirm Reset?" : "Reset Defaults"}
+            <RotateCcw size={12} />{" "}
+            {confirmReset
+              ? "Confirm Reset?"
+              : jsonMode && jsonScope === "project"
+              ? "Reset Project Overrides"
+              : "Reset Defaults"}
           </button>
 
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" onClick={() => requestLeave({ kind: "close" })}>
               Cancel
             </button>
             <button

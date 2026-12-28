@@ -115,7 +115,7 @@ interface TimelinePanelProps {
   onUpdateClip: (clip: VideoClip) => void;
   onSetScene3dStyle?: (assetId: string, style: "wrapped" | "editorial" | "modern" | "journal") => void;
   onDuplicateClip: (clipId: string) => void;
-  onReorderV1Clip: (draggedId: string, targetId: string) => void;
+  onReorderV1Clip: (draggedId: string, targetId: string, side: "before" | "after") => void;
   onMoveClipTrack?: (clipId: string, targetTrack: 1 | 2, atTime: number) => void;
   onUpdateAudio: (audio: AudioClip) => void;
   onDeleteAudio: (audioId: string) => void;
@@ -419,7 +419,16 @@ export function TimelinePanel({
   useEffect(() => {
     return () => onScrubbingChange?.(false);
   }, [onScrubbingChange]);
-  const [hoverTime, setHoverTime] = useState<number | null>(null);
+  const hoverTimeRef = useRef<number | null>(null);
+  const skimmerLineRef = useRef<HTMLDivElement | null>(null);
+  const skimmerPillRef = useRef<HTMLSpanElement | null>(null);
+  const skimmerCtxRef = useRef({
+    currentTime: 0,
+    pxPerSec: 24,
+    laneWidth: 0,
+    totalDur: 0,
+    suppressed: false,
+  });
   const timelineBodyRef = useRef<HTMLDivElement | null>(null);
   const timelineZoneRef = useRef<HTMLElement | null>(null);
 
@@ -841,9 +850,120 @@ export function TimelinePanel({
     };
   }, [ctxMenu]);
 
-  // Pro NLE Timeline Keybindings: +/- Zoom, Shift+Z Fit Timeline, Delete selected FX/A2, Esc deselect
+  // Capture-phase Delete/Backspace handler for multi-select clips, selected FX overlay, or selected audio
+  // Runs deterministically before App.tsx's bubble-phase single-clip delete to prevent double-delete races!
+  useEffect(() => {
+    const onDeleteKeyCapture = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      if (e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.isContentEditable);
+      if (isInput) return;
+
+      if (multiSelectedClipIds.length >= 2 && timeline) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const unlockedIds = multiSelectedClipIds.filter((id) => {
+          const c = timeline.video_clips.find((v) => v.id === id);
+          return c && !timeline.track_states?.[`V${c.track}`]?.locked;
+        });
+        const lockedSkipped = multiSelectedClipIds.length - unlockedIds.length;
+        if (unlockedIds.length === 0) {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail: "All selected clips are on locked tracks — unlock track header to delete",
+            })
+          );
+          return;
+        }
+        const forceRipple = e.shiftKey ? true : undefined;
+        if (onBatchDeleteClips) {
+          onBatchDeleteClips(unlockedIds, forceRipple);
+        } else {
+          for (const id of unlockedIds) onDeleteClip(id, forceRipple);
+        }
+        setMultiSelectedClipIds([]);
+        onSelectClip(null);
+        const skippedNote = lockedSkipped > 0 ? ` (${lockedSkipped} locked skipped)` : "";
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", {
+            detail: `${e.shiftKey || rippleEnabled ? "Ripple-deleted" : "Removed"} ${unlockedIds.length} selected clip${unlockedIds.length === 1 ? "" : "s"}${skippedNote}`,
+          })
+        );
+        return;
+      }
+
+      if (selectedOverlayId) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onDeleteOverlay(selectedOverlayId);
+        setSelectedOverlayId(null);
+        window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Deleted graphic" }));
+        return;
+      }
+
+      if (audioSelected) {
+        const targetClip =
+          (selectedAudioId
+            ? timeline?.audio_clips.find((a) => a.id === selectedAudioId)
+            : undefined) ??
+          timeline?.audio_clips.find((a) => a.track === 2) ??
+          timeline?.audio_clips[0];
+        if (targetClip) {
+          const aKey = `A${targetClip.track}`;
+          if (timeline?.track_states?.[aKey]?.locked) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail: `Track ${aKey} is locked — right-click ${aKey} header to unlock`,
+              })
+            );
+            return;
+          }
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          onDeleteAudio(targetClip.id);
+          setAudioSelected(false);
+          setSelectedAudioId(null);
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail:
+                targetClip.track === 1
+                  ? "Removed voiceover clip"
+                  : targetClip.track >= 3
+                  ? "Removed audio clip"
+                  : "Removed soundtrack clip",
+            })
+          );
+        }
+      }
+    };
+    window.addEventListener("keydown", onDeleteKeyCapture, true);
+    return () => window.removeEventListener("keydown", onDeleteKeyCapture, true);
+  }, [
+    timeline,
+    multiSelectedClipIds,
+    selectedOverlayId,
+    audioSelected,
+    selectedAudioId,
+    rippleEnabled,
+    onBatchDeleteClips,
+    onDeleteClip,
+    onDeleteOverlay,
+    onDeleteAudio,
+    onSelectClip,
+  ]);
+
+  // Pro NLE Timeline Keybindings: +/- Zoom, Shift+Z Fit Timeline, Duplicate FX, Esc deselect
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const isInput =
@@ -906,78 +1026,10 @@ export function TimelinePanel({
         onDuplicateOverlay(selectedOverlayId);
         return;
       }
-      if (e.key === "Delete" || e.key === "Backspace") {
-        if (multiSelectedClipIds.length >= 2 && timeline) {
-          const unlockedIds = multiSelectedClipIds.filter((id) => {
-            const c = timeline.video_clips.find((v) => v.id === id);
-            return c && !timeline.track_states?.[`V${c.track}`]?.locked;
-          });
-          if (unlockedIds.length > 0) {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            const forceRipple = e.shiftKey ? true : undefined;
-            if (onBatchDeleteClips) {
-              onBatchDeleteClips(unlockedIds, forceRipple);
-            } else {
-              for (const id of unlockedIds) onDeleteClip(id, forceRipple);
-            }
-            setMultiSelectedClipIds([]);
-            onSelectClip(null);
-            window.dispatchEvent(
-              new CustomEvent("cutgraph:toast", {
-                detail: `${e.shiftKey || rippleEnabled ? "Ripple-deleted" : "Removed"} ${unlockedIds.length} selected clips`,
-              })
-            );
-            return;
-          }
-        }
-        if (selectedOverlayId) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          onDeleteOverlay(selectedOverlayId);
-          setSelectedOverlayId(null);
-          window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: "Deleted graphic" }));
-        } else if (audioSelected) {
-          const targetClip =
-            (selectedAudioId
-              ? timeline?.audio_clips.find((a) => a.id === selectedAudioId)
-              : undefined) ??
-            timeline?.audio_clips.find((a) => a.track === 2) ??
-            timeline?.audio_clips[0];
-          if (targetClip) {
-            const aKey = `A${targetClip.track}`;
-            if (timeline?.track_states?.[aKey]?.locked) {
-              e.preventDefault();
-              e.stopImmediatePropagation();
-              window.dispatchEvent(
-                new CustomEvent("cutgraph:toast", {
-                  detail: `Track ${aKey} is locked — right-click ${aKey} header to unlock`,
-                })
-              );
-              return;
-            }
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            onDeleteAudio(targetClip.id);
-            setAudioSelected(false);
-            setSelectedAudioId(null);
-            window.dispatchEvent(
-              new CustomEvent("cutgraph:toast", {
-                detail:
-                  targetClip.track === 1
-                    ? "Removed voiceover clip"
-                    : targetClip.track >= 3
-                    ? "Removed audio clip"
-                    : "Removed soundtrack clip",
-              })
-            );
-          }
-        }
-      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, viewportLaneWidth, selectedOverlayId, audioSelected, selectedAudioId, snapEnabled, rippleEnabled, onToggleRipple, multiSelectedClipIds, onDeleteOverlay, onDeleteAudio, onDuplicateOverlay, onBatchDeleteClips, onDeleteClip, onSelectClip]);
+  }, [timeline, viewportLaneWidth, selectedOverlayId, snapEnabled, onToggleRipple, multiSelectedClipIds, onDuplicateOverlay, pxPerSec, applyTimelineZoom]);
 
   const contentDur = useMemo(
     () => (timeline ? timelineDuration(timeline) : 0),
@@ -996,9 +1048,19 @@ export function TimelinePanel({
       if (!detail) return;
       if (detail.fit) {
         const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
-        setPxPerSec(Math.max(16, Math.min(72, Math.round(viewportLaneWidth / dur))));
+        setPxPerSec(
+          Math.max(
+            MIN_PX_PER_SEC,
+            Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10)
+          )
+        );
       } else if (typeof detail.delta === "number") {
-        setPxPerSec((z) => Math.max(16, Math.min(80, z + detail.delta!)));
+        setPxPerSec((z) =>
+          Math.max(
+            MIN_PX_PER_SEC,
+            Math.min(MAX_PX_PER_SEC, Math.round((z + detail.delta!) * 10) / 10)
+          )
+        );
       }
     };
     const onToggleSnap = () => {
@@ -1027,6 +1089,57 @@ export function TimelinePanel({
   );
   const rulerDur = Math.max(contentDur, laneWidth / pxPerSec);
   const totalDur = rulerDur;
+
+  const skimmerSuppressed =
+    isScrubbing ||
+    Boolean(liveAudioEdit) ||
+    Boolean(liveTrim) ||
+    Boolean(liveOverlay) ||
+    Boolean(liveV2) ||
+    liveAudioDur !== null;
+
+  skimmerCtxRef.current = {
+    currentTime,
+    pxPerSec,
+    laneWidth,
+    totalDur,
+    suppressed: skimmerSuppressed,
+  };
+
+  const updateSkimmerDom = useCallback((nextTime: number | null) => {
+    hoverTimeRef.current = nextTime;
+    const lineEl = skimmerLineRef.current;
+    const pillEl = skimmerPillRef.current;
+    if (!lineEl || !pillEl) return;
+    const ctx = skimmerCtxRef.current;
+    if (
+      nextTime === null ||
+      ctx.suppressed ||
+      Math.abs((nextTime - ctx.currentTime) * ctx.pxPerSec) < 10
+    ) {
+      lineEl.style.display = "none";
+      return;
+    }
+    const hoverX = nextTime * ctx.pxPerSec;
+    const playheadX = ctx.currentTime * ctx.pxPerSec;
+    const wouldHitPlayhead = hoverX < playheadX + 10 && hoverX + 66 > playheadX - 10;
+    const nearRightEdge = hoverX > ctx.laneWidth - 72;
+    const flipLeft = (wouldHitPlayhead || nearRightEdge) && hoverX > 66;
+    lineEl.style.display = "block";
+    lineEl.style.transform = `translate3d(${72 + hoverX}px, 0, 0)`;
+    pillEl.classList.toggle("flip-left", flipLeft);
+    pillEl.textContent = `${String(Math.floor(nextTime / 60)).padStart(2, "0")}:${(nextTime % 60)
+      .toFixed(1)
+      .padStart(4, "0")}`;
+  }, []);
+
+  useEffect(() => {
+    if (skimmerSuppressed) {
+      updateSkimmerDom(null);
+    } else if (hoverTimeRef.current !== null) {
+      updateSkimmerDom(hoverTimeRef.current);
+    }
+  }, [skimmerSuppressed, pxPerSec, currentTime, updateSkimmerDom]);
 
   const v1 = useMemo(
     () =>
@@ -1344,10 +1457,11 @@ export function TimelinePanel({
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
       const dropTime = Math.max(0, (e.clientX - rect.left) / pxPerSec);
-      const target =
-        v1.find((c) => c.timeline_start + c.duration * 0.5 > dropTime) ?? v1[v1.length - 1];
+      const beforeTarget = v1.find((c) => c.timeline_start + c.duration * 0.5 > dropTime);
+      const target = beforeTarget ?? v1[v1.length - 1];
+      const side: "before" | "after" = beforeTarget ? "before" : "after";
       if (target && target.id !== draggedClipId) {
-        onReorderV1Clip(draggedClipId, target.id);
+        onReorderV1Clip(draggedClipId, target.id, side);
       }
       setDraggedClipId(null);
       setReorderHover(null);
@@ -2889,6 +3003,7 @@ export function TimelinePanel({
           audioAsset={audioAsset}
           extraAudioTracks={extraAudioTracks}
           contentDur={contentDur}
+          isLocked={isTrackLocked(`A${primaryAudio.track}`)}
           onUpdateAudio={onUpdateAudio}
           onClearAudioSelection={() => {
             setAudioSelected(false);
@@ -2941,12 +3056,12 @@ export function TimelinePanel({
               const rect = e.currentTarget.getBoundingClientRect();
               const x = e.clientX - rect.left - 72;
               if (x >= 0 && x <= laneWidth) {
-                setHoverTime(Math.min(totalDur, Math.max(0, x / pxPerSec)));
+                updateSkimmerDom(Math.min(totalDur, Math.max(0, x / pxPerSec)));
               } else {
-                setHoverTime(null);
+                updateSkimmerDom(null);
               }
             }}
-            onPointerLeave={() => setHoverTime(null)}
+            onPointerLeave={() => updateSkimmerDom(null)}
           >
             {/* Solid Opaque Sticky Timecode Ruler (Premiere Pro / Final Cut Pro style) */}
             <div className="timeline-ruler-row" data-testid="timeline-ruler">
@@ -3021,16 +3136,43 @@ export function TimelinePanel({
                     );
                   });
                 })()}
-                {(timeline?.markers ?? [])
-                  .filter((m) => m.kind === "drop")
-                  .map((m) => (
-                    <div
+                {(timeline?.markers ?? []).map((m) => {
+                  const rawKind = (m.kind || "note").toLowerCase();
+                  const kindClass =
+                    rawKind === "drop" ||
+                    rawKind === "chapter" ||
+                    rawKind === "beat" ||
+                    rawKind === "note"
+                      ? rawKind
+                      : "note";
+                  const kindLabel =
+                    kindClass === "drop"
+                      ? "Music Drop"
+                      : kindClass === "chapter"
+                      ? "Chapter"
+                      : kindClass === "beat"
+                      ? "Beat"
+                      : "Marker";
+                  const tooltip = `${m.label ? `${m.label} · ` : ""}${kindLabel} (${m.time.toFixed(1)}s) — click to jump`;
+                  return (
+                    <button
                       key={m.id}
-                      className="ruler-drop-marker"
+                      type="button"
+                      className={`ruler-marker ruler-marker--${kindClass}`}
                       style={{ left: m.time * pxPerSec }}
-                      title={`Music Drop (${m.time.toFixed(1)}s)`}
-                    />
-                  ))}
+                      title={tooltip}
+                      aria-label={tooltip}
+                      data-testid={`ruler-marker-${kindClass}`}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeek(Math.max(0, Math.min(totalDur, m.time)));
+                      }}
+                    >
+                      <span className="ruler-marker-dot" aria-hidden="true" />
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -3856,7 +3998,14 @@ export function TimelinePanel({
                         if (draggedClipId && draggedClipId !== clip.id) {
                           e.preventDefault();
                           e.stopPropagation();
-                          onReorderV1Clip(draggedClipId, clip.id);
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const side: "before" | "after" =
+                            reorderHover?.clipId === clip.id
+                              ? reorderHover.side
+                              : e.clientX - rect.left < rect.width * 0.5
+                              ? "before"
+                              : "after";
+                          onReorderV1Clip(draggedClipId, clip.id, side);
                           setDraggedClipId(null);
                           setReorderHover(null);
                         }
@@ -4026,14 +4175,14 @@ export function TimelinePanel({
                             {dispDuration.toFixed(1)}s
                           </span>
                         </div>
-                      ) : (
+                      ) : clipWidthPx >= 34 ? (
                         <div
                           className={`v1-filmstrip-dur-pill ${isTrimmingThis ? "trimming" : ""}`}
                           style={hasVideoAudio ? { bottom: 17 } : undefined}
                         >
                           {dispDuration.toFixed(1)}s
                         </div>
-                      )}
+                      ) : null}
 
                       {hasVideoAudio && asset && (
                         <div
@@ -4825,33 +4974,58 @@ export function TimelinePanel({
                         </span>
                       )}
 
-                      <span
-                        className="a2-track-badge"
-                        style={{
-                          position: "relative",
-                          zIndex: 3,
-                        }}
-                      >
-                        <Music size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} aria-hidden="true" />
-                        <span className="a2-track-badge-text">
-                          {a2Asset?.filename ?? a2Clip.asset_id}
-                        </span>
-                        {audioWidthPx >= 220 && a2Asset?.signals.bpm ? (
-                          <span className="a2-track-badge-meta">
-                            · {Math.round(a2Asset.signals.bpm)} BPM
+                      {(() => {
+                        const fadeInDotX = Math.max(7, fadeInX);
+                        const fadeOutDotX = Math.min(audioWidthPx - 7, fadeOutX);
+                        const leftClearPx = Math.ceil(fadeInDotX + 10);
+                        const rightClearPx = Math.ceil(audioWidthPx - fadeOutDotX + 10);
+                        const maxLeftMargin = Math.max(0, audioWidthPx - 52);
+                        const badgeMarginLeft = Math.max(
+                          0,
+                          Math.min(leftClearPx - 6, maxLeftMargin)
+                        );
+                        const maxRightMargin = Math.max(0, audioWidthPx - 52 - badgeMarginLeft);
+                        const badgeMarginRight = Math.max(
+                          0,
+                          Math.min(rightClearPx - 6, maxRightMargin)
+                        );
+                        const badgeMaxWidth = Math.max(
+                          24,
+                          audioWidthPx - 12 - badgeMarginLeft - badgeMarginRight
+                        );
+                        return (
+                          <span
+                            className="a2-track-badge"
+                            style={{
+                              position: "relative",
+                              zIndex: 3,
+                              marginLeft: badgeMarginLeft,
+                              marginRight: badgeMarginRight,
+                              maxWidth: badgeMaxWidth,
+                            }}
+                          >
+                            <Music size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} aria-hidden="true" />
+                            <span className="a2-track-badge-text">
+                              {a2Asset?.filename ?? a2Clip.asset_id}
+                            </span>
+                            {audioWidthPx >= 220 && a2Asset?.signals.bpm ? (
+                              <span className="a2-track-badge-meta">
+                                · {Math.round(a2Asset.signals.bpm)} BPM
+                              </span>
+                            ) : null}
+                            {audioWidthPx >= 115 ? (
+                              <span className="a2-track-badge-meta">
+                                · {Math.round(effVol * 100)}%
+                              </span>
+                            ) : null}
+                            {thisLiveDur !== null ? (
+                              <span className="a2-track-badge-meta">
+                                · {thisLiveDur.toFixed(1)}s
+                              </span>
+                            ) : null}
                           </span>
-                        ) : null}
-                        {audioWidthPx >= 115 ? (
-                          <span className="a2-track-badge-meta">
-                            · {Math.round(effVol * 100)}%
-                          </span>
-                        ) : null}
-                        {thisLiveDur !== null ? (
-                          <span className="a2-track-badge-meta">
-                            · {thisLiveDur.toFixed(1)}s
-                          </span>
-                        ) : null}
-                      </span>
+                        );
+                      })()}
 
                       <div
                         data-a2-handle="1"
@@ -5124,38 +5298,19 @@ export function TimelinePanel({
               />
             )}
 
-            {/* iMovie-Style Hover Skimmer Line & Live Timecode Indicator (auto-flips away from playhead!) */}
-            {hoverTime !== null &&
-              !isScrubbing &&
-              !liveAudioEdit &&
-              !liveTrim &&
-              !liveOverlay &&
-              !liveV2 &&
-              liveAudioDur === null &&
-              Math.abs((hoverTime - currentTime) * pxPerSec) >= 10 && (() => {
-                const hoverX = hoverTime * pxPerSec;
-                const playheadX = currentTime * pxPerSec;
-                const wouldHitPlayhead =
-                  hoverX < playheadX + 10 && hoverX + 66 > playheadX - 10;
-                const nearRightEdge = hoverX > laneWidth - 72;
-                const flipLeft = (wouldHitPlayhead || nearRightEdge) && hoverX > 66;
-                return (
-                  <div
-                    className="timeline-skimmer-line"
-                    style={{ left: 72 + hoverX }}
-                    data-testid="timeline-skimmer"
-                  >
-                    <span
-                      className={`timeline-skimmer-pill ${flipLeft ? "flip-left" : ""}`}
-                      data-testid="timeline-skimmer-pill"
-                    >
-                      {`${String(Math.floor(hoverTime / 60)).padStart(2, "0")}:${(hoverTime % 60)
-                        .toFixed(1)
-                        .padStart(4, "0")}`}
-                    </span>
-                  </div>
-                );
-              })()}
+            {/* Ref-driven iMovie-Style Hover Skimmer Line & Live Timecode Indicator (0 React re-renders on hover!) */}
+            <div
+              ref={skimmerLineRef}
+              className="timeline-skimmer-line"
+              style={{ display: "none" }}
+              data-testid="timeline-skimmer"
+            >
+              <span
+                ref={skimmerPillRef}
+                className="timeline-skimmer-pill"
+                data-testid="timeline-skimmer-pill"
+              />
+            </div>
 
             <div
               ref={playheadRef}

@@ -894,20 +894,118 @@ export default function App() {
 
   const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
 
-  const handleSplitAtPlayhead = useCallback((): boolean => {
-    if (!project || !activeBaseTimeline) return false;
+  const isTrackLocked = (tl: Timeline | null | undefined, trackKey: string): boolean =>
+    Boolean(tl?.track_states?.[trackKey]?.locked);
+
+  const resetProjectSessionState = useCallback(
+    (nextProjectDir: string) => {
+      abortRef.current?.abort();
+      setIsPlaying(false);
+      setPlaybackRate(1);
+      setCurrentTime(0);
+      setSelectedClipId(null);
+      selectedOverlayIdRef.current = null;
+      setPinnedTargets([]);
+      setQueuedPrompts([]);
+      setVlmCritique(null);
+      setMessages([]);
+      projectHistory.resetHistory(nextProjectDir);
+    },
+    [projectHistory.resetHistory]
+  );
+
+  const focusComposerWithContext = useCallback(() => {
+    if (layoutMode === "medium") selectMediumRightTab("agent");
+    else if (layoutMode === "compact") selectCompactTab("agent");
+    let mention: string | undefined;
+    let toastLabel = "Focused AI Agent (⌘K)";
+    const curProj = projectRef.current;
+    const tl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    const selClip =
+      selectedClipId && tl
+        ? tl.video_clips.find((c) => c.id === selectedClipId) ?? null
+        : null;
+    const selOverlay =
+      !selClip && selectedOverlayIdRef.current && tl
+        ? tl.overlays.find((o) => o.id === selectedOverlayIdRef.current) ?? null
+        : null;
+    if (selClip) {
+      mention = `@${selClip.id}`;
+      toastLabel = `Editing ${selClip.label || selClip.id} (${formatMentionTime(selClip.timeline_start)}–${formatMentionTime(selClip.timeline_start + selClip.duration)}) in AI Agent (⌘K)`;
+    } else if (selOverlay) {
+      mention = `@${selOverlay.id}`;
+      const ovLabel = selOverlay.text?.trim() || selOverlay.kind.replace(/_/g, " ");
+      toastLabel = `Editing ${ovLabel} (${formatMentionTime(selOverlay.timeline_start)}) in AI Agent (⌘K)`;
+    } else if (tl && (tl.video_clips.length > 0 || tl.overlays.length > 0)) {
+      const tStr = formatMentionTime(currentTimeRef.current);
+      mention = `@${tStr}`;
+      toastLabel = `Editing at ${tStr} in AI Agent (⌘K)`;
+    }
+    requestAnimationFrame(() => {
+      window.dispatchEvent(
+        new CustomEvent("openvideo:focus-composer", {
+          detail: mention ? { mention, dedupe: true } : undefined,
+        })
+      );
+    });
+    flashToast(toastLabel);
+  }, [layoutMode, selectedClipId, flashToast]);
+
+  const handleDuplicateOverlay = useCallback(
+    (overlayId: string): boolean => {
+      const curProj = projectRef.current;
+      const baseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+      if (!curProj || !baseTl) return false;
+      const effectiveTl = curProj.pending_diff
+        ? materializeDiff(baseTl, curProj.pending_diff, true)
+        : baseTl;
+      const src = effectiveTl.overlays.find((o) => o.id === overlayId);
+      if (!src) return false;
+      const dupId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      void persistProject({
+        ...curProj,
+        pending_diff: null,
+        branches: {
+          ...curProj.branches,
+          [curProj.active_branch]: {
+            ...effectiveTl,
+            overlays: [
+              ...effectiveTl.overlays,
+              {
+                ...src,
+                id: dupId,
+                timeline_start:
+                  Math.round((src.timeline_start + Math.min(1.5, src.duration)) * 10) / 10,
+              },
+            ],
+          },
+        },
+      });
+      window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: dupId }));
+      flashToast("Duplicated graphic (⌘D)");
+      return true;
+    },
+    [persistProject, flashToast]
+  );
+
+  const handleSplitAtPlayhead = useCallback((): "split" | "locked" | "none" => {
+    if (!project || !activeBaseTimeline) return "none";
     const effectiveTl = project.pending_diff
       ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
       : activeBaseTimeline;
+    if (isTrackLocked(effectiveTl, "V1")) {
+      flashToast("Track V1 is locked — right-click V1 header to unlock");
+      return "locked";
+    }
     const split = splitClipAtTime(effectiveTl, currentTimeRef.current, project.assets);
-    if (!split) return false;
+    if (!split) return "none";
     void persistProject({
       ...project,
       pending_diff: null,
       branches: { ...project.branches, [project.active_branch]: split },
     });
-    return true;
-  }, [project, activeBaseTimeline, persistProject]);
+    return "split";
+  }, [project, activeBaseTimeline, persistProject, flashToast]);
 
   const handleDetachAudio = useCallback(
     (explicitClipId?: string): boolean => {
@@ -928,6 +1026,11 @@ export default function App() {
       }
       if (!targetId) {
         flashToast("Select a video clip with audio to detach (⌥⌘B)");
+        return false;
+      }
+      const targetClip = effectiveTl.video_clips.find((c) => c.id === targetId);
+      if (targetClip && isTrackLocked(effectiveTl, `V${targetClip.track}`)) {
+        flashToast(`Track V${targetClip.track} is locked — unlock header to detach audio`);
         return false;
       }
       const res = detachAudioFromClip(effectiveTl, targetId, curProj.assets);
@@ -987,7 +1090,7 @@ export default function App() {
           return;
         }
         if (settingsModalTab) {
-          setSettingsModalTab(null);
+          // SettingsModal owns its own Escape handling (portaled dropdowns + unsaved-changes guard)
           return;
         }
         if (showOpenModal) {
@@ -1066,6 +1169,8 @@ export default function App() {
             });
           }
           setShowExportModal(true);
+        } else if ((project?.pending_diff?.hunks?.length ?? 0) > 0) {
+          flashToast("Accept pending AI changes first to export");
         }
         return;
       }
@@ -1120,42 +1225,22 @@ export default function App() {
         return;
       }
 
+      // Cmd/Ctrl+I (Import Media) & Shift+Cmd/Ctrl+I (Import from Web)
+      if (mod && !e.altKey && key === "i" && !isInput) {
+        e.preventDefault();
+        if (layoutMode === "medium") selectMediumRightTab("media");
+        else if (layoutMode === "compact") selectCompactTab("media");
+        const evt = e.shiftKey ? "cutgraph:open-web-import" : "cutgraph:import-media";
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent(evt));
+        });
+        return;
+      }
+
       // Cmd/Ctrl+K: Focus the Video Agent chat composer with selected clip/overlay/playhead context
       if (mod && key === "k") {
         e.preventDefault();
-        if (layoutMode === "medium") selectMediumRightTab("agent");
-        else if (layoutMode === "compact") selectCompactTab("agent");
-        let mention: string | undefined;
-        let toastLabel = "Focused AI Agent (⌘K)";
-        const tl = activeBaseTimeline;
-        const selClip =
-          selectedClipId && tl
-            ? tl.video_clips.find((c) => c.id === selectedClipId) ?? null
-            : null;
-        const selOverlay =
-          !selClip && selectedOverlayIdRef.current && tl
-            ? tl.overlays.find((o) => o.id === selectedOverlayIdRef.current) ?? null
-            : null;
-        if (selClip) {
-          mention = `@${selClip.id}`;
-          toastLabel = `Editing ${selClip.label || selClip.id} (${formatMentionTime(selClip.timeline_start)}–${formatMentionTime(selClip.timeline_start + selClip.duration)}) in AI Agent (⌘K)`;
-        } else if (selOverlay) {
-          mention = `@${selOverlay.id}`;
-          const ovLabel = selOverlay.text?.trim() || selOverlay.kind.replace(/_/g, " ");
-          toastLabel = `Editing ${ovLabel} (${formatMentionTime(selOverlay.timeline_start)}) in AI Agent (⌘K)`;
-        } else if (tl && (tl.video_clips.length > 0 || tl.overlays.length > 0)) {
-          const tStr = formatMentionTime(currentTimeRef.current);
-          mention = `@${tStr}`;
-          toastLabel = `Editing at ${tStr} in AI Agent (⌘K)`;
-        }
-        requestAnimationFrame(() => {
-          window.dispatchEvent(
-            new CustomEvent("openvideo:focus-composer", {
-              detail: mention ? { mention, dedupe: true } : undefined,
-            })
-          );
-        });
-        flashToast(toastLabel);
+        focusComposerWithContext();
         return;
       }
 
@@ -1174,6 +1259,12 @@ export default function App() {
 
       // Option+Cmd+V: Paste Clip Attributes onto selected clip
       if (mod && e.altKey && (e.code === "KeyV" || key === "v") && selectedClipId && project && activeBaseTimeline) {
+        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+        if (targetClip && isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
+          e.preventDefault();
+          flashToast(`Track V${targetClip.track} is locked — unlock header to paste look`);
+          return;
+        }
         const applied = clipAttrs.applyToTimeline(activeBaseTimeline, [selectedClipId]);
         if (applied) {
           e.preventDefault();
@@ -1196,18 +1287,23 @@ export default function App() {
       // Cmd/Ctrl+B or S: Blade / Split clip at playhead
       if ((mod && !e.altKey && (e.code === "KeyB" || key === "b")) || (!mod && !e.altKey && key === "s")) {
         e.preventDefault();
-        const didSplit = handleSplitAtPlayhead();
-        flashToast(
-          didSplit
-            ? `Split clip at ${currentTimeRef.current.toFixed(1)}s`
-            : "Move playhead inside a clip to split"
-        );
+        const splitStatus = handleSplitAtPlayhead();
+        if (splitStatus === "split") {
+          flashToast(`Split clip at ${currentTimeRef.current.toFixed(1)}s`);
+        } else if (splitStatus === "none") {
+          flashToast("Move playhead inside a clip to split");
+        }
         return;
       }
 
       // Cmd/Ctrl+D: Duplicate selected clip
       if (mod && key === "d" && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
+        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+        if (targetClip && isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
+          flashToast(`Track V${targetClip.track} is locked — unlock header to duplicate`);
+          return;
+        }
         const duped = duplicateClipInTimeline(activeBaseTimeline, selectedClipId);
         void persistProject({
           ...project,
@@ -1226,7 +1322,7 @@ export default function App() {
       const total = activeBaseTimeline ? Math.max(timelineDuration(activeBaseTimeline), 1) : 1;
       const frameStep = 1 / Math.max(24, activeBaseTimeline?.fps || 30);
 
-      if (e.code === "Space") {
+      if (!mod && !e.altKey && e.code === "Space") {
         e.preventDefault();
         webAudioPreviewBus.unlock();
         playbackRateRef.current = 1;
@@ -1234,13 +1330,13 @@ export default function App() {
         const nextPlaying = !isPlayingRef.current;
         isPlayingRef.current = nextPlaying;
         setIsPlaying(nextPlaying);
-      } else if (key === "k") {
+      } else if (!mod && !e.altKey && key === "k") {
         e.preventDefault();
         playbackRateRef.current = 1;
         isPlayingRef.current = false;
         setPlaybackRate(1);
         setIsPlaying(false);
-      } else if (key === "j") {
+      } else if (!mod && !e.altKey && key === "j") {
         // Premiere/FCP/DaVinci J-K-L variable-speed reverse shuttle (−1× → −2× → −4×)
         e.preventDefault();
         webAudioPreviewBus.unlock();
@@ -1263,7 +1359,7 @@ export default function App() {
           setIsPlaying(true);
           flashToast(`Reverse ${Math.abs(nextR)}× (J)`);
         }
-      } else if (key === "l") {
+      } else if (!mod && !e.altKey && key === "l") {
         // Premiere/FCP/DaVinci J-K-L variable-speed forward shuttle (1× → 2× → 4×)
         e.preventDefault();
         webAudioPreviewBus.unlock();
@@ -1315,6 +1411,10 @@ export default function App() {
         if (selectedClipId && project && activeBaseTimeline) {
           const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
           if (targetClip) {
+            if (isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
+              flashToast(`Track V${targetClip.track} is locked — unlock header to mute`);
+              return;
+            }
             const nextVol = targetClip.volume > 0.05 ? 0 : 0.85;
             void persistProject({
               ...project,
@@ -1336,6 +1436,11 @@ export default function App() {
         flashToast(nowMuted ? "Preview muted (M)" : "Preview unmuted (M)");
       } else if (!mod && (e.key === "[" || e.key === "]") && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
+        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+        if (targetClip && isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
+          flashToast(`Track V${targetClip.track} is locked — unlock header to trim`);
+          return;
+        }
         const delta = e.key === "[" ? -0.2 : 0.2;
         void persistProject({
           ...project,
@@ -1414,7 +1519,10 @@ export default function App() {
     handleUndo,
     handleRedo,
     handleSplitAtPlayhead,
+    handleDetachAudio,
+    focusComposerWithContext,
     handleUserSeek,
+    layoutMode,
     activeBaseTimeline,
     selectedClipId,
     project,
@@ -1498,6 +1606,8 @@ export default function App() {
         height: dims.height,
         fps: eff.studio.defaultFps,
       });
+      resetProjectSessionState(proj.project_dir);
+      projectRef.current = proj;
       setProject(proj);
       setLastActiveProjectDir(proj.project_dir);
       try {
@@ -1506,9 +1616,6 @@ export default function App() {
         // ignore
       }
       setStudioView("editor");
-      setCurrentTime(0);
-      setSelectedClipId(null);
-      projectHistory.resetHistory(proj.project_dir);
       setAvailableProjects((prev) => [
         {
           name: proj.name,
@@ -1525,7 +1632,6 @@ export default function App() {
         },
         ...prev.filter((p) => p.projectDir !== proj.project_dir),
       ]);
-      setMessages([]);
       flashToast(`Created "${proj.name}"`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1554,6 +1660,8 @@ export default function App() {
         height: dims.height,
         fps: eff.studio.defaultFps,
       });
+      resetProjectSessionState(proj.project_dir);
+      projectRef.current = proj;
       setProject(proj);
       setLastActiveProjectDir(proj.project_dir);
       try {
@@ -1562,7 +1670,6 @@ export default function App() {
         // ignore
       }
       setStudioView("editor");
-      setCurrentTime(0);
       refreshAvailableProjects();
       const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
       const culled = proj.assets.filter((a) => a.kind !== "audio" && a.signals.culled).length;
@@ -4286,15 +4393,8 @@ export default function App() {
       setStudioView("editor");
       return;
     }
-    abortRef.current?.abort();
     setOpeningProjectDir(dir);
-    setIsPlaying(false);
-    setPlaybackRate(1);
-    setCurrentTime(0);
-    setQueuedPrompts([]);
-    projectHistory.resetHistory(dir);
-    setSelectedClipId(null);
-    setVlmCritique(null);
+    resetProjectSessionState(dir);
     try {
       const loaded = await loadProject(dir);
       const normalized = normalizeProjectDetachedAudioTracks(loaded);
@@ -4382,7 +4482,7 @@ export default function App() {
     }
   });
   const stableCreateBlankProject = useStableCallback(
-    () => void handleCreateBlankProject("Untitled Cut").catch(() => {})
+    () => handleCreateBlankProject("Untitled Cut").catch(() => {})
   );
   const stableSwitchBranch = useStableCallback((b: string) => {
     const cur = projectRef.current;
@@ -5035,7 +5135,7 @@ export default function App() {
       ref={previewCanvasRef}
       timeline={displayTimeline}
       beforeTimeline={activeBaseTimeline}
-      assets={project?.assets ?? []}
+      assets={projectAssets}
       currentTime={currentTime}
       isPlaying={isPlaying}
       playbackRate={playbackRate}
@@ -5222,7 +5322,7 @@ export default function App() {
     >
       <TimelinePanel
       timeline={displayTimeline}
-      assets={project?.assets ?? []}
+      assets={projectAssets}
       pendingDiff={project?.pending_diff ?? null}
       agentBusy={busy}
       lintReport={project?.lint_report ?? null}
@@ -5343,16 +5443,19 @@ export default function App() {
       onDuplicateClip={(clipId: string) =>
         void updateActiveTimeline((tl) => duplicateClipInTimeline(tl, clipId))
       }
-      onReorderV1Clip={(draggedId: string, targetId: string) =>
+      onReorderV1Clip={(draggedId: string, targetId: string, side: "before" | "after") =>
         void updateActiveTimeline((tl) => {
+          if (isTrackLocked(tl, "V1")) return tl;
           const v1 = tl.video_clips
             .filter((c) => c.track === 1)
             .sort((a, b) => a.timeline_start - b.timeline_start);
           const fromIdx = v1.findIndex((c) => c.id === draggedId);
           const toIdx = v1.findIndex((c) => c.id === targetId);
           if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return tl;
+          const adj = fromIdx < toIdx ? toIdx - 1 : toIdx;
+          const insertAt = side === "after" ? adj + 1 : adj;
           const [moved] = v1.splice(fromIdx, 1);
-          v1.splice(toIdx, 0, moved!);
+          v1.splice(insertAt, 0, moved!);
           const other = tl.video_clips.filter((c) => c.track !== 1);
           return repackV1Timeline({ ...tl, video_clips: [...v1, ...other] }, true);
         })
@@ -5472,15 +5575,29 @@ export default function App() {
       }}
       onPasteClipAttributes={(clipIds) => {
         if (!activeBaseTimeline) return;
-        const applied = clipAttrs.applyToTimeline(activeBaseTimeline, clipIds);
+        const unlockedIds = clipIds.filter((id) => {
+          const c = activeBaseTimeline.video_clips.find((v) => v.id === id);
+          return c && !isTrackLocked(activeBaseTimeline, `V${c.track}`);
+        });
+        const lockedSkipped = clipIds.length - unlockedIds.length;
+        if (unlockedIds.length === 0) {
+          flashToast("Target track is locked — unlock track header to paste look");
+          return;
+        }
+        const applied = clipAttrs.applyToTimeline(activeBaseTimeline, unlockedIds);
         if (!applied) return;
         void updateActiveTimeline((tl) => {
-          const res = clipAttrs.applyToTimeline(tl, clipIds);
+          const res = clipAttrs.applyToTimeline(tl, unlockedIds);
           return res ? res.next : tl;
         });
-        flashToast(`Pasted clip attributes onto ${applied.count} clip${applied.count === 1 ? "" : "s"}`);
+        const skippedNote = lockedSkipped > 0 ? ` (${lockedSkipped} locked skipped)` : "";
+        flashToast(
+          `Pasted clip attributes onto ${applied.count} clip${applied.count === 1 ? "" : "s"}${skippedNote}`
+        );
       }}
-      onSplitAtPlayhead={handleSplitAtPlayhead}
+      onSplitAtPlayhead={() => {
+        void handleSplitAtPlayhead();
+      }}
       onDetachAudio={(clipId) => handleDetachAudio(clipId)}
       onMoveClip={(clipId, dir) =>
         void updateActiveTimeline((tl) => {
@@ -5623,24 +5740,7 @@ export default function App() {
         }
       }}
       onDuplicateOverlay={(overlayId: string) => {
-        const dupId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        void updateActiveTimeline((tl) => {
-          const src = tl.overlays.find((o) => o.id === overlayId);
-          if (!src) return tl;
-          return {
-            ...tl,
-            overlays: [
-              ...tl.overlays,
-              {
-                ...src,
-                id: dupId,
-                timeline_start: Math.round((src.timeline_start + Math.min(1.5, src.duration)) * 10) / 10,
-              },
-            ],
-          };
-        });
-        window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: dupId }));
-        flashToast("Duplicated graphic (⌘D)");
+        void handleDuplicateOverlay(overlayId);
       }}
       onUpdateOverlay={(ov: OverlayClip) =>
         void updateActiveTimeline((tl) => ({
@@ -5949,6 +6049,8 @@ export default function App() {
             (curTl.video_clips.length > 0 || curTl.overlays.length > 0))
         ) {
           stableOpenExport();
+        } else if ((curProj?.pending_diff?.hunks?.length ?? 0) > 0) {
+          flashToast("Accept pending AI changes first to export");
         } else {
           flashToast("Add clips or graphics to the timeline before exporting");
         }
@@ -5968,31 +6070,36 @@ export default function App() {
         }
         break;
       case "menu.inline_edit":
-        if (layoutMode === "medium") selectMediumRightTab("agent");
-        else if (layoutMode === "compact") selectCompactTab("agent");
-        requestAnimationFrame(() => {
-          window.dispatchEvent(new CustomEvent("openvideo:focus-composer"));
-        });
+        focusComposerWithContext();
         break;
       case "menu.split_clip": {
-        const didSplit = handleSplitAtPlayhead();
-        flashToast(
-          didSplit
-            ? `Split clip at ${currentTimeRef.current.toFixed(1)}s`
-            : "Move playhead inside a clip to split"
-        );
+        const splitStatus = handleSplitAtPlayhead();
+        if (splitStatus === "split") {
+          flashToast(`Split clip at ${currentTimeRef.current.toFixed(1)}s`);
+        } else if (splitStatus === "none") {
+          flashToast("Move playhead inside a clip to split");
+        }
         break;
       }
       case "menu.duplicate_clip":
         if (selectedClipId && curProj && curTl) {
+          const targetClip = curTl.video_clips.find((c) => c.id === selectedClipId);
+          if (targetClip && isTrackLocked(curTl, `V${targetClip.track}`)) {
+            flashToast(`Track V${targetClip.track} is locked — unlock header to duplicate`);
+            break;
+          }
           const duped = duplicateClipInTimeline(curTl, selectedClipId);
           void persistProject({
             ...curProj,
             branches: { ...curProj.branches, [curProj.active_branch]: duped },
           });
           flashToast("Duplicated clip (⌘D)");
+        } else if (selectedOverlayIdRef.current && curProj && curTl) {
+          if (!handleDuplicateOverlay(selectedOverlayIdRef.current)) {
+            flashToast("Select a clip or graphic on the timeline to duplicate");
+          }
         } else {
-          flashToast("Select a clip on the timeline to duplicate");
+          flashToast("Select a clip or graphic on the timeline to duplicate");
         }
         break;
       case "menu.add_graphic":
@@ -6121,6 +6228,8 @@ export default function App() {
           projectDir={project?.project_dir ?? null}
           onConnectorsChange={setConnectors}
           onImportedProject={(nextProj, summary) => {
+            resetProjectSessionState(nextProj.project_dir);
+            projectRef.current = nextProj;
             setProject(nextProj);
             setStudioView("editor");
             refreshAvailableProjects();
@@ -6199,21 +6308,31 @@ export default function App() {
       </div>
     ) : null;
 
-  const topBarExportStatus: TopBarExportStatus | null =
-    exportJob.busy && exportJob.projectDir === project?.project_dir
-      ? {
-          busy: true,
-          percent: Math.max(0, Math.min(100, Math.round(exportJob.liveProgress?.percent ?? 0))),
-          ready: false,
-          stage: exportJob.liveProgress?.stage,
-        }
-      : exportJob.renderedPath && exportJob.projectDir === project?.project_dir
-      ? {
-          busy: false,
-          percent: 100,
-          ready: true,
-        }
-      : null;
+  const topBarExportStatus = useMemo<TopBarExportStatus | null>(() => {
+    if (exportJob.busy && exportJob.projectDir === project?.project_dir) {
+      return {
+        busy: true,
+        percent: Math.max(0, Math.min(100, Math.round(exportJob.liveProgress?.percent ?? 0))),
+        ready: false,
+        stage: exportJob.liveProgress?.stage,
+      };
+    }
+    if (exportJob.renderedPath && exportJob.projectDir === project?.project_dir) {
+      return {
+        busy: false,
+        percent: 100,
+        ready: true,
+      };
+    }
+    return null;
+  }, [
+    exportJob.busy,
+    exportJob.projectDir,
+    exportJob.liveProgress?.percent,
+    exportJob.liveProgress?.stage,
+    exportJob.renderedPath,
+    project?.project_dir,
+  ]);
 
   if (studioView === "gallery") {
     return (

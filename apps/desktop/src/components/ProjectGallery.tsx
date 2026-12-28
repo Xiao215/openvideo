@@ -32,7 +32,7 @@ interface ProjectGalleryProps {
   aiModel: string;
   updateState?: AppUpdateState;
   onOpenProject: (projectDir: string) => void;
-  onCreateBlankProject: () => void;
+  onCreateBlankProject: () => Promise<void> | void;
   onOpenFolder: () => void;
   onRenameProject: (projectDir: string, nextName: string) => Promise<void> | void;
   onDuplicateProject: (projectDir: string) => Promise<void> | void;
@@ -103,12 +103,37 @@ export const ProjectGallery = memo(function ProjectGallery({
   const [menuDir, setMenuDir] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [duplicatingDir, setDuplicatingDir] = useState<string | null>(null);
   const [renamingDir, setRenamingDir] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const deleteDialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(Boolean(deleteTarget), deleteDialogRef);
+
+  const isBusyAction = creatingProject || Boolean(duplicatingDir) || Boolean(openingProjectDir);
+
+  const handleCreateProject = async () => {
+    if (isBusyAction) return;
+    setCreatingProject(true);
+    try {
+      await onCreateBlankProject();
+    } finally {
+      setCreatingProject(false);
+    }
+  };
+
+  const handleDuplicateProject = async (projectDir: string) => {
+    if (isBusyAction) return;
+    setMenuDir(null);
+    setDuplicatingDir(projectDir);
+    try {
+      await onDuplicateProject(projectDir);
+    } finally {
+      setDuplicatingDir(null);
+    }
+  };
 
   useEffect(() => {
     setBrokenThumbs({});
@@ -269,8 +294,10 @@ export const ProjectGallery = memo(function ProjectGallery({
           <div className="pg-toolbar">
             <div className="pg-title-group">
               <h1 className="pg-title">Projects</h1>
-              <span className="pg-count-pill">
-                {projects.length} {projects.length === 1 ? "project" : "projects"}
+              <span className="pg-count-pill" data-testid="pg-count-pill">
+                {query.trim()
+                  ? `${filteredProjects.length} of ${projects.length}`
+                  : `${projects.length} ${projects.length === 1 ? "project" : "projects"}`}
               </span>
             </div>
 
@@ -321,11 +348,12 @@ export const ProjectGallery = memo(function ProjectGallery({
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                onClick={onCreateBlankProject}
+                disabled={isBusyAction}
+                onClick={() => void handleCreateProject()}
                 data-testid="gallery-new-project-btn"
               >
-                <Plus size={14} />
-                <span>New Project</span>
+                {creatingProject ? <Loader2 size={13} className="spin" /> : <Plus size={14} />}
+                <span>{creatingProject ? "Creating…" : "New Project"}</span>
               </button>
             </div>
           </div>
@@ -341,13 +369,20 @@ export const ProjectGallery = memo(function ProjectGallery({
                 <button
                   type="button"
                   className="pg-card pg-card-new"
-                  onClick={onCreateBlankProject}
+                  disabled={isBusyAction}
+                  onClick={() => void handleCreateProject()}
                   data-testid="gallery-new-project-tile"
                 >
                   <div className="pg-new-icon">
-                    <Plus size={22} strokeWidth={2.2} />
+                    {creatingProject ? (
+                      <Loader2 size={20} className="spin" />
+                    ) : (
+                      <Plus size={22} strokeWidth={2.2} />
+                    )}
                   </div>
-                  <div className="pg-new-title">Create New Project</div>
+                  <div className="pg-new-title">
+                    {creatingProject ? "Creating Project…" : "Create New Project"}
+                  </div>
                   <div className="pg-new-sub">Start with a blank 16:9 or 9:16 timeline</div>
                 </button>
               )}
@@ -356,6 +391,7 @@ export const ProjectGallery = memo(function ProjectGallery({
                 const isMenuOpen = menuDir === p.projectDir;
                 const isRenaming = renamingDir === p.projectDir;
                 const isOpening = openingProjectDir === p.projectDir;
+                const isDuplicating = duplicatingDir === p.projectDir;
                 const isLastActive = activeProjectDir === p.projectDir;
                 const showThumb = Boolean(p.thumbPath) && !brokenThumbs[p.projectDir];
                 const clipCount = p.clipCount ?? 0;
@@ -363,7 +399,7 @@ export const ProjectGallery = memo(function ProjectGallery({
                 return (
                   <div
                     key={p.projectDir}
-                    className={`pg-card${isLastActive ? " is-recent-active" : ""}${isMenuOpen ? " menu-open" : ""}`}
+                    className={`pg-card${isLastActive ? " is-recent-active" : ""}${isMenuOpen ? " menu-open" : ""}${isOpening ? " is-opening" : ""}`}
                     data-testid="project-gallery-card"
                     data-project-name={p.name}
                   >
@@ -456,13 +492,11 @@ export const ProjectGallery = memo(function ProjectGallery({
                           type="button"
                           className="pg-menu-item"
                           role="menuitem"
-                          onClick={() => {
-                            setMenuDir(null);
-                            void onDuplicateProject(p.projectDir);
-                          }}
+                          disabled={isBusyAction}
+                          onClick={() => void handleDuplicateProject(p.projectDir)}
                         >
-                          <Copy size={12} />
-                          <span>Duplicate</span>
+                          {isDuplicating ? <Loader2 size={12} className="spin" /> : <Copy size={12} />}
+                          <span>{isDuplicating ? "Duplicating…" : "Duplicate"}</span>
                         </button>
 
                         <div className="pg-menu-sep" />

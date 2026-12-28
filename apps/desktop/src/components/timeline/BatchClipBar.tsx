@@ -32,9 +32,17 @@ export function BatchClipBar({
     (c) => !timeline?.track_states?.[`V${c.track}`]?.locked
   );
   const unlockedIds = unlockedClips.map((c) => c.id);
+  const lockedCount = selectedClips.length - unlockedIds.length;
 
   const applyPatch = (patch: Partial<VideoClip>, toastMsg: string) => {
-    if (unlockedIds.length === 0) return;
+    if (unlockedIds.length === 0) {
+      window.dispatchEvent(
+        new CustomEvent("cutgraph:toast", {
+          detail: "All selected clips are on locked tracks — unlock track header to edit",
+        })
+      );
+      return;
+    }
     if (onBatchUpdateClips) {
       onBatchUpdateClips(unlockedIds, patch);
     } else {
@@ -42,7 +50,8 @@ export function BatchClipBar({
         onUpdateClip({ ...c, ...patch });
       }
     }
-    window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: toastMsg }));
+    const suffix = lockedCount > 0 ? ` (${lockedCount} locked skipped)` : "";
+    window.dispatchEvent(new CustomEvent("cutgraph:toast", { detail: `${toastMsg}${suffix}` }));
   };
 
   return (
@@ -53,14 +62,24 @@ export function BatchClipBar({
       <button
         type="button"
         className="btn btn-sm"
-        onClick={() => applyPatch({ volume: 0 }, `Muted ${unlockedIds.length} clips`)}
+        onClick={() =>
+          applyPatch(
+            { volume: 0 },
+            `Muted ${unlockedIds.length} clip${unlockedIds.length === 1 ? "" : "s"}`
+          )
+        }
       >
         Mute All
       </button>
       <button
         type="button"
         className="btn btn-sm"
-        onClick={() => applyPatch({ volume: 1 }, `Unmuted ${unlockedIds.length} clips`)}
+        onClick={() =>
+          applyPatch(
+            { volume: 1 },
+            `Unmuted ${unlockedIds.length} clip${unlockedIds.length === 1 ? "" : "s"}`
+          )
+        }
       >
         Unmute All
       </button>
@@ -71,7 +90,7 @@ export function BatchClipBar({
           const allStabilized = unlockedClips.every((c) => Boolean(c.stabilize));
           applyPatch(
             { stabilize: !allStabilized },
-            `${!allStabilized ? "Enabled" : "Disabled"} stabilization on ${unlockedIds.length} clips`
+            `${!allStabilized ? "Enabled" : "Disabled"} stabilization on ${unlockedIds.length} clip${unlockedIds.length === 1 ? "" : "s"}`
           );
         }}
       >
@@ -102,17 +121,40 @@ export function BatchClipBar({
       <button
         type="button"
         className="btn btn-red btn-sm"
+        disabled={unlockedIds.length === 0}
+        title={
+          unlockedIds.length === 0
+            ? "All selected clips are on locked tracks"
+            : lockedCount > 0
+            ? `Delete ${unlockedIds.length} unlocked clip${unlockedIds.length === 1 ? "" : "s"} (${lockedCount} locked will be skipped)`
+            : `Delete ${unlockedIds.length} selected clip${unlockedIds.length === 1 ? "" : "s"}`
+        }
         onClick={() => {
-          if (unlockedIds.length === 0) return;
+          if (unlockedIds.length === 0) {
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail: "All selected clips are on locked tracks — unlock track header to delete",
+              })
+            );
+            return;
+          }
           if (onBatchDeleteClips) {
             onBatchDeleteClips(unlockedIds);
           } else {
             for (const id of unlockedIds) onDeleteClip(id);
           }
+          if (lockedCount > 0) {
+            window.dispatchEvent(
+              new CustomEvent("cutgraph:toast", {
+                detail: `Removed ${unlockedIds.length} clip${unlockedIds.length === 1 ? "" : "s"} (${lockedCount} locked skipped)`,
+              })
+            );
+          }
           onClearSelection();
         }}
+        data-testid="batch-delete-clips-btn"
       >
-        <Trash2 size={11} /> Delete ({selectedClips.length})
+        <Trash2 size={11} /> Delete ({unlockedIds.length})
       </button>
       <button
         type="button"
