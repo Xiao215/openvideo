@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -6,6 +6,7 @@ import {
   Copy,
   Film,
   Layers,
+  Lock,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
@@ -21,6 +22,7 @@ import {
   buildSpeedRampSpec,
   compileMotionTemplateToCode,
   isMotionTemplateId,
+  repackV1Timeline,
   type AudioClip,
   type LutPreset,
   type MediaAsset,
@@ -28,28 +30,76 @@ import {
   type OverlayClip,
   type OverlayKind,
   type SpeedRampPreset,
+  type Timeline,
   type TransitionKind,
   type VideoClip,
 } from "@video-editor/shared";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 
+export interface InspectorUpdateOptions {
+  coalesceKey?: string;
+}
+
 export interface InspectorPanelProps {
   selectedOverlay: OverlayClip | null;
   selectedClip: VideoClip | null;
   selectedAudio: AudioClip | null;
   assets: MediaAsset[];
-  onUpdateOverlay: (ov: OverlayClip) => void;
+  isLocked?: boolean;
+  lockedTrackKey?: string | null;
+  onUpdateOverlay: (ov: OverlayClip, opts?: InspectorUpdateOptions) => void;
   onDeleteOverlay: (id: string) => void;
   onDuplicateOverlay?: (id: string) => void;
-  onUpdateClip: (clip: VideoClip) => void;
+  onUpdateClip: (clip: VideoClip, opts?: InspectorUpdateOptions) => void;
   onDeleteClip: (id: string) => void;
   onDetachAudio?: (clipId: string) => void;
-  onUpdateAudio: (au: AudioClip) => void;
+  onUpdateAudio: (au: AudioClip, opts?: InspectorUpdateOptions) => void;
   onDeleteAudio: (id: string) => void;
   onAskAgent: (promptText: string) => void;
   onClearSelection: () => void;
 }
+
+export const INSPECTOR_TRANSITION_OPTIONS: Array<{ value: TransitionKind; label: string }> = [
+  { value: "cut", label: "Cut" },
+  { value: "crossfade", label: "Crossfade" },
+  { value: "flash_white", label: "Flash White" },
+  { value: "dip_black", label: "Dip Black" },
+  { value: "whip_pan", label: "Whip Pan" },
+  { value: "blur_dissolve", label: "Blur Dissolve" },
+  { value: "slide_left", label: "Slide Left" },
+  { value: "slide_right", label: "Slide Right" },
+  { value: "slide_up", label: "Slide Up" },
+  { value: "slide_down", label: "Slide Down" },
+  { value: "wipe_right", label: "Wipe Right" },
+  { value: "zoom_in", label: "Zoom In" },
+  { value: "circle_open", label: "Circle Open" },
+  { value: "radial", label: "Radial Sweep" },
+  { value: "pixelize", label: "Pixelize" },
+];
+
+export type InspectorSpeedOption =
+  | { value: string; label: string; kind: "constant"; speed: number }
+  | { value: `ramp:${SpeedRampPreset}`; label: string; kind: "ramp"; preset: SpeedRampPreset };
+
+export const INSPECTOR_SPEED_OPTIONS: InspectorSpeedOption[] = [
+  { value: "0.5", label: "0.5× Slow", kind: "constant", speed: 0.5 },
+  { value: "0.75", label: "0.75×", kind: "constant", speed: 0.75 },
+  { value: "1", label: "1.0× Normal", kind: "constant", speed: 1 },
+  { value: "1.5", label: "1.5×", kind: "constant", speed: 1.5 },
+  { value: "2", label: "2.0× Fast", kind: "constant", speed: 2 },
+  { value: "ramp:beat_drop", label: "Ramp: Beat Drop", kind: "ramp", preset: "beat_drop" },
+  { value: "ramp:hero_slowmo", label: "Ramp: Hero Slow-Mo", kind: "ramp", preset: "hero_slowmo" },
+  { value: "ramp:fast_in", label: "Ramp: Fast In", kind: "ramp", preset: "fast_in" },
+  { value: "ramp:fast_out", label: "Ramp: Fast Out", kind: "ramp", preset: "fast_out" },
+];
+
+const OVERLAY_ANIMATION_OPTIONS: Array<{ value: OverlayAnimation; label: string }> = [
+  { value: "fade", label: "Fade" },
+  { value: "slide_up", label: "Slide Up" },
+  { value: "pop", label: "Pop" },
+  { value: "typewriter", label: "Typewriter" },
+];
 
 const TEXT_COLOR_SWATCHES = ["#ffffff", "#f8fafc", "#111827", "#6ea8fe", "#34d399", "#fbbf24", "#f87171"];
 const ACCENT_COLOR_SWATCHES = ["#6ea8fe", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f4f4f6"];
@@ -63,11 +113,138 @@ function normalizeHex(color: string | null | undefined, fallback: string): strin
   return fallback;
 }
 
+export function parseFiniteNumber(raw: string): number | null {
+  if (raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function clampAudioFade(value: number, clipDuration: number): number {
+  const safeDur = Number.isFinite(clipDuration) ? Math.max(0, clipDuration) : 0;
+  const maxFade = Math.min(8, safeDur);
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(maxFade, value));
+}
+
+export function formatAudioTrackLabel(track: number): string {
+  if (track === 1) return "A1 Voice";
+  if (track === 2) return "A2 Music";
+  if (track === 3) return "A3 SFX";
+  return `A${track} Audio`;
+}
+
+export function computeClipTransitionPatch(
+  clip: Pick<VideoClip, "transition_sec">,
+  nextKind: TransitionKind
+): Pick<VideoClip, "transition_in" | "transition_sec"> {
+  return {
+    transition_in: nextKind,
+    transition_sec:
+      nextKind === "cut"
+        ? 0
+        : clip.transition_sec > 0.05
+        ? clip.transition_sec
+        : 0.4,
+  };
+}
+
+/**
+ * Applies a VideoClip update from InspectorPanel safely:
+ * - Refuses edits on locked tracks
+ * - Clamps V1 (and video) durations against available source duration
+ * - Rebuilds active non-custom speed_ramp specs when duration changes
+ * - Repacks V1 timeline so subsequent V1 clips ripple without gaps or overlaps
+ */
+export function applyInspectorClipUpdate(
+  tl: Timeline,
+  clip: VideoClip,
+  assets: MediaAsset[]
+): Timeline {
+  const existing = tl.video_clips.find((c) => c.id === clip.id);
+  if (!existing) return tl;
+  if (
+    tl.track_states?.[`V${existing.track}`]?.locked ||
+    tl.track_states?.[`V${clip.track}`]?.locked
+  ) {
+    return tl;
+  }
+
+  let nextClip = clip;
+  const durationChanged = Math.abs(clip.duration - existing.duration) > 1e-6;
+  if (durationChanged) {
+    const minDur = clip.track === 1 ? 0.5 : 0.3;
+    let nextDur = Number.isFinite(clip.duration) ? clip.duration : existing.duration;
+    const asset = assets.find((a) => a.id === clip.asset_id);
+    if (asset?.kind === "video" && asset.duration_sec > 0) {
+      const speed = clip.speed > 0 ? clip.speed : 1;
+      const available = (asset.duration_sec - (clip.source_in || 0)) / speed;
+      const maxAvailable = Math.max(minDur, available);
+      nextDur = Math.min(nextDur, maxAvailable);
+    }
+    nextDur = Math.max(minDur, Math.round(nextDur * 100) / 100);
+
+    const preset = clip.speed_ramp?.preset;
+    const nextSpeedRamp =
+      preset && preset !== "none" && preset !== "custom"
+        ? buildSpeedRampSpec(preset, nextDur)
+        : clip.speed_ramp;
+
+    nextClip = {
+      ...clip,
+      duration: nextDur,
+      speed_ramp: nextSpeedRamp,
+    };
+  }
+
+  const nextTimeline: Timeline = {
+    ...tl,
+    video_clips: tl.video_clips.map((c) => (c.id === clip.id ? nextClip : c)),
+  };
+
+  if (nextClip.track === 1 && durationChanged) {
+    return repackV1Timeline(nextTimeline);
+  }
+  return nextTimeline;
+}
+
+function LockedBanner({ trackKey }: { trackKey?: string | null }) {
+  return (
+    <div
+      className="inspector-section"
+      data-testid="inspector-locked-banner"
+      style={{
+        padding: "8px 10px",
+        borderRadius: 7,
+        background: "rgba(245, 182, 66, 0.08)",
+        border: "1px solid rgba(245, 182, 66, 0.28)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          fontSize: 11,
+          color: "var(--amber)",
+          lineHeight: 1.35,
+        }}
+      >
+        <Lock size={12} style={{ flexShrink: 0 }} />
+        <span>
+          Track {trackKey ?? "locked"} is locked. Unlock the track header in the timeline to edit.
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export const InspectorPanel = memo(function InspectorPanel({
   selectedOverlay,
   selectedClip,
   selectedAudio,
   assets,
+  isLocked = false,
+  lockedTrackKey = null,
   onUpdateOverlay,
   onDeleteOverlay,
   onDuplicateOverlay,
@@ -79,10 +256,15 @@ export const InspectorPanel = memo(function InspectorPanel({
   onAskAgent,
   onClearSelection,
 }: InspectorPanelProps) {
+  const idPrefix = useId();
   const [animOpen, setAnimOpen] = useState(false);
   const [codeOpen, setCodeOpen] = useState(false);
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const lutOptions = useMemo<Array<{ value: LutPreset; label: string }>>(
+    () => Object.values(LUT_PRESETS).map((l) => ({ value: l.id, label: l.label })),
+    []
+  );
 
   // ── 1. Overlay / Text / AI Motion Template Inspector ────────────────────────
   if (selectedOverlay) {
@@ -104,6 +286,19 @@ export const InspectorPanel = memo(function InspectorPanel({
         ? "glass"
         : "dark";
 
+    const updateOverlaySafe = (ov: OverlayClip, opts?: InspectorUpdateOptions) => {
+      if (isLocked) return;
+      onUpdateOverlay(ov, opts);
+    };
+
+    const fontSizeId = `${idPrefix}-ov-font-size`;
+    const textColorId = `${idPrefix}-ov-text-color`;
+    const accentColorId = `${idPrefix}-ov-accent-color`;
+    const posXId = `${idPrefix}-ov-x`;
+    const posYId = `${idPrefix}-ov-y`;
+    const startId = `${idPrefix}-ov-start`;
+    const durationId = `${idPrefix}-ov-duration`;
+
     return (
       <aside className="inspector-panel" data-testid="studio-inspector-panel">
         <div className="inspector-header">
@@ -111,15 +306,24 @@ export const InspectorPanel = memo(function InspectorPanel({
             {isCustomCanvas ? <Layers size={13} /> : <Type size={13} />}
             <span>{headerTitle}</span>
             <span className="inspector-id-chip">{selectedOverlay.id.slice(0, 12)}</span>
+            {isLocked && (
+              <span className="inspector-locked-pill" data-testid="inspector-locked-pill">
+                <Lock size={10} />
+                {lockedTrackKey ?? "Locked"}
+              </span>
+            )}
           </div>
           <div className="inspector-header-actions">
             {onDuplicateOverlay && (
               <button
                 type="button"
                 className="icon-btn"
-                title="Duplicate overlay (⌘D)"
+                title={isLocked ? `Track ${lockedTrackKey ?? ""} locked` : "Duplicate overlay (⌘D)"}
                 aria-label="Duplicate overlay"
-                onClick={() => onDuplicateOverlay(selectedOverlay.id)}
+                disabled={isLocked}
+                onClick={() => {
+                  if (!isLocked) onDuplicateOverlay(selectedOverlay.id);
+                }}
               >
                 <Copy size={12} />
               </button>
@@ -127,9 +331,12 @@ export const InspectorPanel = memo(function InspectorPanel({
             <button
               type="button"
               className="icon-btn danger"
-              title="Delete overlay (Del)"
+              title={isLocked ? `Track ${lockedTrackKey ?? ""} locked` : "Delete overlay (Del)"}
               aria-label="Delete overlay"
-              onClick={() => onDeleteOverlay(selectedOverlay.id)}
+              disabled={isLocked}
+              onClick={() => {
+                if (!isLocked) onDeleteOverlay(selectedOverlay.id);
+              }}
             >
               <Trash2 size={12} />
             </button>
@@ -146,79 +353,117 @@ export const InspectorPanel = memo(function InspectorPanel({
         </div>
 
         <div className="inspector-scroll">
+          {isLocked && <LockedBanner trackKey={lockedTrackKey} />}
+
           {/* A. Typed AI Motion Template structured properties */}
           {templateId && templateDef && (() => {
             const curProps = {
               ...templateDef.defaultProps,
               ...(selectedOverlay.template_props ?? {}),
             };
-            const patchProp = (key: string, val: unknown) => {
+            const patchProp = (key: string, val: unknown, coalesceKey?: string) => {
               const nextProps = { ...curProps, [key]: val };
-              onUpdateOverlay({
-                ...selectedOverlay,
-                text:
-                  key === "title" || key === "headline" || key === "label"
-                    ? String(val || selectedOverlay.text).slice(0, 80)
-                    : selectedOverlay.text,
-                template_props: nextProps,
-                render_code: compileMotionTemplateToCode(templateId, nextProps),
-              });
+              updateOverlaySafe(
+                {
+                  ...selectedOverlay,
+                  text:
+                    key === "title" || key === "headline" || key === "label"
+                      ? String(val || selectedOverlay.text).slice(0, 80)
+                      : selectedOverlay.text,
+                  template_props: nextProps,
+                  render_code: compileMotionTemplateToCode(templateId, nextProps),
+                },
+                coalesceKey ? { coalesceKey } : undefined
+              );
             };
             return (
               <section className="inspector-section" data-testid="inspector-template-props">
                 <div className="inspector-section-title">Template Properties</div>
                 <div className="inspector-fields">
-                  {templateDef.fields.map((f) => (
-                    <div className="inspector-field" key={f.key}>
-                      <label className="inspector-label">{f.label}</label>
-                      {f.type === "boolean" ? (
-                        <StudioSwitch
-                          checked={Boolean(curProps[f.key])}
-                          onChange={() => patchProp(f.key, !curProps[f.key])}
-                          ariaLabel={f.label}
-                        />
-                      ) : f.type === "select" && f.options ? (
-                        <StudioSelect
-                          ariaLabel={f.label}
-                          value={String(curProps[f.key] ?? f.options[0]!.value)}
-                          options={f.options}
-                          onChange={(nv) => patchProp(f.key, nv)}
-                        />
-                      ) : f.type === "number" ? (
-                        <input
-                          type="number"
-                          className="inspector-input"
-                          min={f.min}
-                          max={f.max}
-                          step={f.step ?? 1}
-                          value={Number(curProps[f.key] ?? 0)}
-                          onChange={(e) => patchProp(f.key, Number(e.target.value))}
-                        />
-                      ) : f.type === "color" ? (
-                        <div className="inspector-color-row">
-                          <input
-                            type="color"
-                            className="inspector-color-picker"
-                            value={normalizeHex(String(curProps[f.key] || ""), "#6ea8fe")}
-                            onChange={(e) => patchProp(f.key, e.target.value)}
+                  {templateDef.fields.map((f) => {
+                    const fieldId = `${idPrefix}-tpl-${f.key}`;
+                    const fieldCoalesceKey = `overlay:${selectedOverlay.id}:tpl:${f.key}`;
+                    return (
+                      <div className="inspector-field" key={f.key}>
+                        <label
+                          className="inspector-label"
+                          htmlFor={
+                            f.type === "number" || f.type === "color" || f.type === "text"
+                              ? fieldId
+                              : undefined
+                          }
+                        >
+                          {f.label}
+                        </label>
+                        {f.type === "boolean" ? (
+                          <StudioSwitch
+                            checked={Boolean(curProps[f.key])}
+                            onChange={() => patchProp(f.key, !curProps[f.key])}
+                            ariaLabel={f.label}
+                            disabled={isLocked}
                           />
+                        ) : f.type === "select" && f.options ? (
+                          <StudioSelect
+                            ariaLabel={f.label}
+                            value={String(curProps[f.key] ?? f.options[0]!.value)}
+                            options={f.options}
+                            disabled={isLocked}
+                            onChange={(nv) => patchProp(f.key, nv)}
+                          />
+                        ) : f.type === "number" ? (
                           <input
+                            id={fieldId}
+                            type="number"
+                            className="inspector-input"
+                            aria-label={f.label}
+                            min={f.min}
+                            max={f.max}
+                            step={f.step ?? 1}
+                            disabled={isLocked}
+                            value={Number(curProps[f.key] ?? 0)}
+                            onChange={(e) => {
+                              const parsed = parseFiniteNumber(e.target.value);
+                              if (parsed === null) return;
+                              let clamped = parsed;
+                              if (typeof f.min === "number") clamped = Math.max(f.min, clamped);
+                              if (typeof f.max === "number") clamped = Math.min(f.max, clamped);
+                              patchProp(f.key, clamped, fieldCoalesceKey);
+                            }}
+                          />
+                        ) : f.type === "color" ? (
+                          <div className="inspector-color-row">
+                            <input
+                              type="color"
+                              className="inspector-color-picker"
+                              aria-label={`${f.label} color picker`}
+                              disabled={isLocked}
+                              value={normalizeHex(String(curProps[f.key] || ""), "#6ea8fe")}
+                              onChange={(e) => patchProp(f.key, e.target.value, fieldCoalesceKey)}
+                            />
+                            <input
+                              id={fieldId}
+                              type="text"
+                              className="inspector-input mono"
+                              aria-label={`${f.label} hex value`}
+                              disabled={isLocked}
+                              value={String(curProps[f.key] ?? "")}
+                              onChange={(e) => patchProp(f.key, e.target.value, fieldCoalesceKey)}
+                            />
+                          </div>
+                        ) : (
+                          <input
+                            id={fieldId}
                             type="text"
-                            className="inspector-input mono"
+                            className="inspector-input"
+                            aria-label={f.label}
+                            disabled={isLocked}
                             value={String(curProps[f.key] ?? "")}
-                            onChange={(e) => patchProp(f.key, e.target.value)}
+                            onChange={(e) => patchProp(f.key, e.target.value, fieldCoalesceKey)}
                           />
-                        </div>
-                      ) : (
-                        <input
-                          type="text"
-                          className="inspector-input"
-                          value={String(curProps[f.key] ?? "")}
-                          onChange={(e) => patchProp(f.key, e.target.value)}
-                        />
-                      )}
-                    </div>
-                  ))}
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             );
@@ -234,9 +479,13 @@ export const InspectorPanel = memo(function InspectorPanel({
                   rows={2}
                   aria-label="Overlay text"
                   placeholder="Type your text…"
+                  disabled={isLocked}
                   value={selectedOverlay.text}
                   onChange={(e) =>
-                    onUpdateOverlay({ ...selectedOverlay, text: e.target.value })
+                    updateOverlaySafe(
+                      { ...selectedOverlay, text: e.target.value },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:text` }
+                    )
                   }
                   data-testid="inspector-text-input"
                 />
@@ -245,12 +494,16 @@ export const InspectorPanel = memo(function InspectorPanel({
                   className="inspector-input"
                   aria-label="Subtitle"
                   placeholder="Optional subtitle…"
+                  disabled={isLocked}
                   value={selectedOverlay.subtext ?? ""}
                   onChange={(e) =>
-                    onUpdateOverlay({
-                      ...selectedOverlay,
-                      subtext: e.target.value || null,
-                    })
+                    updateOverlaySafe(
+                      {
+                        ...selectedOverlay,
+                        subtext: e.target.value || null,
+                      },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:subtext` }
+                    )
                   }
                 />
                 <div className="inspector-hint">
@@ -263,97 +516,132 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <div className="inspector-fields">
                   <div className="inspector-field">
                     <div className="inspector-row-between">
-                      <label className="inspector-label">Size</label>
+                      <label className="inspector-label" htmlFor={fontSizeId}>
+                        Size
+                      </label>
                       <span className="inspector-value-mono">
                         {Math.round(selectedOverlay.font_size || 52)}px
                       </span>
                     </div>
                     <input
+                      id={fontSizeId}
                       type="range"
                       className="inspector-slider"
                       aria-label="Font size"
                       min={18}
                       max={140}
                       step={1}
+                      disabled={isLocked}
                       value={Math.round(selectedOverlay.font_size || 52)}
-                      onChange={(e) =>
-                        onUpdateOverlay({
-                          ...selectedOverlay,
-                          font_size: Number(e.target.value),
-                        })
-                      }
+                      onChange={(e) => {
+                        const parsed = parseFiniteNumber(e.target.value);
+                        if (parsed === null) return;
+                        updateOverlaySafe(
+                          {
+                            ...selectedOverlay,
+                            font_size: Math.max(18, Math.min(140, parsed)),
+                          },
+                          { coalesceKey: `overlay:${selectedOverlay.id}:font_size` }
+                        );
+                      }}
                       data-testid="inspector-font-size-slider"
                     />
                   </div>
 
                   <div className="inspector-field">
-                    <label className="inspector-label">Text Color</label>
+                    <label className="inspector-label" htmlFor={textColorId}>
+                      Text Color
+                    </label>
                     <div className="inspector-color-row">
                       <input
+                        id={textColorId}
                         type="color"
                         aria-label="Text color picker"
                         className="inspector-color-picker"
+                        disabled={isLocked}
                         value={normalizeHex(selectedOverlay.color, "#ffffff")}
                         onChange={(e) =>
-                          onUpdateOverlay({ ...selectedOverlay, color: e.target.value })
+                          updateOverlaySafe(
+                            { ...selectedOverlay, color: e.target.value },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:color` }
+                          )
                         }
                       />
                       <div className="inspector-swatches">
-                        {TEXT_COLOR_SWATCHES.map((hex) => (
-                          <button
-                            key={hex}
-                            type="button"
-                            className={`inspector-swatch ${
-                              normalizeHex(selectedOverlay.color, "#ffffff").toLowerCase() === hex
-                                ? "active"
-                                : ""
-                            }`}
-                            style={{ background: hex }}
-                            aria-label={`Set text color ${hex}`}
-                            onClick={() => onUpdateOverlay({ ...selectedOverlay, color: hex })}
-                          />
-                        ))}
+                        {TEXT_COLOR_SWATCHES.map((hex) => {
+                          const active =
+                            normalizeHex(selectedOverlay.color, "#ffffff").toLowerCase() === hex;
+                          return (
+                            <button
+                              key={hex}
+                              type="button"
+                              className={`inspector-swatch ${active ? "active" : ""}`}
+                              style={{ background: hex }}
+                              aria-label={`Set text color ${hex}`}
+                              aria-pressed={active}
+                              disabled={isLocked}
+                              onClick={() =>
+                                updateOverlaySafe({ ...selectedOverlay, color: hex })
+                              }
+                            />
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
 
                   <div className="inspector-field">
-                    <label className="inspector-label">Accent</label>
+                    <label className="inspector-label" htmlFor={accentColorId}>
+                      Accent
+                    </label>
                     <div className="inspector-color-row">
                       <input
+                        id={accentColorId}
                         type="color"
                         aria-label="Accent color picker"
                         className="inspector-color-picker"
+                        disabled={isLocked}
                         value={normalizeHex(selectedOverlay.accent_color, "#6ea8fe")}
                         onChange={(e) =>
-                          onUpdateOverlay({ ...selectedOverlay, accent_color: e.target.value })
+                          updateOverlaySafe(
+                            { ...selectedOverlay, accent_color: e.target.value },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:accent_color` }
+                          )
                         }
                       />
                       <div className="inspector-swatches">
-                        {ACCENT_COLOR_SWATCHES.map((hex) => (
-                          <button
-                            key={hex}
-                            type="button"
-                            className={`inspector-swatch ${
-                              normalizeHex(selectedOverlay.accent_color, "#6ea8fe").toLowerCase() ===
-                              hex
-                                ? "active"
-                                : ""
-                            }`}
-                            style={{ background: hex }}
-                            aria-label={`Set accent color ${hex}`}
-                            onClick={() =>
-                              onUpdateOverlay({ ...selectedOverlay, accent_color: hex })
-                            }
-                          />
-                        ))}
+                        {ACCENT_COLOR_SWATCHES.map((hex) => {
+                          const active =
+                            normalizeHex(selectedOverlay.accent_color, "#6ea8fe").toLowerCase() ===
+                            hex;
+                          return (
+                            <button
+                              key={hex}
+                              type="button"
+                              className={`inspector-swatch ${active ? "active" : ""}`}
+                              style={{ background: hex }}
+                              aria-label={`Set accent color ${hex}`}
+                              aria-pressed={active}
+                              disabled={isLocked}
+                              onClick={() =>
+                                updateOverlaySafe({ ...selectedOverlay, accent_color: hex })
+                              }
+                            />
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
 
                   <div className="inspector-field">
-                    <label className="inspector-label">Backdrop</label>
-                    <div className="inspector-seg">
+                    <span className="inspector-label" id={`${idPrefix}-backdrop-label`}>
+                      Backdrop
+                    </span>
+                    <div
+                      className="inspector-seg"
+                      role="group"
+                      aria-labelledby={`${idPrefix}-backdrop-label`}
+                    >
                       {(
                         [
                           ["none", "None", "transparent"],
@@ -365,8 +653,10 @@ export const InspectorPanel = memo(function InspectorPanel({
                           key={id}
                           type="button"
                           className={bgMode === id ? "active" : ""}
+                          aria-pressed={bgMode === id}
+                          disabled={isLocked}
                           onClick={() =>
-                            onUpdateOverlay({ ...selectedOverlay, bg_color: bgVal })
+                            updateOverlaySafe({ ...selectedOverlay, bg_color: bgVal })
                           }
                         >
                           {lbl}
@@ -376,8 +666,14 @@ export const InspectorPanel = memo(function InspectorPanel({
                   </div>
 
                   <div className="inspector-field">
-                    <label className="inspector-label">Layout</label>
-                    <div className="inspector-seg">
+                    <span className="inspector-label" id={`${idPrefix}-layout-label`}>
+                      Layout
+                    </span>
+                    <div
+                      className="inspector-seg"
+                      role="group"
+                      aria-labelledby={`${idPrefix}-layout-label`}
+                    >
                       {(
                         [
                           ["title", "Title"],
@@ -389,11 +685,18 @@ export const InspectorPanel = memo(function InspectorPanel({
                           key={k}
                           type="button"
                           className={selectedOverlay.kind === k ? "active" : ""}
+                          aria-pressed={selectedOverlay.kind === k}
+                          disabled={isLocked}
                           onClick={() =>
-                            onUpdateOverlay({
+                            updateOverlaySafe({
                               ...selectedOverlay,
                               kind: k,
-                              y: k === "lower_third" ? 0.82 : k === "subtitle" ? 0.88 : selectedOverlay.y,
+                              y:
+                                k === "lower_third"
+                                  ? 0.82
+                                  : k === "subtitle"
+                                  ? 0.88
+                                  : selectedOverlay.y,
                             })
                           }
                         >
@@ -415,9 +718,13 @@ export const InspectorPanel = memo(function InspectorPanel({
                 type="text"
                 className="inspector-input"
                 aria-label="Graphic label"
+                disabled={isLocked}
                 value={selectedOverlay.text}
                 onChange={(e) =>
-                  onUpdateOverlay({ ...selectedOverlay, text: e.target.value })
+                  updateOverlaySafe(
+                    { ...selectedOverlay, text: e.target.value },
+                    { coalesceKey: `overlay:${selectedOverlay.id}:text` }
+                  )
                 }
               />
             </section>
@@ -432,7 +739,8 @@ export const InspectorPanel = memo(function InspectorPanel({
               <button
                 type="button"
                 className="inspector-link-btn"
-                onClick={() => onUpdateOverlay({ ...selectedOverlay, x: 0.5, y: 0.5 })}
+                disabled={isLocked}
+                onClick={() => updateOverlaySafe({ ...selectedOverlay, x: 0.5, y: 0.5 })}
                 title="Center on canvas"
               >
                 <RotateCcw size={10} /> Center
@@ -440,69 +748,109 @@ export const InspectorPanel = memo(function InspectorPanel({
             </div>
             <div className="inspector-grid-2">
               <div className="inspector-field">
-                <label className="inspector-label">X (%)</label>
+                <label className="inspector-label" htmlFor={posXId}>
+                  X (%)
+                </label>
                 <input
+                  id={posXId}
                   type="number"
                   className="inspector-input mono"
+                  aria-label="Overlay X position percentage"
                   min={0}
                   max={100}
                   step={1}
+                  disabled={isLocked}
                   value={Math.round((selectedOverlay.x ?? 0.5) * 100)}
-                  onChange={(e) =>
-                    onUpdateOverlay({
-                      ...selectedOverlay,
-                      x: Math.max(0, Math.min(1, Number(e.target.value) / 100)),
-                    })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateOverlaySafe(
+                      {
+                        ...selectedOverlay,
+                        x: Math.max(0, Math.min(1, parsed / 100)),
+                      },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:x` }
+                    );
+                  }}
                 />
               </div>
               <div className="inspector-field">
-                <label className="inspector-label">Y (%)</label>
+                <label className="inspector-label" htmlFor={posYId}>
+                  Y (%)
+                </label>
                 <input
+                  id={posYId}
                   type="number"
                   className="inspector-input mono"
+                  aria-label="Overlay Y position percentage"
                   min={0}
                   max={100}
                   step={1}
+                  disabled={isLocked}
                   value={Math.round((selectedOverlay.y ?? 0.5) * 100)}
-                  onChange={(e) =>
-                    onUpdateOverlay({
-                      ...selectedOverlay,
-                      y: Math.max(0, Math.min(1, Number(e.target.value) / 100)),
-                    })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateOverlaySafe(
+                      {
+                        ...selectedOverlay,
+                        y: Math.max(0, Math.min(1, parsed / 100)),
+                      },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:y` }
+                    );
+                  }}
                 />
               </div>
               <div className="inspector-field">
-                <label className="inspector-label">Start (s)</label>
+                <label className="inspector-label" htmlFor={startId}>
+                  Start (s)
+                </label>
                 <input
+                  id={startId}
                   type="number"
                   className="inspector-input mono"
+                  aria-label="Overlay start time in seconds"
                   min={0}
                   step={0.1}
+                  disabled={isLocked}
                   value={Number(selectedOverlay.timeline_start.toFixed(2))}
-                  onChange={(e) =>
-                    onUpdateOverlay({
-                      ...selectedOverlay,
-                      timeline_start: Math.max(0, Number(e.target.value) || 0),
-                    })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateOverlaySafe(
+                      {
+                        ...selectedOverlay,
+                        timeline_start: Math.max(0, parsed),
+                      },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:timeline_start` }
+                    );
+                  }}
                 />
               </div>
               <div className="inspector-field">
-                <label className="inspector-label">Duration (s)</label>
+                <label className="inspector-label" htmlFor={durationId}>
+                  Duration (s)
+                </label>
                 <input
+                  id={durationId}
                   type="number"
                   className="inspector-input mono"
+                  aria-label="Overlay duration in seconds"
                   min={0.3}
                   step={0.1}
+                  disabled={isLocked}
                   value={Number(selectedOverlay.duration.toFixed(2))}
-                  onChange={(e) =>
-                    onUpdateOverlay({
-                      ...selectedOverlay,
-                      duration: Math.max(0.3, Number(e.target.value) || 0.3),
-                    })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateOverlaySafe(
+                      {
+                        ...selectedOverlay,
+                        duration: Math.max(0.3, parsed),
+                      },
+                      { coalesceKey: `overlay:${selectedOverlay.id}:duration` }
+                    );
+                  }}
                 />
               </div>
             </div>
@@ -514,6 +862,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               <button
                 type="button"
                 className="inspector-collapse-toggle"
+                aria-expanded={animOpen}
                 onClick={() => setAnimOpen((v) => !v)}
               >
                 {animOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -527,18 +876,16 @@ export const InspectorPanel = memo(function InspectorPanel({
                   <StudioSelect
                     ariaLabel="Overlay animation"
                     value={selectedOverlay.animation ?? "fade"}
-                    options={[
-                      { value: "fade", label: "Fade" },
-                      { value: "slide_up", label: "Slide Up" },
-                      { value: "pop", label: "Pop" },
-                      { value: "typewriter", label: "Typewriter" },
-                    ]}
-                    onChange={(v) =>
-                      onUpdateOverlay({
+                    options={OVERLAY_ANIMATION_OPTIONS}
+                    disabled={isLocked}
+                    onChange={(v) => {
+                      const match = OVERLAY_ANIMATION_OPTIONS.find((opt) => opt.value === v);
+                      if (!match) return;
+                      updateOverlaySafe({
                         ...selectedOverlay,
-                        animation: v as OverlayAnimation,
-                      })
-                    }
+                        animation: match.value,
+                      });
+                    }}
                   />
                 </div>
               )}
@@ -566,8 +913,9 @@ export const InspectorPanel = memo(function InspectorPanel({
                 type="button"
                 className="btn btn-sm"
                 style={{ width: "100%", justifyContent: "center", marginTop: 6 }}
+                disabled={isLocked}
                 onClick={() =>
-                  onUpdateOverlay({
+                  updateOverlaySafe({
                     ...selectedOverlay,
                     template_id: null,
                     template_props: null,
@@ -584,6 +932,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <button
                   type="button"
                   className="inspector-collapse-toggle"
+                  aria-expanded={codeOpen}
                   onClick={() => setCodeOpen((v) => !v)}
                 >
                   {codeOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -616,20 +965,38 @@ export const InspectorPanel = memo(function InspectorPanel({
         ? `ramp:${selectedClip.speed_ramp.preset}`
         : String(selectedClip.speed || 1);
 
+    const updateClipSafe = (clip: VideoClip, opts?: InspectorUpdateOptions) => {
+      if (isLocked) return;
+      onUpdateClip(clip, opts);
+    };
+
+    const clipDurId = `${idPrefix}-clip-duration`;
+    const clipOpacityId = `${idPrefix}-clip-opacity`;
+    const clipVolId = `${idPrefix}-clip-volume`;
+
     return (
       <aside className="inspector-panel" data-testid="studio-inspector-panel">
         <div className="inspector-header">
           <div className="inspector-header-title">
             <Film size={13} />
             <span>{selectedClip.label || clipAsset?.filename || "Video Clip"}</span>
+            {isLocked && (
+              <span className="inspector-locked-pill" data-testid="inspector-locked-pill">
+                <Lock size={10} />
+                {lockedTrackKey ?? `V${selectedClip.track}`}
+              </span>
+            )}
           </div>
           <div className="inspector-header-actions">
             <button
               type="button"
               className="icon-btn danger"
-              title="Delete clip"
+              title={isLocked ? `Track ${lockedTrackKey ?? `V${selectedClip.track}`} locked` : "Delete clip"}
               aria-label="Delete clip"
-              onClick={() => onDeleteClip(selectedClip.id)}
+              disabled={isLocked}
+              onClick={() => {
+                if (!isLocked) onDeleteClip(selectedClip.id);
+              }}
             >
               <Trash2 size={12} />
             </button>
@@ -646,61 +1013,66 @@ export const InspectorPanel = memo(function InspectorPanel({
         </div>
 
         <div className="inspector-scroll">
+          {isLocked && <LockedBanner trackKey={lockedTrackKey ?? `V${selectedClip.track}`} />}
+
           <section className="inspector-section">
             <div className="inspector-section-title">Timing &amp; Motion</div>
             <div className="inspector-fields">
               <div className="inspector-grid-2">
                 <div className="inspector-field">
-                  <label className="inspector-label">Start (s)</label>
+                  <span className="inspector-label">Start (s)</span>
                   <div className="inspector-static-val mono">
                     {selectedClip.timeline_start.toFixed(2)}s
                   </div>
                 </div>
                 <div className="inspector-field">
-                  <label className="inspector-label">Duration (s)</label>
+                  <label className="inspector-label" htmlFor={clipDurId}>
+                    Duration (s)
+                  </label>
                   <input
+                    id={clipDurId}
                     type="number"
                     className="inspector-input mono"
-                    min={0.3}
+                    aria-label="Clip duration in seconds"
+                    min={selectedClip.track === 1 ? 0.5 : 0.3}
                     step={0.1}
+                    disabled={isLocked}
                     value={Number(selectedClip.duration.toFixed(2))}
-                    onChange={(e) =>
-                      onUpdateClip({
-                        ...selectedClip,
-                        duration: Math.max(0.3, Number(e.target.value) || 0.3),
-                      })
-                    }
+                    onChange={(e) => {
+                      const parsed = parseFiniteNumber(e.target.value);
+                      if (parsed === null) return;
+                      updateClipSafe(
+                        {
+                          ...selectedClip,
+                          duration: Math.max(selectedClip.track === 1 ? 0.5 : 0.3, parsed),
+                        },
+                        { coalesceKey: `clip:${selectedClip.id}:duration` }
+                      );
+                    }}
                   />
                 </div>
               </div>
 
               <div className="inspector-field">
-                <label className="inspector-label">Speed / Ramp</label>
+                <span className="inspector-label">Speed / Ramp</span>
                 <StudioSelect
                   ariaLabel="Clip speed"
                   value={speedVal}
-                  options={[
-                    { value: "0.5", label: "0.5× Slow" },
-                    { value: "0.75", label: "0.75×" },
-                    { value: "1", label: "1.0× Normal" },
-                    { value: "1.5", label: "1.5×" },
-                    { value: "2", label: "2.0× Fast" },
-                    { value: "ramp:beat_drop", label: "Ramp: Beat Drop" },
-                    { value: "ramp:hero_slowmo", label: "Ramp: Hero Slow-Mo" },
-                    { value: "ramp:whip_in", label: "Ramp: Whip In" },
-                  ]}
+                  options={INSPECTOR_SPEED_OPTIONS}
+                  disabled={isLocked}
                   onChange={(v) => {
-                    if (v.startsWith("ramp:")) {
-                      const preset = v.slice(5) as SpeedRampPreset;
-                      onUpdateClip({
+                    const opt = INSPECTOR_SPEED_OPTIONS.find((o) => o.value === v);
+                    if (!opt) return;
+                    if (opt.kind === "ramp") {
+                      updateClipSafe({
                         ...selectedClip,
                         speed: 1,
-                        speed_ramp: buildSpeedRampSpec(preset, selectedClip.duration),
+                        speed_ramp: buildSpeedRampSpec(opt.preset, selectedClip.duration),
                       });
                     } else {
-                      onUpdateClip({
+                      updateClipSafe({
                         ...selectedClip,
-                        speed: Number(v) || 1,
+                        speed: opt.speed,
                         speed_ramp: null,
                       });
                     }
@@ -709,23 +1081,20 @@ export const InspectorPanel = memo(function InspectorPanel({
               </div>
 
               <div className="inspector-field">
-                <label className="inspector-label">Transition In</label>
+                <span className="inspector-label">Transition In</span>
                 <StudioSelect
                   ariaLabel="Transition in"
                   value={selectedClip.transition_in || "cut"}
-                  options={[
-                    { value: "cut", label: "Cut" },
-                    { value: "crossfade", label: "Crossfade" },
-                    { value: "dip_black", label: "Dip to Black" },
-                    { value: "whip_left", label: "Whip Pan" },
-                    { value: "zoom_in", label: "Zoom In" },
-                  ]}
-                  onChange={(v) =>
-                    onUpdateClip({
+                  options={INSPECTOR_TRANSITION_OPTIONS}
+                  disabled={isLocked}
+                  onChange={(v) => {
+                    const match = INSPECTOR_TRANSITION_OPTIONS.find((opt) => opt.value === v);
+                    if (!match) return;
+                    updateClipSafe({
                       ...selectedClip,
-                      transition_in: v as TransitionKind,
-                    })
-                  }
+                      ...computeClipTransitionPatch(selectedClip, match.value),
+                    });
+                  }}
                 />
               </div>
             </div>
@@ -736,39 +1105,51 @@ export const InspectorPanel = memo(function InspectorPanel({
             <div className="inspector-fields">
               <div className="inspector-field">
                 <div className="inspector-row-between">
-                  <label className="inspector-label">Opacity</label>
+                  <label className="inspector-label" htmlFor={clipOpacityId}>
+                    Opacity
+                  </label>
                   <span className="inspector-value-mono">
                     {Math.round((selectedClip.opacity ?? 1) * 100)}%
                   </span>
                 </div>
                 <input
+                  id={clipOpacityId}
                   type="range"
                   className="inspector-slider"
+                  aria-label="Clip opacity"
                   min={0}
                   max={1}
                   step={0.05}
+                  disabled={isLocked}
                   value={selectedClip.opacity ?? 1}
-                  onChange={(e) =>
-                    onUpdateClip({ ...selectedClip, opacity: Number(e.target.value) })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateClipSafe(
+                      { ...selectedClip, opacity: Math.max(0, Math.min(1, parsed)) },
+                      { coalesceKey: `clip:${selectedClip.id}:opacity` }
+                    );
+                  }}
                 />
               </div>
               <div className="inspector-row-between">
-                <label className="inspector-label">Flip Horizontal</label>
+                <span className="inspector-label">Flip Horizontal</span>
                 <StudioSwitch
                   checked={Boolean(selectedClip.flip_h)}
+                  disabled={isLocked}
                   onChange={() =>
-                    onUpdateClip({ ...selectedClip, flip_h: !selectedClip.flip_h })
+                    updateClipSafe({ ...selectedClip, flip_h: !selectedClip.flip_h })
                   }
                   ariaLabel="Flip horizontal"
                 />
               </div>
               <div className="inspector-row-between">
-                <label className="inspector-label">Stabilize</label>
+                <span className="inspector-label">Stabilize</span>
                 <StudioSwitch
                   checked={Boolean(selectedClip.stabilize)}
+                  disabled={isLocked}
                   onChange={() =>
-                    onUpdateClip({ ...selectedClip, stabilize: !selectedClip.stabilize })
+                    updateClipSafe({ ...selectedClip, stabilize: !selectedClip.stabilize })
                   }
                   ariaLabel="Stabilize footage"
                 />
@@ -784,8 +1165,9 @@ export const InspectorPanel = memo(function InspectorPanel({
               <button
                 type="button"
                 className="inspector-link-btn"
+                disabled={isLocked}
                 onClick={() =>
-                  onUpdateClip({
+                  updateClipSafe({
                     ...selectedClip,
                     color: {
                       brightness: 0,
@@ -807,17 +1189,20 @@ export const InspectorPanel = memo(function InspectorPanel({
             </div>
             <div className="inspector-fields" style={{ marginTop: 8 }}>
               <div className="inspector-field">
-                <label className="inspector-label">Film LUT</label>
+                <span className="inspector-label">Film LUT</span>
                 <StudioSelect
                   ariaLabel="Film LUT"
                   value={clipColor.lut_preset || "none"}
-                  options={Object.values(LUT_PRESETS).map((l) => ({ value: l.id, label: l.label }))}
-                  onChange={(v) =>
-                    onUpdateClip({
+                  options={lutOptions}
+                  disabled={isLocked}
+                  onChange={(v) => {
+                    const match = lutOptions.find((opt) => opt.value === v);
+                    if (!match) return;
+                    updateClipSafe({
                       ...selectedClip,
-                      color: { ...clipColor, lut_preset: v as LutPreset },
-                    })
-                  }
+                      color: { ...clipColor, lut_preset: match.value },
+                    });
+                  }}
                 />
               </div>
               {(
@@ -829,25 +1214,39 @@ export const InspectorPanel = memo(function InspectorPanel({
                 ] as const
               ).map(([lbl, field, minV, maxV, stepV, defV]) => {
                 const val = Number(clipColor[field] ?? defV);
+                const sliderId = `${idPrefix}-clip-color-${field}`;
                 return (
                   <div className="inspector-field" key={field}>
                     <div className="inspector-row-between">
-                      <label className="inspector-label">{lbl}</label>
+                      <label className="inspector-label" htmlFor={sliderId}>
+                        {lbl}
+                      </label>
                       <span className="inspector-value-mono">{val.toFixed(2)}</span>
                     </div>
                     <input
+                      id={sliderId}
                       type="range"
                       className="inspector-slider"
+                      aria-label={lbl}
                       min={minV}
                       max={maxV}
                       step={stepV}
+                      disabled={isLocked}
                       value={val}
-                      onChange={(e) =>
-                        onUpdateClip({
-                          ...selectedClip,
-                          color: { ...clipColor, [field]: Number(e.target.value) },
-                        })
-                      }
+                      onChange={(e) => {
+                        const parsed = parseFiniteNumber(e.target.value);
+                        if (parsed === null) return;
+                        updateClipSafe(
+                          {
+                            ...selectedClip,
+                            color: {
+                              ...clipColor,
+                              [field]: Math.max(minV, Math.min(maxV, parsed)),
+                            },
+                          },
+                          { coalesceKey: `clip:${selectedClip.id}:color:${field}` }
+                        );
+                      }}
                     />
                   </div>
                 );
@@ -861,21 +1260,31 @@ export const InspectorPanel = memo(function InspectorPanel({
               <div className="inspector-fields">
                 <div className="inspector-field">
                   <div className="inspector-row-between">
-                    <label className="inspector-label">Volume</label>
+                    <label className="inspector-label" htmlFor={clipVolId}>
+                      Volume
+                    </label>
                     <span className="inspector-value-mono">
                       {Math.round((selectedClip.volume ?? 1) * 100)}%
                     </span>
                   </div>
                   <input
+                    id={clipVolId}
                     type="range"
                     className="inspector-slider"
+                    aria-label="Clip audio volume"
                     min={0}
                     max={1.5}
                     step={0.05}
+                    disabled={isLocked}
                     value={selectedClip.volume ?? 1}
-                    onChange={(e) =>
-                      onUpdateClip({ ...selectedClip, volume: Number(e.target.value) })
-                    }
+                    onChange={(e) => {
+                      const parsed = parseFiniteNumber(e.target.value);
+                      if (parsed === null) return;
+                      updateClipSafe(
+                        { ...selectedClip, volume: Math.max(0, Math.min(1.5, parsed)) },
+                        { coalesceKey: `clip:${selectedClip.id}:volume` }
+                      );
+                    }}
                   />
                 </div>
                 {onDetachAudio && selectedClip.volume > 0 && (
@@ -883,7 +1292,10 @@ export const InspectorPanel = memo(function InspectorPanel({
                     type="button"
                     className="btn btn-sm"
                     style={{ width: "100%", justifyContent: "center" }}
-                    onClick={() => onDetachAudio(selectedClip.id)}
+                    disabled={isLocked}
+                    onClick={() => {
+                      if (!isLocked) onDetachAudio(selectedClip.id);
+                    }}
                   >
                     <Scissors size={12} />
                     <span>Detach Audio (⌥⌘B)</span>
@@ -900,12 +1312,17 @@ export const InspectorPanel = memo(function InspectorPanel({
   // ── 3. Audio Clip Inspector ─────────────────────────────────────────────────
   if (selectedAudio) {
     const auAsset = assetMap.get(selectedAudio.asset_id);
-    const trackLabel =
-      selectedAudio.track === 1
-        ? "A1 Voice"
-        : selectedAudio.track === 3
-        ? "A3 SFX"
-        : "A2 Music";
+    const trackLabel = formatAudioTrackLabel(selectedAudio.track);
+    const maxFade = Math.min(8, Math.max(0, Number.isFinite(selectedAudio.duration) ? selectedAudio.duration : 0));
+
+    const updateAudioSafe = (au: AudioClip, opts?: InspectorUpdateOptions) => {
+      if (isLocked) return;
+      onUpdateAudio(au, opts);
+    };
+
+    const audioVolId = `${idPrefix}-audio-volume`;
+    const audioFadeInId = `${idPrefix}-audio-fade-in`;
+    const audioFadeOutId = `${idPrefix}-audio-fade-out`;
 
     return (
       <aside className="inspector-panel" data-testid="studio-inspector-panel">
@@ -916,14 +1333,23 @@ export const InspectorPanel = memo(function InspectorPanel({
             <span className="inspector-id-chip">
               {(auAsset?.filename || selectedAudio.asset_id).slice(0, 16)}
             </span>
+            {isLocked && (
+              <span className="inspector-locked-pill" data-testid="inspector-locked-pill">
+                <Lock size={10} />
+                {lockedTrackKey ?? `A${selectedAudio.track}`}
+              </span>
+            )}
           </div>
           <div className="inspector-header-actions">
             <button
               type="button"
               className="icon-btn danger"
-              title="Remove audio clip"
+              title={isLocked ? `Track ${lockedTrackKey ?? `A${selectedAudio.track}`} locked` : "Remove audio clip"}
               aria-label="Remove audio clip"
-              onClick={() => onDeleteAudio(selectedAudio.id)}
+              disabled={isLocked}
+              onClick={() => {
+                if (!isLocked) onDeleteAudio(selectedAudio.id);
+              }}
             >
               <Trash2 size={12} />
             </button>
@@ -940,73 +1366,106 @@ export const InspectorPanel = memo(function InspectorPanel({
         </div>
 
         <div className="inspector-scroll">
+          {isLocked && <LockedBanner trackKey={lockedTrackKey ?? `A${selectedAudio.track}`} />}
+
           <section className="inspector-section">
             <div className="inspector-section-title">Mix &amp; Fades</div>
             <div className="inspector-fields">
               <div className="inspector-field">
                 <div className="inspector-row-between">
-                  <label className="inspector-label">Volume</label>
+                  <label className="inspector-label" htmlFor={audioVolId}>
+                    Volume
+                  </label>
                   <span className="inspector-value-mono">
                     {Math.round(selectedAudio.volume * 100)}%
                   </span>
                 </div>
                 <input
+                  id={audioVolId}
                   type="range"
                   className="inspector-slider"
+                  aria-label="Audio volume"
                   min={0}
                   max={1.5}
                   step={0.05}
+                  disabled={isLocked}
                   value={selectedAudio.volume}
-                  onChange={(e) =>
-                    onUpdateAudio({ ...selectedAudio, volume: Number(e.target.value) })
-                  }
+                  onChange={(e) => {
+                    const parsed = parseFiniteNumber(e.target.value);
+                    if (parsed === null) return;
+                    updateAudioSafe(
+                      { ...selectedAudio, volume: Math.max(0, Math.min(1.5, parsed)) },
+                      { coalesceKey: `audio:${selectedAudio.id}:volume` }
+                    );
+                  }}
                 />
               </div>
 
               <div className="inspector-grid-2">
                 <div className="inspector-field">
-                  <label className="inspector-label">Fade In (s)</label>
+                  <label className="inspector-label" htmlFor={audioFadeInId}>
+                    Fade In (s)
+                  </label>
                   <input
+                    id={audioFadeInId}
                     type="number"
                     className="inspector-input mono"
+                    aria-label="Fade in duration in seconds"
                     min={0}
-                    max={8}
+                    max={Number(maxFade.toFixed(2))}
                     step={0.1}
+                    disabled={isLocked}
                     value={Number(selectedAudio.fade_in.toFixed(1))}
-                    onChange={(e) =>
-                      onUpdateAudio({
-                        ...selectedAudio,
-                        fade_in: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
+                    onChange={(e) => {
+                      const parsed = parseFiniteNumber(e.target.value);
+                      if (parsed === null) return;
+                      updateAudioSafe(
+                        {
+                          ...selectedAudio,
+                          fade_in: clampAudioFade(parsed, selectedAudio.duration),
+                        },
+                        { coalesceKey: `audio:${selectedAudio.id}:fade_in` }
+                      );
+                    }}
                   />
                 </div>
                 <div className="inspector-field">
-                  <label className="inspector-label">Fade Out (s)</label>
+                  <label className="inspector-label" htmlFor={audioFadeOutId}>
+                    Fade Out (s)
+                  </label>
                   <input
+                    id={audioFadeOutId}
                     type="number"
                     className="inspector-input mono"
+                    aria-label="Fade out duration in seconds"
                     min={0}
-                    max={8}
+                    max={Number(maxFade.toFixed(2))}
                     step={0.1}
+                    disabled={isLocked}
                     value={Number(selectedAudio.fade_out.toFixed(1))}
-                    onChange={(e) =>
-                      onUpdateAudio({
-                        ...selectedAudio,
-                        fade_out: Math.max(0, Number(e.target.value) || 0),
-                      })
-                    }
+                    onChange={(e) => {
+                      const parsed = parseFiniteNumber(e.target.value);
+                      if (parsed === null) return;
+                      updateAudioSafe(
+                        {
+                          ...selectedAudio,
+                          fade_out: clampAudioFade(parsed, selectedAudio.duration),
+                        },
+                        { coalesceKey: `audio:${selectedAudio.id}:fade_out` }
+                      );
+                    }}
                   />
                 </div>
               </div>
 
               {selectedAudio.track === 2 && (
                 <div className="inspector-row-between">
-                  <label className="inspector-label">Lower for Voice</label>
+                  <span className="inspector-label">Lower for Voice</span>
                   <StudioSwitch
                     checked={Boolean(selectedAudio.duck_under_speech)}
+                    disabled={isLocked}
                     onChange={() =>
-                      onUpdateAudio({
+                      updateAudioSafe({
                         ...selectedAudio,
                         duck_under_speech: !selectedAudio.duck_under_speech,
                       })

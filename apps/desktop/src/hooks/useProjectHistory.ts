@@ -4,6 +4,154 @@ import type { Project } from "@video-editor/shared";
 const MAX_UNDO_STEPS = 100;
 const MAX_PERSISTED_STEPS = 20;
 const MAX_STORAGE_BYTES = 2_500_000;
+export const DEFAULT_UNDO_COALESCE_WINDOW_MS = 500;
+
+export interface PushUndoOptions {
+  /**
+   * Optional key grouping rapid continuous edits (slider drag, color scrub, typing)
+   * into a single undo snapshot as long as updates arrive within `coalesceWindowMs`.
+   */
+  coalesceKey?: string;
+  coalesceWindowMs?: number;
+}
+
+export interface CoalesceCursor {
+  key: string;
+  at: number;
+}
+
+export function shouldCoalesceUndoPush(
+  last: CoalesceCursor | null,
+  opts: PushUndoOptions | undefined,
+  stackLength: number,
+  now: number
+): boolean {
+  const key = opts?.coalesceKey;
+  if (!key || !last || stackLength === 0) return false;
+  const windowMs = opts.coalesceWindowMs ?? DEFAULT_UNDO_COALESCE_WINDOW_MS;
+  return last.key === key && now - last.at <= windowMs;
+}
+
+export interface SerializedProjectSaver {
+  enqueue: (project: Project, opts?: { debounceMs?: number }) => Promise<boolean>;
+  flush: () => Promise<void>;
+  discardForProject: (projectDir: string) => void;
+  hasPending: () => boolean;
+}
+
+/**
+ * Latest-wins serialized project saver.
+ * Guarantees at most one `saveFn` call is in flight at any time so rapid continuous
+ * edits (slider drags, color scrubs, inline text typing) never fire overlapping or
+ * out-of-order disk writes, while discrete saves and project switches flush cleanly.
+ */
+export function createSerializedProjectSaver(
+  saveFn: (project: Project) => Promise<unknown>,
+  onError?: (err: unknown) => void
+): SerializedProjectSaver {
+  let inFlight: Promise<boolean> | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingQueue: Array<{
+    project: Project;
+    resolvers: Array<(ok: boolean) => void>;
+  }> = [];
+
+  const clearDebounce = () => {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+  };
+
+  const kick = () => {
+    if (inFlight || pendingQueue.length === 0) return;
+    const batch = pendingQueue.shift()!;
+    inFlight = (async () => {
+      let ok = true;
+      try {
+        await saveFn(batch.project);
+      } catch (err) {
+        ok = false;
+        onError?.(err);
+      } finally {
+        inFlight = null;
+        for (const resolve of batch.resolvers) {
+          resolve(ok);
+        }
+        if (pendingQueue.length > 0 && debounceTimer === null) {
+          kick();
+        }
+      }
+      return ok;
+    })();
+  };
+
+  const enqueue = (project: Project, opts?: { debounceMs?: number }): Promise<boolean> => {
+    const debounceMs = Math.max(0, opts?.debounceMs ?? 0);
+    return new Promise<boolean>((resolve) => {
+      const tail = pendingQueue[pendingQueue.length - 1];
+      if (tail && tail.project.project_dir === project.project_dir) {
+        // Latest-wins overwrite for the same project
+        tail.project = project;
+        tail.resolvers.push(resolve);
+      } else {
+        // Different project: if an earlier project was debouncing, flush it immediately
+        if (pendingQueue.length > 0 && debounceTimer !== null) {
+          clearDebounce();
+          kick();
+        }
+        pendingQueue.push({ project, resolvers: [resolve] });
+      }
+
+      if (debounceMs > 0) {
+        clearDebounce();
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          kick();
+        }, debounceMs);
+      } else {
+        clearDebounce();
+        kick();
+      }
+    });
+  };
+
+  const flush = async (): Promise<void> => {
+    clearDebounce();
+    while (inFlight || pendingQueue.length > 0) {
+      if (!inFlight && pendingQueue.length > 0) {
+        kick();
+      }
+      if (inFlight) {
+        await inFlight;
+      }
+    }
+  };
+
+  const discardForProject = (projectDir: string) => {
+    const nextQueue: typeof pendingQueue = [];
+    for (const item of pendingQueue) {
+      if (item.project.project_dir === projectDir) {
+        for (const resolve of item.resolvers) {
+          resolve(false);
+        }
+      } else {
+        nextQueue.push(item);
+      }
+    }
+    pendingQueue = nextQueue;
+    if (pendingQueue.length === 0) {
+      clearDebounce();
+    }
+  };
+
+  return {
+    enqueue,
+    flush,
+    discardForProject,
+    hasPending: () => inFlight !== null || pendingQueue.length > 0 || debounceTimer !== null,
+  };
+}
 
 function storageKeyForProject(projectDir: string | undefined): string | null {
   if (!projectDir) return null;
@@ -48,7 +196,7 @@ export interface ProjectHistoryApi {
   redoStack: Project[];
   canUndo: boolean;
   canRedo: boolean;
-  pushUndoSnapshot: (prev: Project) => void;
+  pushUndoSnapshot: (prev: Project, opts?: PushUndoOptions) => void;
   popUndo: (current: Project | null) => Project | null;
   popRedo: (current: Project | null) => Project | null;
   resetHistory: (nextProjectDir?: string) => void;
@@ -63,6 +211,7 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
   const [redoStack, setRedoStack] = useState<Project[]>([]);
   const undoStackRef = useRef<Project[]>([]);
   const redoStackRef = useRef<Project[]>([]);
+  const lastCoalesceRef = useRef<CoalesceCursor | null>(null);
   undoStackRef.current = undoStack;
   redoStackRef.current = redoStack;
 
@@ -70,6 +219,7 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
   useEffect(() => {
     if (!activeProjectDir || activeProjectDir === lastRestoredDirRef.current) return;
     lastRestoredDirRef.current = activeProjectDir;
+    lastCoalesceRef.current = null;
     const restored = loadUndoFromSession(activeProjectDir);
     undoStackRef.current = restored;
     redoStackRef.current = [];
@@ -77,7 +227,18 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
     setRedoStack([]);
   }, [activeProjectDir]);
 
-  const pushUndoSnapshot = useCallback((prev: Project) => {
+  const pushUndoSnapshot = useCallback((prev: Project, opts?: PushUndoOptions) => {
+    const now = Date.now();
+    if (shouldCoalesceUndoPush(lastCoalesceRef.current, opts, undoStackRef.current.length, now)) {
+      lastCoalesceRef.current = { key: opts!.coalesceKey!, at: now };
+      if (redoStackRef.current.length > 0) {
+        redoStackRef.current = [];
+        setRedoStack([]);
+      }
+      return;
+    }
+
+    lastCoalesceRef.current = opts?.coalesceKey ? { key: opts.coalesceKey, at: now } : null;
     const nextUndo = [...undoStackRef.current.slice(-(MAX_UNDO_STEPS - 1)), prev];
     undoStackRef.current = nextUndo;
     redoStackRef.current = [];
@@ -87,6 +248,7 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
   }, []);
 
   const popUndo = useCallback((current: Project | null): Project | null => {
+    lastCoalesceRef.current = null;
     const stack = undoStackRef.current;
     if (stack.length === 0) return null;
     const previous = stack[stack.length - 1]!;
@@ -103,6 +265,7 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
   }, []);
 
   const popRedo = useCallback((current: Project | null): Project | null => {
+    lastCoalesceRef.current = null;
     const stack = redoStackRef.current;
     if (stack.length === 0) return null;
     const nextProj = stack[stack.length - 1]!;
@@ -119,6 +282,7 @@ export function useProjectHistory(activeProjectDir: string | undefined): Project
   }, []);
 
   const resetHistory = useCallback((nextProjectDir?: string) => {
+    lastCoalesceRef.current = null;
     const restored = nextProjectDir ? loadUndoFromSession(nextProjectDir) : [];
     lastRestoredDirRef.current = nextProjectDir;
     undoStackRef.current = restored;

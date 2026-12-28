@@ -164,7 +164,9 @@ interface TimelinePanelProps {
   onAcceptAllDiff: () => void;
   onRejectAllDiff: () => void;
   onAutoFixLint: () => void;
+  selectedOverlayId?: string | null;
   onSelectOverlayId?: (overlayId: string | null) => void;
+  selectedAudioId?: string | null;
   onSelectAudioId?: (audioId: string | null) => void;
   busyAgent: boolean;
   onResizeHeight?: (deltaY: number, maxHeight?: number) => void;
@@ -242,7 +244,9 @@ export function TimelinePanel({
   onAcceptAllDiff,
   onRejectAllDiff,
   onAutoFixLint,
+  selectedOverlayId: selectedOverlayIdProp,
   onSelectOverlayId,
+  selectedAudioId: selectedAudioIdProp,
   onSelectAudioId,
   busyAgent,
   onResizeHeight,
@@ -327,10 +331,32 @@ export function TimelinePanel({
   useEffect(() => {
     writeStorageKey("pxPerSec", String(pxPerSec));
   }, [pxPerSec]);
-  const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
-  useEffect(() => {
-    onSelectOverlayId?.(selectedOverlayId);
-  }, [selectedOverlayId, onSelectOverlayId]);
+  const [uncontrolledOverlayId, setUncontrolledOverlayId] = useState<string | null>(null);
+  const selectedOverlayId =
+    selectedOverlayIdProp !== undefined ? selectedOverlayIdProp : uncontrolledOverlayId;
+  const setSelectedOverlayId = useCallback(
+    (next: string | null) => {
+      if (selectedOverlayIdProp === undefined) {
+        setUncontrolledOverlayId(next);
+      }
+      onSelectOverlayId?.(next);
+    },
+    [selectedOverlayIdProp, onSelectOverlayId]
+  );
+
+  const [uncontrolledAudioId, setUncontrolledAudioId] = useState<string | null>(null);
+  const selectedAudioId =
+    selectedAudioIdProp !== undefined ? selectedAudioIdProp : uncontrolledAudioId;
+  const audioSelected = Boolean(selectedAudioId);
+  const setSelectedAudioId = useCallback(
+    (next: string | null) => {
+      if (selectedAudioIdProp === undefined) {
+        setUncontrolledAudioId(next);
+      }
+      onSelectAudioId?.(next);
+    },
+    [selectedAudioIdProp, onSelectAudioId]
+  );
   const [multiSelectedClipIds, setMultiSelectedClipIds] = useState<string[]>([]);
   const [marqueeRange, setMarqueeRange] = useState<{ startSec: number; endSec: number } | null>(null);
   const marqueeRef = useRef<{ anchorSec: number; curSec: number } | null>(null);
@@ -349,7 +375,7 @@ export function TimelinePanel({
   const handleSelectVideoClip = useCallback(
     (clip: VideoClip, e?: React.MouseEvent) => {
       setSelectedOverlayId(null);
-      setAudioSelected(false);
+      setSelectedAudioId(null);
       if (e && e.shiftKey && selectedClipId && timeline) {
         const trackClips = timeline.video_clips
           .filter((c) => c.track === clip.track)
@@ -382,7 +408,7 @@ export function TimelinePanel({
       onSelectClip(clip.id);
       onSeek(clip.timeline_start + 0.05);
     },
-    [selectedClipId, timeline, multiSelectedClipIds, onSelectClip, onSeek]
+    [selectedClipId, timeline, multiSelectedClipIds, onSelectClip, onSeek, setSelectedOverlayId, setSelectedAudioId]
   );
 
   const selectedMultiClips = useMemo(() => {
@@ -390,11 +416,6 @@ export function TimelinePanel({
     const idSet = new Set(multiSelectedClipIds);
     return timeline.video_clips.filter((c) => idSet.has(c.id));
   }, [multiSelectedClipIds, timeline]);
-  const [audioSelected, setAudioSelected] = useState(false);
-  const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
-  useEffect(() => {
-    onSelectAudioId?.(audioSelected ? selectedAudioId : null);
-  }, [audioSelected, selectedAudioId, onSelectAudioId]);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [reorderHover, setReorderHover] = useState<{
     clipId: string;
@@ -672,21 +693,24 @@ export function TimelinePanel({
     };
   }, [clipColorOpen, clipKfOpen]);
 
-  // Clicking or double-clicking a graphic on the video preview selects it for the right-side Inspector & inline canvas editor
+  // Keep uncontrolled standalone mode in sync with preview overlay selection events;
+  // when controlled by App.tsx, App.tsx handles cutgraph:select-overlay / cutgraph:edit-overlay directly.
   useEffect(() => {
     const onSelectOv = (e: Event) => {
+      if (selectedOverlayIdProp !== undefined) return;
       const ovId = (e as CustomEvent<string>).detail;
       if (typeof ovId === "string" && ovId) {
         onSelectClip(null);
-        setAudioSelected(false);
+        setSelectedAudioId(null);
         setSelectedOverlayId(ovId);
       }
     };
     const onEditOv = (e: Event) => {
+      if (selectedOverlayIdProp !== undefined) return;
       const ovId = (e as CustomEvent<string>).detail;
       if (typeof ovId === "string" && ovId) {
         onSelectClip(null);
-        setAudioSelected(false);
+        setSelectedAudioId(null);
         setSelectedOverlayId(ovId);
       }
     };
@@ -701,7 +725,7 @@ export function TimelinePanel({
       window.removeEventListener("cutgraph:edit-overlay", onEditOv);
       window.removeEventListener("cutgraph:open-transcript-script", onOpenTranscriptScript);
     };
-  }, [onSelectClip, switchViewMode]);
+  }, [selectedOverlayIdProp, onSelectClip, switchViewMode, setSelectedOverlayId, setSelectedAudioId]);
 
   useEffect(() => {
     const onBinDrag = (e: Event) => {
@@ -904,7 +928,6 @@ export function TimelinePanel({
           e.preventDefault();
           e.stopImmediatePropagation();
           onDeleteAudio(targetClip.id);
-          setAudioSelected(false);
           setSelectedAudioId(null);
           window.dispatchEvent(
             new CustomEvent("cutgraph:toast", {
@@ -951,7 +974,7 @@ export function TimelinePanel({
       const key = e.key.toLowerCase();
       if (e.key === "Escape") {
         setSelectedOverlayId(null);
-        setAudioSelected(false);
+        setSelectedAudioId(null);
         setStyleMenuOpen(false);
         setClipMoreOpen(false);
         setCtxMenu(null);
@@ -2980,7 +3003,6 @@ export function TimelinePanel({
           isLocked={isTrackLocked(`A${primaryAudio.track}`)}
           onUpdateAudio={onUpdateAudio}
           onClearAudioSelection={() => {
-            setAudioSelected(false);
             setSelectedAudioId(null);
           }}
         />
@@ -3234,6 +3256,8 @@ export function TimelinePanel({
                         onClick={(e) => {
                           e.stopPropagation();
                           setFxCollapsed(false);
+                          onSelectClip(null);
+                          setSelectedAudioId(null);
                           setSelectedOverlayId(ov.id);
                           onSeek(ov.timeline_start + Math.min(0.4, ov.duration * 0.35));
                         }}
@@ -3241,7 +3265,7 @@ export function TimelinePanel({
                           e.preventDefault();
                           e.stopPropagation();
                           onSelectClip(null);
-                          setAudioSelected(false);
+                          setSelectedAudioId(null);
                           setSelectedOverlayId(ov.id);
                           setCtxMenu({ kind: "overlay", ov, x: e.clientX, y: e.clientY });
                         }}
@@ -3307,7 +3331,7 @@ export function TimelinePanel({
                       }
                       setHoveredFx(null);
                       onSelectClip(null);
-                      setAudioSelected(false);
+                      setSelectedAudioId(null);
                       setSelectedOverlayId(ov.id);
                       onSeek(ov.timeline_start + Math.min(0.4, ov.duration * 0.35));
                     }}
@@ -3316,7 +3340,7 @@ export function TimelinePanel({
                       e.stopPropagation();
                       setHoveredFx(null);
                       onSelectClip(null);
-                      setAudioSelected(false);
+                      setSelectedAudioId(null);
                       setSelectedOverlayId(ov.id);
                       setCtxMenu({ kind: "overlay", ov, x: e.clientX, y: e.clientY });
                     }}
@@ -3471,7 +3495,7 @@ export function TimelinePanel({
                           e.preventDefault();
                           e.stopPropagation();
                           setSelectedOverlayId(null);
-                          setAudioSelected(false);
+                          setSelectedAudioId(null);
                           onSelectClip(clip.id);
                           setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
                         }}
@@ -3653,7 +3677,7 @@ export function TimelinePanel({
                           e.preventDefault();
                           e.stopPropagation();
                           setSelectedOverlayId(null);
-                          setAudioSelected(false);
+                          setSelectedAudioId(null);
                           onSelectClip(clip.id);
                           setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
                         }}
@@ -3954,7 +3978,7 @@ export function TimelinePanel({
                         e.preventDefault();
                         e.stopPropagation();
                         setSelectedOverlayId(null);
-                        setAudioSelected(false);
+                        setSelectedAudioId(null);
                         onSelectClip(clip.id);
                         setCtxMenu({ kind: "clip", clip, x: e.clientX, y: e.clientY });
                       }}
@@ -4467,7 +4491,6 @@ export function TimelinePanel({
                             onSelectClip(null);
                             setSelectedOverlayId(null);
                             setSelectedAudioId(a1Clip.id);
-                            setAudioSelected(true);
                             guardTrackLock("A1");
                             return;
                           }
@@ -4506,7 +4529,6 @@ export function TimelinePanel({
                             onSelectClip(null);
                             setSelectedOverlayId(null);
                             setSelectedAudioId(a1Clip.id);
-                            setAudioSelected(true);
                             onSeek(a1Clip.timeline_start + 0.05);
                           }
                         }}
@@ -4516,7 +4538,6 @@ export function TimelinePanel({
                           onSelectClip(null);
                           setSelectedOverlayId(null);
                           setSelectedAudioId(a1Clip.id);
-                          setAudioSelected(true);
                           setCtxMenu({ kind: "audio", audio: a1Clip, x: e.clientX, y: e.clientY });
                         }}
                       >
@@ -4743,7 +4764,6 @@ export function TimelinePanel({
                         onSelectClip(null);
                         setSelectedOverlayId(null);
                         setSelectedAudioId(a2Clip.id);
-                        setAudioSelected(true);
                         setCtxMenu({ kind: "audio", audio: a2Clip, x: e.clientX, y: e.clientY });
                       }}
                       onPointerDown={(e) => {
@@ -4774,10 +4794,9 @@ export function TimelinePanel({
                           onSelectClip(null);
                           setSelectedOverlayId(null);
                           if (isThisSelected) {
-                            setAudioSelected(false);
+                            setSelectedAudioId(null);
                           } else {
                             setSelectedAudioId(a2Clip.id);
-                            setAudioSelected(true);
                           }
                           const lane = e.currentTarget.parentElement as HTMLDivElement | null;
                           if (lane) seekFromClientX(lane, e.clientX);
@@ -5064,7 +5083,6 @@ export function TimelinePanel({
                             onSelectClip(null);
                             setSelectedOverlayId(null);
                             setSelectedAudioId(aClip.id);
-                            setAudioSelected(true);
                             guardTrackLock(tKey);
                             return;
                           }
@@ -5104,7 +5122,6 @@ export function TimelinePanel({
                             onSelectClip(null);
                             setSelectedOverlayId(null);
                             setSelectedAudioId(aClip.id);
-                            setAudioSelected(true);
                             onSeek(aClip.timeline_start + 0.05);
                           }
                         }}
@@ -5114,7 +5131,6 @@ export function TimelinePanel({
                           onSelectClip(null);
                           setSelectedOverlayId(null);
                           setSelectedAudioId(aClip.id);
-                          setAudioSelected(true);
                           setCtxMenu({ kind: "audio", audio: aClip, x: e.clientX, y: e.clientY });
                         }}
                       >
@@ -5272,7 +5288,6 @@ export function TimelinePanel({
           onUpdateAudio={onUpdateAudio}
           onDeleteAudio={onDeleteAudio}
           onClearAudioSelection={() => {
-            setAudioSelected(false);
             setSelectedAudioId(null);
           }}
         />

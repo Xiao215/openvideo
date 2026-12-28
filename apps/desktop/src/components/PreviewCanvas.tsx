@@ -88,7 +88,7 @@ interface PreviewCanvasProps {
   onRemovePin?: (id: string) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
   onResizeOverlay?: (overlayId: string, fontSize: number) => void;
-  onUpdateOverlay?: (ov: OverlayClip) => void;
+  onUpdateOverlay?: (ov: OverlayClip, opts?: { coalesceKey?: string }) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onResizePip?: (clipId: string, scale: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
@@ -109,6 +109,16 @@ interface OverlayHitBox {
   y0: number;
   x1: number;
   y1: number;
+}
+
+export function isPipClipTrackLocked(
+  timeline: Timeline | null | undefined,
+  clipId: string
+): boolean {
+  if (!timeline) return false;
+  const clip = timeline.video_clips.find((c) => c.id === clipId);
+  if (!clip) return false;
+  return Boolean(timeline.track_states?.[`V${clip.track}`]?.locked);
 }
 
 function detectVideoPillarbox(vid: HTMLVideoElement): BakedCropBox | null {
@@ -366,6 +376,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     window.addEventListener("cutgraph:edit-overlay", onEditOv);
     return () => window.removeEventListener("cutgraph:edit-overlay", onEditOv);
   }, [onUpdateOverlay]);
+
+  // Reset stale inline text editor whenever switching projects or the edited overlay is removed
+  useEffect(() => {
+    setInlineEditOverlayId(null);
+  }, [projectKey]);
+
+  useEffect(() => {
+    if (!inlineEditOverlayId) return;
+    const stillExists = Boolean(timeline?.overlays.some((o) => o.id === inlineEditOverlayId));
+    if (!stillExists) {
+      setInlineEditOverlayId(null);
+    }
+  }, [inlineEditOverlayId, timeline?.overlays]);
 
   // Trigger a clean canvas redraw when entering/exiting inline text edit mode so canvas text hides/reappears immediately
   useEffect(() => {
@@ -2670,6 +2693,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (onMovePip && pipHitRef.current) {
       const pb = pipHitRef.current;
       if (nx >= pb.x0 && nx <= pb.x1 && ny >= pb.y0 && ny <= pb.y1) {
+        if (isPipClipTrackLocked(timeline, pb.id)) {
+          const lockedClip = timeline.video_clips.find((c) => c.id === pb.id);
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail: `Track V${lockedClip?.track ?? 2} is locked — unlock header to move PiP`,
+            })
+          );
+          return;
+        }
         const curPip = timeline.video_clips.find((c) => c.id === pb.id);
         dragPipRef.current = {
           id: pb.id,
@@ -2798,7 +2830,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1)
         : undefined;
       setHoveredOverlayBox(hit ?? null);
-      if (!hit && onMovePip && pipHitRef.current) {
+      if (!hit && onMovePip && pipHitRef.current && !isPipClipTrackLocked(timeline, pipHitRef.current.id)) {
         const pb = pipHitRef.current;
         setHoveredPipBox(nx >= pb.x0 && nx <= pb.x1 && ny >= pb.y0 && ny <= pb.y1 ? pb : null);
       } else {
@@ -2818,7 +2850,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (finalResize.currentValue !== finalResize.baseValue) {
         if (finalResize.kind === "overlay" && onResizeOverlay) {
           onResizeOverlay(finalResize.id, finalResize.currentValue);
-        } else if (finalResize.kind === "pip" && onResizePip) {
+        } else if (
+          finalResize.kind === "pip" &&
+          onResizePip &&
+          !isPipClipTrackLocked(timelineRef.current, finalResize.id)
+        ) {
           onResizePip(finalResize.id, finalResize.currentValue);
         }
       }
@@ -2837,7 +2873,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       dragPipRef.current = null;
       setDraggingPipId(null);
       setLivePipPos(null);
-      if (finalPip.moved && onMovePip) {
+      if (finalPip.moved && onMovePip && !isPipClipTrackLocked(timelineRef.current, finalPip.id)) {
         onMovePip(finalPip.id, finalPip.x, finalPip.y);
       }
     }
@@ -3066,7 +3102,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
-                onChange={(e) => onUpdateOverlay({ ...editOv, text: e.target.value })}
+                onChange={(e) =>
+                  onUpdateOverlay(
+                    { ...editOv, text: e.target.value },
+                    { coalesceKey: `overlay:${editOv.id}:text` }
+                  )
+                }
                 onBlur={() => setInlineEditOverlayId(null)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
@@ -3083,7 +3124,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           {(hoveredOverlayBox || hoveredPipBox) && !pinMode && !inlineEditOverlayId && (() => {
             const box = hoveredOverlayBox || hoveredPipBox!;
             const isPipGuide = !hoveredOverlayBox && Boolean(hoveredPipBox);
-            const canResize = isPipGuide ? Boolean(onResizePip) : Boolean(onResizeOverlay);
+            const canResize = isPipGuide
+              ? Boolean(onResizePip) && !isPipClipTrackLocked(timeline, box.id)
+              : Boolean(onResizeOverlay);
             return (
               <div
                 className="canvas-overlay-guide"
@@ -3112,6 +3155,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                     data-testid="canvas-resize-handle"
                     onPointerDown={(e) => {
                       e.stopPropagation();
+                      if (isPipGuide && isPipClipTrackLocked(timeline, box.id)) return;
                       const baseVal = isPipGuide
                         ? Math.max(
                             0.22,

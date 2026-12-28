@@ -146,7 +146,7 @@ import { AgentPanel } from "./components/AgentPanel";
 import { formatMentionTime } from "./components/composerCommands";
 import { ConnectorsModal } from "./components/ConnectorsModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { InspectorPanel } from "./components/InspectorPanel";
+import { applyInspectorClipUpdate, InspectorPanel } from "./components/InspectorPanel";
 import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
 import {
   defaultExportFileStem,
@@ -162,7 +162,11 @@ import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar, type TopBarExportStatus } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { useThinkingTrace } from "./hooks/useThinkingTrace";
-import { useProjectHistory } from "./hooks/useProjectHistory";
+import {
+  createSerializedProjectSaver,
+  useProjectHistory,
+  type SerializedProjectSaver,
+} from "./hooks/useProjectHistory";
 import { useClipAttributes } from "./hooks/useClipAttributes";
 import { webAudioPreviewBus } from "./utils/webAudioPreviewBus";
 import {
@@ -324,12 +328,29 @@ export default function App() {
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const selectedOverlayIdRef = useRef<string | null>(null);
+  const handleSelectClipId = useCallback((id: string | null) => {
+    setSelectedClipId(id);
+    if (id !== null) {
+      selectedOverlayIdRef.current = null;
+      setSelectedOverlayId(null);
+      setSelectedAudioId(null);
+    }
+  }, []);
   const handleSelectOverlayId = useCallback((id: string | null) => {
     selectedOverlayIdRef.current = id;
     setSelectedOverlayId(id);
+    if (id !== null) {
+      setSelectedClipId(null);
+      setSelectedAudioId(null);
+    }
   }, []);
   const handleSelectAudioId = useCallback((id: string | null) => {
     setSelectedAudioId(id);
+    if (id !== null) {
+      setSelectedClipId(null);
+      selectedOverlayIdRef.current = null;
+      setSelectedOverlayId(null);
+    }
   }, []);
   const [vlmCritique, setVlmCritique] = useState<VlmCritiqueResult | null>(null);
 
@@ -520,7 +541,10 @@ export default function App() {
     if (!controller) return;
     await controller.restartToUpdate(async () => {
       const latest = projectRef.current;
-      if (latest) {
+      if (latest && projectSaverRef.current) {
+        await projectSaverRef.current.enqueue(latest, { debounceMs: 0 });
+        await projectSaverRef.current.flush();
+      } else if (latest) {
         await saveProject(latest);
       }
     });
@@ -597,7 +621,15 @@ export default function App() {
   const compactTabRef = useRef<"agent" | "media" | "inspector" | "timeline">("agent");
   compactTabRef.current = compactTab;
 
+  const selectWideRightTab = useCallback((next: "agent" | "inspector") => {
+    setWideRightTab(next);
+    setMediumRightTab(next);
+  }, []);
+
   const selectMediumRightTab = useCallback((next: "agent" | "media" | "inspector") => {
+    if (next === "agent" || next === "inspector") {
+      setWideRightTab(next);
+    }
     const prev = mediumRightTabRef.current;
     if (prev === next) return;
     setMediumRightTab(next);
@@ -611,8 +643,17 @@ export default function App() {
     setCompactTab(next);
   }, []);
 
-  // Automatically open Inspector tab when the user explicitly clicks + Text / presses T / double-clicks a graphic
+  // Handle overlay selection and Inspector focus directly in App.tsx (works even in compact mode when TimelinePanel is unmounted)
   useEffect(() => {
+    const onSelectOverlay = (e: Event) => {
+      const ovId = (e as CustomEvent<string>).detail;
+      if (typeof ovId === "string" && ovId) {
+        selectedOverlayIdRef.current = ovId;
+        setSelectedOverlayId(ovId);
+        setSelectedClipId(null);
+        setSelectedAudioId(null);
+      }
+    };
     const onEditOverlayOpenInspector = (e: Event) => {
       const ovId = (e as CustomEvent<string>).detail;
       if (typeof ovId === "string" && ovId) {
@@ -620,13 +661,17 @@ export default function App() {
         setSelectedOverlayId(ovId);
         setSelectedClipId(null);
         setSelectedAudioId(null);
-        setWideRightTab("inspector");
-        setMediumRightTab("inspector");
+        selectWideRightTab("inspector");
+        selectCompactTab("inspector");
       }
     };
+    window.addEventListener("cutgraph:select-overlay", onSelectOverlay);
     window.addEventListener("cutgraph:edit-overlay", onEditOverlayOpenInspector);
-    return () => window.removeEventListener("cutgraph:edit-overlay", onEditOverlayOpenInspector);
-  }, []);
+    return () => {
+      window.removeEventListener("cutgraph:select-overlay", onSelectOverlay);
+      window.removeEventListener("cutgraph:edit-overlay", onEditOverlayOpenInspector);
+    };
+  }, [selectWideRightTab, selectCompactTab]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -870,26 +915,36 @@ export default function App() {
     void checkStudioHealth(true);
   }, [checkStudioHealth]);
 
+  const projectSaverRef = useRef<SerializedProjectSaver | null>(null);
+  if (!projectSaverRef.current) {
+    projectSaverRef.current = createSerializedProjectSaver(saveProject, (err) => {
+      flashToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, {
+        durationMs: 3800,
+        tone: "error",
+      });
+    });
+  }
+
   const persistProject = useCallback(
-    async (next: Project, recordUndo = true): Promise<boolean> => {
+    async (
+      next: Project,
+      recordUndo = true,
+      opts?: { coalesceKey?: string }
+    ): Promise<boolean> => {
       const prev = projectRef.current;
       if (recordUndo && prev) {
-        projectHistory.pushUndoSnapshot(prev);
+        projectHistory.pushUndoSnapshot(
+          prev,
+          opts?.coalesceKey ? { coalesceKey: opts.coalesceKey } : undefined
+        );
       }
       projectRef.current = next;
       setProject(next);
-      try {
-        await saveProject(next);
-        return true;
-      } catch (err) {
-        flashToast(
-          `Save failed: ${err instanceof Error ? err.message : String(err)}`,
-          { durationMs: 3800, tone: "error" }
-        );
-        return false;
-      }
+      return projectSaverRef.current!.enqueue(next, {
+        debounceMs: opts?.coalesceKey ? 260 : 0,
+      });
     },
-    [projectHistory.pushUndoSnapshot, flashToast]
+    [projectHistory.pushUndoSnapshot]
   );
 
   const handleUndo = useCallback((): boolean => {
@@ -908,11 +963,20 @@ export default function App() {
 
   const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
 
+  // Materialized timeline for preview & transport: shows either Before (base) or After (with pending diff hunks)
+  const displayTimeline = useMemo(() => {
+    if (!activeBaseTimeline) return null;
+    if (!project?.pending_diff) return activeBaseTimeline;
+    if (diffPreviewMode === "before") return activeBaseTimeline;
+    return materializeDiff(activeBaseTimeline, project.pending_diff, true);
+  }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
+
   const isTrackLocked = (tl: Timeline | null | undefined, trackKey: string): boolean =>
     Boolean(tl?.track_states?.[trackKey]?.locked);
 
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
+      void projectSaverRef.current?.flush();
       abortRef.current?.abort();
       chatHydratedDirRef.current = "";
       setIsPlaying(false);
@@ -920,6 +984,8 @@ export default function App() {
       setCurrentTime(0);
       setSelectedClipId(null);
       selectedOverlayIdRef.current = null;
+      setSelectedOverlayId(null);
+      setSelectedAudioId(null);
       setPinnedTargets([]);
       setQueuedPrompts([]);
       setVlmCritique(null);
@@ -930,9 +996,8 @@ export default function App() {
   );
 
   const focusComposerWithContext = useCallback(() => {
-    setWideRightTab("agent");
-    if (layoutMode === "medium") selectMediumRightTab("agent");
-    else if (layoutMode === "compact") selectCompactTab("agent");
+    selectWideRightTab("agent");
+    if (layoutMode === "compact") selectCompactTab("agent");
     let mention: string | undefined;
     let toastLabel = "Focused AI Agent (⌘K)";
     const curProj = projectRef.current;
@@ -965,7 +1030,7 @@ export default function App() {
       );
     });
     flashToast(toastLabel);
-  }, [layoutMode, selectedClipId, flashToast]);
+  }, [layoutMode, selectedClipId, flashToast, selectWideRightTab, selectCompactTab]);
 
   const handleDuplicateOverlay = useCallback(
     (overlayId: string): boolean => {
@@ -1137,15 +1202,11 @@ export default function App() {
       // Cmd/Ctrl+S: Save project explicitly (never open browser "Save Page As")
       if (mod && key === "s") {
         e.preventDefault();
-        if (project) {
-          void saveProject(project)
-            .then(() => flashToast("Project saved (⌘S)"))
-            .catch((err) =>
-              flashToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, {
-                durationMs: 3800,
-                tone: "error",
-              })
-            );
+        const latestProj = projectRef.current;
+        if (latestProj) {
+          void projectSaverRef.current!.enqueue(latestProj, { debounceMs: 0 }).then((ok) => {
+            if (ok) flashToast("Project saved (⌘S)");
+          });
         }
         return;
       }
@@ -1335,9 +1396,10 @@ export default function App() {
         return;
       }
 
-      const rawTotal = activeBaseTimeline ? timelineDuration(activeBaseTimeline) : 0;
+      const transportTimeline = displayTimeline ?? activeBaseTimeline;
+      const rawTotal = transportTimeline ? timelineDuration(transportTimeline) : 0;
       const total = Math.max(rawTotal, 1);
-      const frameStep = 1 / Math.max(24, activeBaseTimeline?.fps || 30);
+      const frameStep = 1 / Math.max(24, transportTimeline?.fps || 30);
 
       if (!mod && !e.altKey && e.code === "Space") {
         e.preventDefault();
@@ -1405,7 +1467,7 @@ export default function App() {
       } else if (e.key === "ArrowUp") {
         // Jump to Previous Cut (iMovie / FCPX)
         e.preventDefault();
-        const v1 = (activeBaseTimeline?.video_clips ?? [])
+        const v1 = (transportTimeline?.video_clips ?? [])
           .filter((c) => c.track === 1)
           .sort((a, b) => a.timeline_start - b.timeline_start);
         const prev = [...v1].reverse().find((c) => c.timeline_start < currentTimeRef.current - 0.12);
@@ -1413,7 +1475,7 @@ export default function App() {
       } else if (e.key === "ArrowDown") {
         // Jump to Next Cut (iMovie / FCPX)
         e.preventDefault();
-        const v1 = (activeBaseTimeline?.video_clips ?? [])
+        const v1 = (transportTimeline?.video_clips ?? [])
           .filter((c) => c.track === 1)
           .sort((a, b) => a.timeline_start - b.timeline_start);
         const next = v1.find((c) => c.timeline_start > currentTimeRef.current + 0.12);
@@ -1560,17 +1622,10 @@ export default function App() {
     activePin,
     flashToast,
     layoutMode,
+    displayTimeline,
     selectMediumRightTab,
     selectCompactTab,
   ]);
-
-  // Materialized timeline for preview: shows either Before (base) or After (with pending diff hunks)
-  const displayTimeline = useMemo(() => {
-    if (!activeBaseTimeline) return null;
-    if (!project?.pending_diff) return activeBaseTimeline;
-    if (diffPreviewMode === "before") return activeBaseTimeline;
-    return materializeDiff(activeBaseTimeline, project.pending_diff, true);
-  }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
 
   const handleSaveSettings = async (
     nextUser: AppSettings,
@@ -1615,6 +1670,7 @@ export default function App() {
   };
 
   const handleCreateBlankProject = async (name: string) => {
+    await projectSaverRef.current?.flush();
     setBusy(true);
     setBusyLabel("Creating blank studio project...");
     try {
@@ -1665,6 +1721,7 @@ export default function App() {
     minName?: string;
     maxFiles?: number;
   }) => {
+    await projectSaverRef.current?.flush();
     setBusy(true);
     setBusyLabel("Indexing proxies, quality signals & scene clusters...");
     try {
@@ -4149,7 +4206,10 @@ export default function App() {
     };
   }, [handleAttachFiles, flashToast]);
 
-  const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
+  const updateActiveTimeline = async (
+    fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>,
+    opts?: { coalesceKey?: string }
+  ) => {
     const curProj = projectRef.current;
     const curBaseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
     if (!curProj || !curBaseTl) return;
@@ -4157,11 +4217,16 @@ export default function App() {
       ? materializeDiff(curBaseTl, curProj.pending_diff, true)
       : curBaseTl;
     const updated = fn(effectiveTl);
-    await persistProject({
-      ...curProj,
-      pending_diff: null,
-      branches: { ...curProj.branches, [curProj.active_branch]: updated },
-    });
+    if (updated === effectiveTl) return;
+    await persistProject(
+      {
+        ...curProj,
+        pending_diff: null,
+        branches: { ...curProj.branches, [curProj.active_branch]: updated },
+      },
+      true,
+      opts
+    );
   };
 
   const handleResolveDuel = async (duelId: string, pick: "a" | "b") => {
@@ -4336,7 +4401,8 @@ export default function App() {
           await handleAcceptAllDiff();
         }
         const currentProj = projectRef.current ?? latest;
-        await saveProject(currentProj);
+        await projectSaverRef.current!.enqueue(currentProj, { debounceMs: 0 });
+        await projectSaverRef.current!.flush();
         const eff = effectiveSettingsRef.current;
         const res = await renderMp4({
           projectDir: currentProj.project_dir,
@@ -4395,7 +4461,8 @@ export default function App() {
       liveProgress: { status: "running", percent: 50, stage: "Exporting .fcpxml…", detail: "" },
     }));
     try {
-      await saveProject(latest);
+      await projectSaverRef.current!.enqueue(latest, { debounceMs: 0 });
+      await projectSaverRef.current!.flush();
       const eff = effectiveSettingsRef.current;
       const res = await exportFcpxml({
         projectDir: latest.project_dir,
@@ -4543,6 +4610,7 @@ export default function App() {
     const seq = ++switchSeqRef.current;
     setOpeningProjectDir(dir);
     try {
+      await projectSaverRef.current?.flush();
       const loaded = await loadProject(dir);
       if (seq !== switchSeqRef.current) return;
       const normalized = normalizeProjectDetachedAudioTracks(loaded);
@@ -4564,6 +4632,7 @@ export default function App() {
     }
   });
   const stableOpenGallery = useStableCallback(() => {
+    void projectSaverRef.current?.flush();
     setIsPlaying(false);
     setPlaybackRate(1);
     setStudioView("gallery");
@@ -4607,12 +4676,17 @@ export default function App() {
   });
   const stableDeleteProjectByDir = useStableCallback(async (dir: string) => {
     try {
+      projectSaverRef.current?.discardForProject(dir);
+      await projectSaverRef.current?.flush();
       await deleteProject(dir);
       setAvailableProjects((prev) => prev.filter((p) => p.projectDir !== dir));
       if (projectRef.current?.project_dir === dir) {
         projectRef.current = null;
         setProject(null);
         setSelectedClipId(null);
+        selectedOverlayIdRef.current = null;
+        setSelectedOverlayId(null);
+        setSelectedAudioId(null);
         setMessages([]);
       }
       if (lastActiveProjectDir === dir) {
@@ -4633,6 +4707,9 @@ export default function App() {
     if (!cur || cur.active_branch === b) return;
     setIsPlaying(false);
     setSelectedClipId(null);
+    selectedOverlayIdRef.current = null;
+    setSelectedOverlayId(null);
+    setSelectedAudioId(null);
     setCurrentTime(0);
     void persistProject({ ...cur, active_branch: b }, false);
   });
@@ -5273,6 +5350,16 @@ export default function App() {
     [inspectedOverlay, inspectedClip, selectedAudioId, displayTimeline]
   );
   const hasInspectorSelection = Boolean(inspectedOverlay || inspectedClip || inspectedAudio);
+  const inspectedTrackKey = inspectedClip
+    ? `V${inspectedClip.track}`
+    : inspectedAudio
+    ? `A${inspectedAudio.track}`
+    : inspectedOverlay
+    ? "FX"
+    : null;
+  const inspectedLocked = Boolean(
+    inspectedTrackKey && isTrackLocked(displayTimeline, inspectedTrackKey)
+  );
 
   const inspectorEl = (
     <ErrorBoundary
@@ -5285,57 +5372,103 @@ export default function App() {
         selectedClip={inspectedClip}
         selectedAudio={inspectedAudio}
         assets={projectAssets}
-        onUpdateOverlay={(ov) =>
-          void updateActiveTimeline((tl) => ({
-            ...tl,
-            overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
-          }))
+        isLocked={inspectedLocked}
+        lockedTrackKey={inspectedTrackKey}
+        onUpdateOverlay={(ov, opts) =>
+          void updateActiveTimeline(
+            (tl) =>
+              isTrackLocked(tl, "FX")
+                ? tl
+                : {
+                    ...tl,
+                    overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
+                  },
+            opts
+          )
         }
         onDeleteOverlay={(overlayId) => {
+          if (isTrackLocked(displayTimeline, "FX")) {
+            flashToast("Track FX is locked — unlock header to delete");
+            return;
+          }
           setSelectedOverlayId(null);
           selectedOverlayIdRef.current = null;
-          void updateActiveTimeline((tl) => ({
-            ...tl,
-            overlays: tl.overlays.filter((o) => o.id !== overlayId),
-          }));
-        }}
-        onDuplicateOverlay={(overlayId) => {
-          void handleDuplicateOverlay(overlayId);
-        }}
-        onUpdateClip={(clip) =>
-          void updateActiveTimeline((tl) => ({
-            ...tl,
-            video_clips: tl.video_clips.map((c) => (c.id === clip.id ? clip : c)),
-          }))
-        }
-        onDeleteClip={(clipId) => {
-          setSelectedClipId(null);
           void updateActiveTimeline((tl) =>
-            deleteClipsFromTimeline(tl, [clipId], rippleEnabled)
+            isTrackLocked(tl, "FX")
+              ? tl
+              : {
+                  ...tl,
+                  overlays: tl.overlays.filter((o) => o.id !== overlayId),
+                }
           );
         }}
-        onDetachAudio={(clipId) => {
+        onDuplicateOverlay={(overlayId) => {
+          if (isTrackLocked(displayTimeline, "FX")) {
+            flashToast("Track FX is locked — unlock header to duplicate");
+            return;
+          }
+          void handleDuplicateOverlay(overlayId);
+        }}
+        onUpdateClip={(clip, opts) =>
+          void updateActiveTimeline(
+            (tl) =>
+              applyInspectorClipUpdate(tl, clip, projectRef.current?.assets ?? projectAssets),
+            opts
+          )
+        }
+        onDeleteClip={(clipId) => {
+          const target = displayTimeline?.video_clips.find((c) => c.id === clipId);
+          if (target && isTrackLocked(displayTimeline, `V${target.track}`)) {
+            flashToast(`Track V${target.track} is locked — unlock header to delete`);
+            return;
+          }
+          setSelectedClipId(null);
           void updateActiveTimeline((tl) => {
-            const detached = detachAudioFromClip(tl, clipId, projectAssets);
-            return detached ? detached.timeline : tl;
+            const existing = tl.video_clips.find((c) => c.id === clipId);
+            if (!existing || isTrackLocked(tl, `V${existing.track}`)) return tl;
+            return deleteClipsFromTimeline(tl, [clipId], rippleEnabled);
           });
         }}
-        onUpdateAudio={(au) =>
-          void updateActiveTimeline((tl) => ({
-            ...tl,
-            audio_clips: tl.audio_clips.map((a) => (a.id === au.id ? au : a)),
-          }))
+        onDetachAudio={(clipId) => {
+          void handleDetachAudio(clipId);
+        }}
+        onUpdateAudio={(au, opts) =>
+          void updateActiveTimeline(
+            (tl) => {
+              const existing = tl.audio_clips.find((a) => a.id === au.id);
+              if (
+                !existing ||
+                isTrackLocked(tl, `A${existing.track}`) ||
+                isTrackLocked(tl, `A${au.track}`)
+              ) {
+                return tl;
+              }
+              return {
+                ...tl,
+                audio_clips: tl.audio_clips.map((a) => (a.id === au.id ? au : a)),
+              };
+            },
+            opts
+          )
         }
         onDeleteAudio={(audioId) => {
+          const target = displayTimeline?.audio_clips.find((a) => a.id === audioId);
+          if (target && isTrackLocked(displayTimeline, `A${target.track}`)) {
+            flashToast(`Track A${target.track} is locked — unlock header to delete`);
+            return;
+          }
           setSelectedAudioId(null);
-          void updateActiveTimeline((tl) => ({
-            ...tl,
-            audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
-          }));
+          void updateActiveTimeline((tl) => {
+            const existing = tl.audio_clips.find((a) => a.id === audioId);
+            if (!existing || isTrackLocked(tl, `A${existing.track}`)) return tl;
+            return {
+              ...tl,
+              audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
+            };
+          });
         }}
         onAskAgent={(promptText) => {
-          setWideRightTab("agent");
-          setMediumRightTab("agent");
+          selectWideRightTab("agent");
           if (layoutMode === "compact") selectCompactTab("agent");
           setComposerDraft({ id: Date.now(), text: promptText });
         }}
@@ -5396,60 +5529,91 @@ export default function App() {
       onDiffPreviewModeChange={setDiffPreviewMode}
       pinnedTargets={pinnedTargets}
       onAddPin={(pin) => {
-        setWideRightTab("agent");
-        if (layoutMode === "medium") selectMediumRightTab("agent");
-        else if (layoutMode === "compact") selectCompactTab("agent");
+        selectWideRightTab("agent");
+        if (layoutMode === "compact") selectCompactTab("agent");
         handleAddPinnedTarget(pin);
       }}
       onRemovePin={handleRemovePinnedTarget}
       onMoveOverlay={(overlayId, x, y) => {
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.map((o) =>
-            o.id === overlayId ? { ...o, x, y } : o
-          ),
-        }));
+        void updateActiveTimeline((tl) =>
+          isTrackLocked(tl, "FX")
+            ? tl
+            : {
+                ...tl,
+                overlays: tl.overlays.map((o) =>
+                  o.id === overlayId ? { ...o, x, y } : o
+                ),
+              }
+        );
       }}
       onResizeOverlay={(overlayId, fontSize) => {
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.map((o) =>
-            o.id === overlayId ? { ...o, font_size: fontSize } : o
-          ),
-        }));
+        void updateActiveTimeline((tl) =>
+          isTrackLocked(tl, "FX")
+            ? tl
+            : {
+                ...tl,
+                overlays: tl.overlays.map((o) =>
+                  o.id === overlayId ? { ...o, font_size: fontSize } : o
+                ),
+              }
+        );
       }}
-      onUpdateOverlay={(ov) => {
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
-        }));
+      onUpdateOverlay={(ov, opts) => {
+        void updateActiveTimeline(
+          (tl) =>
+            isTrackLocked(tl, "FX")
+              ? tl
+              : {
+                  ...tl,
+                  overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
+                },
+          opts
+        );
       }}
       onMovePip={(clipId, x, y) => {
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          video_clips: tl.video_clips.map((c) =>
-            c.id === clipId
-              ? {
-                  ...c,
-                  motion: { ...c.motion, start_x: x, end_x: x, start_y: y, end_y: y },
-                }
-              : c
-          ),
-        }));
+        const curTarget = displayTimeline?.video_clips.find((c) => c.id === clipId);
+        if (curTarget && isTrackLocked(displayTimeline, `V${curTarget.track}`)) {
+          flashToast(`Track V${curTarget.track} is locked — unlock header to move PiP`);
+          return;
+        }
+        void updateActiveTimeline((tl) => {
+          const target = tl.video_clips.find((c) => c.id === clipId);
+          if (!target || isTrackLocked(tl, `V${target.track}`)) return tl;
+          return {
+            ...tl,
+            video_clips: tl.video_clips.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    motion: { ...c.motion, start_x: x, end_x: x, start_y: y, end_y: y },
+                  }
+                : c
+            ),
+          };
+        });
         flashToast("Repositioned PiP");
       }}
       onResizePip={(clipId, scale) => {
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          video_clips: tl.video_clips.map((c) =>
-            c.id === clipId
-              ? {
-                  ...c,
-                  motion: { ...c.motion, start_scale: scale, end_scale: scale },
-                }
-              : c
-          ),
-        }));
+        const curTarget = displayTimeline?.video_clips.find((c) => c.id === clipId);
+        if (curTarget && isTrackLocked(displayTimeline, `V${curTarget.track}`)) {
+          flashToast(`Track V${curTarget.track} is locked — unlock header to resize PiP`);
+          return;
+        }
+        void updateActiveTimeline((tl) => {
+          const target = tl.video_clips.find((c) => c.id === clipId);
+          if (!target || isTrackLocked(tl, `V${target.track}`)) return tl;
+          return {
+            ...tl,
+            video_clips: tl.video_clips.map((c) =>
+              c.id === clipId
+                ? {
+                    ...c,
+                    motion: { ...c.motion, start_scale: scale, end_scale: scale },
+                  }
+                : c
+            ),
+          };
+        });
       }}
       onQuickUploadFiles={async (files) => {
         const added = await handleAttachFiles(files);
@@ -5587,7 +5751,7 @@ export default function App() {
       lintReport={project?.lint_report ?? null}
       currentTime={currentTime}
       selectedClipId={selectedClipId}
-      onSelectClip={setSelectedClipId}
+      onSelectClip={handleSelectClipId}
       onSeek={handleUserSeek}
       onScrubbingChange={setIsScrubbingTimeline}
       onSwapAlt={(clipId) =>
@@ -6167,7 +6331,9 @@ export default function App() {
           }
         });
       }}
+      selectedOverlayId={selectedOverlayId}
       onSelectOverlayId={handleSelectOverlayId}
+      selectedAudioId={selectedAudioId}
       onSelectAudioId={handleSelectAudioId}
       busyAgent={busy}
       onResizeHeight={(deltaY, maxH) => {
@@ -6298,14 +6464,9 @@ export default function App() {
         break;
       case "menu.save_project":
         if (curProj) {
-          void saveProject(curProj)
-            .then(() => flashToast("Project saved (⌘S)"))
-            .catch((err) =>
-              flashToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, {
-                durationMs: 3800,
-                tone: "error",
-              })
-            );
+          void projectSaverRef.current!.enqueue(curProj, { debounceMs: 0 }).then((ok) => {
+            if (ok) flashToast("Project saved (⌘S)");
+          });
         }
         break;
       case "menu.export_video":
@@ -6754,8 +6915,11 @@ export default function App() {
               }}
             />
             <div className="medium-right-drawer">
-              <div className="compact-tabs" style={{ borderTop: "none" }}>
+              <div className="compact-tabs" style={{ borderTop: "none" }} role="tablist" aria-label="Right panel">
                 <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mediumRightTab === "agent"}
                   className={`pill-btn ${mediumRightTab === "agent" ? "active" : ""}`}
                   style={{ flex: 1 }}
                   onClick={() => selectMediumRightTab("agent")}
@@ -6764,6 +6928,9 @@ export default function App() {
                   Agent
                 </button>
                 <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mediumRightTab === "media"}
                   className={`pill-btn ${mediumRightTab === "media" ? "active" : ""}`}
                   style={{ flex: 1 }}
                   onClick={() => selectMediumRightTab("media")}
@@ -6771,6 +6938,9 @@ export default function App() {
                   Media ({project?.assets.length ?? 0})
                 </button>
                 <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mediumRightTab === "inspector"}
                   className={`pill-btn ${mediumRightTab === "inspector" ? "active" : ""}`}
                   style={{ flex: 1 }}
                   onClick={() => selectMediumRightTab("inspector")}
@@ -6843,7 +7013,7 @@ export default function App() {
                   aria-selected={wideRightTab === "agent"}
                   className={`pill-btn ${wideRightTab === "agent" ? "active" : ""}`}
                   style={{ flex: 1 }}
-                  onClick={() => setWideRightTab("agent")}
+                  onClick={() => selectWideRightTab("agent")}
                   data-testid="right-tab-agent"
                 >
                   Video Agent
@@ -6854,7 +7024,7 @@ export default function App() {
                   aria-selected={wideRightTab === "inspector"}
                   className={`pill-btn ${wideRightTab === "inspector" ? "active" : ""}`}
                   style={{ flex: 1 }}
-                  onClick={() => setWideRightTab("inspector")}
+                  onClick={() => selectWideRightTab("inspector")}
                   data-testid="right-tab-inspector"
                 >
                   Inspector
