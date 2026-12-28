@@ -945,17 +945,17 @@ export default function App() {
         e.preventDefault();
         if (e.shiftKey) {
           handleRedo();
-          flashToast("↪ Redid edit (⌘⇧Z)");
+          flashToast("Redid edit (⌘⇧Z)");
         } else {
           handleUndo();
-          flashToast("↩ Undid edit (⌘Z)");
+          flashToast("Undid edit (⌘Z)");
         }
         return;
       }
       if (mod && key === "y" && !isInput) {
         e.preventDefault();
         handleRedo();
-        flashToast("↪ Redid edit");
+        flashToast("Redid edit");
         return;
       }
 
@@ -1060,7 +1060,7 @@ export default function App() {
           const nextR = curRate >= 4 ? 2 : 1;
           playbackRateRef.current = nextR;
           setPlaybackRate(nextR);
-          flashToast(`▶ Shuttle ${nextR}× (J)`);
+          flashToast(`Shuttle ${nextR}× (J)`);
         } else {
           const nextR =
             !isPlayingRef.current || curRate >= 0
@@ -1072,7 +1072,7 @@ export default function App() {
           isPlayingRef.current = true;
           setPlaybackRate(nextR);
           setIsPlaying(true);
-          flashToast(`◀ Shuttle ${Math.abs(nextR)}× (J)`);
+          flashToast(`Reverse ${Math.abs(nextR)}× (J)`);
         }
       } else if (key === "l") {
         // Premiere/FCP/DaVinci J-K-L variable-speed forward shuttle (1× → 2× → 4×)
@@ -1084,12 +1084,12 @@ export default function App() {
           isPlayingRef.current = true;
           setPlaybackRate(1);
           setIsPlaying(true);
-          flashToast("▶ Play 1× (L)");
+          flashToast("Play 1× (L)");
         } else {
           const nextR = curRate < 2 ? 2 : 4;
           playbackRateRef.current = nextR;
           setPlaybackRate(nextR);
-          flashToast(`▶ Shuttle ${nextR}× (L)`);
+          flashToast(`Shuttle ${nextR}× (L)`);
         }
       } else if (e.key === "ArrowLeft" || e.key === ",") {
         e.preventDefault();
@@ -1116,11 +1116,11 @@ export default function App() {
       } else if (e.key === "Home" || (!mod && e.key === "0")) {
         e.preventDefault();
         handleUserSeek(0);
-        flashToast("⏮ Start (00:00.0)");
+        flashToast("Start (00:00.0)");
       } else if (e.key === "End") {
         e.preventDefault();
         handleUserSeek(total);
-        flashToast(`⏭ End (${total.toFixed(1)}s)`);
+        flashToast(`End (${total.toFixed(1)}s)`);
       } else if (!mod && key === "m") {
         e.preventDefault();
         if (selectedClipId && project && activeBaseTimeline) {
@@ -2850,7 +2850,7 @@ export default function App() {
             if (passHistory.length >= 2) {
               const revertedPass = passHistory.find((p) => p.reverted);
               const scoreChain = passHistory
-                .map((p) => `Pass ${p.pass} (${p.overall_score}/100${p.reverted ? " ↩ reverted" : ""})`)
+                .map((p) => `Pass ${p.pass} (${p.overall_score}/100${p.reverted ? ", reverted" : ""})`)
                 .join(" → ");
               steps.unshift(
                 revertedPass
@@ -5446,7 +5446,7 @@ export default function App() {
       case "menu.undo_timeline":
         if (projectHistory.canUndo) {
           handleUndo();
-          flashToast("↩ Undid edit");
+          flashToast("Undid edit");
         } else {
           flashToast("Nothing to undo");
         }
@@ -5454,7 +5454,7 @@ export default function App() {
       case "menu.redo_timeline":
         if (projectHistory.canRedo) {
           handleRedo();
-          flashToast("↪ Redid edit");
+          flashToast("Redid edit");
         } else {
           flashToast("Nothing to redo");
         }

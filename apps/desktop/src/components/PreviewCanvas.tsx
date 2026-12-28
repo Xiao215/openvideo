@@ -2736,7 +2736,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               title="Shuttle speed (J reverse · K pause · L forward) — click to reset to 1×"
               data-testid="shuttle-rate-badge"
             >
-              {playbackRate < 0 ? `◀ ${Math.abs(playbackRate)}×` : `${playbackRate}×`}
+              {playbackRate < 0 ? `−${Math.abs(playbackRate)}×` : `${playbackRate}×`}
             </button>
           )}
         </div>
