@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { safeFetch } from "./safeFetch.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -460,30 +461,33 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
   const url = `${base}/models/${encodeURIComponent(modelId)}:generateContent`;
   let res;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key,
-      },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: promptText }] }],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+    res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: promptText }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
             },
           },
-        },
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
+        }),
+      },
+      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+    );
   } catch (err) {
     throw makeProviderError(
       "gemini",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      502
+      err?.statusCode === 403 ? 403 : 502
     );
   }
 
@@ -563,17 +567,20 @@ async function synthOpenAiCompat(text, tmpDir, prefix, { baseUrl, apiKey, model,
 
   let res;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
+    res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+    );
   } catch (err) {
     throw makeProviderError(
       "openai_compat",
       `Could not reach ${url} (${err instanceof Error ? err.message : String(err)})`,
-      502
+      err?.statusCode === 403 ? 403 : 502
     );
   }
 
@@ -613,28 +620,31 @@ async function synthElevenLabs(text, tmpDir, prefix, { baseUrl, apiKey, model, v
 
   let res;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "xi-api-key": key,
-      },
-      body: JSON.stringify({
-        text,
-        model_id: modelId,
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.75,
-          speed: clampedSpeed,
+    res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "xi-api-key": key,
         },
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
+        body: JSON.stringify({
+          text,
+          model_id: modelId,
+          voice_settings: {
+            stability: 0.5,
+            similarity_boost: 0.75,
+            speed: clampedSpeed,
+          },
+        }),
+      },
+      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+    );
   } catch (err) {
     throw makeProviderError(
       "elevenlabs",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      502
+      err?.statusCode === 403 ? 403 : 502
     );
   }
 
@@ -678,21 +688,24 @@ async function synthFishAudio(text, tmpDir, prefix, { baseUrl, apiKey, model, vo
 
   let res;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${key}`,
-        model: modelId,
+    res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${key}`,
+          model: modelId,
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45000),
-    });
+      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+    );
   } catch (err) {
     throw makeProviderError(
       "fish_audio",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      502
+      err?.statusCode === 403 ? 403 : 502
     );
   }
 
@@ -937,10 +950,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
         };
       }
       const base = normalizeBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
-      const res = await fetch(`${base}/models?pageSize=100`, {
-        headers: { "x-goog-api-key": key },
-        signal: AbortSignal.timeout(12000),
-      });
+      const res = await safeFetch(
+        `${base}/models?pageSize=100`,
+        { headers: { "x-goog-api-key": key } },
+        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+      );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
         return {
@@ -998,7 +1012,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       const headers = {};
       if (key) headers.Authorization = `Bearer ${key}`;
       const modelsUrl = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-      const res = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(12000) });
+      const res = await safeFetch(
+        modelsUrl,
+        { headers },
+        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+      );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
         return {
@@ -1030,7 +1048,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       let voices = OPENAI_TTS_VOICES;
       try {
         const voicesUrl = base.endsWith("/v1") ? `${base}/audio/voices` : `${base}/v1/audio/voices`;
-        const vRes = await fetch(voicesUrl, { headers, signal: AbortSignal.timeout(5000) });
+        const vRes = await safeFetch(
+          voicesUrl,
+          { headers },
+          { allowLocalhost: true, timeoutMs: 5_000, maxBytes: 5 * 1024 * 1024 }
+        );
         if (vRes.ok) {
           const vData = await vRes.json();
           const list = Array.isArray(vData?.voices)
@@ -1081,10 +1103,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
         };
       }
       const base = normalizeBaseUrl(baseUrl, "https://api.elevenlabs.io/v1");
-      const res = await fetch(`${base}/voices`, {
-        headers: { "xi-api-key": key },
-        signal: AbortSignal.timeout(12000),
-      });
+      const res = await safeFetch(
+        `${base}/voices`,
+        { headers: { "xi-api-key": key } },
+        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+      );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
         return {
@@ -1109,10 +1132,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
 
       let models = ELEVENLABS_DEFAULT_MODELS;
       try {
-        const mRes = await fetch(`${base}/models`, {
-          headers: { "xi-api-key": key },
-          signal: AbortSignal.timeout(8000),
-        });
+        const mRes = await safeFetch(
+          `${base}/models`,
+          { headers: { "xi-api-key": key } },
+          { allowLocalhost: true, timeoutMs: 8_000, maxBytes: 5 * 1024 * 1024 }
+        );
         if (mRes.ok) {
           const mData = await mRes.json();
           const fetched = (Array.isArray(mData) ? mData : [])
@@ -1149,10 +1173,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
         };
       }
       const base = normalizeBaseUrl(baseUrl, "https://api.fish.audio");
-      const res = await fetch(`${base}/model?page_size=24&sort_by=score`, {
-        headers: { Authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(12000),
-      });
+      const res = await safeFetch(
+        `${base}/model?page_size=24&sort_by=score`,
+        { headers: { Authorization: `Bearer ${key}` } },
+        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+      );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
         return {

@@ -1,6 +1,63 @@
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../jsonAtomic.mjs";
+import { withProjectLock } from "../projectLock.mjs";
+
+export const MAX_REVIEW_FRAMES_PER_REQUEST = 12;
+export const MAX_REVIEW_FRAME_BYTES = 2 * 1024 * 1024;
+
+function collectReferencedReviewFrames(messages, resolveRealPathSafe) {
+  const referenced = new Set();
+  const addRef = (rawUrl) => {
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+    if (/^(?:data:|https?:)/i.test(rawUrl.trim())) return;
+    referenced.add(path.resolve(rawUrl));
+    if (typeof resolveRealPathSafe === "function") {
+      referenced.add(resolveRealPathSafe(rawUrl));
+    }
+  };
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m !== "object") continue;
+    if (Array.isArray(m.visual_review?.sampled_frames)) {
+      for (const f of m.visual_review.sampled_frames) addRef(f?.data_url);
+    }
+    if (Array.isArray(m.review_history)) {
+      for (const rep of m.review_history) {
+        if (Array.isArray(rep?.sampled_frames)) {
+          for (const f of rep.sampled_frames) addRef(f?.data_url);
+        }
+      }
+    }
+  }
+  return referenced;
+}
+
+export function pruneOrphanedReviewFrames(projectDir, messages, resolveRealPathSafe) {
+  const reviewDir = path.join(projectDir, "review_frames");
+  if (!fs.existsSync(reviewDir)) return 0;
+  const referenced = collectReferencedReviewFrames(messages, resolveRealPathSafe);
+  let removed = 0;
+  try {
+    const entries = fs.readdirSync(reviewDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const fullPath = path.join(reviewDir, ent.name);
+      const realFull =
+        typeof resolveRealPathSafe === "function" ? resolveRealPathSafe(fullPath) : path.resolve(fullPath);
+      if (!referenced.has(path.resolve(fullPath)) && !referenced.has(realFull)) {
+        try {
+          fs.rmSync(fullPath, { force: true });
+          removed += 1;
+        } catch {
+          // ignore single-file removal error
+        }
+      }
+    }
+  } catch {
+    // ignore readdir failure
+  }
+  return removed;
+}
 
 /**
  * Modular route handlers for project lifecycle and per-project persisted state:
@@ -90,7 +147,9 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       return true;
     }
     const safeDir = resolveRealPathSafe(proj.project_dir);
-    writeJsonAtomic(path.join(safeDir, "project.json"), proj);
+    await withProjectLock(safeDir, async () => {
+      writeJsonAtomic(path.join(safeDir, "project.json"), proj);
+    });
     sendJson(res, 200, { ok: true }, req);
     return true;
   }
@@ -109,13 +168,17 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     }
     const safeDir = resolveRealPathSafe(rawDir);
     const pfile = path.join(safeDir, "project.json");
-    if (!fs.existsSync(pfile)) {
+    const parsed = await withProjectLock(safeDir, async () => {
+      if (!fs.existsSync(pfile)) return null;
+      const cur = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      cur.name = nextName;
+      writeJsonAtomic(pfile, cur);
+      return cur;
+    });
+    if (!parsed) {
       sendJson(res, 404, { error: "project.json not found" }, req);
       return true;
     }
-    const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
-    parsed.name = nextName;
-    writeJsonAtomic(pfile, parsed);
     sendJson(res, 200, { ok: true, project: parsed }, req);
     return true;
   }
@@ -187,7 +250,9 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       sendJson(res, 403, { error: "Only managed .vproj projects can be deleted" }, req);
       return true;
     }
-    fs.rmSync(safeDir, { recursive: true, force: true });
+    await withProjectLock(safeDir, async () => {
+      fs.rmSync(safeDir, { recursive: true, force: true });
+    });
     sendJson(res, 200, { ok: true }, req);
     return true;
   }
@@ -248,75 +313,93 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       return true;
     }
     const projectDir = resolveRealPathSafe(rawProjectDir);
-    fs.mkdirSync(projectDir, { recursive: true });
     const chatPath = path.join(projectDir, "chat_history.json");
     const memoryPath = path.join(projectDir, "OPENVIDEO.md");
-    if (Array.isArray(body.messages)) {
-      const sanitized = body.messages.slice(-100).map((m) => {
-        if (!m || typeof m !== "object") return m;
-        const copy = { ...m };
-        if (Array.isArray(copy.attachments)) {
-          copy.attachments = copy.attachments.map((att) =>
-            att && typeof att === "object" && typeof att.dataUrl === "string" && att.dataUrl.length > 2048
-              ? { ...att, dataUrl: undefined }
-              : att
-          );
-        }
-        if (copy.visual_review && typeof copy.visual_review === "object") {
-          const safeMsgId = String(copy.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
-          const reviewDir = path.join(projectDir, "review_frames");
-          copy.visual_review = {
-            ...copy.visual_review,
-            sampled_frames: Array.isArray(copy.visual_review.sampled_frames)
-              ? copy.visual_review.sampled_frames.map((f, idx) => {
-                  const rawUrl = typeof f?.data_url === "string" ? f.data_url : "";
-                  const dataMatch = rawUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i);
-                  if (dataMatch) {
-                    try {
-                      fs.mkdirSync(reviewDir, { recursive: true });
-                      const ext =
-                        dataMatch[1].toLowerCase() === "png"
-                          ? "png"
-                          : dataMatch[1].toLowerCase() === "webp"
-                          ? "webp"
-                          : "jpg";
-                      const outFile = path.join(reviewDir, `rv_${safeMsgId}_${idx}.${ext}`);
-                      fs.writeFileSync(outFile, Buffer.from(dataMatch[2], "base64"));
-                      return { ...f, data_url: outFile };
-                    } catch {
+    await withProjectLock(projectDir, async () => {
+      fs.mkdirSync(projectDir, { recursive: true });
+      if (Array.isArray(body.messages)) {
+        const reviewDir = path.join(projectDir, "review_frames");
+        let decodedFramesInRequest = 0;
+        const sanitized = body.messages.slice(-100).map((m) => {
+          if (!m || typeof m !== "object") return m;
+          const copy = { ...m };
+          if (Array.isArray(copy.attachments)) {
+            copy.attachments = copy.attachments.map((att) =>
+              att && typeof att === "object" && typeof att.dataUrl === "string" && att.dataUrl.length > 2048
+                ? { ...att, dataUrl: undefined }
+                : att
+            );
+          }
+          if (copy.visual_review && typeof copy.visual_review === "object") {
+            const safeMsgId = String(copy.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+            const rawFrames = Array.isArray(copy.visual_review.sampled_frames)
+              ? copy.visual_review.sampled_frames.slice(0, MAX_REVIEW_FRAMES_PER_REQUEST)
+              : [];
+            copy.visual_review = {
+              ...copy.visual_review,
+              sampled_frames: rawFrames.map((f, idx) => {
+                const rawUrl = typeof f?.data_url === "string" ? f.data_url : "";
+                const dataMatch = rawUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i);
+                if (dataMatch) {
+                  if (decodedFramesInRequest >= MAX_REVIEW_FRAMES_PER_REQUEST) {
+                    return { ...f, data_url: "" };
+                  }
+                  const b64Payload = dataMatch[2];
+                  const estimatedBytes = Math.ceil((b64Payload.length * 3) / 4);
+                  if (estimatedBytes > MAX_REVIEW_FRAME_BYTES + 4) {
+                    return { ...f, data_url: "" };
+                  }
+                  try {
+                    const buf = Buffer.from(b64Payload, "base64");
+                    if (buf.byteLength === 0 || buf.byteLength > MAX_REVIEW_FRAME_BYTES) {
                       return { ...f, data_url: "" };
                     }
+                    fs.mkdirSync(reviewDir, { recursive: true });
+                    const ext =
+                      dataMatch[1].toLowerCase() === "png"
+                        ? "png"
+                        : dataMatch[1].toLowerCase() === "webp"
+                        ? "webp"
+                        : "jpg";
+                    const outFile = path.join(reviewDir, `rv_${safeMsgId}_${idx}.${ext}`);
+                    fs.writeFileSync(outFile, buf);
+                    decodedFramesInRequest += 1;
+                    return { ...f, data_url: outFile };
+                  } catch {
+                    return { ...f, data_url: "" };
                   }
-                  return {
-                    ...f,
-                    data_url: rawUrl.length > 2048 ? "" : rawUrl,
-                  };
-                })
-              : [],
-          };
-        }
-        if (Array.isArray(copy.review_history)) {
-          copy.review_history = copy.review_history.map((rep) => ({
-            ...rep,
-            sampled_frames: Array.isArray(rep?.sampled_frames)
-              ? rep.sampled_frames.map((f) => ({
+                }
+                return {
                   ...f,
-                  data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
-                }))
-              : [],
-          }));
-        }
-        return copy;
-      });
-      writeJsonAtomic(chatPath, sanitized);
-    }
-    if (typeof body.memory === "string") {
-      fs.writeFileSync(memoryPath, body.memory, "utf8");
-    }
-    if (body.sessionMemory && typeof body.sessionMemory === "object") {
-      const sessionMemoryPath = path.join(projectDir, "session_memory.json");
-      writeJsonAtomic(sessionMemoryPath, body.sessionMemory);
-    }
+                  data_url: rawUrl.length > 2048 ? "" : rawUrl,
+                };
+              }),
+            };
+          }
+          if (Array.isArray(copy.review_history)) {
+            copy.review_history = copy.review_history.map((rep) => ({
+              ...rep,
+              sampled_frames: Array.isArray(rep?.sampled_frames)
+                ? rep.sampled_frames.slice(0, MAX_REVIEW_FRAMES_PER_REQUEST).map((f) => ({
+                    ...f,
+                    data_url: typeof f?.data_url === "string" && f.data_url.length > 2048 ? "" : f?.data_url,
+                  }))
+                : [],
+            }));
+          }
+          return copy;
+        });
+        writeJsonAtomic(chatPath, sanitized);
+        pruneOrphanedReviewFrames(projectDir, sanitized, resolveRealPathSafe);
+      }
+      if (typeof body.memory === "string") {
+        fs.writeFileSync(memoryPath, body.memory, "utf8");
+      }
+      if (body.sessionMemory && typeof body.sessionMemory === "object") {
+        const sessionMemoryPath = path.join(projectDir, "session_memory.json");
+        writeJsonAtomic(sessionMemoryPath, body.sessionMemory);
+      }
+    });
     sendJson(res, 200, { ok: true, memoryPath, chatPath }, req);
     return true;
   }

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeJsonAtomic } from "../jsonAtomic.mjs";
+import { withProjectLock } from "../projectLock.mjs";
 
 /**
  * Modular route handlers for local media/document reading, folder browsing,
@@ -181,67 +182,74 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       if (kind === "data") {
         const buf = fs.readFileSync(dest);
         const decoded = await extractDocumentText(dest, ext, buf);
-        const takenIds = new Set((latestProj.assets || []).map((a) => a.id));
-        let n = 1;
-        let id = "d01";
-        while (takenIds.has(id)) {
-          n += 1;
-          id = `d${String(n).padStart(2, "0")}`;
-        }
-        if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
-          fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
-        }
-        const dataAsset = {
-          id,
-          path: dest,
-          filename: origName,
-          kind: "data",
-          width: 0,
-          height: 0,
-          duration_sec: 0,
-          fps: 0,
-          has_audio: false,
-          proxy_path: "",
-          thumb_path: "",
-          keyframes: [],
-          captured_at: null,
-          data_preview: decoded.slice(0, 6000),
-          scene_config: null,
-          signals: {
-            sharpness: 100,
-            brightness: 0.5,
-            contrast: 0.5,
-            saturation: 0.5,
-            quality_score: 100,
-            orientation: "landscape",
-            scene_group: 0,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: `${ext.toUpperCase()} document (${decoded.split("\n").length} lines)`,
-            tags: ["data", ext],
-          },
-        };
-        latestProj.assets.push(dataAsset);
-        writeJsonAtomic(pfile, latestProj);
+        const dataAsset = await withProjectLock(projectDir, async () => {
+          const curProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          const takenIds = new Set((curProj.assets || []).map((a) => a.id));
+          let n = 1;
+          let id = "d01";
+          while (takenIds.has(id)) {
+            n += 1;
+            id = `d${String(n).padStart(2, "0")}`;
+          }
+          if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
+            fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
+          }
+          const nextAsset = {
+            id,
+            path: dest,
+            filename: origName,
+            kind: "data",
+            width: 0,
+            height: 0,
+            duration_sec: 0,
+            fps: 0,
+            has_audio: false,
+            proxy_path: "",
+            thumb_path: "",
+            keyframes: [],
+            captured_at: null,
+            data_preview: decoded.slice(0, 6000),
+            scene_config: null,
+            signals: {
+              sharpness: 100,
+              brightness: 0.5,
+              contrast: 0.5,
+              saturation: 0.5,
+              quality_score: 100,
+              orientation: "landscape",
+              scene_group: 0,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: `${ext.toUpperCase()} document (${decoded.split("\n").length} lines)`,
+              tags: ["data", ext],
+            },
+          };
+          curProj.assets = [...(curProj.assets || []), nextAsset];
+          writeJsonAtomic(pfile, curProj);
+          latestProj = curProj;
+          return nextAsset;
+        });
         addedAssets.push(dataAsset);
       } else {
-        const ingested = await runCli([
-          "ingest-media",
-          "--file",
-          dest,
-          "--project",
-          projectDir,
-          "--filename",
-          origName,
-          "--kind",
-          kind,
-        ]);
+        const ingested = await withProjectLock(projectDir, async () =>
+          runCli([
+            "ingest-media",
+            "--file",
+            dest,
+            "--project",
+            projectDir,
+            "--filename",
+            origName,
+            "--kind",
+            kind,
+          ])
+        );
         if (ingested?.asset && ingested?.project) {
           addedAssets.push(ingested.asset);
           latestProj = ingested.project;
@@ -320,21 +328,24 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       sendJson(res, 400, { error: "Missing or forbidden projectDir or assetId" }, req);
       return true;
     }
-    const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-    const target = (proj.assets || []).find((a) => a.id === assetId);
-    if (target) {
-      const cleanFile = (p) => {
-        if (p && typeof p === "string" && isPathInside(p, projectDir, false) && fs.existsSync(p)) {
-          fs.rmSync(p, { force: true });
-        }
-      };
-      cleanFile(target.path);
-      cleanFile(target.proxy_path);
-      cleanFile(target.thumb_path);
-      for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
-      proj.assets = (proj.assets || []).filter((a) => a.id !== assetId);
-      writeJsonAtomic(pfile, proj);
-    }
+    const proj = await withProjectLock(projectDir, async () => {
+      const curProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const target = (curProj.assets || []).find((a) => a.id === assetId);
+      if (target) {
+        const cleanFile = (p) => {
+          if (p && typeof p === "string" && isPathInside(p, projectDir, false) && fs.existsSync(p)) {
+            fs.rmSync(p, { force: true });
+          }
+        };
+        cleanFile(target.path);
+        cleanFile(target.proxy_path);
+        cleanFile(target.thumb_path);
+        for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
+        curProj.assets = (curProj.assets || []).filter((a) => a.id !== assetId);
+        writeJsonAtomic(pfile, curProj);
+      }
+      return curProj;
+    });
     sendJson(res, 200, { ok: true, project: proj }, req);
     return true;
   }

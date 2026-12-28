@@ -1,34 +1,23 @@
+import { assertSafeOutboundUrl, readResponseText, safeFetch } from "../safeFetch.mjs";
+
+const AI_PROXY_TIMEOUT_MS = 120_000;
+const AI_PROXY_MAX_NON_STREAM_BYTES = 16 * 1024 * 1024;
+const STANDARD_LOCAL_LLM_PORTS = new Set([
+  "11434",
+  "1234",
+  "8317",
+  "8000",
+  "8080",
+  "8787",
+  "8880",
+  "11435",
+]);
+
 /**
  * Modular route handler for `/api/ai/proxy` (JSON + SSE streaming pass-through).
- * Includes strict SSRF protection: blocks link-local/cloud metadata, `devServer` loopback
- * self-calls, arbitrary LAN probing, and 3xx redirect hopping.
+ * Includes DNS-resolved SSRF protection via `safeFetch`: blocks link-local/cloud metadata,
+ * RFC1918/ULA/CGNAT, `devServer` loopback self-calls, and malicious redirect hops.
  */
-function isPrivateOrMetadataHost(hostname) {
-  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h) return true;
-  if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h === "::") return true;
-  if (h.startsWith("::ffff:")) return true;
-  if (h.startsWith("169.254.") || h.startsWith("fe80:") || h.includes("169.254.")) return true;
-  if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.")) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (h.includes(":") && (h.startsWith("fc") || h.startsWith("fd"))) return true;
-  return false;
-}
-
-function isMetadataHost(hostname) {
-  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  return (
-    h === "0.0.0.0" ||
-    h.startsWith("169.254.") ||
-    h.startsWith("fe80:") ||
-    h.startsWith("::ffff:a9fe:") ||
-    h.startsWith("::ffff:0:0") ||
-    h.includes("169.254.") ||
-    h === "metadata.google.internal" ||
-    h === "metadata"
-  );
-}
-
 function isAllowedAiEndpointPath(pathname, method) {
   const p = String(pathname || "").toLowerCase();
   if (method === "GET") {
@@ -46,71 +35,48 @@ function isAllowedAiEndpointPath(pathname, method) {
   );
 }
 
-function validateProxyTarget(targetUrl, method, serverPort, loadUserSettingsRaw) {
-  let parsed;
+function collectAllowedLocalOrigins(loadUserSettingsRaw) {
+  const allowedLocalOrigins = new Set();
   try {
-    parsed = new URL(targetUrl);
-  } catch {
-    return { ok: false, error: "Invalid target URL" };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "Only http:// and https:// URLs are allowed" };
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-
-  // Always block cloud metadata / link-local addresses
-  if (isMetadataHost(host)) {
-    return { ok: false, error: "Blocked metadata/link-local proxy target" };
-  }
-
-  // Always block proxying back into OpenVideo devServer itself (including IPv4-mapped IPv6 ::ffff:7f00:1)
-  const isLoopback =
-    host === "127.0.0.1" ||
-    host === "localhost" ||
-    host === "::1" ||
-    host.startsWith("127.") ||
-    host.startsWith("::ffff:7f");
-  if (isLoopback && String(port) === String(serverPort || 4242)) {
-    return { ok: false, error: "Blocked proxy target pointing at local OpenVideo server" };
-  }
-
-  if (!isAllowedAiEndpointPath(parsed.pathname, method)) {
-    return { ok: false, error: `Unsupported AI proxy endpoint path (${method} ${parsed.pathname})` };
-  }
-
-  // For private/loopback targets, only allow if origin matches configured AI baseUrl or standard local LLM bridges
-  if (isPrivateOrMetadataHost(host)) {
-    const allowedLocalOrigins = new Set();
-    try {
-      const settings = typeof loadUserSettingsRaw === "function" ? loadUserSettingsRaw() : null;
-      const candidates = [
-        settings?.ai?.baseUrl,
-        settings?.audio?.ttsBaseUrl,
-        settings?.audio?.asrBaseUrl,
-        process.env.OPENAI_BASE_URL,
-      ].filter((u) => typeof u === "string" && u.trim());
-      for (const c of candidates) {
-        try {
-          allowedLocalOrigins.add(new URL(c.trim()).origin.toLowerCase());
-        } catch {
-          // ignore invalid configured URL
-        }
+    const settings = typeof loadUserSettingsRaw === "function" ? loadUserSettingsRaw() : null;
+    const candidates = [
+      settings?.ai?.baseUrl,
+      settings?.audio?.ttsBaseUrl,
+      settings?.audio?.asrBaseUrl,
+      process.env.OPENAI_BASE_URL,
+    ].filter((u) => typeof u === "string" && u.trim());
+    for (const c of candidates) {
+      try {
+        allowedLocalOrigins.add(new URL(c.trim()).origin.toLowerCase());
+      } catch {
+        // ignore invalid configured URL
       }
-    } catch {
-      // ignore settings read errors
     }
-    const standardLocalLlmPorts = new Set(["11434", "1234", "8317", "8000", "8080", "11435"]);
-    const isStandardLoopbackLlm = isLoopback && standardLocalLlmPorts.has(String(port));
-    if (!allowedLocalOrigins.has(parsed.origin.toLowerCase()) && !isStandardLoopbackLlm) {
-      return {
-        ok: false,
-        error: "Blocked private/LAN proxy target (configure baseUrl in Settings to allow a custom local AI server)",
-      };
-    }
+  } catch {
+    // ignore settings read errors
+  }
+  return allowedLocalOrigins;
+}
+
+function assertAiProxyPolicy(check, method, allowedLocalOrigins) {
+  if (!isAllowedAiEndpointPath(check.parsed.pathname, method)) {
+    const err = new Error(`Unsupported AI proxy endpoint path (${method} ${check.parsed.pathname})`);
+    err.statusCode = 403;
+    throw err;
   }
 
-  return { ok: true, parsed };
+  // For loopback targets (already checked against self-port by assertSafeOutboundUrl),
+  // require either an explicitly configured local origin in Settings or a standard local LLM bridge port.
+  if (check.isLoopback) {
+    const isStandardPort = STANDARD_LOCAL_LLM_PORTS.has(String(check.port));
+    if (!allowedLocalOrigins.has(check.parsed.origin.toLowerCase()) && !isStandardPort) {
+      const err = new Error(
+        "Blocked private/local proxy target (configure baseUrl in Settings to allow a custom local AI server)"
+      );
+      err.statusCode = 403;
+      throw err;
+    }
+  }
 }
 
 export async function handleAiProxyRoute(req, res, pathname, deps) {
@@ -121,9 +87,17 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   const targetUrl = String(body.url || "");
   const method = body.method === "GET" ? "GET" : "POST";
 
-  const check = validateProxyTarget(targetUrl, method, serverPort, loadUserSettingsRaw);
-  if (!check.ok) {
-    sendJson(res, 403, { error: check.error }, req);
+  const allowedLocalOrigins = collectAllowedLocalOrigins(loadUserSettingsRaw);
+  let check;
+  try {
+    check = await assertSafeOutboundUrl(targetUrl, {
+      allowLocalhost: true,
+      serverPort,
+    });
+    assertAiProxyPolicy(check, method, allowedLocalOrigins);
+  } catch (err) {
+    const status = err?.statusCode === 502 ? 502 : 403;
+    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
     return true;
   }
 
@@ -134,17 +108,38 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   }
 
   const proxyAbort = new AbortController();
-  req.on("close", () => {
+  res.on("close", () => {
     if (!res.writableEnded) proxyAbort.abort();
   });
 
-  const upstream = await fetch(check.parsed.toString(), {
-    method,
-    headers,
-    body: method === "POST" ? JSON.stringify(body.payload ?? {}) : undefined,
-    redirect: "error",
-    signal: proxyAbort.signal,
-  });
+  let upstream;
+  try {
+    upstream = await safeFetch(
+      check.url,
+      {
+        method,
+        headers,
+        body: method === "POST" ? JSON.stringify(body.payload ?? {}) : undefined,
+        signal: proxyAbort.signal,
+      },
+      {
+        allowLocalhost: true,
+        serverPort,
+        maxRedirects: 5,
+        timeoutMs: AI_PROXY_TIMEOUT_MS,
+        validateHop: (hopCheck, hopIdx) => {
+          if (hopIdx > 0) {
+            assertAiProxyPolicy(hopCheck, method, allowedLocalOrigins);
+          }
+        },
+      }
+    );
+  } catch (err) {
+    if (proxyAbort.signal.aborted && (res.writableEnded || res.destroyed)) return true;
+    const status = typeof err?.statusCode === "number" ? err.statusCode : 502;
+    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    return true;
+  }
 
   const contentType = upstream.headers.get("content-type") || "application/json";
   const extraHeaders = {};
@@ -177,7 +172,14 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
     return true;
   }
 
-  const text = await upstream.text();
+  let text;
+  try {
+    text = await readResponseText(upstream, AI_PROXY_MAX_NON_STREAM_BYTES);
+  } catch (err) {
+    const status = typeof err?.statusCode === "number" ? err.statusCode : 502;
+    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    return true;
+  }
   res.writeHead(upstream.status, {
     "Content-Type": contentType,
     "Access-Control-Allow-Origin": resolveCorsOrigin(req),

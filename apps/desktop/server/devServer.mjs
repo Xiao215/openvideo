@@ -8,6 +8,8 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { safeJsonStringify, writeJsonAtomic } from "./jsonAtomic.mjs";
+import { tryAcquireRenderLock, withProjectLock } from "./projectLock.mjs";
+import { assertSafeOutboundUrl, readResponseBytes, safeFetch } from "./safeFetch.mjs";
 import {
   callMcpTool,
   loadConnectorConfigs,
@@ -66,15 +68,117 @@ function resolveCliBinary() {
   throw new Error("video-cli binary not built. Run `cargo build --release -p video-cli`.");
 }
 
-async function runCli(args) {
-  const bin = resolveCliBinary();
-  const { stdout, stderr } = await execFileAsync(bin, args, {
-    maxBuffer: 25 * 1024 * 1024,
-  });
-  if (stderr && stderr.trim()) {
-    console.warn("[video-cli]", stderr.trim());
+const activeRenderChildren = new Set();
+
+function killChildGracefully(child) {
+  if (!child || child.exitCode !== null || child.killed) return;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    return;
   }
-  return JSON.parse(stdout);
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }, 2000);
+  forceTimer.unref?.();
+}
+
+function runCli(args, opts = {}) {
+  const bin = resolveCliBinary();
+  const { signal, trackChild = false, childSet = null } = opts;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("CLI operation aborted"));
+      return;
+    }
+    const child = execFile(
+      bin,
+      args,
+      { maxBuffer: 25 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (stderr && stderr.trim()) {
+          console.warn("[video-cli]", stderr.trim());
+        }
+        if (err) {
+          reject(err);
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout));
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      }
+    );
+    if (trackChild) activeRenderChildren.add(child);
+    if (childSet) childSet.add(child);
+    const onAbort = () => killChildGracefully(child);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      if (trackChild) activeRenderChildren.delete(child);
+      if (childSet) childSet.delete(child);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    child.once("close", cleanup);
+    child.once("error", cleanup);
+  });
+}
+
+async function probeMedia(targetPath) {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,r_frame_rate",
+        "-of",
+        "json",
+        targetPath,
+      ],
+      { maxBuffer: 5 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout);
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const vStream = streams.find((s) => s.codec_type === "video");
+    const aStream = streams.find((s) => s.codec_type === "audio");
+    let fps = 30;
+    if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes("/")) {
+      const [num, den] = String(vStream.r_frame_rate).split("/").map(Number);
+      if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+    }
+    const duration = Number(parsed.format?.duration);
+    return {
+      width: Number(vStream?.width) || 0,
+      height: Number(vStream?.height) || 0,
+      duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+      fps: Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : 30,
+      hasAudio: Boolean(aStream),
+    };
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      const msg =
+        "ffprobe was not found on PATH. Install FFmpeg (e.g. `brew install ffmpeg` on macOS or `apt install ffmpeg` on Linux) so OpenVideo can inspect and render media.";
+      console.error(`[devServer] ${msg}`);
+      const missingErr = new Error(msg);
+      missingErr.code = "FFPROBE_MISSING";
+      missingErr.statusCode = 500;
+      throw missingErr;
+    }
+    console.warn(
+      `[devServer] ffprobe failed for ${path.basename(String(targetPath || ""))}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return { width: 0, height: 0, duration: 0, fps: 30, hasAudio: false };
+  }
 }
 
 const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
@@ -335,18 +439,6 @@ function hasPathTraversalSegment(rawPath) {
     .includes("..");
 }
 
-function validateHttpUrl(raw) {
-  const s = String(raw || "").trim();
-  if (!s || /[\r\n\0\s]/.test(s)) return null;
-  try {
-    const parsed = new URL(s);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
 function isAllowedHost(hostHeader) {
   const h = String(hostHeader || "").trim().toLowerCase();
   return (
@@ -494,14 +586,34 @@ function updateRenderJob(renderId, patch) {
   }
 }
 
-function runFfmpegWithProgress(args, totalDurationSec, onProgress) {
+function runFfmpegWithProgress(args, totalDurationSec, onProgress, opts = {}) {
+  const { signal, childSet = null } = opts;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Render cancelled"));
+      return;
+    }
     const fullArgs = ["-progress", "pipe:1", "-nostats", ...args];
     const child = spawn("ffmpeg", fullArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    activeRenderChildren.add(child);
+    if (childSet) childSet.add(child);
+
     let stdoutBuf = "";
     let stderrBuf = "";
     let curSpeed = "";
+    let settled = false;
     const safeDur = Math.max(0.5, Number(totalDurationSec) || 10);
+
+    const onAbort = () => {
+      killChildGracefully(child);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      activeRenderChildren.delete(child);
+      if (childSet) childSet.delete(child);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
 
     child.stdout.on("data", (chunk) => {
       stdoutBuf += chunk.toString("utf8");
@@ -528,10 +640,37 @@ function runFfmpegWithProgress(args, totalDurationSec, onProgress) {
       stderrBuf += chunk.toString("utf8");
       if (stderrBuf.length > 16000) stderrBuf = stderrBuf.slice(-16000);
     });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`ffmpeg exited with code ${code}${stderrBuf ? `: ${stderrBuf.trim().slice(-400)}` : ""}`));
+    child.on("error", (err) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      if (err && err.code === "ENOENT") {
+        const msg =
+          "ffmpeg was not found on PATH. Install FFmpeg (e.g. `brew install ffmpeg` on macOS or `apt install ffmpeg` on Linux) so OpenVideo can render and process media.";
+        console.error(`[devServer] ${msg}`);
+        const missingErr = new Error(msg);
+        missingErr.code = "FFMPEG_MISSING";
+        missingErr.statusCode = 500;
+        reject(missingErr);
+        return;
+      }
+      reject(err);
+    });
+    child.on("close", (code, sig) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      if (signal?.aborted) {
+        reject(signal.reason instanceof Error ? signal.reason : new Error("Render cancelled"));
+      } else if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `ffmpeg exited with code ${code ?? sig}${stderrBuf ? `: ${stderrBuf.trim().slice(-400)}` : ""}`
+          )
+        );
+      }
     });
   });
 }
@@ -890,31 +1029,35 @@ const server = http.createServer(async (req, res) => {
       if (body.audioPath && isBlockedSensitivePath(String(body.audioPath))) {
         return sendJson(res, 403, { error: "Forbidden audioPath" }, req);
       }
-      const args = ["index", "--dir", resolveRealPathSafe(rootDir), "--out", resolveRealPathSafe(projectDir)];
+      const resolvedOutDir = resolveRealPathSafe(projectDir);
+      const args = ["index", "--dir", resolveRealPathSafe(rootDir), "--out", resolvedOutDir];
       if (body.name) args.push("--name", String(body.name));
       if (body.minName) args.push("--min-name", String(body.minName));
       if (body.maxFiles) args.push("--max-files", String(body.maxFiles));
       if (body.audioPath) args.push("--audio", resolveRealPathSafe(String(body.audioPath)));
-      const project = await runCli(args);
-      const reqW = Number(body.width);
-      const reqH = Number(body.height);
-      const reqFps = Number(body.fps);
-      if (
-        project?.branches?.[project.active_branch] &&
-        ((Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) ||
-          (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60))
-      ) {
-        const tl = project.branches[project.active_branch];
-        if (Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) {
-          tl.width = Math.round(reqW);
-          tl.height = Math.round(reqH);
+      const project = await withProjectLock(resolvedOutDir, async () => {
+        const indexed = await runCli(args);
+        const reqW = Number(body.width);
+        const reqH = Number(body.height);
+        const reqFps = Number(body.fps);
+        if (
+          indexed?.branches?.[indexed.active_branch] &&
+          ((Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) ||
+            (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60))
+        ) {
+          const tl = indexed.branches[indexed.active_branch];
+          if (Number.isFinite(reqW) && reqW >= 320 && Number.isFinite(reqH) && reqH >= 320) {
+            tl.width = Math.round(reqW);
+            tl.height = Math.round(reqH);
+          }
+          if (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60) {
+            tl.fps = Math.round(reqFps);
+          }
+          writeJsonAtomic(path.join(indexed.project_dir, "project.json"), indexed);
         }
-        if (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60) {
-          tl.fps = Math.round(reqFps);
-        }
-        writeJsonAtomic(path.join(project.project_dir, "project.json"), project);
-      }
-      return sendJson(res, 200, project);
+        return indexed;
+      });
+      return sendJson(res, 200, project, req);
     }
 
     if (
@@ -936,17 +1079,20 @@ const server = http.createServer(async (req, res) => {
       if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
         return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
       }
-      const cleanUrl = validateHttpUrl(body.url);
-      if (!cleanUrl) {
-        return sendJson(res, 400, { error: "Invalid audio URL" }, req);
-      }
-      const added = await runCli([
-        "fetch-audio",
-        "--url",
-        cleanUrl,
-        "--project",
-        resolveRealPathSafe(rawProjectDir),
-      ]);
+      const checked = await assertSafeOutboundUrl(body.url, {
+        allowLocalhost: false,
+        serverPort: PORT,
+      });
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      const added = await withProjectLock(projectDir, async () =>
+        runCli([
+          "fetch-audio",
+          "--url",
+          checked.url,
+          "--project",
+          projectDir,
+        ])
+      );
       return sendJson(res, 200, added, req);
     }
 
@@ -960,13 +1106,16 @@ const server = http.createServer(async (req, res) => {
       if (!rawFilePath || isBlockedSensitivePath(rawFilePath)) {
         return sendJson(res, 403, { error: "Forbidden audio filePath" }, req);
       }
-      const added = await runCli([
-        "add-audio",
-        "--file",
-        resolveRealPathSafe(rawFilePath),
-        "--project",
-        resolveRealPathSafe(rawProjectDir),
-      ]);
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      const added = await withProjectLock(projectDir, async () =>
+        runCli([
+          "add-audio",
+          "--file",
+          resolveRealPathSafe(rawFilePath),
+          "--project",
+          projectDir,
+        ])
+      );
       return sendJson(res, 200, added, req);
     }
 
@@ -979,10 +1128,13 @@ const server = http.createServer(async (req, res) => {
       const projectDir = resolveRealPathSafe(rawProjectDir);
       const args = ["lint", "--project", projectDir];
       if (body.autofix) args.push("--autofix");
-      const report = await runCli(args);
-      const project = JSON.parse(
-        fs.readFileSync(path.join(projectDir, "project.json"), "utf8")
-      );
+      const { project, report } = await withProjectLock(projectDir, async () => {
+        const lintReport = await runCli(args);
+        const refreshed = JSON.parse(
+          fs.readFileSync(path.join(projectDir, "project.json"), "utf8")
+        );
+        return { project: refreshed, report: lintReport };
+      });
       return sendJson(res, 200, { project, report }, req);
     }
 
@@ -1066,6 +1218,33 @@ const server = http.createServer(async (req, res) => {
         rawOutPath: body.outPath,
         requiredExt: ".mp4",
       });
+      const releaseRenderLock = tryAcquireRenderLock(projectDir, { renderId });
+      if (!releaseRenderLock) {
+        return sendJson(
+          res,
+          409,
+          {
+            error:
+              "A render is already in progress for this project. Please wait for it to finish before starting another export.",
+          },
+          req
+        );
+      }
+
+      const renderAbort = new AbortController();
+      const renderChildren = new Set();
+      const onClientAbort = () => {
+        if (!res.writableEnded && !renderAbort.signal.aborted) {
+          renderAbort.abort(new Error("Render cancelled: client disconnected"));
+          for (const ch of renderChildren) killChildGracefully(ch);
+        }
+      };
+      res.on("close", onClientAbort);
+      req.on("aborted", onClientAbort);
+
+      let outPath = "";
+      let baseOut = "";
+      try {
       fs.mkdirSync(explicitOutPath ? path.dirname(explicitOutPath) : exportBaseDir, { recursive: true });
       const rawFileName = typeof body.fileName === "string" ? body.fileName.trim() : "";
       const safeStem = rawFileName
@@ -1074,7 +1253,7 @@ const server = http.createServer(async (req, res) => {
         .replace(/\s+/g, "_")
         .replace(/^_+|_+$/g, "")
         .slice(0, 80);
-      const outPath =
+      outPath =
         explicitOutPath ||
         path.join(exportBaseDir, safeStem ? `${safeStem}.mp4` : `cut_${Date.now()}.mp4`);
       const pfile = path.join(projectDir, "project.json");
@@ -1123,13 +1302,12 @@ const server = http.createServer(async (req, res) => {
         etaSec: null,
       });
 
-      const baseOut =
+      baseOut =
         customOverlays.length > 0
           ? outPath.replace(/\.mp4$/i, "_base.mp4")
           : outPath;
 
       let result;
-      try {
       if (v1Clips.length === 0 && customOverlays.length > 0) {
         // Pure-animation / zero-footage documentary mode: synthesize obsidian base canvas + optional audio bed!
         const w = Number(activeTl?.width) || 1920;
@@ -1305,13 +1483,18 @@ const server = http.createServer(async (req, res) => {
           baseOut
         );
         try {
-          await runFfmpegWithProgress(baseArgs, totalDur, ({ curSec, totalSec, frac }) => {
-            updateRenderJob(renderId, {
-              percent: Math.round(4 + frac * 21),
-              stage: "Synthesizing base canvas & audio mix…",
-              detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s`,
-            });
-          });
+          await runFfmpegWithProgress(
+            baseArgs,
+            totalDur,
+            ({ curSec, totalSec, frac }) => {
+              updateRenderJob(renderId, {
+                percent: Math.round(4 + frac * 21),
+                stage: "Synthesizing base canvas & audio mix…",
+                detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s`,
+              });
+            },
+            { signal: renderAbort.signal, childSet: renderChildren }
+          );
         } finally {
           if (sfxWavToClean) fs.rmSync(sfxWavToClean, { force: true });
         }
@@ -1328,7 +1511,11 @@ const server = http.createServer(async (req, res) => {
           ...(hasCustom ? ["--skip-overlays"] : []),
           ...(body.audioMasterLoudnorm === false ? ["--no-loudnorm"] : []),
         ];
-        result = await runCli(args);
+        result = await runCli(args, {
+          signal: renderAbort.signal,
+          trackChild: true,
+          childSet: renderChildren,
+        });
         updateRenderJob(renderId, {
           percent: hasCustom ? 25 : 96,
           stage: hasCustom ? "Base video ready — preparing graphics…" : "Finalizing MP4…",
@@ -1339,6 +1526,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Composite any AI-authored `custom_canvas` animations (motion graphics, maps, stingers, VFX) with full alpha!
+      if (renderAbort.signal.aborted) {
+        throw renderAbort.signal.reason instanceof Error
+          ? renderAbort.signal.reason
+          : new Error("Render cancelled");
+      }
       if (customOverlays.length > 0 && fs.existsSync(baseOut)) {
         const w = Number(activeTl?.width) || 1920;
         const h = Number(activeTl?.height) || 1080;
@@ -1446,19 +1638,24 @@ const server = http.createServer(async (req, res) => {
             detail: `0.0s / ${finalDur.toFixed(1)}s`,
             etaSec: null,
           });
-          await runFfmpegWithProgress(ffArgs, finalDur, ({ curSec, totalSec, frac, speed }) => {
-            const encElapsed = (Date.now() - encStartMs) / 1000;
-            const etaSec =
-              frac > 0.05 && encElapsed > 0.6
-                ? Math.max(1, Math.round((encElapsed / frac) * (1 - frac)))
-                : null;
-            updateRenderJob(renderId, {
-              percent: Math.min(99, Math.round(61 + frac * 38)),
-              stage: "Compositing & encoding final MP4…",
-              detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s encoded${speed ? ` · ${speed}` : ""}`,
-              etaSec,
-            });
-          });
+          await runFfmpegWithProgress(
+            ffArgs,
+            finalDur,
+            ({ curSec, totalSec, frac, speed }) => {
+              const encElapsed = (Date.now() - encStartMs) / 1000;
+              const etaSec =
+                frac > 0.05 && encElapsed > 0.6
+                  ? Math.max(1, Math.round((encElapsed / frac) * (1 - frac)))
+                  : null;
+              updateRenderJob(renderId, {
+                percent: Math.min(99, Math.round(61 + frac * 38)),
+                stage: "Compositing & encoding final MP4…",
+                detail: `${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s encoded${speed ? ` · ${speed}` : ""}`,
+                etaSec,
+              });
+            },
+            { signal: renderAbort.signal, childSet: renderChildren }
+          );
           fs.rmSync(baseOut, { force: true });
           result.output = outPath;
         } finally {
@@ -1472,17 +1669,24 @@ const server = http.createServer(async (req, res) => {
         detail: `${((Date.now() - renderStartedAt) / 1000).toFixed(1)}s total`,
         etaSec: 0,
       });
-      return sendJson(res, 200, result);
+      return sendJson(res, 200, result, req);
       } catch (renderErr) {
         updateRenderJob(renderId, {
-          status: "error",
-          stage: "Export failed",
+          status: renderAbort.signal.aborted ? "cancelled" : "error",
+          stage: renderAbort.signal.aborted ? "Export cancelled" : "Export failed",
           detail: renderErr instanceof Error ? renderErr.message : String(renderErr),
           etaSec: null,
         });
+        if (renderAbort.signal.aborted && (res.writableEnded || res.destroyed)) {
+          return;
+        }
         throw renderErr;
       } finally {
-        if (baseOut !== outPath) {
+        res.off("close", onClientAbort);
+        req.off("aborted", onClientAbort);
+        for (const ch of renderChildren) killChildGracefully(ch);
+        releaseRenderLock();
+        if (baseOut && baseOut !== outPath) {
           fs.rmSync(baseOut, { force: true });
         }
       }
@@ -1546,7 +1750,6 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(filePath, buf);
 
       const pfile = path.join(projectDir, "project.json");
-      const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
       const ext = path.extname(safeName).toLowerCase().replace(/^\./, "");
 
       const isImage =
@@ -1559,74 +1762,40 @@ const server = http.createServer(async (req, res) => {
         mime.startsWith("video/") ||
         ["mp4", "mov", "m4v", "mkv", "webm"].includes(ext);
 
-      const nextUniqueAssetId = (prefix) => {
-        const existing = new Set((project.assets || []).map((a) => a.id));
-        let n = (project.assets || []).filter((a) => a.id?.startsWith(prefix)).length + 1;
+      const nextUniqueAssetId = (projObj, prefix) => {
+        const existing = new Set((projObj.assets || []).map((a) => a.id));
+        let n = (projObj.assets || []).filter((a) => a.id?.startsWith(prefix)).length + 1;
         while (existing.has(`${prefix}${String(n).padStart(2, "0")}`)) n++;
         return `${prefix}${String(n).padStart(2, "0")}`;
       };
 
-      const probeMedia = async (targetPath) => {
-        try {
-          const { stdout } = await execFileAsync(
-            "ffprobe",
-            [
-              "-v",
-              "error",
-              "-show_entries",
-              "format=duration:stream=codec_type,width,height,r_frame_rate",
-              "-of",
-              "json",
-              targetPath,
-            ],
-            { maxBuffer: 5 * 1024 * 1024 }
-          );
-          const parsed = JSON.parse(stdout);
-          const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-          const vStream = streams.find((s) => s.codec_type === "video");
-          const aStream = streams.find((s) => s.codec_type === "audio");
-          let fps = 30;
-          if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes("/")) {
-            const [num, den] = String(vStream.r_frame_rate).split("/").map(Number);
-            if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
-          }
-          const duration = Number(parsed.format?.duration);
-          return {
-            width: Number(vStream?.width) || 0,
-            height: Number(vStream?.height) || 0,
-            duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
-            fps: Number.isFinite(fps) && fps >= 1 && fps <= 120 ? fps : 30,
-            hasAudio: Boolean(aStream),
-          };
-        } catch {
-          return { width: 0, height: 0, duration: 0, fps: 30, hasAudio: false };
-        }
-      };
-
-      let asset;
       let textExcerpt = "";
 
       if (isImage) {
         // Unified single-source-of-truth Rust ingestion (real sharpness, brightness, color, HEIC proxy, scene_group!)
-        try {
-          const ingested = await runCli([
-            "ingest-media",
-            "--file",
-            filePath,
-            "--project",
-            projectDir,
-            "--filename",
-            rawName,
-            "--kind",
-            "photo",
-          ]);
-          if (ingested?.asset && ingested?.project) {
-            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+        const cliIngested = await withProjectLock(projectDir, async () => {
+          try {
+            const ingested = await runCli([
+              "ingest-media",
+              "--file",
+              filePath,
+              "--project",
+              projectDir,
+              "--filename",
+              rawName,
+              "--kind",
+              "photo",
+            ]);
+            if (ingested?.asset && ingested?.project) return ingested;
+          } catch {
+            // fallback if video-cli is not built yet
           }
-        } catch {
-          // fallback if video-cli is not built yet
+          return null;
+        });
+        if (cliIngested) {
+          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
         }
-        const id = nextUniqueAssetId("p");
+
         let proxyPath = filePath;
         let thumbPath = filePath;
         if (ext === "heic" || ext === "heif") {
@@ -1644,73 +1813,93 @@ const server = http.createServer(async (req, res) => {
                 proxyPath = jpgOut;
                 thumbPath = jpgOut;
               }
-            } catch {
-              // keep original path if neither converter is available
+            } catch (ffErr) {
+              if (ffErr?.code === "ENOENT") {
+                console.error(
+                  "[devServer] ffmpeg was not found on PATH while converting HEIC image. Install FFmpeg to enable full media processing."
+                );
+              }
             }
           }
         }
         const meta = await probeMedia(proxyPath);
         const w = meta.width || Number(body.width) || 1920;
         const h = meta.height || Number(body.height) || 1080;
-        const sceneNum = (project.assets || []).filter((a) => a.kind === "photo").length + 1;
-        asset = {
-          id,
-          path: proxyPath,
-          filename: rawName,
-          kind: "photo",
-          width: w,
-          height: h,
-          duration_sec: 3.0,
-          fps: 30,
-          has_audio: false,
-          proxy_path: proxyPath,
-          thumb_path: thumbPath,
-          keyframes: [],
-          captured_at: null,
-          data_preview: null,
-          scene_config: null,
-          signals: {
-            sharpness: 50,
-            brightness: 0.5,
-            contrast: 0.5,
-            saturation: 0.5,
-            quality_score: 50,
-            orientation: h > w ? "portrait" : "landscape",
-            scene_group: sceneNum,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: null,
-            visual_indexed: false,
-            tags: ["uploaded", "image"],
-          },
-        };
+        const saved = await withProjectLock(projectDir, async () => {
+          const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          const id = nextUniqueAssetId(project, "p");
+          const sceneNum = (project.assets || []).filter((a) => a.kind === "photo").length + 1;
+          const nextAsset = {
+            id,
+            path: proxyPath,
+            filename: rawName,
+            kind: "photo",
+            width: w,
+            height: h,
+            duration_sec: 3.0,
+            fps: 30,
+            has_audio: false,
+            proxy_path: proxyPath,
+            thumb_path: thumbPath,
+            keyframes: [],
+            captured_at: null,
+            data_preview: null,
+            scene_config: null,
+            signals: {
+              sharpness: 50,
+              brightness: 0.5,
+              contrast: 0.5,
+              saturation: 0.5,
+              quality_score: 50,
+              orientation: h > w ? "portrait" : "landscape",
+              scene_group: sceneNum,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: null,
+              visual_indexed: false,
+              tags: ["uploaded", "image"],
+            },
+          };
+          project.assets = [...(project.assets || []), nextAsset];
+          writeJsonAtomic(pfile, project);
+          return { asset: nextAsset, project };
+        });
+        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
       } else if (isAudio) {
         // Unified Rust ingestion for real duration, BPM, beats, energy curve & speech/music classification!
-        try {
-          const ingested = await runCli([
-            "ingest-media",
-            "--file",
-            filePath,
-            "--project",
-            projectDir,
-            "--filename",
-            rawName,
-            "--kind",
-            "audio",
-          ]);
-          if (ingested?.asset && ingested?.project) {
-            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+        const cliIngested = await withProjectLock(projectDir, async () => {
+          try {
+            const ingested = await runCli([
+              "ingest-media",
+              "--file",
+              filePath,
+              "--project",
+              projectDir,
+              "--filename",
+              rawName,
+              "--kind",
+              "audio",
+            ]);
+            if (ingested?.asset && ingested?.project) return ingested;
+          } catch {
+            // fall through to ffprobe
           }
-        } catch {
-          const meta = await probeMedia(filePath);
-          const id = nextUniqueAssetId("a");
-          asset = {
+          return null;
+        });
+        if (cliIngested) {
+          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
+        }
+        const meta = await probeMedia(filePath);
+        const saved = await withProjectLock(projectDir, async () => {
+          const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          const id = nextUniqueAssetId(project, "a");
+          const nextAsset = {
             id,
             path: filePath,
             filename: rawName,
@@ -1747,35 +1936,42 @@ const server = http.createServer(async (req, res) => {
               tags: ["uploaded", "audio"],
             },
           };
-        }
+          project.assets = [...(project.assets || []), nextAsset];
+          writeJsonAtomic(pfile, project);
+          return { asset: nextAsset, project };
+        });
+        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
       } else if (isVideo) {
         // Unified Rust ingestion: fast scene-cut keyframes, multi-frame sharpness/exposure/motion & speech/ambient DSP!
-        try {
-          const ingested = await runCli([
-            "ingest-media",
-            "--file",
-            filePath,
-            "--project",
-            projectDir,
-            "--filename",
-            rawName,
-            "--kind",
-            "video",
-          ]);
-          if (ingested?.asset && ingested?.project) {
-            return sendJson(res, 200, { asset: ingested.asset, project: ingested.project, textExcerpt: "" }, req);
+        const cliIngested = await withProjectLock(projectDir, async () => {
+          try {
+            const ingested = await runCli([
+              "ingest-media",
+              "--file",
+              filePath,
+              "--project",
+              projectDir,
+              "--filename",
+              rawName,
+              "--kind",
+              "video",
+            ]);
+            if (ingested?.asset && ingested?.project) return ingested;
+          } catch {
+            // fallback if video-cli is not built yet
           }
-        } catch {
-          // fallback if video-cli is not built yet
+          return null;
+        });
+        if (cliIngested) {
+          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
         }
-        const id = nextUniqueAssetId("v");
         const meta = await probeMedia(filePath);
         const w = meta.width || 1920;
         const h = meta.height || 1080;
         const dur = meta.duration || 10.0;
         const thumbDir = path.join(projectDir, "thumbs");
         fs.mkdirSync(thumbDir, { recursive: true });
-        const thumbOut = path.join(thumbDir, `${id}_${Date.now()}.jpg`);
+        const thumbOut = path.join(thumbDir, `v_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.jpg`);
         let thumbPath = "";
         try {
           const seekSec = Math.min(0.5, Math.max(0, dur * 0.15)).toFixed(2);
@@ -1796,54 +1992,62 @@ const server = http.createServer(async (req, res) => {
             thumbOut,
           ]);
           if (fs.existsSync(thumbOut)) thumbPath = thumbOut;
-        } catch {
-          // leave empty if ffmpeg frame extraction fails
+        } catch (ffErr) {
+          if (ffErr?.code === "ENOENT") {
+            console.error(
+              "[devServer] ffmpeg was not found on PATH while extracting video thumbnail. Install FFmpeg to enable thumbnail generation and rendering."
+            );
+          }
         }
-        const sceneNum = (project.assets || []).filter((a) => a.kind === "video").length + 1;
-        asset = {
-          id,
-          path: filePath,
-          filename: rawName,
-          kind: "video",
-          width: w,
-          height: h,
-          duration_sec: Math.round(dur * 100) / 100,
-          fps: meta.fps || 30,
-          has_audio: meta.hasAudio,
-          proxy_path: filePath,
-          thumb_path: thumbPath,
-          keyframes: [],
-          captured_at: null,
-          data_preview: null,
-          scene_config: null,
-          signals: {
-            sharpness: 50,
-            brightness: 0.5,
-            contrast: 0.5,
-            saturation: 0.5,
-            quality_score: 50,
-            orientation: h > w ? "portrait" : "landscape",
-            scene_group: sceneNum,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: null,
-            visual_indexed: false,
-            tags: ["uploaded", "video"],
-          },
-        };
+        const saved = await withProjectLock(projectDir, async () => {
+          const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          const id = nextUniqueAssetId(project, "v");
+          const sceneNum = (project.assets || []).filter((a) => a.kind === "video").length + 1;
+          const nextAsset = {
+            id,
+            path: filePath,
+            filename: rawName,
+            kind: "video",
+            width: w,
+            height: h,
+            duration_sec: Math.round(dur * 100) / 100,
+            fps: meta.fps || 30,
+            has_audio: meta.hasAudio,
+            proxy_path: filePath,
+            thumb_path: thumbPath,
+            keyframes: [],
+            captured_at: null,
+            data_preview: null,
+            scene_config: null,
+            signals: {
+              sharpness: 50,
+              brightness: 0.5,
+              contrast: 0.5,
+              saturation: 0.5,
+              quality_score: 50,
+              orientation: h > w ? "portrait" : "landscape",
+              scene_group: sceneNum,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: null,
+              visual_indexed: false,
+              tags: ["uploaded", "video"],
+            },
+          };
+          project.assets = [...(project.assets || []), nextAsset];
+          writeJsonAtomic(pfile, project);
+          return { asset: nextAsset, project };
+        });
+        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
       } else {
         // Document / Data file (.csv, .md, .txt, .json, .pdf, .docx, .srt, .vtt, etc.)
-        const id = nextUniqueAssetId("d");
         const decoded = await extractDocumentText(filePath, ext, buf);
-        if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
-          fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
-        }
         const totalLines = decoded.split("\n").length;
         textExcerpt = decoded.slice(0, 6000);
         const srtCues = ext === "srt" || ext === "vtt" ? parseSrtVttCues(decoded) : [];
@@ -1853,47 +2057,54 @@ const server = http.createServer(async (req, res) => {
             : srtCues.length > 0
             ? `${ext.toUpperCase()} subtitles (${srtCues.length} cues)`
             : `${(ext || "DOC").toUpperCase()} document (${totalLines} lines, ${(buf.length / 1024).toFixed(1)} KB)`;
-        asset = {
-          id,
-          path: filePath,
-          filename: rawName,
-          kind: "data",
-          width: 0,
-          height: 0,
-          duration_sec: 0,
-          fps: 0,
-          has_audio: false,
-          proxy_path: "",
-          thumb_path: "",
-          keyframes: [],
-          captured_at: null,
-          data_preview: textExcerpt,
-          scene_config: null,
-          signals: {
-            sharpness: 100,
-            brightness: 0.5,
-            contrast: 0.5,
-            saturation: 0.5,
-            quality_score: 100,
-            orientation: "landscape",
-            scene_group: 0,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: caption,
-            tags: ["data", ext || "doc", "uploaded"],
-          },
-        };
+        const saved = await withProjectLock(projectDir, async () => {
+          const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
+          const id = nextUniqueAssetId(project, "d");
+          if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
+            fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
+          }
+          const nextAsset = {
+            id,
+            path: filePath,
+            filename: rawName,
+            kind: "data",
+            width: 0,
+            height: 0,
+            duration_sec: 0,
+            fps: 0,
+            has_audio: false,
+            proxy_path: "",
+            thumb_path: "",
+            keyframes: [],
+            captured_at: null,
+            data_preview: textExcerpt,
+            scene_config: null,
+            signals: {
+              sharpness: 100,
+              brightness: 0.5,
+              contrast: 0.5,
+              saturation: 0.5,
+              quality_score: 100,
+              orientation: "landscape",
+              scene_group: 0,
+              culled: false,
+              cull_reason: null,
+              dominant_hex: "#20242c",
+              beats: [],
+              bpm: null,
+              energy_curve: [],
+              speech_segments: [],
+              transcript: null,
+              visual_caption: caption,
+              tags: ["data", ext || "doc", "uploaded"],
+            },
+          };
+          project.assets = [...(project.assets || []), nextAsset];
+          writeJsonAtomic(pfile, project);
+          return { asset: nextAsset, project };
+        });
+        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
       }
-
-      project.assets.push(asset);
-      writeJsonAtomic(pfile, project);
-      return sendJson(res, 200, { ok: true, asset, project, textExcerpt }, req);
     }
 
     // ── MCP & External Connectors (delegated to routes/connectorRoutes.mjs) ──
@@ -1964,50 +2175,53 @@ const server = http.createServer(async (req, res) => {
         openaiBaseUrl: body.openaiBaseUrl,
         openaiApiKey: body.openaiApiKey,
       });
-      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      const audioCount = (proj.assets || []).filter((a) => a.kind === "audio").length + 1;
-      const assetId = `a_vo_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
-      const asset = {
-        id: assetId,
-        path: tts.filePath,
-        filename: tts.filename,
-        kind: "audio",
-        width: 0,
-        height: 0,
-        duration_sec: tts.totalDurationSec,
-        fps: 0,
-        has_audio: true,
-        proxy_path: "",
-        thumb_path: "",
-        keyframes: [],
-        captured_at: null,
-        data_preview: null,
-        scene_config: null,
-        signals: {
-          sharpness: 100,
-          brightness: 0.5,
-          contrast: 0.5,
-          saturation: 0.5,
-          quality_score: 100,
-          orientation: "landscape",
-          scene_group: 0,
-          culled: false,
-          cull_reason: null,
-          dominant_hex: "#38bdf8",
-          beats: [],
-          bpm: null,
-          energy_curve: [],
-          speech_segments: tts.cues.map((c) => ({ start: c.start_sec, end: c.end_sec })),
-          transcript: tts.cues.map((c) => c.text).join(" "),
-          transcript_words: tts.cues.flatMap((c) =>
-            alignWordsToWindows(c.text, [{ start: c.start_sec, end: c.end_sec }], c.duration_sec)
-          ),
-          visual_caption: `AI Voiceover (${tts.cues.length} cues, ${tts.totalDurationSec.toFixed(1)}s)`,
-          tags: ["audio", "voiceover", "tts"],
-        },
-      };
-      proj.assets = [...(proj.assets || []), asset];
-      writeJsonAtomic(pfile, proj);
+      const { asset, proj } = await withProjectLock(projectDir, async () => {
+        const curProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const audioCount = (curProj.assets || []).filter((a) => a.kind === "audio").length + 1;
+        const assetId = `a_vo_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
+        const nextAsset = {
+          id: assetId,
+          path: tts.filePath,
+          filename: tts.filename,
+          kind: "audio",
+          width: 0,
+          height: 0,
+          duration_sec: tts.totalDurationSec,
+          fps: 0,
+          has_audio: true,
+          proxy_path: "",
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: null,
+          scene_config: null,
+          signals: {
+            sharpness: 100,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#38bdf8",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: tts.cues.map((c) => ({ start: c.start_sec, end: c.end_sec })),
+            transcript: tts.cues.map((c) => c.text).join(" "),
+            transcript_words: tts.cues.flatMap((c) =>
+              alignWordsToWindows(c.text, [{ start: c.start_sec, end: c.end_sec }], c.duration_sec)
+            ),
+            visual_caption: `AI Voiceover (${tts.cues.length} cues, ${tts.totalDurationSec.toFixed(1)}s)`,
+            tags: ["audio", "voiceover", "tts"],
+          },
+        };
+        curProj.assets = [...(curProj.assets || []), nextAsset];
+        writeJsonAtomic(pfile, curProj);
+        return { asset: nextAsset, proj: curProj };
+      });
       return sendJson(res, 200, {
         ok: true,
         asset,
@@ -2034,52 +2248,55 @@ const server = http.createServer(async (req, res) => {
         durationSec: body.durationSec,
         cues: body.cues,
       });
-      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      const audioCount = (proj.assets || []).filter((a) => a.kind === "audio").length + 1;
-      const assetId = `a_sfx_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
-      const asset = {
-        id: assetId,
-        path: sfx.path,
-        filename: sfx.filename,
-        kind: "audio",
-        width: 0,
-        height: 0,
-        duration_sec: sfx.duration_sec,
-        fps: 0,
-        has_audio: true,
-        proxy_path: "",
-        thumb_path: "",
-        keyframes: [],
-        captured_at: null,
-        data_preview: null,
-        scene_config: null,
-        signals: {
-          sharpness: 100,
-          brightness: 0.5,
-          contrast: 0.5,
-          saturation: 0.5,
-          quality_score: 100,
-          orientation: "landscape",
-          scene_group: 0,
-          culled: false,
-          cull_reason: null,
-          dominant_hex: "#a855f7",
-          beats: Array.isArray(body.cues)
-            ? body.cues
-                .map((c) => Number(c?.time_sec))
-                .filter((t) => Number.isFinite(t) && t >= 0)
-            : [],
-          bpm: null,
-          energy_curve: [],
-          speech_segments: [],
-          transcript: null,
-          transcript_words: [],
-          visual_caption: `Procedural Motion SFX (${sfx.cue_count} synced cues, ${sfx.duration_sec.toFixed(1)}s)`,
-          tags: ["audio", "sfx", "motion_sfx", "foley"],
-        },
-      };
-      proj.assets = [...(proj.assets || []), asset];
-      writeJsonAtomic(pfile, proj);
+      const { asset, proj } = await withProjectLock(projectDir, async () => {
+        const curProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const audioCount = (curProj.assets || []).filter((a) => a.kind === "audio").length + 1;
+        const assetId = `a_sfx_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
+        const nextAsset = {
+          id: assetId,
+          path: sfx.path,
+          filename: sfx.filename,
+          kind: "audio",
+          width: 0,
+          height: 0,
+          duration_sec: sfx.duration_sec,
+          fps: 0,
+          has_audio: true,
+          proxy_path: "",
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: null,
+          scene_config: null,
+          signals: {
+            sharpness: 100,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#a855f7",
+            beats: Array.isArray(body.cues)
+              ? body.cues
+                  .map((c) => Number(c?.time_sec))
+                  .filter((t) => Number.isFinite(t) && t >= 0)
+              : [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            transcript_words: [],
+            visual_caption: `Procedural Motion SFX (${sfx.cue_count} synced cues, ${sfx.duration_sec.toFixed(1)}s)`,
+            tags: ["audio", "sfx", "motion_sfx", "foley"],
+          },
+        };
+        curProj.assets = [...(curProj.assets || []), nextAsset];
+        writeJsonAtomic(pfile, curProj);
+        return { asset: nextAsset, proj: curProj };
+      });
       return sendJson(res, 200, {
         ok: true,
         asset,
@@ -2123,26 +2340,33 @@ const server = http.createServer(async (req, res) => {
         openaiBaseUrl: body.openaiBaseUrl,
         openaiApiKey: body.openaiApiKey,
       });
-      if (resT.text && resT.words.length > 0) {
-        asset.signals = {
-          ...(asset.signals || {}),
-          speech_segments: resT.speechSegments,
-          transcript: resT.text,
-          transcript_words: resT.words,
-        };
-        writeJsonAtomic(pfile, proj);
-      } else if (resT.speechSegments?.length > 0) {
-        asset.signals = {
-          ...(asset.signals || {}),
-          speech_segments: resT.speechSegments,
-        };
-        writeJsonAtomic(pfile, proj);
-      }
+      const updated = await withProjectLock(projectDir, async () => {
+        const freshProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const freshAsset = (freshProj.assets || []).find((a) => a.id === assetId);
+        if (freshAsset) {
+          if (resT.text && resT.words.length > 0) {
+            freshAsset.signals = {
+              ...(freshAsset.signals || {}),
+              speech_segments: resT.speechSegments,
+              transcript: resT.text,
+              transcript_words: resT.words,
+            };
+            writeJsonAtomic(pfile, freshProj);
+          } else if (resT.speechSegments?.length > 0) {
+            freshAsset.signals = {
+              ...(freshAsset.signals || {}),
+              speech_segments: resT.speechSegments,
+            };
+            writeJsonAtomic(pfile, freshProj);
+          }
+        }
+        return { asset: freshAsset || asset, project: freshProj };
+      });
       return sendJson(res, 200, {
         ...resT,
-        asset,
-        project: proj,
-      });
+        asset: updated.asset,
+        project: updated.project,
+      }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/resources/search") {
@@ -2200,10 +2424,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {
       const body = await readJsonBody(req);
-      const rawUrl = validateHttpUrl(body.url);
-      if (!rawUrl) {
-        return sendJson(res, 400, { error: "Invalid reference video URL" }, req);
-      }
+      const checked = await assertSafeOutboundUrl(body.url, {
+        allowLocalhost: false,
+        serverPort: PORT,
+      });
+      const rawUrl = checked.url;
       try {
         const { stdout } = await execFileAsync(
           "yt-dlp",
@@ -2214,14 +2439,21 @@ const server = http.createServer(async (req, res) => {
         let thumbnailDataUrl = null;
         if (typeof info.thumbnail === "string" && /^https?:\/\//i.test(info.thumbnail)) {
           try {
-            const tRes = await fetch(info.thumbnail, {
-              headers: { Referer: "https://www.bilibili.com/" },
-            });
+            const tRes = await safeFetch(
+              info.thumbnail,
+              { headers: { Referer: "https://www.bilibili.com/" } },
+              {
+                allowLocalhost: false,
+                serverPort: PORT,
+                timeoutMs: 10_000,
+                maxBytes: 3 * 1024 * 1024,
+              }
+            );
             if (tRes.ok) {
-              const ab = await tRes.arrayBuffer();
-              if (ab.byteLength > 0 && ab.byteLength <= 3 * 1024 * 1024) {
+              const buf = await readResponseBytes(tRes, 3 * 1024 * 1024);
+              if (buf.byteLength > 0 && buf.byteLength <= 3 * 1024 * 1024) {
                 const mime = tRes.headers.get("content-type") || "image/jpeg";
-                thumbnailDataUrl = `data:${mime};base64,${Buffer.from(ab).toString("base64")}`;
+                thumbnailDataUrl = `data:${mime};base64,${buf.toString("base64")}`;
               }
             }
           } catch {
@@ -2280,9 +2512,9 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     console.error("[devServer error]", err);
     const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.destroyed) {
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
-    } else if (!res.writableEnded) {
+    } else if (!res.writableEnded && !res.destroyed) {
       res.end();
     }
   }
@@ -2302,3 +2534,20 @@ server.on("error", (err) => {
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[OpenVideo API] listening on http://127.0.0.1:${PORT}`);
 });
+
+let shuttingDown = false;
+function shutdownServer() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const child of activeRenderChildren) {
+    killChildGracefully(child);
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  const forceExit = setTimeout(() => process.exit(0), 2500);
+  forceExit.unref?.();
+}
+
+process.on("SIGINT", shutdownServer);
+process.on("SIGTERM", shutdownServer);

@@ -8,6 +8,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeJsonAtomic } from "./jsonAtomic.mjs";
 import { renderOAuthCallbackHtml } from "./googleOAuth.mjs";
+import { assertSafeOutboundUrl, safeFetch } from "./safeFetch.mjs";
+import { isRenderLocked, tryAcquireRenderLock, withProjectLock } from "./projectLock.mjs";
+import {
+  MAX_REVIEW_FRAMES_PER_REQUEST,
+  MAX_REVIEW_FRAME_BYTES,
+} from "./routes/projectStateRoutes.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_SERVER_PATH = path.join(__dirname, "devServer.mjs");
@@ -508,4 +514,616 @@ describe("Security & Reliability Backend Suite", () => {
       expect(fs.statSync(secretFile).mode & 0o777).toBe(0o600);
     }
   });
+
+  it("assertSafeOutboundUrl blocks loopback, metadata, RFC1918, ULA, CGNAT, IPv4-mapped IPv6, and self-port", async () => {
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+    const evilDnsMeta = async () => [{ address: "169.254.169.254", family: 4 }];
+    const evilDnsPrivate = async () => [{ address: "10.0.0.42", family: 4 }];
+    const evilDnsLoopback = async () => [{ address: "127.0.0.1", family: 4 }];
+    const evilDnsV6Meta = async () => [{ address: "fd00:ec2::254", family: 6 }];
+
+    // Public URL succeeds
+    const ok = await assertSafeOutboundUrl("https://example.com/media.mp4", {
+      allowLocalhost: false,
+      serverPort: 4242,
+      lookupFn: publicDns,
+    });
+    expect(ok.url).toBe("https://example.com/media.mp4");
+
+    // Loopback, metadata, RFC1918, ULA, CGNAT, unspecified, hex/octal/decimal tricks blocked by default
+    const alwaysBlockedUrls = [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[fd00:ec2::254]/latest/meta-data/",
+      "http://[::ffff:169.254.169.254]/v1/models",
+      "http://[fe80::1]/",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://10.0.0.1/internal",
+      "http://172.16.5.4/internal",
+      "http://192.168.1.1/admin",
+      "http://100.64.0.1/cgnat",
+      "http://[fc00::1]/ula",
+      "http://[fd12:3456::1]/ula",
+      "http://0.0.0.0:4242/api/health",
+      "http://0.0.0.0:8080/v1/models",
+      "http://[::]:4242/api/health",
+      "http://0xa9fea9fe/latest/meta-data/",
+      "http://user:pass@example.com/file.mp4",
+      "file:///etc/passwd",
+    ];
+    for (const u of alwaysBlockedUrls) {
+      await expect(
+        assertSafeOutboundUrl(u, { allowLocalhost: false, serverPort: 4242, lookupFn: publicDns })
+      ).rejects.toThrow();
+      await expect(
+        assertSafeOutboundUrl(u, { allowLocalhost: true, serverPort: 4242, lookupFn: publicDns })
+      ).rejects.toThrow();
+    }
+
+    // Loopback literals & obfuscations blocked when allowLocalhost is false
+    const loopbackUrls = [
+      "http://127.0.0.1:11434/v1/models",
+      "http://localhost:8787/v1/models",
+      "http://[::1]:11434/v1/models",
+      "http://[::ffff:127.0.0.1]:11434/v1/models",
+      "http://0x7f000001:11434/v1/models",
+      "http://2130706433:11434/v1/models",
+      "http://0177.0.0.1:11434/v1/models",
+    ];
+    for (const u of loopbackUrls) {
+      await expect(
+        assertSafeOutboundUrl(u, { allowLocalhost: false, serverPort: 4242, lookupFn: evilDnsLoopback })
+      ).rejects.toThrow(/Blocked/i);
+    }
+
+    // Self-port (4242) ALWAYS blocked even when allowLocalhost is true
+    const selfPortUrls = [
+      "http://127.0.0.1:4242/api/health",
+      "http://localhost:4242/api/health",
+      "http://[::1]:4242/api/health",
+      "http://[::ffff:127.0.0.1]:4242/v1/models",
+      "http://0.0.0.0:4242/api/health",
+    ];
+    for (const u of selfPortUrls) {
+      await expect(
+        assertSafeOutboundUrl(u, { allowLocalhost: true, serverPort: 4242, lookupFn: evilDnsLoopback })
+      ).rejects.toThrow(/OpenVideo server|unspecified/i);
+    }
+
+    // Explicit local provider ports allowed when allowLocalhost is true
+    for (const u of [
+      "http://127.0.0.1:11434/v1/chat/completions",
+      "http://localhost:8787/v1/models",
+      "http://[::1]:8880/v1/audio/speech",
+    ]) {
+      const checked = await assertSafeOutboundUrl(u, {
+        allowLocalhost: true,
+        serverPort: 4242,
+        lookupFn: evilDnsLoopback,
+      });
+      expect(checked.isLoopback).toBe(true);
+    }
+
+    // DNS-resolved rebinding / private / metadata hostnames are blocked
+    await expect(
+      assertSafeOutboundUrl("https://rebind-meta.example/img.jpg", {
+        allowLocalhost: false,
+        lookupFn: evilDnsMeta,
+      })
+    ).rejects.toThrow(/metadata|link-local/i);
+    await expect(
+      assertSafeOutboundUrl("https://rebind-lan.example/img.jpg", {
+        allowLocalhost: true,
+        lookupFn: evilDnsPrivate,
+      })
+    ).rejects.toThrow(/non-public/i);
+    await expect(
+      assertSafeOutboundUrl("https://rebind-v6.example/img.jpg", {
+        allowLocalhost: true,
+        lookupFn: evilDnsV6Meta,
+      })
+    ).rejects.toThrow(/metadata|link-local/i);
+    await expect(
+      assertSafeOutboundUrl("https://rebind-local.example:4242/v1/models", {
+        allowLocalhost: true,
+        serverPort: 4242,
+        lookupFn: evilDnsLoopback,
+      })
+    ).rejects.toThrow(/OpenVideo server/i);
+  });
+
+  it("safeFetch blocks malicious redirects to metadata/self-port, enforces hop limit, and enforces maxBytes", async () => {
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+
+    // 1. Live local HTTP redirect server -> cloud metadata hop must be blocked
+    const redirectPort = await findFreePort();
+    let seenMeta = false;
+    const redirectSrv = http.createServer((req, res) => {
+      if (req.url === "/hop-to-meta") {
+        res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+        res.end();
+        return;
+      }
+      if (req.url === "/hop-to-self") {
+        res.writeHead(302, { Location: `http://127.0.0.1:${port}/api/health` });
+        res.end();
+        return;
+      }
+      if (req.url === "/big") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("A".repeat(4096));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => redirectSrv.listen(redirectPort, "127.0.0.1", resolve));
+
+    try {
+      await expect(
+        safeFetch(
+          `http://127.0.0.1:${redirectPort}/hop-to-meta`,
+          {},
+          { allowLocalhost: true, serverPort: port }
+        )
+      ).rejects.toThrow(/metadata|link-local/i);
+
+      await expect(
+        safeFetch(
+          `http://127.0.0.1:${redirectPort}/hop-to-self`,
+          {},
+          { allowLocalhost: true, serverPort: port }
+        )
+      ).rejects.toThrow(/OpenVideo server/i);
+
+      // maxBytes cap rejects oversized responses even without Content-Length or with Content-Length
+      await expect(
+        (async () => {
+          const r = await safeFetch(
+            `http://127.0.0.1:${redirectPort}/big`,
+            {},
+            { allowLocalhost: true, serverPort: port, maxBytes: 1024 }
+          );
+          return r.text();
+        })()
+      ).rejects.toThrow(/exceeds|exceeded/i);
+      expect(seenMeta).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => redirectSrv.close(() => resolve()));
+    }
+
+    // 2. Mock fetchImpl verifying max 5 redirect hops
+    let callCount = 0;
+    const loopFetch = async (u: string) => {
+      callCount += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: `https://example.com/step/${callCount}` },
+      });
+    };
+    await expect(
+      safeFetch(
+        "https://example.com/start",
+        {},
+        { allowLocalhost: false, lookupFn: publicDns, fetchImpl: loopFetch, maxRedirects: 5 }
+      )
+    ).rejects.toThrow(/Too many redirects/i);
+    expect(callCount).toBe(6);
+  });
+
+  it("blocks SSRF across /api/ai/proxy, /api/resources/import, /api/reference/analyze, /api/audio/url & /api/mcp/test", async () => {
+    const jsonPost = (reqPath: string, payload: unknown) =>
+      rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+
+    // AI Proxy SSRF matrix
+    expect((await jsonPost("/api/ai/proxy", { url: "http://169.254.169.254/latest/meta-data/", method: "GET" })).status).toBe(403);
+    expect((await jsonPost("/api/ai/proxy", { url: "http://[::ffff:169.254.169.254]/v1/models", method: "GET" })).status).toBe(403);
+    expect((await jsonPost("/api/ai/proxy", { url: "http://[fd00:ec2::254]/v1/models", method: "GET" })).status).toBe(403);
+    expect((await jsonPost("/api/ai/proxy", { url: "http://10.0.0.1/v1/models", method: "GET" })).status).toBe(403);
+    expect((await jsonPost("/api/ai/proxy", { url: `http://127.0.0.1:${port}/v1/models`, method: "GET" })).status).toBe(403);
+    expect((await jsonPost("/api/ai/proxy", { url: `http://[::ffff:127.0.0.1]:${port}/v1/models`, method: "GET" })).status).toBe(403);
+
+    // Resource import & reference analyze & audio URL block localhost and metadata
+    expect(
+      (await jsonPost("/api/resources/import", { projectDir: sampleProjectDir, url: "http://127.0.0.1:11434/v1/models" })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/resources/import", { projectDir: sampleProjectDir, url: "http://169.254.169.254/latest/meta-data/" })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/reference/analyze", { url: "http://169.254.169.254/latest/meta-data/" })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/reference/analyze", { url: `http://127.0.0.1:${port}/api/health` })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/audio/url", { projectDir: sampleProjectDir, url: "http://169.254.169.254/a.mp3" })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/audio/url", { projectDir: sampleProjectDir, url: `http://127.0.0.1:${port}/api/health` })).status
+    ).toBe(403);
+
+    // MCP test blocks cloud metadata and self-port
+    expect(
+      (await jsonPost("/api/mcp/test", { mcpUrl: "http://169.254.169.254/mcp" })).status
+    ).toBe(403);
+    expect(
+      (await jsonPost("/api/mcp/test", { mcpUrl: `http://127.0.0.1:${port}/api/health` })).status
+    ).toBe(403);
+  });
+
+  it("withProjectLock serializes concurrent read-modify-write mutations without losing updates and tryAcquireRenderLock enforces exclusivity", async () => {
+    const lockProjDir = path.join(tmpRoot, "lock-test.vproj");
+    fs.mkdirSync(lockProjDir, { recursive: true });
+    const symlinkProjDir = path.join(tmpRoot, "lock-test-link.vproj");
+    fs.symlinkSync(lockProjDir, symlinkProjDir);
+    const pfile = path.join(lockProjDir, "project.json");
+    writeJsonAtomic(pfile, { counter: 0, items: [] });
+
+    const executionOrder: number[] = [];
+    // Fire 12 concurrent read-modify-write tasks alternating between real path and symlink path
+    const tasks = Array.from({ length: 12 }, (_, idx) => {
+      const targetDir = idx % 2 === 0 ? lockProjDir : symlinkProjDir;
+      return withProjectLock(targetDir, async () => {
+        const cur = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        // Artificial async delay that would cause lost updates without locking
+        await new Promise((r) => setTimeout(r, 8));
+        cur.counter += 1;
+        cur.items.push(idx);
+        writeJsonAtomic(pfile, cur);
+        executionOrder.push(idx);
+        return cur.counter;
+      });
+    });
+
+    // Also ensure a failing task does not stall subsequent queued tasks
+    const failing = withProjectLock(lockProjDir, async () => {
+      throw new Error("intentional failure");
+    }).catch((e) => e.message);
+
+    const finalTask = withProjectLock(symlinkProjDir, async () => {
+      const cur = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      cur.counter += 1;
+      cur.items.push(99);
+      writeJsonAtomic(pfile, cur);
+      return cur.counter;
+    });
+
+    const results = await Promise.all(tasks);
+    expect(await failing).toBe("intentional failure");
+    expect(await finalTask).toBe(13);
+    expect(results).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(executionOrder).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    const finalDoc = JSON.parse(fs.readFileSync(pfile, "utf8"));
+    expect(finalDoc.counter).toBe(13);
+    expect(finalDoc.items).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99]);
+
+    // Render lock exclusivity across real path & symlink
+    const release = tryAcquireRenderLock(lockProjDir, { renderId: "r1" });
+    expect(release).toBeTypeOf("function");
+    expect(isRenderLocked(symlinkProjDir)).toBe(true);
+    expect(tryAcquireRenderLock(symlinkProjDir, { renderId: "r2" })).toBeNull();
+    // Different project can render concurrently
+    const otherRelease = tryAcquireRenderLock(sampleProjectDir, { renderId: "r3" });
+    expect(otherRelease).toBeTypeOf("function");
+    otherRelease?.();
+    release?.();
+    expect(isRenderLocked(lockProjDir)).toBe(false);
+    const reacquired = tryAcquireRenderLock(symlinkProjDir, { renderId: "r4" });
+    expect(reacquired).toBeTypeOf("function");
+    reacquired?.();
+
+    // Live concurrent HTTP uploads to sampleProjectDir should not lose any uploaded assets
+    const uploadResults = await Promise.all(
+      ["doc_a.txt", "doc_b.txt", "doc_c.txt", "doc_d.txt"].map((filename) =>
+        rawHttpRequest({
+          port,
+          method: "POST",
+          reqPath: "/api/project/upload",
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            projectDir: sampleProjectDir,
+            filename,
+            mimeType: "text/plain",
+            base64: Buffer.from(`content of ${filename}`, "utf8").toString("base64"),
+          }),
+        })
+      )
+    );
+    for (const r of uploadResults) expect(r.status).toBe(200);
+    const savedProj = JSON.parse(fs.readFileSync(path.join(sampleProjectDir, "project.json"), "utf8"));
+    const uploadedNames = savedProj.assets.map((a: { filename: string }) => a.filename);
+    expect(uploadedNames).toEqual(expect.arrayContaining(["doc_a.txt", "doc_b.txt", "doc_c.txt", "doc_d.txt"]));
+    expect(savedProj.assets.length).toBe(4);
+  });
+
+  it("caps review_frames count and per-frame size and prunes orphaned files on state save", async () => {
+    const stateProjDir = path.join(tmpRoot, "review-frames.vproj");
+    fs.mkdirSync(stateProjDir, { recursive: true });
+    writeJsonAtomic(path.join(stateProjDir, "project.json"), {
+      version: 1,
+      id: "proj_rf",
+      name: "Review Frames Test",
+      project_dir: stateProjDir,
+      assets: [],
+      branches: {},
+      active_branch: "main",
+    });
+
+    const reviewDir = path.join(stateProjDir, "review_frames");
+    fs.mkdirSync(reviewDir, { recursive: true });
+    // Seed a stale orphan file that is not referenced anywhere
+    const staleOrphan = path.join(reviewDir, "rv_stale_orphan_0.png");
+    fs.writeFileSync(staleOrphan, Buffer.from("stale-bytes"));
+
+    const tinyPngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).toString("base64");
+    const tinyDataUrl = `data:image/png;base64,${tinyPngB64}`;
+    // Oversized frame (> 2 MB decoded)
+    const oversizedB64 = Buffer.alloc(MAX_REVIEW_FRAME_BYTES + 1024, 0x41).toString("base64");
+    const oversizedDataUrl = `data:image/jpeg;base64,${oversizedB64}`;
+
+    // Send 16 frames across two messages: 1 oversized + 15 small -> max 12 decoded should persist
+    const save1 = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/state",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: stateProjDir,
+        messages: [
+          {
+            id: "msg_1",
+            role: "assistant",
+            visual_review: {
+              sampled_frames: [
+                { time_sec: 0, data_url: oversizedDataUrl },
+                ...Array.from({ length: 14 }, (_, i) => ({
+                  time_sec: i + 1,
+                  data_url: tinyDataUrl,
+                })),
+              ],
+            },
+          },
+          {
+            id: "msg_2",
+            role: "assistant",
+            visual_review: {
+              sampled_frames: [{ time_sec: 20, data_url: tinyDataUrl }],
+            },
+          },
+        ],
+      }),
+    });
+    expect(save1.status).toBe(200);
+
+    const chat1 = JSON.parse(fs.readFileSync(path.join(stateProjDir, "chat_history.json"), "utf8"));
+    // Per-message cap is MAX_REVIEW_FRAMES_PER_REQUEST (12)
+    expect(chat1[0].visual_review.sampled_frames.length).toBe(MAX_REVIEW_FRAMES_PER_REQUEST);
+    // Oversized frame at index 0 was rejected
+    expect(chat1[0].visual_review.sampled_frames[0].data_url).toBe("");
+    // Remaining 11 frames in msg_1 + 1 frame in msg_2 = 12 total files written
+    const filesAfter1 = fs.readdirSync(reviewDir);
+    expect(filesAfter1.length).toBe(MAX_REVIEW_FRAMES_PER_REQUEST);
+    expect(fs.existsSync(staleOrphan)).toBe(false);
+
+    // Now save a state keeping ONLY 2 referenced frames -> the other 10 must be pruned!
+    const keptFrameA = chat1[0].visual_review.sampled_frames[1].data_url;
+    const keptFrameB = chat1[1].visual_review.sampled_frames[0].data_url;
+    expect(fs.existsSync(keptFrameA)).toBe(true);
+    expect(fs.existsSync(keptFrameB)).toBe(true);
+
+    const save2 = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/state",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: stateProjDir,
+        messages: [
+          {
+            id: "msg_keep",
+            role: "assistant",
+            visual_review: {
+              sampled_frames: [
+                { time_sec: 1, data_url: keptFrameA },
+                { time_sec: 20, data_url: keptFrameB },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    expect(save2.status).toBe(200);
+
+    const filesAfter2 = fs.readdirSync(reviewDir).sort();
+    expect(filesAfter2).toEqual([path.basename(keptFrameA), path.basename(keptFrameB)].sort());
+    expect(fs.existsSync(keptFrameA)).toBe(true);
+    expect(fs.existsSync(keptFrameB)).toBe(true);
+  });
+
+  it("returns 409 on concurrent /api/render, kills orphaned FFmpeg on abort, and reports missing ffprobe clearly", async () => {
+    // Spawn an isolated devServer with a custom PATH containing a slow stub ffmpeg and NO ffprobe
+    const isoPort = await findFreePort();
+    const fakeBinDir = path.join(tmpRoot, "fake-bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const pidFile = path.join(tmpRoot, "fake-ffmpeg.pid");
+
+    if (process.platform !== "win32") {
+      const fakeFfmpeg = path.join(fakeBinDir, "ffmpeg");
+      fs.writeFileSync(
+        fakeFfmpeg,
+        `#!/bin/sh\necho $$ > "${pidFile}"\nexec /bin/sleep 15\n`,
+        { mode: 0o755 }
+      );
+    }
+
+    const isoProjDir = path.join(tmpRoot, "render-lock-proj.vproj");
+    fs.mkdirSync(path.join(isoProjDir, "uploads"), { recursive: true });
+    writeJsonAtomic(path.join(isoProjDir, "project.json"), {
+      version: 1,
+      id: "proj_render_lock",
+      name: "Render Lock Test",
+      root_dir: path.join(isoProjDir, "uploads"),
+      project_dir: isoProjDir,
+      assets: [],
+      branches: {
+        main: {
+          id: "tl-main",
+          name: "main",
+          width: 1280,
+          height: 720,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [
+            {
+              id: "ov-1",
+              kind: "title",
+              text: "Hello",
+              timeline_start: 0,
+              duration: 3,
+            },
+          ],
+          markers: [],
+          sound_fx: false,
+        },
+      },
+      active_branch: "main",
+    });
+
+    const isoProc = spawn(process.execPath, [DEV_SERVER_PATH], {
+      env: {
+        ...process.env,
+        STUDIO_API_PORT: String(isoPort),
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        // Intentionally exclude ffprobe from PATH; include only fakeBinDir + minimal system dir for /bin/sh
+        PATH: `${fakeBinDir}:/bin`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    try {
+      const deadline = Date.now() + 10_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        try {
+          const r = await rawHttpRequest({
+            port: isoPort,
+            reqPath: "/api/health",
+            headers: { Host: `127.0.0.1:${isoPort}` },
+          });
+          if (r.status === 200) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(ready).toBe(true);
+
+      // 1. Missing ffprobe (ENOENT) must surface a clear actionable error (not silent { duration: 0 })
+      const uploadAudioRes = await rawHttpRequest({
+        port: isoPort,
+        method: "POST",
+        reqPath: "/api/project/upload",
+        headers: {
+          Host: `127.0.0.1:${isoPort}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          projectDir: isoProjDir,
+          filename: "voice.mp3",
+          mimeType: "audio/mpeg",
+          base64: Buffer.from("ID3fake-mp3-bytes").toString("base64"),
+        }),
+      });
+      expect(uploadAudioRes.status).toBe(500);
+      expect(uploadAudioRes.body.toString("utf8")).toMatch(/ffprobe was not found on PATH/i);
+
+      if (process.platform !== "win32") {
+        // 2. Start render #1 (which blocks in our fake ffmpeg)
+        const render1Req = http.request({
+          host: "127.0.0.1",
+          port: isoPort,
+          method: "POST",
+          path: "/api/render",
+          headers: {
+            Host: `127.0.0.1:${isoPort}`,
+            "Content-Type": "application/json",
+          },
+        });
+        render1Req.on("error", () => {
+          // expected when we abort the client connection below
+        });
+        render1Req.write(JSON.stringify({ projectDir: isoProjDir, renderId: "r-concurrent-1" }));
+        render1Req.end();
+
+        // Wait until fake ffmpeg has actually spawned and written its PID
+        const pidDeadline = Date.now() + 5000;
+        while (!fs.existsSync(pidFile) && Date.now() < pidDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(fs.existsSync(pidFile)).toBe(true);
+        const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+        expect(Number.isFinite(childPid) && childPid > 0).toBe(true);
+
+        // 3. Concurrent render #2 for the same project must immediately receive 409 Conflict
+        const render2Res = await rawHttpRequest({
+          port: isoPort,
+          method: "POST",
+          reqPath: "/api/render",
+          headers: {
+            Host: `127.0.0.1:${isoPort}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ projectDir: isoProjDir, renderId: "r-concurrent-2" }),
+        });
+        expect(render2Res.status).toBe(409);
+        expect(render2Res.body.toString("utf8")).toMatch(/already in progress/i);
+
+        // 4. Aborting render #1 must terminate the spawned ffmpeg child process cleanly
+        render1Req.destroy();
+        const killDeadline = Date.now() + 4000;
+        let alive = true;
+        while (Date.now() < killDeadline) {
+          try {
+            process.kill(childPid, 0);
+            await new Promise((r) => setTimeout(r, 80));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        expect(alive).toBe(false);
+      }
+    } finally {
+      if (isoProc.exitCode === null) {
+        isoProc.kill("SIGTERM");
+        await new Promise((resolve) => {
+          isoProc.once("exit", resolve);
+          setTimeout(resolve, 2000);
+        });
+      }
+    }
+  }, 20_000);
 });

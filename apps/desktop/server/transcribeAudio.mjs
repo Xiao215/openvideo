@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { safeFetch } from "./safeFetch.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -153,12 +154,15 @@ async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
     form.append("model", "whisper-1");
     form.append("response_format", "verbose_json");
     form.append("timestamp_granularities[]", "word");
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${openaiApiKey}` },
-      body: form,
-      signal: AbortSignal.timeout(45000),
-    });
+    const res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${openaiApiKey}` },
+        body: form,
+      },
+      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 10 * 1024 * 1024 }
+    );
     if (!res.ok) return null;
     const json = await res.json();
     const text = String(json.text || "").trim();

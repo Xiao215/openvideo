@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { writeJsonAtomic } from "./jsonAtomic.mjs";
+import { assertSafeOutboundUrl, safeFetch } from "./safeFetch.mjs";
 
 const CONFIG_DIR = path.join(os.homedir(), ".cutgraph");
 const CONFIG_FILE = path.join(CONFIG_DIR, "connectors.json");
@@ -58,16 +59,20 @@ async function mcpJsonRpc(endpointUrl, method, params = {}, authToken = "") {
       ? authToken
       : `Bearer ${authToken.trim()}`;
   }
-  const res = await fetch(endpointUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method,
-      params,
-    }),
-  });
+  const res = await safeFetch(
+    endpointUrl,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: Date.now(),
+        method,
+        params,
+      }),
+    },
+    { allowLocalhost: true, timeoutMs: 30_000, maxBytes: 10 * 1024 * 1024 }
+  );
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`);
@@ -100,6 +105,7 @@ export async function testMcpServer(mcpUrl, authToken = "") {
   if (!mcpUrl || (!mcpUrl.startsWith("http://") && !mcpUrl.startsWith("https://"))) {
     throw new Error("MCP URL must start with http:// or https://");
   }
+  await assertSafeOutboundUrl(mcpUrl, { allowLocalhost: true });
   let serverInfo = null;
   try {
     const init = await mcpJsonRpc(
@@ -153,7 +159,11 @@ export async function queryGoogleDriveDirect(query, authToken) {
   const url = `https://www.googleapis.com/drive/v3/files?pageSize=12&fields=files(id,name,mimeType,size,modifiedTime)&q=${encodeURIComponent(
     q
   )}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  const res = await safeFetch(
+    url,
+    { headers: { Authorization: `Bearer ${token}` } },
+    { allowLocalhost: false, timeoutMs: 25_000, maxBytes: 10 * 1024 * 1024 }
+  );
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Google Drive API HTTP ${res.status}`);
@@ -180,7 +190,11 @@ export async function queryGoogleDriveDirect(query, authToken) {
           ? `https://www.googleapis.com/drive/v3/files/${top.id}?alt=media`
           : "";
       if (dlUrl) {
-        const dlRes = await fetch(dlUrl, { headers: { Authorization: `Bearer ${token}` } });
+        const dlRes = await safeFetch(
+          dlUrl,
+          { headers: { Authorization: `Bearer ${token}` } },
+          { allowLocalhost: false, timeoutMs: 25_000, maxBytes: 10 * 1024 * 1024 }
+        );
         if (dlRes.ok) {
           fetchedText = (await dlRes.text()).slice(0, 60_000);
         }
@@ -207,7 +221,11 @@ export async function queryGmailDirect(query, authToken) {
   const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=12&q=${encodeURIComponent(
     q
   )}`;
-  const listRes = await fetch(listUrl, { headers: { Authorization: `Bearer ${token}` } });
+  const listRes = await safeFetch(
+    listUrl,
+    { headers: { Authorization: `Bearer ${token}` } },
+    { allowLocalhost: false, timeoutMs: 25_000, maxBytes: 10 * 1024 * 1024 }
+  );
   const listData = await listRes.json();
   if (!listRes.ok) {
     throw new Error(listData?.error?.message || `Gmail API HTTP ${listRes.status}`);
@@ -216,9 +234,10 @@ export async function queryGmailDirect(query, authToken) {
   const rows = [`# Gmail Import: "${q}" (${msgs.length} messages)`, ""];
   for (const m of msgs) {
     try {
-      const mRes = await fetch(
+      const mRes = await safeFetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=From`,
-        { headers: { Authorization: `Bearer ${token}` } }
+        { headers: { Authorization: `Bearer ${token}` } },
+        { allowLocalhost: false, timeoutMs: 15_000, maxBytes: 2 * 1024 * 1024 }
       );
       if (!mRes.ok) continue;
       const md = await mRes.json();

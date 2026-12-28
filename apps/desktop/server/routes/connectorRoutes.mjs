@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../jsonAtomic.mjs";
+import { withProjectLock } from "../projectLock.mjs";
 
 function redactConnector(c) {
   if (!c || typeof c !== "object") return c;
@@ -281,52 +282,55 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       const filePath = path.join(uploadDir, safeFile);
       fs.writeFileSync(filePath, imported.content, "utf8");
       const pfile = path.join(projectDir, "project.json");
-      const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      const takenIds = new Set((project.assets || []).map((a) => a.id));
-      let nextNum = 1;
-      let nextId = "d01";
-      while (takenIds.has(nextId)) {
-        nextNum += 1;
-        nextId = `d${String(nextNum).padStart(2, "0")}`;
-      }
-      const asset = {
-        id: nextId,
-        path: filePath,
-        filename: safeFile,
-        kind: "data",
-        width: 0,
-        height: 0,
-        duration_sec: 0,
-        fps: 0,
-        has_audio: false,
-        proxy_path: "",
-        thumb_path: "",
-        keyframes: [],
-        captured_at: null,
-        data_preview: imported.content.slice(0, 6000),
-        scene_config: null,
-        signals: {
-          sharpness: 100,
-          brightness: 0.5,
-          contrast: 0.5,
-          saturation: 0.5,
-          quality_score: 100,
-          orientation: "landscape",
-          scene_group: 0,
-          culled: false,
-          cull_reason: null,
-          dominant_hex: "#20242c",
-          beats: [],
-          bpm: null,
-          energy_curve: [],
-          speech_segments: [],
-          transcript: null,
-          visual_caption: `${isGmail ? "Gmail" : "Google Drive"} import (${imported.matchCount} matches, ${(imported.content.length / 1024).toFixed(1)} KB)`,
-          tags: ["data", isGmail ? "gmail" : "gdrive", "connector"],
-        },
-      };
-      project.assets.push(asset);
-      writeJsonAtomic(pfile, project);
+      const { asset, project } = await withProjectLock(projectDir, async () => {
+        const curProject = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const takenIds = new Set((curProject.assets || []).map((a) => a.id));
+        let nextNum = 1;
+        let nextId = "d01";
+        while (takenIds.has(nextId)) {
+          nextNum += 1;
+          nextId = `d${String(nextNum).padStart(2, "0")}`;
+        }
+        const nextAsset = {
+          id: nextId,
+          path: filePath,
+          filename: safeFile,
+          kind: "data",
+          width: 0,
+          height: 0,
+          duration_sec: 0,
+          fps: 0,
+          has_audio: false,
+          proxy_path: "",
+          thumb_path: "",
+          keyframes: [],
+          captured_at: null,
+          data_preview: imported.content.slice(0, 6000),
+          scene_config: null,
+          signals: {
+            sharpness: 100,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100,
+            orientation: "landscape",
+            scene_group: 0,
+            culled: false,
+            cull_reason: null,
+            dominant_hex: "#20242c",
+            beats: [],
+            bpm: null,
+            energy_curve: [],
+            speech_segments: [],
+            transcript: null,
+            visual_caption: `${isGmail ? "Gmail" : "Google Drive"} import (${imported.matchCount} matches, ${(imported.content.length / 1024).toFixed(1)} KB)`,
+            tags: ["data", isGmail ? "gmail" : "gdrive", "connector"],
+          },
+        };
+        curProject.assets = [...(curProject.assets || []), nextAsset];
+        writeJsonAtomic(pfile, curProject);
+        return { asset: nextAsset, project: curProject };
+      });
       sendJson(res, 200, { ok: true, asset, project, content: imported.content }, req);
       return true;
     }
