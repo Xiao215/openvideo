@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { AudioClip, Timeline } from "@video-editor/shared";
+import type { AudioClip, MediaAsset, Timeline } from "@video-editor/shared";
 import {
+  appendAssetIfMissing,
   findLockedTrackForClipMove,
+  isTrackLocked,
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
+  shouldApplyAsyncProjectMutation,
 } from "./App";
 
 function makeAudioClip(overrides: Partial<AudioClip> & { id: string; track: number }): AudioClip {
@@ -85,5 +88,37 @@ describe("App audio preservation & track-lock helpers", () => {
     const v2Locked = makeTimeline({ V2: { locked: true } });
     expect(findLockedTrackForClipMove(v2Locked, 2, 1)).toBe("V2");
     expect(findLockedTrackForClipMove(v2Locked, 1, 2)).toBe("V2");
+  });
+
+  it("checks track lock state accurately across A1, A2, and V3", () => {
+    const unlocked = makeTimeline({});
+    expect(isTrackLocked(unlocked, "A1")).toBe(false);
+    expect(isTrackLocked(unlocked, "A2")).toBe(false);
+    expect(isTrackLocked(unlocked, "V3")).toBe(false);
+    expect(isTrackLocked(null, "V3")).toBe(false);
+
+    const locked = makeTimeline({
+      A1: { locked: true },
+      A2: { locked: false },
+      V3: { locked: true },
+    });
+    expect(isTrackLocked(locked, "A1")).toBe(true);
+    expect(isTrackLocked(locked, "A2")).toBe(false);
+    expect(isTrackLocked(locked, "V3")).toBe(true);
+  });
+
+  it("guards async project mutations against project switches and closed projects", () => {
+    expect(shouldApplyAsyncProjectMutation({ project_dir: "/proj/a" }, "/proj/a")).toBe(true);
+    expect(shouldApplyAsyncProjectMutation({ project_dir: "/proj/b" }, "/proj/a")).toBe(false);
+    expect(shouldApplyAsyncProjectMutation(null, "/proj/a")).toBe(false);
+    expect(shouldApplyAsyncProjectMutation(undefined, "/proj/a")).toBe(false);
+  });
+
+  it("appends uploaded/fetched assets without duplicating existing asset ids", () => {
+    const a1 = { id: "asset-1", filename: "vo1.webm" } as MediaAsset;
+    const a2 = { id: "asset-2", filename: "bgm.mp3" } as MediaAsset;
+
+    expect(appendAssetIfMissing([a1], a2).map((a) => a.id)).toEqual(["asset-1", "asset-2"]);
+    expect(appendAssetIfMissing([a1, a2], a2).map((a) => a.id)).toEqual(["asset-1", "asset-2"]);
   });
 });

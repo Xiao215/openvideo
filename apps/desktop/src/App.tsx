@@ -207,6 +207,31 @@ export function resolveAssetDestinationTrackKey(
 }
 
 /**
+ * Returns whether the given timeline track (e.g. "V1", "V3", "A1", "A2", "FX") is locked.
+ */
+export function isTrackLocked(tl: Timeline | null | undefined, trackKey: string): boolean {
+  return Boolean(tl?.track_states?.[trackKey]?.locked);
+}
+
+/**
+ * Guards an async project mutation after an await so stale responses from a previously
+ * opened project can never overwrite the currently active project's state.
+ */
+export function shouldApplyAsyncProjectMutation<T extends Pick<Project, "project_dir">>(
+  latestProject: T | null | undefined,
+  targetProjectDir: string
+): latestProject is T {
+  return Boolean(latestProject && latestProject.project_dir === targetProjectDir);
+}
+
+/**
+ * Appends an uploaded or downloaded media asset to a project's asset list unless already present.
+ */
+export function appendAssetIfMissing(assets: MediaAsset[], asset: MediaAsset): MediaAsset[] {
+  return assets.some((a) => a.id === asset.id) ? assets : [...assets, asset];
+}
+
+/**
  * Returns the first locked track key blocking a cross-track video clip move (V1 <-> V2), or null.
  */
 export function findLockedTrackForClipMove(
@@ -216,8 +241,8 @@ export function findLockedTrackForClipMove(
 ): string | null {
   const dstKey = `V${targetTrack}`;
   const srcKey = `V${sourceTrack}`;
-  if (tl?.track_states?.[dstKey]?.locked) return dstKey;
-  if (tl?.track_states?.[srcKey]?.locked) return srcKey;
+  if (isTrackLocked(tl, dstKey)) return dstKey;
+  if (isTrackLocked(tl, srcKey)) return srcKey;
   return null;
 }
 
@@ -1021,9 +1046,6 @@ export default function App() {
     if (diffPreviewMode === "before") return activeBaseTimeline;
     return materializeDiff(activeBaseTimeline, project.pending_diff, true);
   }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
-
-  const isTrackLocked = (tl: Timeline | null | undefined, trackKey: string): boolean =>
-    Boolean(tl?.track_states?.[trackKey]?.locked);
 
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
@@ -1884,12 +1906,16 @@ export default function App() {
   };
 
   const handleAddAudioUrl = async (url: string) => {
-    if (!project) return;
+    const startProj = projectRef.current ?? project;
+    if (!startProj) return;
+    const targetDir = startProj.project_dir;
     setBusyAudio(true);
     try {
-      const added = await addAudioUrl(project.project_dir, url);
-      const activeTl = project.branches[project.active_branch];
-      let nextBranches = project.branches;
+      const added = await addAudioUrl(targetDir, url);
+      const latestProj = projectRef.current;
+      if (!shouldApplyAsyncProjectMutation(latestProj, targetDir)) return;
+      const activeTl = latestProj.branches[latestProj.active_branch];
+      let nextBranches = latestProj.branches;
       let autoPlaced = false;
       if (activeTl && activeTl.audio_clips.length === 0 && !isTrackLocked(activeTl, "A2")) {
         const videoEnd = activeTl.video_clips
@@ -1898,8 +1924,8 @@ export default function App() {
         const targetDur =
           added.duration_sec > 0 ? Math.min(Math.max(videoEnd, 10), added.duration_sec) : Math.max(videoEnd, 10);
         nextBranches = {
-          ...project.branches,
-          [project.active_branch]: {
+          ...latestProj.branches,
+          [latestProj.active_branch]: {
             ...activeTl,
             audio_clips: [
               {
@@ -1920,8 +1946,8 @@ export default function App() {
         autoPlaced = true;
       }
       const next: Project = {
-        ...project,
-        assets: [...project.assets, added],
+        ...latestProj,
+        assets: appendAssetIfMissing(latestProj.assets, added),
         branches: nextBranches,
       };
       await persistProject(next);
@@ -1933,10 +1959,12 @@ export default function App() {
       );
       if (autoPlaced) flashToast(`Added "${added.filename}" to A2`);
     } catch (e) {
-      pushMsg(
-        "assistant",
-        `Audio fetch error: ${e instanceof Error ? e.message : String(e)}`
-      );
+      if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
+        pushMsg(
+          "assistant",
+          `Audio fetch error: ${e instanceof Error ? e.message : String(e)}`
+        );
+      }
     } finally {
       setBusyAudio(false);
     }
@@ -6040,13 +6068,14 @@ export default function App() {
       onRecordVoiceover={async (blob: Blob, startSec: number, durationSec: number) => {
         const curProj = projectRef.current;
         if (!curProj) return;
+        const targetDir = curProj.project_dir;
         const ext = blob.type.includes("mp4") ? "m4a" : "webm";
         const fname = `voiceover_${Math.round(startSec)}s.${ext}`;
         const mimeType = blob.type || "audio/webm";
         let uploaded: Awaited<ReturnType<typeof uploadProjectFile>>;
         if (!isDesktopApp()) {
           const voiceFile = new File([blob], fname, { type: mimeType });
-          uploaded = await uploadProjectFileRaw(curProj.project_dir, voiceFile);
+          uploaded = await uploadProjectFileRaw(targetDir, voiceFile);
         } else {
           const dataUrl = await new Promise<string>((resolve, reject) => {
             const r = new FileReader();
@@ -6056,49 +6085,67 @@ export default function App() {
           });
           const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : "";
           uploaded = await uploadProjectFile({
-            projectDir: curProj.project_dir,
+            projectDir: targetDir,
             filename: fname,
             mimeType,
             base64,
           });
         }
-        const nextProj = uploaded.project ?? curProj;
+        const latestProj = projectRef.current;
+        if (!shouldApplyAsyncProjectMutation(latestProj, targetDir)) return;
         const asset = uploaded.asset;
         if (asset) {
-          const baseTl = nextProj.branches[nextProj.active_branch];
-          if (baseTl) {
-            const tl = nextProj.pending_diff
-              ? materializeDiff(baseTl, nextProj.pending_diff, true)
-              : baseTl;
-            const voClip: AudioClip = {
-              id: `vo-${Date.now()}`,
-              asset_id: asset.id,
-              track: 1,
-              timeline_start: Math.max(0, Math.round(startSec * 10) / 10),
-              duration: Math.max(0.5, Math.round((asset.duration_sec || durationSec) * 10) / 10),
-              source_in: 0,
-              volume: 1.0,
-              fade_in: 0.15,
-              fade_out: 0.25,
-              duck_under_speech: false,
-            };
-            const preservedAudio = tl.audio_clips.map((ac) =>
-              ac.track === 2 ? { ...ac, duck_under_speech: true } : ac
-            );
+          const nextAssets = appendAssetIfMissing(latestProj.assets, asset);
+          const baseTl = latestProj.branches[latestProj.active_branch];
+          if (!baseTl) {
             await persistProject({
-              ...nextProj,
-              pending_diff: null,
-              branches: {
-                ...nextProj.branches,
-                [nextProj.active_branch]: {
-                  ...tl,
-                  voice_enhance: true,
-                  audio_clips: [...preservedAudio, voClip],
-                },
-              },
+              ...latestProj,
+              assets: nextAssets,
             });
-            flashToast(`Added voiceover (${voClip.duration.toFixed(1)}s) on A1 VO + Studio Voice EQ`);
+            return;
           }
+          const activeTl = latestProj.pending_diff
+            ? materializeDiff(baseTl, latestProj.pending_diff, true)
+            : baseTl;
+          if (isTrackLocked(activeTl, "A1")) {
+            await persistProject({
+              ...latestProj,
+              assets: nextAssets,
+            });
+            flashToast(
+              `Saved "${asset.filename}" to Media Bin — Track A1 is locked (unlock A1 header to place voiceover)`
+            );
+            return;
+          }
+          const voClip: AudioClip = {
+            id: `vo-${Date.now()}`,
+            asset_id: asset.id,
+            track: 1,
+            timeline_start: Math.max(0, Math.round(startSec * 10) / 10),
+            duration: Math.max(0.5, Math.round((asset.duration_sec || durationSec) * 10) / 10),
+            source_in: 0,
+            volume: 1.0,
+            fade_in: 0.15,
+            fade_out: 0.25,
+            duck_under_speech: false,
+          };
+          const preservedAudio = activeTl.audio_clips.map((ac) =>
+            ac.track === 2 ? { ...ac, duck_under_speech: true } : ac
+          );
+          await persistProject({
+            ...latestProj,
+            assets: nextAssets,
+            pending_diff: null,
+            branches: {
+              ...latestProj.branches,
+              [latestProj.active_branch]: {
+                ...activeTl,
+                voice_enhance: true,
+                audio_clips: [...preservedAudio, voClip],
+              },
+            },
+          });
+          flashToast(`Added voiceover (${voClip.duration.toFixed(1)}s) on A1 VO + Studio Voice EQ`);
         }
       }}
       onDuplicateOverlay={(overlayId: string) => {
@@ -6128,6 +6175,10 @@ export default function App() {
       }
       onAddAdjustmentLayer={(atTime: number) =>
         void updateActiveTimeline((tl) => {
+          if (isTrackLocked(tl, "V3")) {
+            flashToast("Track V3 is locked — unlock header to add adjustment layer");
+            return tl;
+          }
           const id = `adj_${Date.now().toString(36).slice(-4)}`;
           const adjClip: VideoClip = {
             id,

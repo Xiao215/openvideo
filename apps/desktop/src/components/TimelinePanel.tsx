@@ -793,6 +793,7 @@ export function TimelinePanel({
       return;
     }
     if (!onRecordVoiceover) return;
+    if (guardTrackLock("A1")) return;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       window.dispatchEvent(
         new CustomEvent("cutgraph:toast", { detail: "Mic recording unavailable in this browser" })
@@ -2015,6 +2016,7 @@ export function TimelinePanel({
                           type="button"
                           className="popover-action-btn"
                           onClick={() => {
+                            if (guardTrackLock("V3")) return;
                             onAddAdjustmentLayer(currentTime);
                             setStyleMenuOpen(false);
                           }}
