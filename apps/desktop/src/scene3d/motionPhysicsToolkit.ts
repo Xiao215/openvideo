@@ -814,7 +814,8 @@ export function createMotionPhysicsPrimitives(deps: {
     opts
   ) => {
     const u = clamp(progress, 0, 1);
-    const e = easeInOut(u);
+    // Snappy studio cubic-bezier easing (feels crisp & weighted instead of flat quadratic)
+    const e = solveCubicBezier(u, 0.22, 1, 0.36, 1);
     const rot = opts?.rotation ?? 0;
     const r0 = getMorphShapeRadii(fromShape);
     const r1 = getMorphShapeRadii(toShape);
@@ -1184,16 +1185,18 @@ export function createMotionPhysicsPrimitives(deps: {
     const mode = opts?.mode ?? "trail";
     const baseAlpha = ctx.globalAlpha;
 
-    // Draw trailing/shutter ghost frames first, then crisp main frame on top
+    // Draw trailing/shutter ghost frames first with smooth quadratic optical falloff, then crisp main frame
     for (let i = samples - 1; i >= 1; i--) {
       const frac = i / samples;
       const offset =
         mode === "centered" ? (frac - 0.5) * shutterSec : -frac * shutterSec;
-      const weight = (1 - frac) * maxAlpha;
+      const sampleT = Math.max(0, t + offset);
+      if (Math.abs(sampleT - t) < 1e-4) continue;
+      const weight = (1 - frac) * (1 - frac) * maxAlpha;
       ctx.save();
       ctx.globalAlpha = baseAlpha * weight;
       try {
-        drawAtTime(t + offset, i, false);
+        drawAtTime(sampleT, i, false);
       } finally {
         ctx.restore();
       }
@@ -1251,28 +1254,24 @@ export function createMotionPhysicsPrimitives(deps: {
       layout = measureTotalWidth(baseTracking * fitScale);
     }
 
-    const trackingSnapProgress =
-      effect === "tracking_snap"
-        ? solveSpring(t - startSec, { stiffness: 170, damping: 18, from: 0, to: 1 })
-        : 1;
-    const activeTracking =
-      effect === "tracking_snap"
-        ? baseTracking + (1 - trackingSnapProgress) * fontSize * 0.42
-        : baseTracking;
-
-    const totalWidth =
-      layout.widths.reduce((acc, cw) => acc + cw, 0) +
-      Math.max(0, glyphs.length - 1) * activeTracking;
-
-    const startX =
-      align === "left" || align === "start"
-        ? cx
-        : align === "right" || align === "end"
-        ? cx - totalWidth
-        : cx - totalWidth / 2;
-
     const drawPassAtTime = (sampleT: number) => {
-      let cursorX = startX;
+      const passTrackProg =
+        effect === "tracking_snap"
+          ? solveSpring(sampleT - startSec, { stiffness: 170, damping: 18, from: 0, to: 1 })
+          : 1;
+      const passTracking =
+        effect === "tracking_snap"
+          ? baseTracking + (1 - passTrackProg) * fontSize * 0.42
+          : baseTracking;
+      const passTotalW =
+        layout.widths.reduce((acc, cw) => acc + cw, 0) +
+        Math.max(0, glyphs.length - 1) * passTracking;
+      let cursorX =
+        align === "left" || align === "start"
+          ? cx
+          : align === "right" || align === "end"
+          ? cx - passTotalW
+          : cx - passTotalW / 2;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
@@ -1280,7 +1279,7 @@ export function createMotionPhysicsPrimitives(deps: {
         const ch = glyphs[i]!;
         const gw = layout.widths[i]!;
         const gx = cursorX + gw / 2;
-        cursorX += gw + activeTracking;
+        cursorX += gw + passTracking;
         if (!ch.trim()) continue;
 
         const gLocalT = sampleT - (startSec + i * staggerStep);
@@ -1293,9 +1292,9 @@ export function createMotionPhysicsPrimitives(deps: {
         if (effect === "mask_rise") {
           const u = clamp(gLocalT / duration, 0, 1);
           const eased = solveCubicBezier(u, 0.16, 1, 0.3, 1);
-          const clipH = fontSize * 1.32;
+          const clipH = fontSize * 1.45;
           ctx.beginPath();
-          ctx.rect(gx - gw * 0.8, cy - clipH / 2, gw * 1.6, clipH);
+          ctx.rect(gx - gw * 0.85, cy - clipH / 2, gw * 1.7, clipH);
           ctx.clip();
           const dy = (1 - eased) * fontSize * 1.05;
           ctx.globalAlpha *= clamp(u * 2.5, 0, 1);
@@ -1360,9 +1359,16 @@ export function createMotionPhysicsPrimitives(deps: {
     const panY = Number.isFinite(opts.panY) ? opts.panY! : 0;
     const rotateRad = ((opts.rotateDeg ?? 0) * Math.PI) / 180;
     const shake = clamp(opts.shake ?? 0, 0, 60) * s;
-    const frameBucket = Math.floor((opts.t ?? 0) * 60);
-    const sx = shake > 0 ? (deterministicHash(frameBucket * 13 + 3) - 0.5) * 2 * shake : 0;
-    const sy = shake > 0 ? (deterministicHash(frameBucket * 29 + 11) - 0.5) * 2 * shake : 0;
+    const ct = opts.t ?? 0;
+    // Smooth frame-rate-independent multi-octave organic camera trauma (identical at 24/30/60fps)
+    const sx =
+      shake > 0
+        ? (Math.sin(ct * 37.3) * 0.55 + Math.sin(ct * 73.1 + 1.4) * 0.3 + Math.sin(ct * 129.7 + 2.8) * 0.15) * shake
+        : 0;
+    const sy =
+      shake > 0
+        ? (Math.cos(ct * 41.7 + 0.7) * 0.55 + Math.sin(ct * 81.9 + 2.1) * 0.3 + Math.cos(ct * 137.3 + 0.5) * 0.15) * shake
+        : 0;
 
     ctx.save();
     ctx.translate(w / 2 + panX + sx, h / 2 + panY + sy);

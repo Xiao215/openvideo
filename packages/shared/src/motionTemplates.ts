@@ -27,22 +27,32 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
     id: "chapter_card",
     label: "Chapter Card",
     category: "editorial",
-    tagline: "Metallic numeral, vertical hairline & radar HUD over live footage",
+    tagline: "Clean chapter numeral, hairline divider & title lockup",
     defaultDuration: 4.0,
     defaultProps: {
       num: "01",
       title: "THE BEGINNING",
-      eyebrow: "ACT ONE",
+      eyebrow: "PART ONE",
       subtitle: "",
-      accentColor: "#d4af68",
+      theme: "dark",
+      accentColor: "#6ea8fe",
       backdropDim: 0.72,
-      showRadar: true,
+      showRadar: false,
     },
     fields: [
       { key: "num", label: "Number", type: "text" },
       { key: "title", label: "Title", type: "text" },
       { key: "eyebrow", label: "Eyebrow", type: "text" },
       { key: "subtitle", label: "Subtitle", type: "text" },
+      {
+        key: "theme",
+        label: "Theme",
+        type: "select",
+        options: [
+          { value: "dark", label: "Dark" },
+          { value: "light", label: "Light" },
+        ],
+      },
       { key: "accentColor", label: "Accent", type: "color" },
       { key: "backdropDim", label: "Dim Veil", type: "number", min: 0, max: 0.95, step: 0.05 },
       { key: "showRadar", label: "Radar HUD", type: "boolean" },
@@ -81,18 +91,30 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
     defaultDuration: 4.8,
     defaultProps: {
       title: "KEY COMPARISON",
-      subtitle: "Year-over-year growth",
+      subtitle: "",
       source: "",
+      theme: "dark",
+      accentColor: "#6ea8fe",
       backdropDim: 0.74,
       items: [
-        { label: "2024", value: 24, unit: "%" },
-        { label: "2025", value: 48, unit: "%", highlight: true },
+        { label: "Option A", value: 24, unit: "%" },
+        { label: "Option B", value: 48, unit: "%", highlight: true },
       ],
     },
     fields: [
       { key: "title", label: "Title", type: "text" },
       { key: "subtitle", label: "Subtitle", type: "text" },
       { key: "source", label: "Source", type: "text" },
+      {
+        key: "theme",
+        label: "Theme",
+        type: "select",
+        options: [
+          { value: "dark", label: "Dark" },
+          { value: "light", label: "Light" },
+        ],
+      },
+      { key: "accentColor", label: "Accent", type: "color" },
       { key: "backdropDim", label: "Dim Veil", type: "number", min: 0, max: 0.95, step: 0.05 },
     ],
   },
@@ -100,21 +122,34 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
     id: "process_flow",
     label: "Process Flow",
     category: "data",
-    tagline: "Horizontal frosted cards linked by animated vector chevrons",
+    tagline: "Step-by-step horizontal cards linked by animated connectors",
     defaultDuration: 5.0,
     defaultProps: {
       title: "HOW IT WORKS",
       subtitle: "",
+      theme: "dark",
+      accentColor: "#6ea8fe",
       backdropDim: 0.74,
+      showDots: false,
       steps: [
-        { num: "01", title: "Capture", subtitle: "Import raw clips", connector: "Then" },
-        { num: "02", title: "Direct", subtitle: "AI-assisted cut", connector: "Next" },
-        { num: "03", title: "Export", subtitle: "1080p MP4 & XML" },
+        { num: "01", title: "Step One", subtitle: "First stage", connector: "Then" },
+        { num: "02", title: "Step Two", subtitle: "Second stage", connector: "Next" },
+        { num: "03", title: "Step Three", subtitle: "Final result" },
       ],
     },
     fields: [
       { key: "title", label: "Title", type: "text" },
       { key: "subtitle", label: "Subtitle", type: "text" },
+      {
+        key: "theme",
+        label: "Theme",
+        type: "select",
+        options: [
+          { value: "dark", label: "Dark" },
+          { value: "light", label: "Light" },
+        ],
+      },
+      { key: "accentColor", label: "Accent", type: "color" },
       { key: "backdropDim", label: "Dim Veil", type: "number", min: 0, max: 0.95, step: 0.05 },
     ],
   },
@@ -356,8 +391,9 @@ export function compileMotionTemplateToCode(
       const subtitleStr = pickOptStr(raw, ["subtitle", "subtext", "desc"], "");
       const opts = JSON.stringify({
         backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.72,
-        accentColor: String(props.accentColor ?? "#d4af68"),
-        showRadar: props.showRadar !== false,
+        theme: props.theme === "light" ? "light" : "dark",
+        accentColor: String(props.accentColor ?? "#6ea8fe"),
+        showRadar: props.showRadar === true,
         showBaseline: true,
         subtitle: subtitleStr || undefined,
       });
@@ -413,6 +449,8 @@ export function compileMotionTemplateToCode(
         title: pickStr(raw.title, raw.headline, props.title),
         subtitle: subtitleStr || undefined,
         source: sourceStr || undefined,
+        theme: props.theme === "light" ? "light" : "dark",
+        accentColor: pickStr(raw.accentColor, props.accentColor) || undefined,
         backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.74,
       });
       return `fx.comparisonBars(${JSON.stringify(normalizedItems)}, w*0.07, h*0.09, w*0.86, h*0.82, p, ${opts});`;
@@ -443,8 +481,10 @@ export function compileMotionTemplateToCode(
       const opts = JSON.stringify({
         title: pickStr(raw.title, raw.headline, props.title),
         subtitle: subtitleStr || undefined,
+        theme: props.theme === "light" ? "light" : "dark",
+        accentColor: pickStr(raw.accentColor, props.accentColor) || undefined,
         backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.74,
-        showDots: true,
+        showDots: props.showDots === true,
       });
       return `fx.processFlow(${JSON.stringify(normalizedSteps)}, p, ${opts});`;
     }

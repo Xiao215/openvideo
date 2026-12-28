@@ -163,9 +163,10 @@ export interface EditorialMotionToolkit
       items?: Array<{ label: string; value: number; highlight?: boolean; note?: string }>;
       series?: Array<{ name: string; color: string; values: number[] }>;
       progress?: number;
-      theme?: "dark" | "paper";
+      theme?: "dark" | "paper" | "light";
       barColor?: string;
       highlightColor?: string;
+      smooth?: boolean;
     }
   ) => void;
   chapterRail: (
@@ -935,36 +936,38 @@ function createToolkit(
           note: it?.note,
         }))
       : [];
-    const isPaper = safeOpts.theme === "paper";
+    const isPaper = safeOpts.theme === "paper" || safeOpts.theme === "light";
     const fg = isPaper ? "#18181b" : "#f4f4f5";
     const sub = isPaper ? "#52525b" : "#a1a1aa";
     const grid = isPaper ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.1)";
     const prog = easeOut(clamp(Number.isFinite(Number(safeOpts.progress)) ? Number(safeOpts.progress) : 1));
+    const primaryAccent = safeOpts.highlightColor || accent || "#6ea8fe";
 
     ctx.save();
     // Card container
-    ctx.fillStyle = isPaper ? "rgba(255,255,255,0.72)" : "rgba(15,18,24,0.78)";
+    ctx.fillStyle = isPaper ? "rgba(255,255,255,0.88)" : "rgba(15,18,24,0.82)";
     ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.14)" : "rgba(255,255,255,0.12)";
     ctx.lineWidth = 1.5 * s;
     ctx.beginPath();
-    ctx.roundRect(x, y, cw, ch, 10 * s);
+    ctx.roundRect(x, y, cw, ch, 12 * s);
     ctx.fill();
     ctx.stroke();
 
     const pad = 28 * s;
     let topOffset = pad;
+    const headerMaxW = Math.max(80 * s, cw - pad * 2);
     if (safeOpts.title) {
       ctx.font = `800 ${Math.round(28 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = fg;
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.fillText(String(safeOpts.title), x + pad, y + topOffset);
+      ctx.fillText(String(safeOpts.title), x + pad, y + topOffset, headerMaxW);
       topOffset += 38 * s;
     }
     if (safeOpts.subtitle) {
       ctx.font = `500 ${Math.round(17 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = sub;
-      ctx.fillText(String(safeOpts.subtitle), x + pad, y + topOffset);
+      ctx.fillText(String(safeOpts.subtitle), x + pad, y + topOffset, headerMaxW);
       topOffset += 30 * s;
     }
 
@@ -975,7 +978,12 @@ function createToolkit(
     const allSeriesVals = Array.isArray(safeOpts.series)
       ? safeOpts.series.flatMap((sr) => (Array.isArray(sr?.values) ? sr.values : []).map(Number).filter(Number.isFinite))
       : [];
-    const maxVal = Math.max(1, ...items.map((it) => it.value), ...allSeriesVals);
+    const allVals = [...items.map((it) => it.value), ...allSeriesVals];
+    const minVal = Math.min(0, ...(allVals.length ? allVals : [0]));
+    const maxVal = Math.max(minVal < 0 ? 0 : 1, ...(allVals.length ? allVals : [1]));
+    const span = Math.max(1e-6, maxVal - minVal);
+    const yAtVal = (val: number) => plotY + plotH - clamp((val - minVal) / span, 0, 1.04) * plotH;
+    const zeroY = yAtVal(0);
     const fmtVal = (raw: number, ref: number) =>
       Number.isInteger(ref) ? `${Math.round(raw)}` : raw.toFixed(1);
 
@@ -989,32 +997,41 @@ function createToolkit(
       ctx.lineTo(plotX + plotW, gy);
       ctx.stroke();
       if (safeOpts.kind === "line") {
-        const tickVal = maxVal * (1 - g / 3);
+        const tickVal = maxVal - (span * g) / 3;
         ctx.font = `600 ${Math.round(15 * s)}px ${MONO_FONT}`;
         ctx.fillStyle = sub;
         ctx.textAlign = "right";
         ctx.textBaseline = "middle";
-        ctx.fillText(`${tickVal.toFixed(maxVal <= 15 ? 1 : 0)}${safeOpts.unit || ""}`, plotX - 10 * s, gy);
+        ctx.fillText(`${tickVal.toFixed(span <= 15 ? 1 : 0)}${safeOpts.unit || ""}`, plotX - 10 * s, gy);
       }
+    }
+    if (minVal < 0) {
+      ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.32)" : "rgba(255,255,255,0.28)";
+      ctx.lineWidth = 1.4 * s;
+      ctx.beginPath();
+      ctx.moveTo(plotX, zeroY);
+      ctx.lineTo(plotX + plotW, zeroY);
+      ctx.stroke();
     }
 
     const n = Math.max(1, items.length);
+    const labelStride = n > 8 ? Math.ceil(n / 8) : 1;
 
     if (safeOpts.kind === "line" && n >= 2) {
       const xAt = (idx: number) => plotX + (plotW * idx) / (n - 1);
-      const yAt = (val: number) => plotY + plotH - (clamp(val / maxVal, 0, 1.05)) * plotH;
+      const yAt = yAtVal;
       const linesToDraw =
         Array.isArray(safeOpts.series) && safeOpts.series.length > 0
           ? safeOpts.series.map((sr, i) => ({
               name: String(sr?.name ?? ""),
-              color: sr?.color || (i === 0 ? safeOpts.highlightColor || "#f5b642" : "#6c8cff"),
+              color: sr?.color || (i === 0 ? primaryAccent : "#34d399"),
               values: Array.isArray(sr?.values) ? sr.values : [],
               primary: i === 0,
             }))
           : [
               {
                 name: safeOpts.title || "",
-                color: safeOpts.highlightColor || safeOpts.barColor || "#f5b642",
+                color: safeOpts.highlightColor || safeOpts.barColor || primaryAccent,
                 values: items.map((it) => it.value),
                 primary: true,
               },
@@ -1039,6 +1056,27 @@ function createToolkit(
         }
       }
 
+      const traceCurve = (pts: Array<[number, number]>, smooth: boolean) => {
+        ctx.moveTo(pts[0]![0], pts[0]![1]);
+        if (!smooth || pts.length < 3) {
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i]![0], pts[i]![1]);
+          return;
+        }
+        // Smooth Catmull-Rom to cubic Bezier spline (clamped to prevent vertical overshoot)
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[Math.max(0, i - 1)]!;
+          const p1 = pts[i]!;
+          const p2 = pts[i + 1]!;
+          const p3 = pts[Math.min(pts.length - 1, i + 2)]!;
+          const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+          const cp1y = clamp(p1[1] + (p2[1] - p0[1]) / 6, plotY - 4 * s, plotY + plotH + 4 * s);
+          const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+          const cp2y = clamp(p2[1] - (p3[1] - p1[1]) / 6, plotY - 4 * s, plotY + plotH + 4 * s);
+          ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2[0], p2[1]);
+        }
+      };
+
+      const useSmooth = safeOpts.smooth !== false;
       const totalSegs = n - 1;
       const drawCursor = prog * totalSegs;
 
@@ -1056,32 +1094,34 @@ function createToolkit(
         }
         if (pts.length < 2) continue;
 
-        // Soft translucent gradient fill under primary curve
+        // Soft translucent gradient fill under primary curve down to zero baseline
         if (ln.primary) {
           ctx.save();
-          const ag = ctx.createLinearGradient(0, plotY, 0, plotY + plotH);
-          ag.addColorStop(0, `${ln.color}44`);
+          const ag = ctx.createLinearGradient(0, plotY, 0, zeroY);
+          ag.addColorStop(0, `${ln.color}3d`);
           ag.addColorStop(1, `${ln.color}00`);
           ctx.fillStyle = ag;
           ctx.beginPath();
-          ctx.moveTo(pts[0]![0], plotY + plotH);
-          pts.forEach(([px, py]) => ctx.lineTo(px, py));
-          ctx.lineTo(pts[pts.length - 1]![0], plotY + plotH);
+          traceCurve(pts, useSmooth);
+          ctx.lineTo(pts[pts.length - 1]![0], zeroY);
+          ctx.lineTo(pts[0]![0], zeroY);
           ctx.closePath();
           ctx.fill();
           ctx.restore();
         }
 
-        // Glowing stroke
+        // Crisp curve stroke
         ctx.save();
         ctx.strokeStyle = ln.color;
-        ctx.lineWidth = (ln.primary ? 4.2 : 2.6) * s;
+        ctx.lineWidth = (ln.primary ? 4.0 : 2.6) * s;
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        ctx.shadowColor = ln.color;
-        ctx.shadowBlur = (ln.primary ? 14 : 6) * s;
+        if (!isPaper) {
+          ctx.shadowColor = ln.color;
+          ctx.shadowBlur = (ln.primary ? 12 : 5) * s;
+        }
         ctx.beginPath();
-        pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        traceCurve(pts, useSmooth);
         ctx.stroke();
         ctx.restore();
 
@@ -1111,13 +1151,15 @@ function createToolkit(
         ctx.restore();
       }
 
-      // X-axis year/category labels
-      ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
+      // X-axis labels (auto-thinned so dense time-series never collide)
+      ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = sub;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
+      const maxLabelW = (plotW / Math.min(n, 8)) * 0.92;
       items.forEach((item, idx) => {
-        ctx.fillText(item.label, xAt(idx), plotY + plotH + 12 * s);
+        if (idx % labelStride !== 0 && idx !== n - 1) return;
+        ctx.fillText(item.label, xAt(idx), plotY + plotH + 12 * s, maxLabelW);
       });
     } else {
       const slotW = plotW / n;
@@ -1125,30 +1167,45 @@ function createToolkit(
 
       items.forEach((item, idx) => {
         const bp = easeOut(clamp((prog * n - idx * 0.45) / 0.85));
-        const bh = Math.max(4 * s, (item.value / maxVal) * plotH * bp);
+        const valY = yAtVal(item.value * bp);
+        const isNeg = item.value < 0;
+        const by = isNeg ? zeroY : valY;
+        const bh = Math.max(4 * s, Math.abs(zeroY - valY));
         const bx = plotX + idx * slotW + (slotW - barW) / 2;
-        const by = plotY + plotH - bh;
 
         ctx.fillStyle = item.highlight
-          ? safeOpts.highlightColor || "#dc2626"
-          : safeOpts.barColor || (isPaper ? "#334155" : "#475569");
+          ? primaryAccent
+          : safeOpts.barColor || (isPaper ? "#475569" : "#64748b");
         ctx.beginPath();
-        ctx.roundRect(bx, by, barW, bh, [5 * s, 5 * s, 0, 0]);
+        ctx.roundRect(
+          bx,
+          by,
+          barW,
+          bh,
+          isNeg ? [0, 0, 5 * s, 5 * s] : [5 * s, 5 * s, 0, 0]
+        );
         ctx.fill();
 
-        // Live counting value above bar (preserving decimal precision!)
+        // Live counting value above/below bar (preserving decimal precision!)
         const shownVal = fmtVal(item.value * bp, item.value);
-        ctx.font = `800 ${Math.round(22 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = item.highlight ? safeOpts.highlightColor || "#dc2626" : fg;
+        ctx.font = `800 ${Math.round(21 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = item.highlight ? primaryAccent : fg;
         ctx.textAlign = "center";
-        ctx.textBaseline = "bottom";
-        ctx.fillText(`${shownVal}${safeOpts.unit || ""}`, bx + barW / 2, by - 8 * s);
+        ctx.textBaseline = isNeg ? "top" : "bottom";
+        ctx.fillText(
+          `${shownVal}${safeOpts.unit || ""}`,
+          bx + barW / 2,
+          isNeg ? by + bh + 6 * s : by - 8 * s,
+          slotW * 0.92
+        );
 
-        // X-axis year/category label
-        ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = sub;
-        ctx.textBaseline = "top";
-        ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s);
+        // X-axis label (auto-thinned when dense)
+        if (idx % labelStride === 0 || idx === n - 1) {
+          ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
+          ctx.fillStyle = sub;
+          ctx.textBaseline = "top";
+          ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s, slotW * 0.92);
+        }
       });
     }
 
@@ -1165,7 +1222,7 @@ function createToolkit(
     const isPaper = opts.theme === "paper";
     const railH = Math.round(52 * s);
     const railY = h - railH;
-    const acc = opts.accentColor || "#ef4444";
+    const acc = opts.accentColor || accent || "#6ea8fe";
 
     ctx.save();
     ctx.fillStyle = isPaper ? "rgba(235, 229, 216, 0.94)" : "rgba(10, 12, 16, 0.9)";
