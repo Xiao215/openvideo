@@ -547,27 +547,41 @@ function serveMediaFile(req, res, filePath, download = false) {
   }
 }
 
+const projectMetaCache = new Map();
+
 function listAvailableProjects() {
   const outRoot = path.join(REPO_ROOT, "eval/output");
   const found = [];
+  const seenFiles = new Set();
   if (fs.existsSync(outRoot)) {
     for (const entry of fs.readdirSync(outRoot)) {
       if (!entry.endsWith(".vproj")) continue;
       const pdir = path.join(outRoot, entry);
       const pfile = path.join(pdir, "project.json");
-      if (fs.existsSync(pfile)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
-          found.push({
-            name: parsed.name || entry.replace(/\.vproj$/, ""),
-            projectDir: pdir,
-            assetCount: Array.isArray(parsed.assets) ? parsed.assets.length : 0,
-          });
-        } catch {
-          // skip unreadable project
+      try {
+        const st = fs.statSync(pfile);
+        if (!st.isFile()) continue;
+        seenFiles.add(pfile);
+        const cached = projectMetaCache.get(pfile);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          found.push(cached.summary);
+          continue;
         }
+        const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const summary = {
+          name: parsed.name || entry.replace(/\.vproj$/, ""),
+          projectDir: pdir,
+          assetCount: Array.isArray(parsed.assets) ? parsed.assets.length : 0,
+        };
+        projectMetaCache.set(pfile, { mtimeMs: st.mtimeMs, size: st.size, summary });
+        found.push(summary);
+      } catch {
+        // skip unreadable or missing project.json
       }
     }
+  }
+  for (const key of projectMetaCache.keys()) {
+    if (!seenFiles.has(key)) projectMetaCache.delete(key);
   }
   return found;
 }

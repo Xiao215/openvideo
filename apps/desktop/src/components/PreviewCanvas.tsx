@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Crosshair,
@@ -188,10 +188,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const mediaRetryTimersRef = useRef<Map<string, number>>(new Map());
   const lastFrameCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const clipSnapshotCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const lastSnapshotAtRef = useRef<Map<string, number>>(new Map());
   const pendingSeekRef = useRef<Map<string, number>>(new Map());
   const cropCacheRef = useRef<Map<string, BakedCropBox | null>>(new Map());
   const chromaScratchRef = useRef<HTMLCanvasElement | null>(null);
   const adjScratchRef = useRef<HTMLCanvasElement | null>(null);
+  const blurBackdropScratchRef = useRef<HTMLCanvasElement | null>(null);
   const overlayHitsRef = useRef<OverlayHitBox[]>([]);
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{
@@ -282,8 +284,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     ((canvas: HTMLCanvasElement, tl: Timeline, atTime: number, captureMode: boolean) => void) | null
   >(null);
 
-  const totalDur = timeline ? Math.max(timelineDuration(timeline), 0.1) : 0;
-  const resolvedAudioLanes = resolveAudioTrackLanes(timeline?.audio_clips ?? [], assets);
+  const totalDur = useMemo(
+    () => (timeline ? Math.max(timelineDuration(timeline), 0.1) : 0),
+    [timeline]
+  );
+  const resolvedAudioLanes = useMemo(
+    () => resolveAudioTrackLanes(timeline?.audio_clips ?? [], assets),
+    [timeline?.audio_clips, assets]
+  );
   const a1AudioClips = resolvedAudioLanes.a1;
   const voiceAudio =
     a1AudioClips.find(
@@ -292,23 +300,31 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     a1AudioClips[0] ??
     null;
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
-  const extraLanePlayers = resolvedAudioLanes.extra.map((lane) => {
-    const clip =
-      lane.clips.find(
-        (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
-      ) ??
-      lane.clips[0] ??
-      null;
-    const asset = clip ? assetById(assets, clip.asset_id) : undefined;
-    return {
-      track: lane.track,
-      clip,
-      asset,
-    };
-  });
-  const extraAudioClips = resolvedAudioLanes.extra
-    .flatMap((lane) => lane.clips)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const extraLanePlayers = useMemo(
+    () =>
+      resolvedAudioLanes.extra.map((lane) => {
+        const clip =
+          lane.clips.find(
+            (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+          ) ??
+          lane.clips[0] ??
+          null;
+        const asset = clip ? assetById(assets, clip.asset_id) : undefined;
+        return {
+          track: lane.track,
+          clip,
+          asset,
+        };
+      }),
+    [resolvedAudioLanes.extra, assets, Math.floor(currentTime * 4)]
+  );
+  const extraAudioClips = useMemo(
+    () =>
+      resolvedAudioLanes.extra
+        .flatMap((lane) => lane.clips)
+        .sort((a, b) => a.timeline_start - b.timeline_start),
+    [resolvedAudioLanes.extra]
+  );
   const a2AudioClips = resolvedAudioLanes.a2;
   const primaryAudio =
     a2AudioClips.find(
@@ -323,22 +339,38 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const snapshotVideoToCanvas = (
     cache: Map<string, HTMLCanvasElement>,
     key: string,
-    vid: HTMLVideoElement
+    vid: HTMLVideoElement,
+    minIntervalMs = 0
   ) => {
     if (vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0) return;
+    const now = performance.now();
+    if (minIntervalMs > 0) {
+      const prevAt = lastSnapshotAtRef.current.get(key) ?? 0;
+      if (now - prevAt < minIntervalMs && cache.has(key)) return;
+    }
+    lastSnapshotAtRef.current.set(key, now);
     let buf = cache.get(key);
     if (!buf) {
+      // Bound GPU backing-store memory on long multi-clip timelines (LRU max 16 snapshots)
+      if (cache.size >= 16) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
       buf = document.createElement("canvas");
       cache.set(key, buf);
     }
-    if (buf.width !== vid.videoWidth || buf.height !== vid.videoHeight) {
-      buf.width = vid.videoWidth;
-      buf.height = vid.videoHeight;
+    // Cap fallback snapshot to preview resolution (max 640px wide) — 9×–36× faster than 1080p/4K blits
+    const scale = Math.min(1, 640 / Math.max(1, vid.videoWidth));
+    const sw = Math.max(2, Math.round(vid.videoWidth * scale));
+    const sh = Math.max(2, Math.round(vid.videoHeight * scale));
+    if (buf.width !== sw || buf.height !== sh) {
+      buf.width = sw;
+      buf.height = sh;
     }
     const bctx = buf.getContext("2d");
     if (bctx) {
       try {
-        bctx.drawImage(vid, 0, 0, buf.width, buf.height);
+        bctx.drawImage(vid, 0, 0, sw, sh);
       } catch {
         // ignore transient frame decode error
       }
@@ -519,7 +551,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
   }, [timeline, assets, mediaRetryTick]);
 
-  // Playback loop (60fps requestAnimationFrame) — pauses clock while scrubbing & honors every explicit seek!
+  // Decoupled 60fps Playback Engine:
+  //  - Renders live `<canvas>` AND moves the timeline playhead on the GPU compositor at full 60fps
+  //  - Commits React state (`onTimeChange`) at ~12.5Hz (every 80ms) during continuous playback
+  //    (and immediately on pause/wrap/seek), preventing 60Hz full-tree React reconciliation drops!
   useEffect(() => {
     if (!isPlaying || !timeline || totalDur <= 0.1) return;
     let raf = 0;
@@ -529,6 +564,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       startRate > 0 && currentTimeRef.current >= totalDur - 0.08
         ? 0
         : currentTimeRef.current;
+    let lastCommittedTime = localTime;
+    let lastCommitAt = last;
     lastTickTimeRef.current = localTime;
     lastHandledSeekSeqRef.current = seekSeqRef.current;
 
@@ -539,6 +576,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       // While the user is actively dragging/scrubbing the timeline, yield 100% control to their pointer!
       if (isScrubbingRef.current) {
         localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
+        lastCommittedTime = localTime;
         lastTickTimeRef.current = localTime;
         lastHandledSeekSeqRef.current = seekSeqRef.current;
         raf = requestAnimationFrame(tick);
@@ -548,36 +586,59 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       // If user clicked the ruler/clip or jumped cuts while playing, immediately re-anchor to their seek!
       if (
         seekSeqRef.current !== lastHandledSeekSeqRef.current ||
-        Math.abs(currentTimeRef.current - lastTickTimeRef.current) > 0.001
+        Math.abs(currentTimeRef.current - lastCommittedTime) > 0.001
       ) {
         localTime = Math.max(0, Math.min(totalDur, currentTimeRef.current));
+        lastCommittedTime = localTime;
         lastHandledSeekSeqRef.current = seekSeqRef.current;
       }
 
       const rate = playbackRateRef.current || 1;
       localTime += dt * rate;
       if (rate < 0 && localTime <= 0) {
+        localTime = 0;
+        lastCommittedTime = 0;
         lastTickTimeRef.current = 0;
+        window.dispatchEvent(new CustomEvent("openvideo:playhead", { detail: 0 }));
         onTimeChange(0);
         onPlaybackRateChange?.(1);
         onTogglePlay();
         return;
       }
       if (rate > 0 && localTime >= totalDur) {
+        localTime = 0;
+        lastCommittedTime = 0;
         lastTickTimeRef.current = 0;
+        window.dispatchEvent(new CustomEvent("openvideo:playhead", { detail: 0 }));
         onTimeChange(0);
         onPlaybackRateChange?.(1);
         onTogglePlay();
         return;
       }
       lastTickTimeRef.current = localTime;
-      onTimeChange(localTime);
+
+      // Direct 60fps canvas composite + GPU playhead update (0 React renders, 0 layout reflows!)
+      if (canvasRef.current && renderSceneRef.current) {
+        renderSceneRef.current(canvasRef.current, timeline, localTime, false);
+      }
+      window.dispatchEvent(new CustomEvent("openvideo:playhead", { detail: localTime }));
+
+      if (now - lastCommitAt >= 80) {
+        lastCommitAt = now;
+        lastCommittedTime = localTime;
+        onTimeChange(localTime);
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (Math.abs(localTime - lastCommittedTime) > 0.005) {
+        onTimeChange(localTime);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, totalDur]);
+  }, [isPlaying, totalDur, timeline]);
 
   // Sync live Web Audio API Voice Enhance EQ + master limiter with timeline settings
   useEffect(() => {
@@ -1029,10 +1090,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             drawSource = vid;
             natW = vid.videoWidth;
             natH = vid.videoHeight;
-            // Keep per-video & per-clip frame caches fresh so seeking NEVER flashes back to 0:00 thumb!
+            // Keep per-video & per-clip fallback caches fresh (throttled during smooth playback to avoid 60Hz full-frame GPU blits;
+            // capture immediately near clip tail so outgoing crossfades always hold an exact fresh frame!)
             if (allowLiveVideoControl && allowLive) {
-              snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
-              snapshotVideoToCanvas(clipSnapshotCacheRef.current, targetClip.id, vid);
+              const nearClipEnd =
+                targetClip.timeline_start + targetClip.duration - currentTime <= 0.6;
+              const throttleMs = isPlaying && !nearClipEnd ? 220 : 0;
+              snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid, throttleMs);
+              snapshotVideoToCanvas(clipSnapshotCacheRef.current, targetClip.id, vid, throttleMs);
             }
           } else if (!drawSource) {
             // While hardware decoder is mid-seek (readyState < 2 or vid.seeking), hold the IMMEDIATELY PRIOR decoded frame!
@@ -1197,21 +1262,38 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.scale(-1, 1);
         }
         if (mismatch) {
-          ctx.filter = "blur(24px) brightness(0.65)";
-          const bgScale = Math.max(cw / srcW, ch / srcH);
-          const bgW = srcW * bgScale;
-          const bgH = srcH * bgScale;
-          ctx.drawImage(
-            drawSource,
-            srcX,
-            srcY,
-            srcW,
-            srcH,
-            (cw - bgW) / 2,
-            (ch - bgH) / 2,
-            bgW,
-            bgH
-          );
+          // Fast downsampled blurred backdrop (64×36 scratch canvas -> 225× fewer pixels than 960×540 blur(24px)!)
+          let blurScratch = blurBackdropScratchRef.current;
+          if (!blurScratch) {
+            blurScratch = document.createElement("canvas");
+            blurScratch.width = 64;
+            blurScratch.height = 36;
+            blurBackdropScratchRef.current = blurScratch;
+          }
+          const bctx = blurScratch.getContext("2d");
+          if (bctx) {
+            const bw = blurScratch.width;
+            const bh = blurScratch.height;
+            const bgScale = Math.max(bw / srcW, bh / srcH);
+            const bgW = srcW * bgScale;
+            const bgH = srcH * bgScale;
+            bctx.save();
+            bctx.filter = "blur(2px) brightness(0.65)";
+            bctx.drawImage(
+              drawSource,
+              srcX,
+              srcY,
+              srcW,
+              srcH,
+              (bw - bgW) / 2,
+              (bh - bgH) / 2,
+              bgW,
+              bgH
+            );
+            bctx.restore();
+            ctx.filter = "none";
+            ctx.drawImage(blurScratch, 0, 0, cw, ch);
+          }
           ctx.filter = combinedFilter;
 
           const fitScale = Math.min(cw / srcW, ch / srcH);
@@ -1726,6 +1808,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       (a, b) => overlayZRank(a) - overlayZRank(b)
     );
     const nextHits: OverlayHitBox[] = [];
+    // Build asset image map at most ONCE per frame (only when a custom_canvas overlay is active)
+    let sharedAssetImgMap: Map<string, HTMLImageElement> | undefined;
     for (const rawOv of activeOverlays) {
       let ov = rawOv;
       if (liveOverlayPos && liveOverlayPos.id === rawOv.id) {
@@ -1737,22 +1821,27 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const elapsed = currentTime - ov.timeline_start;
       let assetImgMap: Map<string, HTMLImageElement> | undefined;
       if (ov.kind === "custom_canvas" && ov.render_code) {
-        assetImgMap = new Map<string, HTMLImageElement>();
-        for (const a of assets) {
-          if (a.kind !== "photo" && a.kind !== "video") continue;
-          const tp =
-            a.kind === "video" ? a.thumb_path : a.proxy_path || a.thumb_path || a.path;
-          const loaded = tp ? imgCacheRef.current.get(mediaUrl(tp)) : undefined;
-          if (loaded && loaded.complete && loaded.naturalWidth > 0) {
-            assetImgMap.set(a.id, loaded);
+        if (!sharedAssetImgMap) {
+          sharedAssetImgMap = new Map<string, HTMLImageElement>();
+          for (const a of assets) {
+            if (a.kind !== "photo" && a.kind !== "video") continue;
+            const tp =
+              a.kind === "video" ? a.thumb_path : a.proxy_path || a.thumb_path || a.path;
+            const loaded = tp ? imgCacheRef.current.get(mediaUrl(tp)) : undefined;
+            if (loaded && loaded.complete && loaded.naturalWidth > 0) {
+              sharedAssetImgMap.set(a.id, loaded);
+            }
           }
         }
+        assetImgMap = sharedAssetImgMap;
         for (const req of extractGeoMapRequests(ov.render_code)) {
-          const loaded = imgCacheRef.current.get(
-            mapSnapshotUrl(req.lat, req.lon, req.zoom, req.style)
-          );
-          if (loaded && loaded.complete && loaded.naturalWidth > 0) {
-            assetImgMap.set(req.key, loaded);
+          if (!assetImgMap.has(req.key)) {
+            const loaded = imgCacheRef.current.get(
+              mapSnapshotUrl(req.lat, req.lon, req.zoom, req.style)
+            );
+            if (loaded && loaded.complete && loaded.naturalWidth > 0) {
+              assetImgMap.set(req.key, loaded);
+            }
           }
         }
       }

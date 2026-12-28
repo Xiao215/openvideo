@@ -268,6 +268,22 @@ export function TimelinePanel({
       return 34;
     }
   });
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const playheadRef = useRef<HTMLDivElement | null>(null);
+
+  // Zero-render 60fps GPU playhead gliding during active playback (0 layout reflows!)
+  useEffect(() => {
+    const onLivePlayhead = (e: Event) => {
+      const el = playheadRef.current;
+      const t = (e as CustomEvent<number>).detail;
+      if (el && typeof t === "number" && Number.isFinite(t)) {
+        el.style.transform = `translate3d(${72 + t * pxPerSecRef.current}px, 0, 0)`;
+      }
+    };
+    window.addEventListener("openvideo:playhead", onLivePlayhead);
+    return () => window.removeEventListener("openvideo:playhead", onLivePlayhead);
+  }, []);
   const pxToZoomSlider = (px: number): number => {
     const clamped = Math.max(MIN_PX_PER_SEC, Math.min(MAX_PX_PER_SEC, px));
     return Math.round(
@@ -4982,8 +4998,9 @@ export function TimelinePanel({
               })()}
 
             <div
+              ref={playheadRef}
               className="playhead-line"
-              style={{ left: 72 + currentTime * pxPerSec }}
+              style={{ transform: `translate3d(${72 + currentTime * pxPerSec}px, 0, 0)` }}
             >
               <div
                 className="playhead-handle"

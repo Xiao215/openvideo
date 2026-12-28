@@ -224,20 +224,30 @@ type CompiledRenderFn = (
 const SHADOWED_UNDEFINED_ARGS: undefined[] = SANDBOX_SHADOWED_GLOBALS.map(() => undefined);
 const compileCache = new Map<string, CompiledRenderFn | null>();
 
+const sandboxedCtxCache = new WeakMap<
+  CanvasRenderingContext2D,
+  { w: number; h: number; proxy: CanvasRenderingContext2D }
+>();
+
 /**
- * Wrap the live CanvasRenderingContext2D in a locked Proxy so `custom_canvas` code
- * can call all Canvas2D drawing APIs while NEVER accessing the host `HTMLCanvasElement`,
- * `ownerDocument`, `defaultView`, DOM nodes, or prototype/constructor chains.
+ * Wrap the live CanvasRenderingContext2D in a cached locked Proxy so `custom_canvas` code
+ * can call all Canvas2D drawing APIs at 60fps with zero per-frame allocations while NEVER
+ * accessing the host `HTMLCanvasElement`, `ownerDocument`, `defaultView`, DOM nodes, or
+ * prototype/constructor chains.
  */
 function createSandboxedCanvasContext(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number
 ): CanvasRenderingContext2D {
+  const cached = sandboxedCtxCache.get(ctx);
+  if (cached && cached.w === w && cached.h === h) {
+    return cached.proxy;
+  }
   const safeCanvasMeta = Object.freeze(Object.assign(Object.create(null), { width: w, height: h }));
   const boundFnCache = new Map<string, (...args: unknown[]) => unknown>();
 
-  return new Proxy(ctx, {
+  const proxy = new Proxy(ctx, {
     get(target, prop) {
       if (typeof prop === "symbol") return undefined;
       if (prop === "canvas") return safeCanvasMeta;
@@ -276,6 +286,8 @@ function createSandboxedCanvasContext(
       return null;
     },
   });
+  sandboxedCtxCache.set(ctx, { w, h, proxy });
+  return proxy;
 }
 
 function compileRenderCode(code: string): CompiledRenderFn | null {
@@ -1771,7 +1783,11 @@ export function geoMapCacheKey(geo: {
   return `__map_${lat.toFixed(2)}_${lon.toFixed(2)}_z${z}_${st}`;
 }
 
+const geoMapRequestCache = new Map<string, GeoMapRequest[]>();
+
 export function extractGeoMapRequests(renderCode: string): GeoMapRequest[] {
+  const cached = geoMapRequestCache.get(renderCode);
+  if (cached) return cached;
   const found: GeoMapRequest[] = [];
   const seen = new Set<string>();
   const re =
@@ -1791,6 +1807,8 @@ export function extractGeoMapRequests(renderCode: string): GeoMapRequest[] {
       found.push({ key, lat, lon, zoom, style });
     }
   }
+  if (geoMapRequestCache.size > 256) geoMapRequestCache.clear();
+  geoMapRequestCache.set(renderCode, found);
   return found;
 }
 

@@ -2307,9 +2307,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 1.5px;
   background: #ff5c72;
   pointer-events: none;
+  will-change: transform;
   z-index: 40;
 }
 
