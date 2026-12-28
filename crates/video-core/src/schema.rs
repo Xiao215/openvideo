@@ -126,6 +126,8 @@ pub struct AssetSignals {
     pub take_group: Option<String>,
     #[serde(default)]
     pub recommended_subclips: Vec<RecommendedSubclip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_dhash: Option<String>,
 }
 
 impl Default for AssetSignals {
@@ -165,6 +167,7 @@ impl Default for AssetSignals {
             audio_mood: None,
             take_group: None,
             recommended_subclips: Vec::new(),
+            visual_dhash: None,
         }
     }
 }

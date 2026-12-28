@@ -70,6 +70,9 @@ enum Commands {
         /// Disable broadcast -14 LUFS audio loudness mastering (use gentle peak limiter only)
         #[arg(long, default_value_t = false)]
         no_loudnorm: bool,
+        /// Music ducking multiplier under speech/voiceover (0.05..1.0, default 0.28)
+        #[arg(long, default_value_t = 0.28)]
+        duck_multiplier: f64,
     },
     /// Ingest a local video, photo, or audio file into an existing project with full multi-frame & audio signal analysis
     IngestMedia {
@@ -170,6 +173,7 @@ fn main() -> Result<()> {
             crf,
             skip_overlays,
             no_loudnorm,
+            duck_multiplier,
         } => {
             let proj = load_project(&project)?;
             let tl = proj
@@ -185,6 +189,7 @@ fn main() -> Result<()> {
                     crf,
                     skip_overlays,
                     audio_master_loudnorm: !no_loudnorm,
+                    duck_multiplier,
                 },
             )?;
             println!(

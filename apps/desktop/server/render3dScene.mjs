@@ -387,15 +387,125 @@ function isStaticCanvasOverlay(overlay) {
   return isSimpleStaticHelper && !usesTimeVar;
 }
 
-function isOpaqueCanvasOverlay(overlay) {
+function stripJsComments(code) {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, "$1 ");
+}
+
+function hasUnconditionalOpaqueBackdrop(rawCode) {
+  const code = stripJsComments(String(rawCode || "")).trim();
+  if (!code) return false;
+
+  // Any alpha, wipe, reveal, mask, clip, or compositing operation requires a true RGBA channel.
+  if (
+    /\b(?:fx\.(?:circleReveal|steppedWipe|stinger)\s*\(|ctx\.(?:globalAlpha|globalCompositeOperation|clearRect|clip)\b)/.test(
+      code
+    ) ||
+    /['"](?:destination-out|destination-in|source-in|xor)['"]/.test(code)
+  ) {
+    return false;
+  }
+
+  const backdropRe =
+    /fx\.(?:paperBg|auroraBg)\s*\(|fx\.(?:tacticalMap|mapRoute)\s*\([\s\S]*?,\s*0\s*,\s*0\s*,\s*w\s*,\s*h\b/g;
+  let match;
+  while ((match = backdropRe.exec(code)) !== null) {
+    const idx = match.index;
+    const prefix = code.slice(0, idx);
+
+    // Ensure the backdrop call is at top-level (not nested inside if/else/loops/callbacks/blocks).
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let inTemplate = false;
+    for (let i = 0; i < prefix.length; i++) {
+      const ch = prefix[i];
+      const prev = i > 0 ? prefix[i - 1] : "";
+      if (inSingle) {
+        if (ch === "'" && prev !== "\\") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"' && prev !== "\\") inDouble = false;
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === "`" && prev !== "\\") inTemplate = false;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === "`") inTemplate = true;
+      else if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    }
+    if (braceDepth !== 0 || parenDepth !== 0) continue;
+
+    // Also guard against braceless `if (cond) fx.paperBg(...)`, ternaries, or short-circuit guards.
+    const lastStmtIdx = Math.max(prefix.lastIndexOf(";"), prefix.lastIndexOf("}"));
+    const stmtHead = prefix.slice(lastStmtIdx + 1);
+    if (/\b(?:if|else|switch|case|for|while|try|catch)\b|[?:]|&&|\|\|/.test(stmtHead)) {
+      continue;
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+function overlaysOverlap(a, b) {
+  const aStart = Math.max(0, Number(a?.timeline_start) || 0);
+  const aEnd = aStart + Math.max(0.5, Number(a?.duration) || 3.0);
+  const bStart = Math.max(0, Number(b?.timeline_start) || 0);
+  const bEnd = bStart + Math.max(0.5, Number(b?.duration) || 3.0);
+  return aStart < bEnd - 0.001 && bStart < aEnd - 0.001;
+}
+
+function hasOverlappingVideoClip(overlay, videoClips) {
+  if (!Array.isArray(videoClips)) return true;
+  const ovStart = Math.max(0, Number(overlay?.timeline_start) || 0);
+  const ovEnd = ovStart + Math.max(0.5, Number(overlay?.duration) || 3.0);
+  return videoClips.some((clip) => {
+    if (!clip || clip.is_adjustment_layer) return false;
+    const cStart = Math.max(0, Number(clip.timeline_start) || 0);
+    const cEnd = cStart + Math.max(0.1, Number(clip.duration) || 0);
+    return cStart < ovEnd - 0.001 && cEnd > ovStart + 0.001;
+  });
+}
+
+/**
+ * Determine whether an animated `custom_canvas` overlay can safely use the opaque JPEG -> H.264
+ * fast-path (`yuv420p`, no alpha channel).
+ *
+ * Because `renderOverlayOnCanvas.ts` applies a 0.45s entry fade and 0.28s exit fade via
+ * `ctx.globalAlpha`, encoding semi-transparent fade frames as JPEG blends them against solid black,
+ * causing jarring black flashes whenever V1 footage or a lower-Z overlay sits underneath.
+ * Therefore we ONLY allow the opaque fast-path when:
+ *  1. The caller explicitly proves no underlying video clip overlaps this overlay's window
+ *     (`hasUnderlyingVideo === false` or an explicit `videoClips` array with no overlap),
+ *  2. No lower-Z overlay overlaps this overlay's window, AND
+ *  3. `render_code` unconditionally paints a full-frame opaque backdrop with no alpha/wipes/clips.
+ */
+export function isOpaqueCanvasOverlay(overlay, opts = {}) {
   const code = String(overlay?.render_code || "").trim();
   if (!code) return false;
-  if (/fx\.(?:paperBg|auroraBg)\s*\(/.test(code)) return true;
-  // Full-bleed maps drawn at (0, 0, w, h) without whole-scene fade are 100% opaque -> 8x faster JPEG->H.264!
-  const isFullFrameMap =
-    /fx\.(?:tacticalMap|mapRoute)\s*\([\s\S]*?,\s*0\s*,\s*0\s*,\s*w\s*,\s*h\b/.test(code);
-  const fadesWholeMap = /ctx\.globalAlpha\s*=[\s\S]{0,120}fx\.(?:tacticalMap|mapRoute)/.test(code);
-  return isFullFrameMap && !fadesWholeMap;
+  if (opts?.hasLowerOverlay) return false;
+  if (opts?.hasUnderlyingVideo === true) return false;
+
+  if (Array.isArray(opts?.videoClips)) {
+    if (hasOverlappingVideoClip(overlay, opts.videoClips)) return false;
+  } else if (opts?.hasUnderlyingVideo !== false) {
+    // Unknown underlying video state: default safely to RGBA alpha (`png`/`qtrle`) to prevent
+    // black flashes during `renderOverlayOnCanvas` 0.45s entry / 0.28s exit fades over V1 footage.
+    return false;
+  }
+
+  return hasUnconditionalOpaqueBackdrop(code);
 }
 
 async function renderOverlayFrameShard({
@@ -520,6 +630,9 @@ async function renderOneOverlayOnBrowser({
   viteUrl,
   assetUrls,
   maxShards = 1,
+  videoClips = null,
+  hasUnderlyingVideo,
+  hasLowerOverlay = false,
   onFramesDelta,
 }) {
   fs.mkdirSync(path.dirname(outMov), { recursive: true });
@@ -555,8 +668,12 @@ async function renderOneOverlayOnBrowser({
     }
   }
 
-  // Fast path 2: Full-frame opaque scenes (fx.paperBg / fx.auroraBg) -> JPEG + libx264 (8x faster than RGBA PNG)!
-  const opaque = isOpaqueCanvasOverlay(overlay);
+  // Fast path 2: Genuinely 100% opaque full-frame backdrops with no underlying V1 clip or lower overlay -> JPEG + libx264
+  const opaque = isOpaqueCanvasOverlay(overlay, {
+    videoClips,
+    hasUnderlyingVideo,
+    hasLowerOverlay,
+  });
   const targetPath = opaque ? outMov.replace(/\.mov$/i, ".mp4") : outMov;
   const totalFrames = Math.ceil(dur * fps);
   const shardCount = totalFrames >= 120 && maxShards > 1 ? Math.min(maxShards, Math.ceil(totalFrames / 90)) : 1;
@@ -639,6 +756,9 @@ export async function renderCustomCanvasOverlayMov({
   fps = 30,
   viteUrl = "http://localhost:1425/?sceneRender=1",
   assetUrls = {},
+  videoClips = null,
+  hasUnderlyingVideo,
+  hasLowerOverlay = false,
 }) {
   const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
@@ -656,6 +776,9 @@ export async function renderCustomCanvasOverlayMov({
       fps,
       viteUrl,
       assetUrls,
+      videoClips,
+      hasUnderlyingVideo,
+      hasLowerOverlay,
     });
   } finally {
     await browser.close();
@@ -674,6 +797,8 @@ export async function renderCustomCanvasBatchMovs({
   fps = 30,
   viteUrl = "http://localhost:1425/?sceneRender=1",
   assetUrls = {},
+  videoClips = null,
+  hasUnderlyingVideo,
   concurrency = 4,
   onProgress,
 }) {
@@ -716,6 +841,9 @@ export async function renderCustomCanvasBatchMovs({
         const label = String(ov?.text || ov?.id || `Layer ${idx + 1}`).trim().slice(0, 28);
         activeLabel = label;
         const outMov = path.join(tmpDir, `custom_${idx}.mov`);
+        const hasLowerOverlay = overlays
+          .slice(0, idx)
+          .some((lowerOv) => overlaysOverlap(lowerOv, ov));
         const rendered = await renderOneOverlayOnBrowser({
           browser,
           overlay: ov,
@@ -726,6 +854,9 @@ export async function renderCustomCanvasBatchMovs({
           viteUrl,
           assetUrls,
           maxShards: overlays.length <= 4 ? 3 : 2,
+          videoClips,
+          hasUnderlyingVideo,
+          hasLowerOverlay,
           onFramesDelta: (delta) => {
             completedFrames += delta;
             activeLabel = label;

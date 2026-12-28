@@ -143,14 +143,62 @@ fn measure_image_frame(path: &Path) -> Option<FrameMetrics> {
     })
 }
 
+fn parse_dominant_hex_rgb(hex: &str) -> Option<[f64; 3]> {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()? as f64 / 255.0;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()? as f64 / 255.0;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()? as f64 / 255.0;
+    Some([r, g, b])
+}
+
+fn cached_visual_feature(asset: &MediaAsset) -> Option<VisualFeature> {
+    let hex_hash = asset.signals.visual_dhash.as_deref()?.trim();
+    let dhash = u64::from_str_radix(hex_hash, 16).ok()?;
+    let rgb_mean = parse_dominant_hex_rgb(&asset.signals.dominant_hex)?;
+    Some(VisualFeature { dhash, rgb_mean })
+}
+
+fn is_visual_asset_already_analyzed(asset: &MediaAsset) -> bool {
+    if !matches!(asset.kind, MediaKind::Photo | MediaKind::Video) {
+        return false;
+    }
+    // Newly prepared assets start with scene_group == 0 (AssetSignals::default()).
+    // Once analyze_all_signals completes, every visual asset receives scene_group >= 1.
+    if asset.signals.scene_group == 0 {
+        return false;
+    }
+    let has_valid_metrics = asset.signals.sharpness > 0.0 || asset.signals.culled;
+    if !has_valid_metrics {
+        return false;
+    }
+    let thumb_exists = !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists();
+    if !thumb_exists {
+        return false;
+    }
+    if asset.kind == MediaKind::Video && !asset.keyframes.is_empty() {
+        let keyframes_scored = asset.keyframes.iter().any(|k| k.sharpness.is_some());
+        if !keyframes_scored || asset.signals.camera_stability.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Analyze visual quality, near-duplicate scene clusters, and audio beat/energy signals.
 pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
-    // 1. Parallel per-asset visual & audio signal extraction
-    let features: Vec<Option<VisualFeature>> = assets
+    // 1. Parallel per-asset visual & audio signal extraction (memoized for previously analyzed assets)
+    let extracted: Vec<(bool, Option<VisualFeature>)> = assets
         .par_iter_mut()
         .map(|asset| match asset.kind {
             MediaKind::Photo | MediaKind::Video => {
-                let visual = analyze_visual_asset(asset);
+                let (memoized, visual) = if is_visual_asset_already_analyzed(asset) {
+                    (true, cached_visual_feature(asset))
+                } else {
+                    (false, analyze_visual_asset(asset))
+                };
                 if asset.kind == MediaKind::Video {
                     if asset.has_audio {
                         if asset.signals.audio_class.is_none() || asset.signals.energy_curve.is_empty() {
@@ -160,17 +208,25 @@ pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
                         asset.signals.audio_class = Some("silent".to_string());
                     }
                 }
-                visual
+                (memoized, visual)
             }
             MediaKind::Audio => {
                 if asset.signals.audio_class.is_none() || asset.signals.beats.is_empty() {
                     let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, true);
                 }
-                None
+                (true, None)
             }
-            MediaKind::Data | MediaKind::Scene3d => None,
+            MediaKind::Data | MediaKind::Scene3d => (true, None),
         })
         .collect();
+
+    let any_fresh_visual = extracted
+        .iter()
+        .zip(assets.iter())
+        .any(|((memoized, _), a)| !memoized && matches!(a.kind, MediaKind::Photo | MediaKind::Video));
+    if !any_fresh_visual {
+        return Ok(());
+    }
 
     // 2. Union-Find scene clustering over visual assets (dHash + color similarity)
     let n = assets.len();
@@ -191,9 +247,24 @@ pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
         }
     }
 
-    for (i, fi_opt) in features.iter().enumerate() {
+    // Preserve existing scene_group clusters for memoized assets (including legacy projects without visual_dhash)
+    let mut prior_group_rep: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (i, ((memoized, _), asset)) in extracted.iter().zip(assets.iter()).enumerate() {
+        if *memoized
+            && matches!(asset.kind, MediaKind::Photo | MediaKind::Video)
+            && asset.signals.scene_group > 0
+        {
+            if let Some(&rep) = prior_group_rep.get(&asset.signals.scene_group) {
+                union(&mut parent, rep, i);
+            } else {
+                prior_group_rep.insert(asset.signals.scene_group, i);
+            }
+        }
+    }
+
+    for (i, (_, fi_opt)) in extracted.iter().enumerate() {
         let Some(fi) = fi_opt else { continue };
-        for (j, fj_opt) in features.iter().enumerate().skip(i + 1) {
+        for (j, (_, fj_opt)) in extracted.iter().enumerate().skip(i + 1) {
             // Only cluster reasonably close sequential shots or very close visual matches
             let Some(fj) = fj_opt else { continue };
             let hamming = (fi.dhash ^ fj.dhash).count_ones();
@@ -323,6 +394,7 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
             asset.signals.saturation = round3(best_m.saturation);
             asset.signals.quality_score = round2(agg_quality);
             asset.signals.dominant_hex = dominant_hex;
+            asset.signals.visual_dhash = Some(format!("{:016x}", best_m.dhash));
 
             // Objective camera stability score (0..100) from frame-to-frame motion delta & intermittent motion-blur dips
             let deltas: Vec<f64> = asset
@@ -383,6 +455,7 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
     asset.signals.saturation = round3(m.saturation);
     asset.signals.quality_score = round2(m.quality);
     asset.signals.dominant_hex = dominant_hex;
+    asset.signals.visual_dhash = Some(format!("{:016x}", m.dhash));
 
     if !asset.signals.visual_indexed && m.severely_bad {
         asset.signals.culled = true;
@@ -827,5 +900,98 @@ mod tests {
         .unwrap();
         assert!(cs_out.exists());
         assert!(sw >= 600 && sh >= 300);
+    }
+
+    #[test]
+    fn analyze_all_signals_memoizes_existing_assets_while_scoring_and_clustering_new_ones() {
+        let dir = tempdir().unwrap();
+        let existing_path = dir.path().join("existing.png");
+        let new_dup_path = dir.path().join("new_dup.png");
+        let new_distinct_path = dir.path().join("new_distinct.png");
+
+        // Sharp warm checkerboard for existing asset and its newly ingested duplicate
+        let mut checker = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 { 220 } else { 40 };
+                checker.put_pixel(x, y, image::Rgb([v, (v as u16 * 3 / 4) as u8, 30]));
+            }
+        }
+        checker.save(&existing_path).unwrap();
+        checker.save(&new_dup_path).unwrap();
+
+        // Distinct crisp cool horizontal bands (high luma sharpness, distinct dHash & cool color)
+        let mut stripes = image::RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let band = if (y / 4) % 2 == 0 {
+                    image::Rgb([40, 215, 245])
+                } else {
+                    image::Rgb([15, 35, 85])
+                };
+                stripes.put_pixel(x, y, band);
+            }
+        }
+        stripes.save(&new_distinct_path).unwrap();
+
+        let mk_photo = |id: &str, p: &Path| MediaAsset {
+            id: id.to_string(),
+            path: p.to_string_lossy().to_string(),
+            filename: id.to_string(),
+            kind: MediaKind::Photo,
+            width: 128,
+            height: 128,
+            duration_sec: 3.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: p.to_string_lossy().to_string(),
+            thumb_path: p.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                orientation: Orientation::Square,
+                ..Default::default()
+            },
+        };
+
+        // First pass: analyze p01
+        let mut assets = vec![mk_photo("p01", &existing_path)];
+        analyze_all_signals(&mut assets).unwrap();
+        assert!(assets[0].signals.scene_group > 0);
+        assert!(assets[0].signals.visual_dhash.is_some());
+
+        // Set a sentinel sharpness & overwrite the file with a pitch-black image:
+        // memoization must skip re-opening p01's thumb from disk, keeping sentinel sharpness!
+        assets[0].signals.sharpness = 77.77;
+        image::RgbImage::from_pixel(128, 128, image::Rgb([1, 1, 1]))
+            .save(&existing_path)
+            .unwrap();
+
+        // Ingest two new photos (one duplicate of p01's original look, one distinct)
+        assets.push(mk_photo("p02", &new_dup_path));
+        assets.push(mk_photo("p03", &new_distinct_path));
+        analyze_all_signals(&mut assets).unwrap();
+
+        // p01 must NOT have been re-opened or re-scored
+        assert!(
+            (assets[0].signals.sharpness - 77.77).abs() < 1e-6,
+            "memoized asset should not be re-analyzed from disk"
+        );
+        assert!(!assets[0].signals.culled);
+
+        // New assets must be freshly scored and clustered accurately via cached visual_dhash
+        assert!(assets[1].signals.quality_score > 65.0);
+        assert!(assets[2].signals.quality_score > 65.0);
+        assert_eq!(
+            assets[0].signals.scene_group, assets[1].signals.scene_group,
+            "newly ingested duplicate should cluster with memoized asset via cached dHash"
+        );
+        assert_ne!(
+            assets[0].signals.scene_group, assets[2].signals.scene_group,
+            "distinct new asset should get its own scene_group"
+        );
     }
 }

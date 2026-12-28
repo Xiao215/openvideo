@@ -329,7 +329,7 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
             });
         }
     }
-    found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    found.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     found
 }
 
@@ -1907,6 +1907,7 @@ fn render_mp4_blocking(
             crf: crf.unwrap_or(19),
             skip_overlays: false,
             audio_master_loudnorm: audio_master_loudnorm.unwrap_or(true),
+            ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;

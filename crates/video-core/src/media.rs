@@ -404,6 +404,29 @@ fn is_browser_playable_mp4(src: &Path, width: u32, height: u32, codec: Option<&s
     is_mp4 && is_h264 && width <= 1920 && height <= 1920
 }
 
+fn build_video_proxy_ffmpeg_args() -> &'static [&'static str] {
+    &[
+        "-vf",
+        "scale='min(1280,iw)':-2",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+    ]
+}
+
 /// Generate scene-aware multi-keyframe thumbnails (4–9 timed moments) and lightweight scrub proxy for a video clip.
 /// Returns `(keyframes, effective_proxy_path)` — skips redundant transcoding when source is already browser-playable H.264 MP4 <= 1080p.
 pub fn generate_video_proxies_smart(
@@ -466,24 +489,7 @@ pub fn generate_video_proxies_smart(
         let status = Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-i"])
             .arg(src)
-            .args([
-                "-vf",
-                "scale='min(1280,iw)':-2",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "26",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-movflags",
-                "+faststart",
-            ])
+            .args(build_video_proxy_ffmpeg_args())
             .arg(proxy_path)
             .status()
             .context("Failed to build video proxy")?;
@@ -1077,4 +1083,21 @@ fn file_mtime_iso(path: &Path) -> Option<String> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     Some(format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_proxy_ffmpeg_args_cap_libx264_threads_to_two() {
+        let args = build_video_proxy_ffmpeg_args();
+        let pos = args
+            .windows(2)
+            .position(|w| w == ["-threads", "2"]);
+        assert!(
+            pos.is_some(),
+            "expected `-threads 2` in libx264 proxy args to avoid Rayon oversubscription: {args:?}"
+        );
+    }
 }

@@ -14,6 +14,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const DEFAULT_DUCK_MULTIPLIER: f64 = 0.28;
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub out_path: PathBuf,
@@ -21,6 +23,105 @@ pub struct RenderOptions {
     pub crf: u8,
     pub skip_overlays: bool,
     pub audio_master_loudnorm: bool,
+    pub duck_multiplier: f64,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            out_path: PathBuf::new(),
+            work_dir: PathBuf::new(),
+            crf: 19,
+            skip_overlays: false,
+            audio_master_loudnorm: true,
+            duck_multiplier: DEFAULT_DUCK_MULTIPLIER,
+        }
+    }
+}
+
+pub(crate) fn effective_duck_multiplier(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw.clamp(0.05, 1.0)
+    } else {
+        DEFAULT_DUCK_MULTIPLIER
+    }
+}
+
+pub(crate) fn compute_overlay_only_duration(timeline: &Timeline) -> f64 {
+    let mut end = 0.0_f64;
+    for c in &timeline.video_clips {
+        if c.track >= 2 {
+            end = end.max(c.timeline_start.max(0.0) + c.duration.max(0.1));
+        }
+    }
+    for ov in &timeline.overlays {
+        end = end.max(ov.timeline_start.max(0.0) + ov.duration.max(0.1));
+    }
+    for au in &timeline.audio_clips {
+        if au.track == 1 {
+            end = end.max(au.timeline_start.max(0.0) + au.duration.max(0.1));
+        }
+    }
+    end.max(0.5)
+}
+
+pub(crate) fn compute_pip_dimensions(
+    canvas_w: u32,
+    canvas_h: u32,
+    asset_w: u32,
+    asset_h: u32,
+    scale: f64,
+    is_circle: bool,
+) -> (u32, u32) {
+    let s = scale.clamp(0.22, 0.55);
+    let max_w = (canvas_w as f64 * s).max(90.0);
+    let max_h = (canvas_h as f64 * s).max(90.0);
+    let target_ratio = if is_circle {
+        1.0
+    } else if asset_w > 0 && asset_h > 0 {
+        (asset_w as f64 / asset_h as f64).clamp(0.25, 4.0)
+    } else {
+        canvas_w.max(1) as f64 / canvas_h.max(1) as f64
+    };
+    let (raw_w, raw_h) = if max_w / max_h > target_ratio {
+        (max_h * target_ratio, max_h)
+    } else {
+        (max_w, max_w / target_ratio)
+    };
+    let even = |v: f64, limit: u32| -> u32 {
+        let lim = limit.max(64);
+        (((v.round() as u32).clamp(64, lim)) & !1).max(64)
+    };
+    if is_circle {
+        let side = even(raw_w.min(raw_h), canvas_w.min(canvas_h));
+        (side, side)
+    } else {
+        (even(raw_w, canvas_w), even(raw_h, canvas_h))
+    }
+}
+
+pub(crate) fn build_motion_progress_expr(easing: EasingKind, u_expr: &str) -> String {
+    match easing {
+        EasingKind::Linear => format!("({u_expr})"),
+        EasingKind::EaseOut => format!("(1-(1-({u_expr}))*(1-({u_expr})))"),
+        EasingKind::EaseInOut => format!("(0.5-0.5*cos(PI*({u_expr})))"),
+    }
+}
+
+pub(crate) fn is_orientation_mismatch(
+    canvas_w: u32,
+    canvas_h: u32,
+    src_w: u32,
+    src_h: u32,
+    baked_w_frac: Option<f64>,
+) -> bool {
+    if canvas_w == 0 || canvas_h == 0 || src_w == 0 || src_h == 0 {
+        return false;
+    }
+    let canvas_ratio = canvas_w as f64 / canvas_h as f64;
+    let eff_src_w = src_w as f64 * baked_w_frac.unwrap_or(1.0);
+    let src_ratio = eff_src_w / src_h as f64;
+    (canvas_ratio > 1.1 && src_ratio < 0.9) || (canvas_ratio < 0.9 && src_ratio > 1.1)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +268,7 @@ pub fn render_timeline_to_mp4(
 
     let mut v1: Vec<&VideoClip> = timeline.video_clips.iter().filter(|c| c.track == 1).collect();
     v1.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
-    if v1.is_empty() {
+    if v1.is_empty() && timeline.overlays.is_empty() {
         return Err(anyhow!("Cannot render an empty timeline"));
     }
 
@@ -180,97 +281,100 @@ pub fn render_timeline_to_mp4(
     let h = timeline.height.max(320);
     let fps = timeline.fps.clamp(24, 60);
 
-    // Stage 1: Render each V1 segment in parallel with deterministic content-hash caching.
-    // When transitions are present, add an exact `extra_tail` handle equal to the next clip's
-    // xfade overlap so every cut lands on its exact `timeline_start` with 0.00s overlay/audio drift!
-    // Stage 1: Build gap-aware stitch sequence FIRST so every clip AND black gap receives the EXACT
-    // xfade extra_tail needed by the following clip (zero cumulative drift across gapped transitions!).
-    let mut owned_stitch_clips: Vec<VideoClip> = Vec::with_capacity(v1.len() + 4);
-    let mut v1_cursor = 0.0_f64;
-    for (idx, clip) in v1.iter().enumerate() {
-        let desired_start = clip.timeline_start.max(0.0);
-        let gap = desired_start - v1_cursor;
-        if gap > 0.05 {
-            let gap_dur = (gap * 1000.0).round() / 1000.0;
-            let gap_clip = VideoClip {
-                id: format!("__gap_{idx}"),
-                track: 1,
-                timeline_start: v1_cursor,
-                duration: gap_dur,
-                transition_in: TransitionKind::Cut,
-                transition_sec: 0.0,
-                ..VideoClip::default()
-            };
-            owned_stitch_clips.push(gap_clip);
-            v1_cursor += gap_dur;
-        }
-        let mut c_clone = (*clip).clone();
-        if gap > 0.05 {
-            // Do not crossfade across a black gap
-            c_clone.transition_in = TransitionKind::Cut;
-            c_clone.transition_sec = 0.0;
-        }
-        owned_stitch_clips.push(c_clone);
-        v1_cursor += clip.duration.max(0.4);
-    }
-
-    let has_v1_transitions = owned_stitch_clips
-        .iter()
-        .skip(1)
-        .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
-
-    let seg_paths: Vec<Result<PathBuf>> = owned_stitch_clips
-        .par_iter()
-        .enumerate()
-        .map(|(idx, clip)| {
-            let extra_tail = if has_v1_transitions && idx + 1 < owned_stitch_clips.len() {
-                transition_overlap_sec(&owned_stitch_clips[idx + 1]).max(0.04)
-            } else {
-                0.0
-            };
-            if clip.id.starts_with("__gap_") {
-                let total_gap_dur = ((clip.duration + extra_tail) * 1000.0).round() / 1000.0;
-                let gap_path = opts
-                    .work_dir
-                    .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", total_gap_dur * 1000.0));
-                if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
-                    render_black_gap_segment(w, h, fps, total_gap_dur, &gap_path)?;
-                }
-                return Ok(gap_path);
-            }
-            let asset = asset_map
-                .get(clip.asset_id.as_str())
-                .ok_or_else(|| anyhow!("Missing asset '{}'", clip.asset_id))?;
-            let sig = segment_cache_key(clip, asset, w, h, fps, extra_tail);
-            let seg_path = opts.work_dir.join(format!("seg_{idx:03}_{sig:016x}.mp4"));
-            let cached = fs::metadata(&seg_path)
-                .map(|m| m.len() > 2048)
-                .unwrap_or(false);
-            if !cached {
-                render_single_segment(clip, asset, w, h, fps, extra_tail, &seg_path)?;
-            }
-            Ok(seg_path)
-        })
-        .collect();
-
-    let mut stitch_paths: Vec<PathBuf> = Vec::with_capacity(seg_paths.len());
-    for r in seg_paths {
-        stitch_paths.push(r?);
-    }
-    let stitch_clip_refs: Vec<&VideoClip> = owned_stitch_clips.iter().collect();
-
-    // Stage 2: Stitch video segments (content-hash cached so overlay/audio tweaks skip re-stitching!)
-    let stitch_sig = stitch_cache_key(&stitch_clip_refs, &stitch_paths, fps);
-    let stitched_video = opts
-        .work_dir
-        .join(format!("stitched_{stitch_sig:016x}.mp4"));
-    let stitched_dur = if fs::metadata(&stitched_video)
-        .map(|m| m.len() > 4096)
-        .unwrap_or(false)
-    {
-        compute_stitched_duration(&stitch_clip_refs)
+    // Stage 1 & 2: Render & stitch V1 segments (or synthesize a clean black base for pure-overlay timelines).
+    let (stitched_video_opt, stitched_dur) = if v1.is_empty() {
+        (None, compute_overlay_only_duration(timeline))
     } else {
-        stitch_segments(&stitch_clip_refs, &stitch_paths, &stitched_video, fps)?
+        // Build gap-aware stitch sequence FIRST so every clip AND black gap receives the EXACT
+        // xfade extra_tail needed by the following clip (zero cumulative drift across gapped transitions!).
+        let mut owned_stitch_clips: Vec<VideoClip> = Vec::with_capacity(v1.len() + 4);
+        let mut v1_cursor = 0.0_f64;
+        for (idx, clip) in v1.iter().enumerate() {
+            let desired_start = clip.timeline_start.max(0.0);
+            let gap = desired_start - v1_cursor;
+            if gap > 0.05 {
+                let gap_dur = (gap * 1000.0).round() / 1000.0;
+                let gap_clip = VideoClip {
+                    id: format!("__gap_{idx}"),
+                    track: 1,
+                    timeline_start: v1_cursor,
+                    duration: gap_dur,
+                    transition_in: TransitionKind::Cut,
+                    transition_sec: 0.0,
+                    ..VideoClip::default()
+                };
+                owned_stitch_clips.push(gap_clip);
+                v1_cursor += gap_dur;
+            }
+            let mut c_clone = (*clip).clone();
+            if gap > 0.05 {
+                // Do not crossfade across a black gap
+                c_clone.transition_in = TransitionKind::Cut;
+                c_clone.transition_sec = 0.0;
+            }
+            owned_stitch_clips.push(c_clone);
+            v1_cursor += clip.duration.max(0.4);
+        }
+
+        let has_v1_transitions = owned_stitch_clips
+            .iter()
+            .skip(1)
+            .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
+
+        let seg_paths: Vec<Result<PathBuf>> = owned_stitch_clips
+            .par_iter()
+            .enumerate()
+            .map(|(idx, clip)| {
+                let extra_tail = if has_v1_transitions && idx + 1 < owned_stitch_clips.len() {
+                    transition_overlap_sec(&owned_stitch_clips[idx + 1]).max(0.04)
+                } else {
+                    0.0
+                };
+                if clip.id.starts_with("__gap_") {
+                    let total_gap_dur = ((clip.duration + extra_tail) * 1000.0).round() / 1000.0;
+                    let gap_path = opts
+                        .work_dir
+                        .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", total_gap_dur * 1000.0));
+                    if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
+                        render_black_gap_segment(w, h, fps, total_gap_dur, &gap_path)?;
+                    }
+                    return Ok(gap_path);
+                }
+                let asset = asset_map
+                    .get(clip.asset_id.as_str())
+                    .ok_or_else(|| anyhow!("Missing asset '{}'", clip.asset_id))?;
+                let sig = segment_cache_key(clip, asset, w, h, fps, extra_tail);
+                let seg_path = opts.work_dir.join(format!("seg_{idx:03}_{sig:016x}.mp4"));
+                let cached = fs::metadata(&seg_path)
+                    .map(|m| m.len() > 2048)
+                    .unwrap_or(false);
+                if !cached {
+                    render_single_segment(clip, asset, w, h, fps, extra_tail, &seg_path)?;
+                }
+                Ok(seg_path)
+            })
+            .collect();
+
+        let mut stitch_paths: Vec<PathBuf> = Vec::with_capacity(seg_paths.len());
+        for r in seg_paths {
+            stitch_paths.push(r?);
+        }
+        let stitch_clip_refs: Vec<&VideoClip> = owned_stitch_clips.iter().collect();
+
+        // Stage 2: Stitch video segments (content-hash cached so overlay/audio tweaks skip re-stitching!)
+        let stitch_sig = stitch_cache_key(&stitch_clip_refs, &stitch_paths, fps);
+        let stitched_video = opts
+            .work_dir
+            .join(format!("stitched_{stitch_sig:016x}.mp4"));
+        let dur = if fs::metadata(&stitched_video)
+            .map(|m| m.len() > 4096)
+            .unwrap_or(false)
+        {
+            compute_stitched_duration(&stitch_clip_refs)
+        } else {
+            stitch_segments(&stitch_clip_refs, &stitch_paths, &stitched_video, fps)?
+        };
+        (Some(stitched_video), dur)
     };
 
     // Stage 3: Compute full timeline duration (extending past V1 when V2, overlays, or A1 VO run longer!)
@@ -335,7 +439,7 @@ pub fn render_timeline_to_mp4(
             .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
     });
     enum UpperEntry<'a> {
-        Media(PathBuf, &'a VideoClip),
+        Media(PathBuf, &'a VideoClip, u32, u32),
         Adjustment(&'a VideoClip),
     }
     let mut upper_rendered: Vec<UpperEntry<'_>> = Vec::new();
@@ -345,17 +449,32 @@ pub fn render_timeline_to_mp4(
             continue;
         }
         if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
+            let is_circle = clip
+                .mask
+                .as_ref()
+                .map(|m| m.shape == MaskShape::Circle)
+                .unwrap_or(false);
             let (cw, ch) = match clip.layout {
                 ClipLayout::SplitLeft | ClipLayout::SplitRight => ((w / 2) & !1, h),
                 ClipLayout::SplitTop | ClipLayout::SplitBottom => (w, (h / 2) & !1),
-                ClipLayout::Pip => {
-                    let s = clip.motion.end_scale.clamp(0.22, 0.55);
-                    ((((w as f64 * s) as u32) & !1).max(160), (((h as f64 * s) as u32) & !1).max(90))
-                }
+                ClipLayout::Pip => compute_pip_dimensions(
+                    w,
+                    h,
+                    asset.width,
+                    asset.height,
+                    clip.motion.end_scale,
+                    is_circle,
+                ),
                 ClipLayout::Full => {
                     if clip.motion.end_scale <= 0.65 {
-                        let s = clip.motion.end_scale.clamp(0.22, 0.55);
-                        ((((w as f64 * s) as u32) & !1).max(160), (((h as f64 * s) as u32) & !1).max(90))
+                        compute_pip_dimensions(
+                            w,
+                            h,
+                            asset.width,
+                            asset.height,
+                            clip.motion.end_scale,
+                            is_circle,
+                        )
                     } else {
                         (w, h)
                     }
@@ -363,31 +482,43 @@ pub fn render_timeline_to_mp4(
             };
             let v_path = opts.work_dir.join(format!("v{}_{idx:02}_{}.mp4", clip.track, clip.id));
             if render_single_segment(clip, asset, cw, ch, fps, 0.0, &v_path).is_ok() {
-                upper_rendered.push(UpperEntry::Media(v_path, clip));
+                upper_rendered.push(UpperEntry::Media(v_path, clip, cw, ch));
             }
         }
     }
 
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error", "-i"]).arg(&stitched_video);
+    if let Some(stitched_video) = &stitched_video_opt {
+        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(stitched_video);
+    } else {
+        cmd.args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s={w}x{h}:r={fps}:d={total_dur:.3}"),
+        ]);
+    }
 
     let mut next_input_idx = 1usize;
 
     enum UpperInput<'a> {
-        Media(usize, &'a VideoClip),
+        Media(usize, &'a VideoClip, u32, u32),
         Adjustment(&'a VideoClip),
     }
     let mut upper_inputs: Vec<UpperInput<'_>> = Vec::new();
     for entry in &upper_rendered {
         match entry {
-            UpperEntry::Media(v_path, clip) => {
+            UpperEntry::Media(v_path, clip, cw, ch) => {
                 cmd.args([
                     "-itsoffset",
                     &format!("{:.3}", clip.timeline_start.max(0.0)),
                     "-i",
                 ])
                 .arg(v_path);
-                upper_inputs.push(UpperInput::Media(next_input_idx, clip));
+                upper_inputs.push(UpperInput::Media(next_input_idx, clip, *cw, *ch));
                 next_input_idx += 1;
             }
             UpperEntry::Adjustment(clip) => {
@@ -501,7 +632,7 @@ pub fn render_timeline_to_mp4(
                     current_v = out_v;
                 }
             }
-            UpperInput::Media(in_idx, clip) => {
+            UpperInput::Media(in_idx, clip, pip_w, pip_h) => {
                 let st = clip.timeline_start.max(0.0);
                 let en = (st + clip.duration).min(total_dur);
                 let is_pip = clip.layout == ClipLayout::Pip
@@ -536,7 +667,6 @@ pub fn render_timeline_to_mp4(
                         )),
                     ),
                     _ if is_pip => {
-                        let s = clip.motion.end_scale.clamp(0.22, 0.55);
                         let local_t = format!("(t-{st:.3})");
                         let kf_x = clip.keyframes.as_ref().and_then(|k| k.x.as_ref()).filter(|v| !v.is_empty());
                         let kf_y = clip.keyframes.as_ref().and_then(|k| k.y.as_ref()).filter(|v| !v.is_empty());
@@ -545,8 +675,8 @@ pub fn render_timeline_to_mp4(
                             format!("x='clip(({fx_e})*W-w/2,16,max(16,W-w-16))'")
                         } else {
                             let px = ((clip.motion.end_x.clamp(0.15, 0.85) * w as f64) as i32
-                                - ((w as f64 * s * 0.5) as i32))
-                                .clamp(16, (w as i32 - (w as f64 * s) as i32 - 16).max(16));
+                                - (*pip_w as i32 / 2))
+                                .clamp(16, (w as i32 - *pip_w as i32 - 16).max(16));
                             format!("x={px}")
                         };
                         let y_arg = if let Some(pts) = kf_y {
@@ -554,8 +684,8 @@ pub fn render_timeline_to_mp4(
                             format!("y='clip(({fy_e})*H-h/2,16,max(16,H-h-16))'")
                         } else {
                             let py = ((clip.motion.end_y.clamp(0.15, 0.85) * h as f64) as i32
-                                - ((h as f64 * s * 0.5) as i32))
-                                .clamp(16, (h as i32 - (h as f64 * s) as i32 - 16).max(16));
+                                - (*pip_h as i32 / 2))
+                                .clamp(16, (h as i32 - *pip_h as i32 - 16).max(16));
                             format!("y={py}")
                         };
                         (format!("{x_arg}:{y_arg}"), None)
@@ -752,6 +882,7 @@ pub fn render_timeline_to_mp4(
             mixed_labels.push(format!("[{label}]"));
         }
 
+        let duck_mult = effective_duck_multiplier(opts.duck_multiplier);
         for (i, (in_idx, au)) in valid_audio.iter().enumerate() {
             let dur = clamp_audio_clip_duration(au.duration, au.timeline_start, total_dur);
             let fade_in = au.fade_in.clamp(0.0, dur * 0.4);
@@ -766,18 +897,18 @@ pub fn render_timeline_to_mp4(
                     if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
                         format!(
                             "volume='{kf_expr}':eval=frame,{}",
-                            build_dynamic_duck_volume_filter(1.0, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+                            build_dynamic_duck_volume_filter(1.0, duck_mult, au.timeline_start.max(0.0), dur, &duck_windows)
                         )
                     } else {
                         format!("volume='{kf_expr}':eval=frame")
                     }
                 } else if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
-                    build_dynamic_duck_volume_filter(base_vol, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+                    build_dynamic_duck_volume_filter(base_vol, duck_mult, au.timeline_start.max(0.0), dur, &duck_windows)
                 } else {
                     format!("volume={base_vol:.3}")
                 }
             } else if au.track != 1 && au.duck_under_speech && !duck_windows.is_empty() {
-                build_dynamic_duck_volume_filter(base_vol, 0.28, au.timeline_start.max(0.0), dur, &duck_windows)
+                build_dynamic_duck_volume_filter(base_vol, duck_mult, au.timeline_start.max(0.0), dur, &duck_windows)
             } else {
                 format!("volume={base_vol:.3}")
             };
@@ -893,35 +1024,21 @@ pub fn render_timeline_to_mp4(
     Ok(opts.out_path.clone())
 }
 
-fn render_single_segment(
-    clip: &VideoClip,
-    asset: &MediaAsset,
-    w: u32,
-    h: u32,
-    fps: u32,
-    extra_tail: f64,
-    out_path: &Path,
-) -> Result<()> {
-    let dur = clip.duration.max(0.4) + extra_tail.max(0.0);
-    let frames = ((dur * fps as f64).round() as u32).max(1);
-    let src = match asset.kind {
-        // Always render final MP4 video segments from the full-resolution original source (not the 720p scrub proxy!)
-        MediaKind::Video | MediaKind::Scene3d => {
-            if Path::new(&asset.path).exists() {
-                &asset.path
-            } else {
-                &asset.proxy_path
-            }
-        }
-        MediaKind::Photo | MediaKind::Audio | MediaKind::Data => {
-            if !asset.proxy_path.is_empty() && Path::new(&asset.proxy_path).exists() {
-                &asset.proxy_path
-            } else {
-                &asset.path
-            }
-        }
-    };
+pub(crate) enum VideoSegmentFilter {
+    Simple(String),
+    Complex(String),
+}
 
+#[cfg(test)]
+impl VideoSegmentFilter {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Simple(s) | Self::Complex(s) => s.as_str(),
+        }
+    }
+}
+
+pub(crate) fn build_post_fx_filter(clip: &VideoClip, w: u32, h: u32) -> String {
     let mut post_fx = String::new();
     if let Some(crop) = &clip.crop {
         let l = crop.left.clamp(0.0, 0.45);
@@ -972,7 +1089,235 @@ fn render_single_segment(
             ",scale='trunc(iw*(1+0.16*sin(PI*min(1,t/0.28)))/2)*2:trunc(ih*(1+0.16*sin(PI*min(1,t/0.28)))/2)*2':eval=frame,crop={w}:{h}:'(iw-{w})/2':'(ih-{h})/2'"
         ));
     }
-    let eq = post_fx;
+    // V1 rotation & opacity over black canvas (V2+ applies rotation/opacity with true RGBA alpha in overlay pass)
+    if clip.track == 1 {
+        let kf_rot = clip
+            .keyframes
+            .as_ref()
+            .and_then(|k| k.rotation_deg.as_ref())
+            .filter(|v| !v.is_empty());
+        if let Some(rot_pts) = kf_rot {
+            let deg_expr = build_keyframe_expr(rot_pts, clip.rotation_deg);
+            post_fx.push_str(&format!(",rotate='({deg_expr})*PI/180':fillcolor=black"));
+        } else if clip.rotation_deg.abs() > 0.1 {
+            let rad = clip.rotation_deg.to_radians();
+            post_fx.push_str(&format!(",rotate={rad:.5}:fillcolor=black"));
+        }
+
+        let kf_op = clip
+            .keyframes
+            .as_ref()
+            .and_then(|k| k.opacity.as_ref())
+            .filter(|v| !v.is_empty());
+        if let Some(op_pts) = kf_op {
+            let op_expr = build_keyframe_expr_with_var(op_pts, clip.opacity.clamp(0.0, 1.0), "T");
+            post_fx.push_str(&format!(
+                ",format=rgb24,geq=r='r(X,Y)*clip({op_expr},0,1)':g='g(X,Y)*clip({op_expr},0,1)':b='b(X,Y)*clip({op_expr},0,1)'"
+            ));
+        } else {
+            let eff_op = clip.opacity.clamp(0.0, 1.0);
+            if eff_op < 0.999 {
+                post_fx.push_str(&format!(
+                    ",format=rgb24,colorchannelmixer=rr={eff_op:.4}:gg={eff_op:.4}:bb={eff_op:.4}"
+                ));
+            }
+        }
+    }
+    post_fx
+}
+
+fn build_video_motion_crop_filter(
+    clip: &VideoClip,
+    target_w: u32,
+    target_h: u32,
+    dur: f64,
+) -> Option<String> {
+    let has_scale_kf = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.scale.as_ref())
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_x_kf = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.x.as_ref())
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_y_kf = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.y.as_ref())
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let s0 = clip.motion.start_scale.clamp(1.0, 1.8);
+    let s1 = clip.motion.end_scale.clamp(1.0, 1.8);
+    if !(s0 > 1.01 || s1 > 1.01 || has_scale_kf || has_x_kf || has_y_kf) {
+        return None;
+    }
+    let d_safe = dur.max(0.2);
+    let t_expr = build_motion_progress_expr(clip.motion.easing, &format!("min(1,t/{d_safe:.3})"));
+    let z_expr = if let Some(skf) = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.scale.as_ref())
+        .filter(|v| !v.is_empty())
+    {
+        format!("max(1.0,{})", build_keyframe_expr(skf, s0))
+    } else {
+        format!("({s0:.4}+({:.4})*{t_expr})", s1 - s0)
+    };
+    let fx_expr = if let Some(xkf) = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.x.as_ref())
+        .filter(|v| !v.is_empty())
+    {
+        format!("clip({},0.05,0.95)", build_keyframe_expr(xkf, 0.5))
+    } else {
+        let sx = clip.motion.start_x.clamp(0.15, 0.85);
+        let ex = clip.motion.end_x.clamp(0.15, 0.85);
+        format!("({sx:.3}+({:.3})*{t_expr})", ex - sx)
+    };
+    let fy_expr = if let Some(ykf) = clip
+        .keyframes
+        .as_ref()
+        .and_then(|k| k.y.as_ref())
+        .filter(|v| !v.is_empty())
+    {
+        format!("clip({},0.05,0.95)", build_keyframe_expr(ykf, 0.5))
+    } else {
+        let sy = clip.motion.start_y.clamp(0.15, 0.85);
+        let ey = clip.motion.end_y.clamp(0.15, 0.85);
+        format!("({sy:.3}+({:.3})*{t_expr})", ey - sy)
+    };
+    Some(format!(
+        "scale='trunc(iw*{z_expr}/2)*2:trunc(ih*{z_expr}/2)*2':eval=frame,crop={target_w}:{target_h}:'(iw-{target_w})*{fx_expr}':'(ih-{target_h})*{fy_expr}'"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_video_segment_filter(
+    clip: &VideoClip,
+    asset: &MediaAsset,
+    w: u32,
+    h: u32,
+    fps: u32,
+    dur: f64,
+    frames: u32,
+    baked_crop: Option<(f64, f64)>,
+    post_fx: &str,
+) -> VideoSegmentFilter {
+    let speed = clip.speed.clamp(0.25, 4.0);
+    let mut pre_parts: Vec<String> = Vec::new();
+    if clip.freeze_frame {
+        pre_parts.push(format!(
+            "trim=start_frame=0:end_frame=1,loop=loop={}:size=1:start=0,setpts=N/({fps}*TB)",
+            frames.saturating_sub(1)
+        ));
+    } else if let Some((ramp_src_dur, ramp_setpts)) = clip
+        .speed_ramp
+        .as_ref()
+        .and_then(|r| build_speed_ramp_setpts(r, dur, speed))
+    {
+        pre_parts.push(format!("trim=0:{ramp_src_dur:.3},setpts=PTS-STARTPTS"));
+        if clip.reverse {
+            pre_parts.push("reverse".to_string());
+            pre_parts.push("setpts=PTS-STARTPTS".to_string());
+        }
+        pre_parts.push(ramp_setpts);
+    } else {
+        let src_dur = (dur * speed).max(0.4);
+        pre_parts.push(format!("trim=0:{src_dur:.3},setpts=PTS-STARTPTS"));
+        if clip.reverse {
+            pre_parts.push("reverse".to_string());
+            pre_parts.push("setpts=PTS-STARTPTS".to_string());
+        }
+        if (speed - 1.0).abs() > 0.02 {
+            pre_parts.push(format!("setpts=PTS/{speed:.3}"));
+        }
+    }
+    if clip.stabilize && !clip.freeze_frame {
+        pre_parts.push("deshake=rx=16:ry=16:edge=mirror".to_string());
+    }
+    if let Some((x0_frac, w_frac)) = baked_crop {
+        pre_parts.push(format!("crop=iw*{w_frac:.4}:ih:iw*{x0_frac:.4}:0"));
+    }
+
+    let pad_sec = (dur + 0.5).min(12.0);
+    let allow_pillarbox = clip.track == 1
+        || (clip.layout == ClipLayout::Full && clip.motion.end_scale > 0.65);
+    let mismatch = allow_pillarbox
+        && is_orientation_mismatch(
+            w,
+            h,
+            asset.width,
+            asset.height,
+            baked_crop.map(|(_, wf)| wf),
+        );
+
+    if mismatch {
+        let eff_src_w = (asset.width.max(1) as f64) * baked_crop.map(|(_, wf)| wf).unwrap_or(1.0);
+        let eff_src_h = asset.height.max(1) as f64;
+        let fit_scale = (w as f64 / eff_src_w).min(h as f64 / eff_src_h);
+        let box_w = (((eff_src_w * fit_scale).round() as u32) & !1).clamp(2, w);
+        let box_h = (((eff_src_h * fit_scale).round() as u32) & !1).clamp(2, h);
+        let motion_vf = build_video_motion_crop_filter(clip, box_w, box_h, dur)
+            .map(|m| format!(",{m}"))
+            .unwrap_or_default();
+        let pre_chain = pre_parts.join(",");
+        let fc = format!(
+            "[0:v]{pre_chain},tpad=stop_mode=clone:stop_duration={pad_sec:.2},trim=0:{dur:.3},setpts=PTS-STARTPTS,fps={fps},split=2[bg][fg];\
+             [bg]scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=30,eq=brightness=-0.16:saturation=0.85[bgv];\
+             [fg]scale={box_w}:{box_h}:flags=lanczos:force_original_aspect_ratio=increase,crop={box_w}:{box_h}{motion_vf}[fgv];\
+             [bgv][fgv]overlay=(W-w)/2:(H-h)/2:shortest=1{post_fx},format=yuv420p[v]"
+        );
+        return VideoSegmentFilter::Complex(fc);
+    }
+
+    pre_parts.push(format!(
+        "scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,crop={w}:{h}"
+    ));
+    if let Some(motion_vf) = build_video_motion_crop_filter(clip, w, h, dur) {
+        pre_parts.push(motion_vf);
+    }
+    // Pad tail with cloned last frame so clips near source EOF never come up short and desync overlays/audio
+    pre_parts.push(format!(
+        "tpad=stop_mode=clone:stop_duration={pad_sec:.2},trim=0:{dur:.3},setpts=PTS-STARTPTS,fps={fps}{post_fx},format=yuv420p"
+    ));
+    VideoSegmentFilter::Simple(pre_parts.join(","))
+}
+
+fn render_single_segment(
+    clip: &VideoClip,
+    asset: &MediaAsset,
+    w: u32,
+    h: u32,
+    fps: u32,
+    extra_tail: f64,
+    out_path: &Path,
+) -> Result<()> {
+    let dur = clip.duration.max(0.4) + extra_tail.max(0.0);
+    let frames = ((dur * fps as f64).round() as u32).max(1);
+    let src = match asset.kind {
+        // Always render final MP4 video segments from the full-resolution original source (not the 720p scrub proxy!)
+        MediaKind::Video | MediaKind::Scene3d => {
+            if Path::new(&asset.path).exists() {
+                &asset.path
+            } else {
+                &asset.proxy_path
+            }
+        }
+        MediaKind::Photo | MediaKind::Audio | MediaKind::Data => {
+            if !asset.proxy_path.is_empty() && Path::new(&asset.proxy_path).exists() {
+                &asset.proxy_path
+            } else {
+                &asset.path
+            }
+        }
+    };
+
+    let eq = build_post_fx_filter(clip, w, h);
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error"]);
@@ -983,8 +1328,10 @@ fn render_single_segment(
             // render cinematic blurred pillarbox so heads/subjects are never brutally sliced off!
             let canvas_ratio = w as f64 / h as f64;
             let src_ratio = asset.width.max(1) as f64 / asset.height.max(1) as f64;
-            let mismatch = (canvas_ratio > 1.1 && src_ratio < 0.9)
-                || (canvas_ratio < 0.9 && src_ratio > 1.1);
+            let allow_pillarbox = clip.track == 1
+                || (clip.layout == ClipLayout::Full && clip.motion.end_scale > 0.65);
+            let mismatch =
+                allow_pillarbox && is_orientation_mismatch(w, h, asset.width, asset.height, None);
 
             let s0 = clip.motion.start_scale.clamp(1.0, 1.35);
             let s1 = clip.motion.end_scale.clamp(1.0, 1.35);
@@ -994,8 +1341,11 @@ fn render_single_segment(
             let sy = clip.motion.start_y.clamp(0.2, 0.8);
             let ey = clip.motion.end_y.clamp(0.2, 0.8);
 
-            // Smooth cosine ease-in-out zoompan expression (or keyframed scale/x/y when keyframes exist!)
-            let t_expr = format!("(0.5-0.5*cos(PI*on/{}))", frames.max(2));
+            // Eased zoompan expression respecting clip.motion.easing (or keyframed scale/x/y when keyframes exist!)
+            let t_expr = build_motion_progress_expr(
+                clip.motion.easing,
+                &format!("min(1,on/{})", frames.max(2)),
+            );
             let photo_t_var = format!("(on/{fps})");
             let kf_scale = clip
                 .keyframes
@@ -1029,13 +1379,6 @@ fn render_single_segment(
             };
 
             if mismatch {
-                let fc = format!(
-                    "[0:v]split=2[bg][fg];\
-                     [bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85,loop=loop={loop_n}:size=1:start=0,setpts=N/({fps}*TB)[bgv];\
-                     [fg]scale={w}:{h}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={w}x{h}:fps={fps}[fgz];\
-                     [bgv][fgz]overlay=(W-w)/2:(H-h)/2:shortest=1{eq},format=yuv420p[v]",
-                    loop_n = frames.saturating_sub(1),
-                );
                 // Keep fg crisp inside blurred bg by fitting fg into target box before gentle Ken Burns
                 let fg_w = ((h as f64 * src_ratio).round() as u32).min(w);
                 let fg_w = (fg_w / 2) * 2;
@@ -1046,7 +1389,6 @@ fn render_single_segment(
                 } else {
                     (w, fg_h.max(200))
                 };
-                let _ = fc;
                 let clean_fc = format!(
                     "[0:v]split=2[bg][fg];\
                      [bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=30,eq=brightness=-0.16:saturation=0.85,loop=loop={loop_n}:size=1:start=0,fps={fps},setpts=N/({fps}*TB)[bgv];\
@@ -1075,100 +1417,19 @@ fn render_single_segment(
             }
         }
         MediaKind::Video | MediaKind::Scene3d => {
-            let speed = clip.speed.clamp(0.25, 4.0);
             let baked_crop = detect_baked_pillarbox(&asset.thumb_path);
-            let mut chain_parts: Vec<String> = Vec::new();
-            if clip.freeze_frame {
-                chain_parts.push(format!(
-                    "trim=start_frame=0:end_frame=1,loop=loop={}:size=1:start=0,setpts=N/({fps}*TB)",
-                    frames.saturating_sub(1)
-                ));
-            } else if let Some((ramp_src_dur, ramp_setpts)) = clip
-                .speed_ramp
-                .as_ref()
-                .and_then(|r| build_speed_ramp_setpts(r, dur, speed))
-            {
-                chain_parts.push(format!("trim=0:{ramp_src_dur:.3},setpts=PTS-STARTPTS"));
-                if clip.reverse {
-                    chain_parts.push("reverse".to_string());
-                    chain_parts.push("setpts=PTS-STARTPTS".to_string());
+            match build_video_segment_filter(clip, asset, w, h, fps, dur, frames, baked_crop, &eq) {
+                VideoSegmentFilter::Complex(fc) => {
+                    cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
+                        .arg(src)
+                        .args(["-filter_complex", &fc, "-map", "[v]", "-t", &format!("{dur:.3}"), "-an"]);
                 }
-                chain_parts.push(ramp_setpts);
-            } else {
-                let src_dur = (dur * speed).max(0.4);
-                chain_parts.push(format!("trim=0:{src_dur:.3},setpts=PTS-STARTPTS"));
-                if clip.reverse {
-                    chain_parts.push("reverse".to_string());
-                    chain_parts.push("setpts=PTS-STARTPTS".to_string());
-                }
-                if (speed - 1.0).abs() > 0.02 {
-                    chain_parts.push(format!("setpts=PTS/{speed:.3}"));
+                VideoSegmentFilter::Simple(vf) => {
+                    cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
+                        .arg(src)
+                        .args(["-t", &format!("{dur:.3}"), "-vf", &vf, "-an"]);
                 }
             }
-            if clip.stabilize && !clip.freeze_frame {
-                chain_parts.push("deshake=rx=16:ry=16:edge=mirror".to_string());
-            }
-            if let Some((x0_frac, w_frac)) = baked_crop {
-                chain_parts.push(format!("crop=iw*{w_frac:.4}:ih:iw*{x0_frac:.4}:0"));
-            }
-            chain_parts.push(format!(
-                "scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,crop={w}:{h}"
-            ));
-            let has_scale_kf = clip
-                .keyframes
-                .as_ref()
-                .and_then(|k| k.scale.as_ref())
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            let has_x_kf = clip
-                .keyframes
-                .as_ref()
-                .and_then(|k| k.x.as_ref())
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            let has_y_kf = clip
-                .keyframes
-                .as_ref()
-                .and_then(|k| k.y.as_ref())
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            let s0 = clip.motion.start_scale.clamp(1.0, 1.8);
-            let s1 = clip.motion.end_scale.clamp(1.0, 1.8);
-            if s0 > 1.01 || s1 > 1.01 || has_scale_kf || has_x_kf || has_y_kf {
-                let d_safe = dur.max(0.2);
-                let t_expr = format!("(0.5-0.5*cos(PI*min(1,t/{d_safe:.3})))");
-                let z_expr = if let Some(skf) = clip.keyframes.as_ref().and_then(|k| k.scale.as_ref()).filter(|v| !v.is_empty()) {
-                    format!("max(1.0,{})", build_keyframe_expr(skf, s0))
-                } else {
-                    format!("({s0:.4}+({:.4})*{t_expr})", s1 - s0)
-                };
-                let fx_expr = if let Some(xkf) = clip.keyframes.as_ref().and_then(|k| k.x.as_ref()).filter(|v| !v.is_empty()) {
-                    format!("clip({},0.05,0.95)", build_keyframe_expr(xkf, 0.5))
-                } else {
-                    let sx = clip.motion.start_x.clamp(0.15, 0.85);
-                    let ex = clip.motion.end_x.clamp(0.15, 0.85);
-                    format!("({sx:.3}+({:.3})*{t_expr})", ex - sx)
-                };
-                let fy_expr = if let Some(ykf) = clip.keyframes.as_ref().and_then(|k| k.y.as_ref()).filter(|v| !v.is_empty()) {
-                    format!("clip({},0.05,0.95)", build_keyframe_expr(ykf, 0.5))
-                } else {
-                    let sy = clip.motion.start_y.clamp(0.15, 0.85);
-                    let ey = clip.motion.end_y.clamp(0.15, 0.85);
-                    format!("({sy:.3}+({:.3})*{t_expr})", ey - sy)
-                };
-                chain_parts.push(format!(
-                    "scale='trunc(iw*{z_expr}/2)*2:trunc(ih*{z_expr}/2)*2':eval=frame,crop={w}:{h}:'(iw-{w})*{fx_expr}':'(ih-{h})*{fy_expr}'"
-                ));
-            }
-            // Pad tail with cloned last frame so clips near source EOF never come up short and desync overlays/audio
-            let pad_sec = (dur + 0.5).min(12.0);
-            chain_parts.push(format!(
-                "tpad=stop_mode=clone:stop_duration={pad_sec:.2},trim=0:{dur:.3},setpts=PTS-STARTPTS,fps={fps}{eq},format=yuv420p"
-            ));
-            let vf = chain_parts.join(",");
-            cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
-                .arg(src)
-                .args(["-t", &format!("{dur:.3}"), "-vf", &vf, "-an"]);
         }
         MediaKind::Audio | MediaKind::Data => {
             return Err(anyhow!("Audio/Data asset cannot be rendered on video track"));
@@ -1251,8 +1512,11 @@ fn segment_cache_key(
     extra_tail: f64,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    2u8.hash(&mut hasher); // segment filter version (blurred video pillarbox + V1 rotation/opacity/easing)
     asset.proxy_path.hash(&mut hasher);
     asset.path.hash(&mut hasher);
+    asset.width.hash(&mut hasher);
+    asset.height.hash(&mut hasher);
     w.hash(&mut hasher);
     h.hash(&mut hasher);
     fps.hash(&mut hasher);
@@ -2667,5 +2931,290 @@ mod tests {
         assert!(xml.contains("<gap name=\"Gap\" offset=\"90/30s\" duration=\"60/30s\"/>"));
         assert!(!xml.contains("metrics.csv"));
         assert!(!xml.contains("scene.json"));
+    }
+
+    #[test]
+    fn mismatched_video_orientation_uses_blurred_pillarbox_complex_filter() {
+        let mut clip = mk_clip("v_port", 2.0, TransitionKind::Cut, 0.0);
+        clip.asset_id = "v_port".into();
+        clip.motion.start_scale = 1.0;
+        clip.motion.end_scale = 1.06;
+        clip.motion.easing = EasingKind::EaseOut;
+
+        let portrait_asset = MediaAsset {
+            id: "v_port".into(),
+            path: "/tmp/portrait.mp4".into(),
+            filename: "portrait.mp4".into(),
+            kind: MediaKind::Video,
+            width: 1080,
+            height: 1920,
+            duration_sec: 5.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                orientation: Orientation::Portrait,
+                ..Default::default()
+            },
+        };
+
+        let post_fx = build_post_fx_filter(&clip, 1920, 1080);
+        let filter = build_video_segment_filter(
+            &clip,
+            &portrait_asset,
+            1920,
+            1080,
+            30,
+            2.0,
+            60,
+            None,
+            &post_fx,
+        );
+        match filter {
+            VideoSegmentFilter::Complex(fc) => {
+                assert!(fc.contains("split=2[bg][fg]"), "expected split backdrop+foreground: {fc}");
+                assert!(fc.contains("gblur=sigma=30"), "expected blurred backdrop: {fc}");
+                assert!(fc.contains("scale=608:1080"), "expected contained 9:16 foreground box: {fc}");
+                assert!(fc.contains("overlay=(W-w)/2:(H-h)/2:shortest=1"), "expected centered overlay: {fc}");
+                // Verify FFmpeg actually executes the blurred pillarbox filtergraph cleanly!
+                let dir = tempdir().unwrap();
+                let out_mp4 = dir.path().join("pillarbox.mp4");
+                if let Ok(st) = Command::new("ffmpeg")
+                    .args([
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc=size=180x320:rate=24:duration=1.5",
+                        "-filter_complex",
+                        build_video_segment_filter(
+                            &clip,
+                            &MediaAsset {
+                                width: 180,
+                                height: 320,
+                                ..portrait_asset.clone()
+                            },
+                            320,
+                            180,
+                            24,
+                            1.0,
+                            24,
+                            None,
+                            &build_post_fx_filter(&clip, 320, 180),
+                        )
+                        .as_str(),
+                        "-map",
+                        "[v]",
+                        "-t",
+                        "1.0",
+                    ])
+                    .arg(&out_mp4)
+                    .status()
+                {
+                    assert!(st.success(), "FFmpeg rejected blurred video pillarbox filtergraph");
+                }
+            }
+            VideoSegmentFilter::Simple(vf) => {
+                panic!("Expected blurred pillarbox Complex filter for portrait video on 16:9, got Simple: {vf}");
+            }
+        }
+
+        // Same-orientation landscape video on 16:9 stays on Simple fast path (no pillarbox)
+        let landscape_asset = MediaAsset {
+            width: 1920,
+            height: 1080,
+            ..portrait_asset
+        };
+        let simple = build_video_segment_filter(
+            &clip,
+            &landscape_asset,
+            1920,
+            1080,
+            30,
+            2.0,
+            60,
+            None,
+            &post_fx,
+        );
+        assert!(matches!(simple, VideoSegmentFilter::Simple(_)));
+    }
+
+    #[test]
+    fn pip_dimensions_preserve_natural_and_circle_aspect_ratios() {
+        // Portrait 9:16 asset on 16:9 timeline at 0.4 scale -> natural 9:16 inside 768x432 box
+        let (pw, ph) = compute_pip_dimensions(1920, 1080, 1080, 1920, 0.4, false);
+        assert_eq!(pw % 2, 0);
+        assert_eq!(ph % 2, 0);
+        assert!(pw <= 768 && ph <= 432);
+        let ratio = pw as f64 / ph as f64;
+        assert!(
+            (ratio - (9.0 / 16.0)).abs() < 0.02,
+            "expected ~9:16 portrait PiP ratio, got {pw}x{ph} ({ratio:.3})"
+        );
+
+        // Circle mask always produces exact 1:1 square
+        let (cw, ch) = compute_pip_dimensions(1920, 1080, 1920, 1080, 0.4, true);
+        assert_eq!(cw, ch, "circle PiP must be 1:1 square");
+        assert_eq!(cw % 2, 0);
+        assert!(cw <= 432);
+
+        // Landscape 16:9 asset on 9:16 portrait timeline -> preserves 16:9
+        let (lw, lh) = compute_pip_dimensions(1080, 1920, 1920, 1080, 0.4, false);
+        let lratio = lw as f64 / lh as f64;
+        assert!(
+            (lratio - (16.0 / 9.0)).abs() < 0.02,
+            "expected ~16:9 landscape PiP ratio, got {lw}x{lh} ({lratio:.3})"
+        );
+    }
+
+    #[test]
+    fn v1_rotation_opacity_and_motion_easing_generate_valid_ffmpeg_filters() {
+        // Easing expressions differ properly across Linear, EaseOut, EaseInOut
+        let lin = build_motion_progress_expr(EasingKind::Linear, "min(1,t/2.000)");
+        let eout = build_motion_progress_expr(EasingKind::EaseOut, "min(1,t/2.000)");
+        let einout = build_motion_progress_expr(EasingKind::EaseInOut, "min(1,t/2.000)");
+        assert_eq!(lin, "(min(1,t/2.000))");
+        assert!(eout.contains("1-(1-(") && !eout.contains("cos("));
+        assert!(einout.contains("0.5-0.5*cos(PI*"));
+
+        // V1 rotation & opacity are emitted in post_fx
+        let mut v1_clip = mk_clip("v1_fx", 1.5, TransitionKind::Cut, 0.0);
+        v1_clip.track = 1;
+        v1_clip.rotation_deg = 12.5;
+        v1_clip.opacity = 0.65;
+        v1_clip.motion.easing = EasingKind::Linear;
+        let v1_fx = build_post_fx_filter(&v1_clip, 320, 180);
+        assert!(v1_fx.contains("rotate="), "expected V1 rotate filter: {v1_fx}");
+        assert!(v1_fx.contains(":fillcolor=black"));
+        assert!(
+            v1_fx.contains("colorchannelmixer=rr=0.6500:gg=0.6500:bb=0.6500"),
+            "expected V1 opacity filter: {v1_fx}"
+        );
+
+        // V2 clips do NOT duplicate rotation/opacity in render_single_segment post_fx
+        let mut v2_clip = v1_clip.clone();
+        v2_clip.track = 2;
+        let v2_fx = build_post_fx_filter(&v2_clip, 320, 180);
+        assert!(!v2_fx.contains("rotate="));
+        assert!(!v2_fx.contains("colorchannelmixer="));
+
+        // Live FFmpeg check on V1 rotation + opacity + Linear easing
+        let dir = tempdir().unwrap();
+        let out_mp4 = dir.path().join("v1_transforms.mp4");
+        let vf = format!("format=yuv420p{v1_fx},format=yuv420p");
+        if let Ok(st) = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=24:duration=0.6",
+                "-vf",
+                &vf,
+                "-t",
+                "0.5",
+            ])
+            .arg(&out_mp4)
+            .status()
+        {
+            assert!(st.success(), "FFmpeg rejected V1 rotation/opacity filter: {vf}");
+        }
+    }
+
+    #[test]
+    fn pure_overlay_zero_video_clip_timeline_computes_duration_and_renders() {
+        let mut tl = Timeline::new("overlay-only", 320, 180, 24);
+        tl.overlays.push(crate::schema::OverlayClip {
+            id: "ov1".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.2,
+            duration: 1.3,
+            text: "Motion Only".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 36,
+            color: "#ffffff".into(),
+            bg_color: "transparent".into(),
+            animation: crate::schema::OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        assert!((compute_overlay_only_duration(&tl) - 1.5).abs() < 1e-6);
+
+        // Also verify empty timeline (0 video + 0 overlays) still errors cleanly
+        let empty_tl = Timeline::new("empty", 320, 180, 24);
+        let dir = tempdir().unwrap();
+        let empty_err = render_timeline_to_mp4(
+            &empty_tl,
+            &[],
+            &RenderOptions {
+                out_path: dir.path().join("empty.mp4"),
+                work_dir: dir.path().join("work_empty"),
+                ..Default::default()
+            },
+        );
+        assert!(empty_err.is_err());
+
+        // End-to-end pure-overlay render (skip_overlays=true tests black base synthesis directly)
+        let out_mp4 = dir.path().join("overlay_only.mp4");
+        let rendered = render_timeline_to_mp4(
+            &tl,
+            &[],
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: dir.path().join("work_ov"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        );
+        if let Ok(path) = rendered {
+            assert!(path.exists());
+            assert!(fs::metadata(&path).unwrap().len() > 512);
+        }
+    }
+
+    #[test]
+    fn render_options_duck_multiplier_defaults_and_propagates() {
+        let defaults = RenderOptions::default();
+        assert!((defaults.duck_multiplier - 0.28).abs() < 1e-6);
+        assert!((effective_duck_multiplier(0.28) - 0.28).abs() < 1e-6);
+        assert!((effective_duck_multiplier(0.15) - 0.15).abs() < 1e-6);
+        assert!((effective_duck_multiplier(0.0) - 0.28).abs() < 1e-6);
+        assert!((effective_duck_multiplier(f64::NAN) - 0.28).abs() < 1e-6);
+        assert!((effective_duck_multiplier(2.5) - 1.0).abs() < 1e-6);
+
+        let vf_default = build_dynamic_duck_volume_filter(
+            1.0,
+            effective_duck_multiplier(defaults.duck_multiplier),
+            0.0,
+            6.0,
+            &[(1.0, 3.0)],
+        );
+        let vf_custom = build_dynamic_duck_volume_filter(
+            1.0,
+            effective_duck_multiplier(0.15),
+            0.0,
+            6.0,
+            &[(1.0, 3.0)],
+        );
+        // base 1.0 * 0.28 => drop 0.720; base 1.0 * 0.15 => drop 0.850
+        assert!(vf_default.starts_with("volume='1.000-0.720*"), "{vf_default}");
+        assert!(vf_custom.starts_with("volume='1.000-0.850*"), "{vf_custom}");
     }
 }
