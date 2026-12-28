@@ -1774,22 +1774,21 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .transport-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  column-gap: 8px;
   padding: 6px 12px;
   background: rgba(12, 12, 15, 0.94);
   border-top: 1px solid var(--border);
   min-width: 0;
-  flex-wrap: nowrap;
 }
 
 .transport-left {
   display: flex;
   align-items: center;
+  justify-self: start;
   gap: 6px;
-  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -1797,16 +1796,16 @@ input[type="range"]::-webkit-slider-thumb:hover {
   display: flex;
   align-items: center;
   justify-content: center;
+  justify-self: center;
   gap: 6px;
-  flex-shrink: 0;
 }
 
 .transport-right {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  justify-self: end;
   gap: 6px;
-  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -1838,7 +1837,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 @container preview (max-width: 780px) {
   .transport-bar {
     padding: 5px 10px;
-    gap: 6px;
+    column-gap: 6px;
   }
 
   .transport-bar .transport-pin-label {
@@ -1854,16 +1853,32 @@ input[type="range"]::-webkit-slider-thumb:hover {
   }
 }
 
-/* Very narrow mobile preview pane: clean 2-row wrap only below 410px */
-@container preview (max-width: 410px) {
+/* Narrow preview pane: clean 2-row grid with Play/Pause dead-centered on Row 1 */
+@container preview (max-width: 450px) {
   .transport-bar {
-    flex-wrap: wrap;
+    grid-template-columns: 1fr auto 1fr;
     row-gap: 6px;
-    padding: 6px 8px;
+    column-gap: 6px;
+    padding: 6px 10px;
+  }
+
+  .transport-bar .transport-left {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: start;
+  }
+
+  .transport-bar .transport-center {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: center;
   }
 
   .transport-bar .transport-right {
+    grid-column: 1 / -1;
+    grid-row: 2;
     width: 100%;
+    justify-self: stretch;
     justify-content: space-between;
   }
 }
