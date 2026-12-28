@@ -121,13 +121,16 @@ import {
   isDesktopApp,
   lintAndFixProject,
   listConnectors,
+  loadActiveRunSnapshot,
   loadProject,
   loadProjectWorkspaceState,
   readProjectDataAsset,
   readThumbBase64,
+  reconcileInterruptedMessages,
   removeProjectAsset,
   renameProject,
   renderMp4,
+  saveActiveRunSnapshot,
   saveProject,
   saveProjectPoster,
   saveProjectWorkspaceState,
@@ -774,6 +777,7 @@ export default function App() {
     setLiveThinking(null);
   }, [setBusy, setBusyLabel, setLiveThinking, thinkingRef]);
   const abortRef = useRef<AbortController | null>(null);
+  const activeRunPromptRef = useRef<{ projectDir: string; prompt: string } | null>(null);
   const interruptedForSteerRef = useRef(false);
   const pendingImmediatePromptRef = useRef<{
     text: string;
@@ -1093,6 +1097,8 @@ export default function App() {
         | "highlights"
         | "sourced_resources"
         | "resource_picker"
+        | "run_status"
+        | "retry_prompt"
       >
     ) => {
       setMessages((prev) => [
@@ -1186,7 +1192,10 @@ export default function App() {
     setSessionMemory(createEmptySessionMemory());
     void loadProjectWorkspaceState(pdir).then((state) => {
       if (cancelled) return;
-      setMessages(state.messages);
+      const staleRun = loadActiveRunSnapshot(pdir);
+      const reconciled = reconcileInterruptedMessages(state.messages, staleRun);
+      if (staleRun) saveActiveRunSnapshot(pdir, null);
+      setMessages(reconciled);
       setSessionMemory(state.sessionMemory);
       sessionMemoryRef.current = state.sessionMemory;
       chatHydratedDirRef.current = pdir;
@@ -1213,6 +1222,18 @@ export default function App() {
     }, 320);
     return () => window.clearTimeout(timer);
   }, [messages, project?.project_dir]);
+
+  // Persist active in-flight thinking trace synchronously so page reloads / HMR can report exact interrupted progress
+  useEffect(() => {
+    const active = activeRunPromptRef.current;
+    if (!active || !liveThinking) return;
+    saveActiveRunSnapshot(active.projectDir, {
+      prompt: active.prompt,
+      startedAt: liveThinking.startedAt,
+      steps: liveThinking.steps,
+      reasoning: liveThinking.reasoning || undefined,
+    });
+  }, [liveThinking]);
 
   const persistSessionMemory = useCallback((nextMem: SessionMemory) => {
     setSessionMemory(nextMem);
@@ -3196,7 +3217,8 @@ export default function App() {
       prompt: string,
       forceExecute = false,
       attachments?: ChatAttachment[],
-      autonomyOverride?: AutonomyMode
+      autonomyOverride?: AutonomyMode,
+      opts?: { skipPushUserMsg?: boolean }
     ) => {
       const curProj = projectRef.current;
       if (!curProj) return;
@@ -3211,12 +3233,14 @@ export default function App() {
         setPinnedTargets([]);
       }
 
-      pushMsg(
-        "user",
-        prompt,
-        undefined,
-        attachments && attachments.length > 0 ? { attachments } : undefined
-      );
+      if (!opts?.skipPushUserMsg) {
+        pushMsg(
+          "user",
+          prompt,
+          undefined,
+          attachments && attachments.length > 0 ? { attachments } : undefined
+        );
+      }
 
       if (!aiConnected) {
         pushMsg(
@@ -3231,6 +3255,12 @@ export default function App() {
           ? `Capturing ${turnPins.length} pinned frame${turnPins.length === 1 ? "" : "s"}...`
           : "Thinking...";
       const busyOp = beginBusyOp(initialThinkingLabel);
+      activeRunPromptRef.current = { projectDir: targetDir, prompt };
+      saveActiveRunSnapshot(targetDir, {
+        prompt,
+        startedAt: Date.now(),
+        steps: [{ label: initialThinkingLabel, status: "running" }],
+      });
       startThinking(initialThinkingLabel);
       const controller = new AbortController();
       abortRef.current = controller;
@@ -3590,43 +3620,98 @@ export default function App() {
                       if (controller.signal.aborted) break;
                       if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
                       try {
-                        const searchRes = await searchOnlineResources({
+                        let activeQuery = t.query;
+                        let activeMode: "stock_broll" | "named_subject" | "auto" =
+                          t.search_mode ?? "auto";
+                        let searchRes = await searchOnlineResources({
                           kind: t.kind,
-                          query: t.query,
+                          query: activeQuery,
                           orientation: t.orientation,
                           limit: 6,
+                          searchMode: activeMode,
                           pexelsKey,
                           pixabayKey,
                         });
                         if (searchRes.candidates.length === 0) {
-                          notes.push(`No candidates found for "${t.query}".`);
+                          notes.push(`No matching online candidates found for "${activeQuery}".`);
                           continue;
                         }
-                        const picked = await selectBestResourceCandidate(
+                        const buildRankTask = (qStr: string, modeVal: "stock_broll" | "named_subject" | undefined) => ({
+                          kind: t.kind,
+                          query: qStr,
+                          role: t.role,
+                          targetSlot: (
+                            t.kind === "audio_bgm"
+                              ? "soundtrack"
+                              : t.kind === "audio_sfx"
+                              ? "sfx"
+                              : t.kind === "photo"
+                              ? "photo_insert"
+                              : "v1_broll"
+                          ) as "soundtrack" | "sfx" | "photo_insert" | "v1_broll",
+                          orientation: t.orientation,
+                          searchMode: modeVal,
+                        });
+                        const resolvedMode1 =
+                          searchRes.searchMode === "named_subject" || searchRes.searchMode === "stock_broll"
+                            ? searchRes.searchMode
+                            : t.search_mode;
+                        let picked = await selectBestResourceCandidate(
                           aiConfig,
-                          {
-                            kind: t.kind,
-                            query: t.query,
-                            role: t.role,
-                            targetSlot:
-                              t.kind === "audio_bgm"
-                                ? "soundtrack"
-                                : t.kind === "audio_sfx"
-                                ? "sfx"
-                                : t.kind === "photo"
-                                ? "photo_insert"
-                                : "v1_broll",
-                            orientation: t.orientation,
-                          },
+                          buildRankTask(activeQuery, resolvedMode1),
                           searchRes.candidates,
-                          controller.signal
+                          controller.signal,
+                          prompt
                         );
-                        const tryOrder = picked
-                          ? [picked.best, ...picked.alternates.slice(0, 2)]
-                          : searchRes.candidates.slice(0, 3);
+
+                        // Auto-retry ONCE with refined subject-preserving query when initial candidates were all off-topic
+                        if (
+                          picked?.rejectedAll &&
+                          picked.retryQuery &&
+                          picked.retryQuery.toLowerCase() !== activeQuery.toLowerCase() &&
+                          !controller.signal.aborted
+                        ) {
+                          addThinkingReasoning(
+                            `Initial search for "${activeQuery}" was off-topic (${picked.reason}) — retrying with "${picked.retryQuery}".`
+                          );
+                          activeQuery = picked.retryQuery;
+                          activeMode = "named_subject";
+                          stepThinking(`Scouting: retrying "${activeQuery.slice(0, 32)}"...`);
+                          searchRes = await searchOnlineResources({
+                            kind: t.kind,
+                            query: activeQuery,
+                            orientation: t.orientation,
+                            limit: 6,
+                            searchMode: activeMode,
+                            pexelsKey,
+                            pixabayKey,
+                          });
+                          if (searchRes.candidates.length > 0) {
+                            picked = await selectBestResourceCandidate(
+                              aiConfig,
+                              buildRankTask(activeQuery, "named_subject"),
+                              searchRes.candidates,
+                              controller.signal,
+                              prompt
+                            );
+                          }
+                        }
+
+                        if (!picked || picked.rejectedAll || !picked.best) {
+                          const why = picked?.reason || "candidates did not match the requested subject";
+                          addThinkingReasoning(
+                            `Skipped "${t.role}" (${why}) — avoided importing unrelated footage.`
+                          );
+                          notes.push(
+                            `No authentic online footage matched "${t.query}" (${why}). Consider pasting a direct YouTube/Bilibili URL or uploading local clips.`
+                          );
+                          continue;
+                        }
+
+                        const tryOrder = [picked.best, ...picked.alternates.slice(0, 2)];
                         let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
                         let chosenCand = tryOrder[0]!;
-                        let qcReason = picked?.reason ?? "Best match for role";
+                        let qcReason = picked.reason || "Best match for role";
                         const rejectedIds = new Set<string>();
 
                         for (let ci = 0; ci < tryOrder.length; ci++) {
@@ -3648,22 +3733,24 @@ export default function App() {
                               endSec: cand.clipEndSec,
                             });
 
-                            // VLM Watermark & Quality Gatekeeper (rejects VideoHive/Shutterstock/off-topic clips before keeping!)
+                            // VLM Watermark & Subject-Relevance Gatekeeper (skips near-black fade-in frames!)
                             if (
                               aiConnected &&
                               (attempt.asset.kind === "video" || attempt.asset.kind === "photo")
                             ) {
                               stepThinking(
-                                `Checking "${cand.title.slice(0, 26)}" for watermarks & quality...`
+                                `Checking "${cand.title.slice(0, 26)}" for quality & subject match...`
                               );
+                              const allKfs = attempt.asset.keyframes ?? [];
+                              const visibleKfs = allKfs.filter(
+                                (kf) => kf.thumb_path && (kf.brightness ?? 0.5) >= 0.04
+                              );
+                              const kfPool = visibleKfs.length > 0 ? visibleKfs : allKfs;
                               const framePaths =
-                                attempt.asset.kind === "video" &&
-                                (attempt.asset.keyframes?.length ?? 0) > 0
+                                attempt.asset.kind === "video" && kfPool.length > 0
                                   ? [
-                                      attempt.asset.keyframes![0]!.thumb_path,
-                                      attempt.asset.keyframes![
-                                        Math.min(2, attempt.asset.keyframes!.length - 1)
-                                      ]!.thumb_path,
+                                      kfPool[0]!.thumb_path,
+                                      kfPool[Math.min(2, kfPool.length - 1)]!.thumb_path,
                                     ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
                                   : attempt.asset.thumb_path
                                   ? [attempt.asset.thumb_path]
@@ -3679,7 +3766,8 @@ export default function App() {
                                 attempt.asset,
                                 b64Frames,
                                 t.role,
-                                controller.signal
+                                controller.signal,
+                                prompt
                               );
                               const hardFail =
                                 qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
@@ -3942,7 +4030,12 @@ export default function App() {
           // User switched away from this project while the turn was aborting/running
         } else if (controller.signal.aborted || (e instanceof Error && e.name === "AbortError")) {
           if (!interruptedForSteerRef.current) {
-            pushMsg("assistant", "Stopped current generation.");
+            const cancelledTrace = finalizeThinking("Cancelled");
+            pushMsg("assistant", "", undefined, {
+              run_status: "cancelled",
+              retry_prompt: prompt,
+              thinking: cancelledTrace,
+            });
           }
         } else {
           pushMsg(
@@ -3951,6 +4044,10 @@ export default function App() {
           );
         }
       } finally {
+        if (activeRunPromptRef.current?.projectDir === targetDir) {
+          activeRunPromptRef.current = null;
+        }
+        saveActiveRunSnapshot(targetDir, null);
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
@@ -4177,6 +4274,26 @@ export default function App() {
     interruptedForSteerRef.current = false;
     abortRef.current?.abort();
   }, []);
+
+  const handleRetryPrompt = useCallback(
+    (messageId: string, retryPrompt: string) => {
+      if (busyRef.current || !retryPrompt.trim()) return;
+      const curMsgs = messagesRef.current;
+      const idx = curMsgs.findIndex((m) => m.id === messageId);
+      const prevUser = idx > 0 && curMsgs[idx - 1]?.role === "user" ? curMsgs[idx - 1] : null;
+      const prevAtts = prevUser?.attachments;
+      const isTrailingStatus = idx >= 0 && idx === curMsgs.length - 1;
+      if (isTrailingStatus) {
+        const trimmed = curMsgs.filter((m) => m.id !== messageId);
+        messagesRef.current = trimmed;
+        setMessages(trimmed);
+      }
+      void executePromptNow(retryPrompt, false, prevAtts, undefined, {
+        skipPushUserMsg: isTrailingStatus && Boolean(prevUser && prevUser.content === retryPrompt),
+      });
+    },
+    [executePromptNow]
+  );
 
   const handleRemoveQueued = useCallback((id: string) => {
     setQueuedPrompts((q) => q.filter((item) => item.id !== id));
@@ -5775,7 +5892,8 @@ export default function App() {
                   attempt.asset,
                   b64Frames,
                   grp.role,
-                  controller.signal
+                  controller.signal,
+                  picker.prompt
                 );
                 if (!qc.passed && qc.hasWatermark && ci < tryOrder.length - 1) {
                   addThinkingReasoning(
@@ -6344,6 +6462,7 @@ export default function App() {
       connectors={connectors}
       onOpenConnectors={stableOpenConnectors}
       onApproveProposal={stableApproveProposal}
+      onRetryPrompt={handleRetryPrompt}
       onCancelCurrent={handleCancelCurrent}
       onRemoveQueued={handleRemoveQueued}
       onVisualIndex={stableVisualIndex}

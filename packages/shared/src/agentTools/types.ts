@@ -19,6 +19,8 @@ export interface ScoutMediaTaskInput {
   query: string;
   role: string;
   orientation?: "landscape" | "portrait";
+  /** "named_subject" preserves exact entity names verbatim (games, films, products, specific places/events) without stock B-roll suffixes; "stock_broll" searches generic scenic/lifestyle stock. */
+  search_mode?: "stock_broll" | "named_subject";
 }
 
 export interface DirectorHostHooks {

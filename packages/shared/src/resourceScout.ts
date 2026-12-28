@@ -10,12 +10,15 @@ export type ResourceScoutTaskKind =
   | "url_audio"
   | "url_reference";
 
+export type ResourceSearchMode = "stock_broll" | "named_subject";
+
 export interface ResourceScoutTask {
   kind: ResourceScoutTaskKind;
   query: string;
   role: string;
   targetSlot: "soundtrack" | "sfx" | "v1_broll" | "v2_cutaway" | "photo_insert" | "reference_only";
   orientation?: "landscape" | "portrait";
+  searchMode?: ResourceSearchMode;
   url?: string;
   startSec?: number;
   endSec?: number;
@@ -135,13 +138,17 @@ RULES:
    - If the user asks to use its MUSIC / AUDIO / BGM ("用这个链接的音乐/BGM/音频", "extract audio from this URL"), use kind: "url_audio".
    - If the user asks to import / cut / use FOOTAGE / CLIP from the URL ("把这个链接的 0:10-0:25 剪进来", "import clip from this YouTube video", "下载这段视频当素材"), use kind: "url_video" and extract startSec/endSec if mentioned!
 3. For online searches (no URL):
-   - ALWAYS write crisp, specific **English** search queries (3-6 words) in "query" even if the user wrote in Chinese! (Stock/Openverse/Wikimedia/YouTube royalty-free libraries match English terms 5x better.)
+   - Preserve exact named entities, proper nouns, titles, places, games, films, or products VERBATIM in "query" — NEVER substitute a specific named subject with an unrelated generic stock concept!
+   - Set "searchMode":
+     * "named_subject": for any specific named IP, video game, film, show, anime, software/product, specific landmark, historical event, or public figure (query should target authentic footage, e.g. "<Name> <Scene> trailer cutscene" or "<Name> showcase no commentary").
+     * "stock_broll": only for generic scenic, atmospheric, or lifestyle B-roll / mood music / SFX.
+   - Write crisp, specific English search queries (3-7 words) in "query" even if the user wrote in Chinese, keeping proper names accurate.
    - Choose exact kind:
-     * "audio_bgm": background music / soundtrack (e.g. "warm acoustic instrumental", "upbeat lo-fi chill beats", "cinematic piano strings")
-     * "audio_sfx": sound effects / ambience (e.g. "rain on window ambience", "mechanical keyboard typing", "soft paper rustle")
-     * "video": real B-roll video footage / 空镜 (e.g. "city street night rain", "coastal sunset waves", "aerial mountain landscape drone")
-     * "photo": archival/editorial/landmark photo (e.g. "historic suspension bridge wide view", "mountain observatory night sky")
-   - Emit up to 5 focused tasks covering EACH distinct subject/media need mentioned by the user (e.g., 1 BGM + up to 4 distinct visual subjects such as separate photos/videos for two compared subjects or specific archival shots). Avoid duplicating the same subject.
+     * "audio_bgm": background music / soundtrack (e.g. "warm acoustic instrumental", "<Title> soundtrack instrumental")
+     * "audio_sfx": sound effects / ambience (e.g. "rain on window ambience", "mechanical keyboard typing")
+     * "video": video footage (named subject footage OR generic scenic B-roll)
+     * "photo": archival/editorial/subject photo
+   - Emit up to 5 focused tasks covering EACH distinct subject/media need mentioned by the user. Avoid duplicating the same subject.
 4. Return ONLY valid JSON:
 {
   "shouldScout": true,
@@ -149,10 +156,11 @@ RULES:
   "tasks": [
     {
       "kind": "audio_bgm" | "audio_sfx" | "video" | "photo" | "url_video" | "url_audio" | "url_reference",
-      "query": "crisp English search terms",
-      "role": "Short human label in user's language (e.g. 背景音乐 / City Street B-Roll)",
+      "query": "crisp search terms preserving named subjects verbatim",
+      "role": "Short human label in user's language (include exact subject name)",
       "targetSlot": "soundtrack" | "sfx" | "v1_broll" | "v2_cutaway" | "photo_insert" | "reference_only",
       "orientation": "${defaultOrient}",
+      "searchMode": "named_subject" | "stock_broll",
       "url": "optional exact URL from prompt",
       "startSec": 10,
       "endSec": 24
@@ -255,6 +263,10 @@ EXISTING MEDIA BIN: ${existingSummary || "(empty)"}${
             t.orientation === "portrait" || t.orientation === "landscape"
               ? t.orientation
               : defaultOrient,
+          searchMode:
+            t.searchMode === "named_subject" || t.searchMode === "stock_broll"
+              ? t.searchMode
+              : undefined,
           url: rawUrl,
           startSec:
             startSec !== undefined && endSec !== undefined && endSec > startSec
@@ -277,26 +289,113 @@ EXISTING MEDIA BIN: ${existingSummary || "(empty)"}${
   }
 }
 
+export interface ResourceSelectionResult {
+  best: ResourceCandidate | null;
+  alternates: ResourceCandidate[];
+  reason: string;
+  /** True when the ranker determined NONE of the candidates genuinely match the requested subject. */
+  rejectedAll?: boolean;
+  /** Suggested refined query preserving exact entity names when rejectedAll is true. */
+  retryQuery?: string;
+}
+
+const GENERIC_QUERY_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "about",
+  "into",
+  "video",
+  "clip",
+  "clips",
+  "footage",
+  "broll",
+  "roll",
+  "stock",
+  "cinematic",
+  "aerial",
+  "drone",
+  "scenic",
+  "landscape",
+  "portrait",
+  "photo",
+  "image",
+  "picture",
+  "music",
+  "song",
+  "track",
+  "audio",
+  "sound",
+  "effect",
+  "4k",
+  "hd",
+  "uhd",
+  "1080p",
+  "60fps",
+  "official",
+  "trailer",
+  "cutscene",
+  "gameplay",
+  "showcase",
+  "walkthrough",
+  "no",
+  "commentary",
+  "scene",
+  "scenes",
+  "real",
+  "free",
+  "royalty",
+]);
+
+function extractEntityTokens(text: string): string[] {
+  return Array.from(
+    new Set(
+      String(text || "")
+        .toLowerCase()
+        .split(/[^a-z0-9\u4e00-\u9fff]+/)
+        .filter((tok) => tok.length >= 3 && !GENERIC_QUERY_STOPWORDS.has(tok))
+    )
+  );
+}
+
 /**
- * Resource Scout Agent — Pass 2 (Candidate Ranker & Selector):
- * Ranks real search results by relevance, license safety, resolution/orientation, and sane duration.
+ * Resource Scout Agent — Pass 2 (Candidate Ranker & Subject-Relevance Gate):
+ * Ranks real search results by exact subject match, license safety, resolution/orientation, and sane duration.
+ * Can explicitly reject an off-topic batch (`best: null, rejectedAll: true, retryQuery`) instead of forcing junk!
  */
 export async function selectBestResourceCandidate(
   cfg: OpenAiConfig,
   task: ResourceScoutTask,
   candidates: ResourceCandidate[],
-  signal?: AbortSignal
-): Promise<{ best: ResourceCandidate; alternates: ResourceCandidate[]; reason: string } | null> {
+  signal?: AbortSignal,
+  userContext?: string
+): Promise<ResourceSelectionResult | null> {
   if (candidates.length === 0) return null;
-  if (candidates.length === 1) {
-    return { best: candidates[0]!, alternates: [], reason: "Top matching candidate." };
-  }
 
-  // Prefer royalty-free/CC sources & matching orientation when ranking deterministically as fallback
+  const queryEntityTokens = extractEntityTokens(task.query);
+
+  // Deterministic fallback scorer: strongly prioritizes entity-token overlap so unrelated stock clips never win
   const scoreFallback = (c: ResourceCandidate): number => {
-    let sc = 50;
-    if (/pexels|pixabay|nasa/i.test(c.source)) sc += 20;
-    else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 15;
+    let sc = 40;
+    const hay = `${c.title || ""} ${c.creator || ""} ${(c.tags ?? []).join(" ")}`.toLowerCase();
+    let matchedTokens = 0;
+    for (const tok of queryEntityTokens) {
+      if (hay.includes(tok)) {
+        sc += 28;
+        matchedTokens++;
+      }
+    }
+    if (task.searchMode === "named_subject" && queryEntityTokens.length > 0 && matchedTokens === 0) {
+      sc -= 60;
+    }
+    if (task.searchMode !== "named_subject") {
+      if (/pexels|pixabay|nasa/i.test(c.source)) sc += 18;
+      else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 14;
+    } else if (/youtube|wikipedia|wikimedia|nasa/i.test(c.source)) {
+      sc += 10;
+    }
     if (c.kind === "photo" && c.width && c.height) {
       const isLand = c.width >= c.height;
       if ((task.orientation === "landscape") === isLand) sc += 14;
@@ -307,7 +406,7 @@ export async function selectBestResourceCandidate(
       if (task.kind === "audio_sfx" && c.durationSec >= 1 && c.durationSec <= 15) sc += 14;
     }
     if (c.kind === "video" && c.durationSec) {
-      if (c.durationSec >= 6 && c.durationSec <= 120) sc += 12;
+      if (c.durationSec >= 6 && c.durationSec <= 360) sc += 12;
     }
     return sc;
   };
@@ -317,30 +416,48 @@ export async function selectBestResourceCandidate(
       index: idx,
       title: c.title,
       source: c.source,
+      creator: c.creator || undefined,
       license: c.license,
       dur: c.durationSec ?? undefined,
       res: c.width && c.height ? `${c.width}x${c.height}` : undefined,
       tags: c.tags?.slice(0, 4),
     }));
-    const raw = await chatCompletionJson<{ bestIndex?: number; reason?: string }>(
+    const raw = await chatCompletionJson<{
+      bestIndex?: number;
+      retryQuery?: string;
+      reason?: string;
+    }>(
       cfg,
       [
         {
           role: "system",
-          content: `You are OpenVideo's Resource Scout Ranker. Pick the SINGLE best candidate index for the editing role.
-Prefer:
-- Exact subject & mood match to the role/query (e.g., for astronomy/history/geography/portraits, strongly prefer real NASA/Wikipedia/Wikimedia photography over unrelated Flickr tags or generic stock backgrounds; NEVER pick a church/building when a person's portrait is requested)
-- Royalty-free / CC / Wikimedia / NASA / Pexels / Pixabay over YouTube re-uploads when quality matches
-- Landscape resolution for 16:9 (or portrait for 9:16), clean duration (avoid 1-hour mixes, promo videos, or unrelated clickbait)
+          content: `You are OpenVideo's strict Resource Scout Ranker. Pick the SINGLE best candidate index for the user's actual subject and editing role — OR REJECT the entire batch if none genuinely match!
+RULES:
+- Exact subject match is #1 priority: compare every candidate's title/creator/tags against BOTH the USER BRIEF and the ROLE/QUERY.
+- If the user asks for a specific named subject (a specific video game, film, anime, show, product, landmark, person, or event), NEVER pick unrelated real-world stock footage from a different place/topic or generic proxies!
+- When NONE of the candidates genuinely match the requested subject (all off-topic, wrong place/franchise, clickbait/reaction/podcast spam, or unrelated stock), return:
+  {"bestIndex": -1, "retryQuery": "3-6 word refined query keeping the exact subject name", "reason": "Short reason why none matched"}
+- When multiple candidates genuinely match the subject, prefer clean footage/official trailers/showcases/royalty-free sources, matching orientation, and sane duration (avoid 1-hour livestreams or promo spam).
 Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
         },
         {
           role: "user",
-          content: `ROLE: ${task.role}\nQUERY: ${task.query}\nKIND: ${task.kind}\nORIENTATION: ${task.orientation || "landscape"}\nCANDIDATES:\n${JSON.stringify(compact)}`,
+          content: `${userContext ? `USER BRIEF: ${userContext.slice(0, 260)}\n` : ""}ROLE: ${task.role}\nQUERY: ${task.query}\nSEARCH MODE: ${task.searchMode || "auto"}\nKIND: ${task.kind}\nORIENTATION: ${task.orientation || "landscape"}\nCANDIDATES:\n${JSON.stringify(compact)}`,
         },
       ],
-      { maxTokens: 250, signal }
+      { maxTokens: 280, signal }
     );
+    if (typeof raw.bestIndex === "number" && raw.bestIndex < 0) {
+      return {
+        best: null,
+        alternates: [],
+        rejectedAll: true,
+        retryQuery: typeof raw.retryQuery === "string" && raw.retryQuery.trim()
+          ? raw.retryQuery.trim().slice(0, 90)
+          : undefined,
+        reason: String(raw.reason || "No candidates matched the requested subject.").slice(0, 140),
+      };
+    }
     const idx =
       typeof raw.bestIndex === "number" &&
       raw.bestIndex >= 0 &&
@@ -352,10 +469,22 @@ Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
     return {
       best,
       alternates,
-      reason: String(raw.reason || "Best match for mood & format.").slice(0, 120),
+      reason: String(raw.reason || "Best match for subject & format.").slice(0, 120),
     };
   } catch {
     const sorted = [...candidates].sort((a, b) => scoreFallback(b) - scoreFallback(a));
+    if (
+      task.searchMode === "named_subject" &&
+      queryEntityTokens.length > 0 &&
+      scoreFallback(sorted[0]!) < 20
+    ) {
+      return {
+        best: null,
+        alternates: [],
+        rejectedAll: true,
+        reason: "No search candidates matched the requested subject tokens.",
+      };
+    }
     return {
       best: sorted[0]!,
       alternates: sorted.slice(1, 4),
@@ -384,7 +513,8 @@ export async function inspectSourcedAssetQuality(
   asset: Pick<MediaAsset, "id" | "filename" | "kind">,
   framesBase64: string[],
   expectedRole: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  userContext?: string
 ): Promise<SourcedQualityCheck> {
   if (framesBase64.length === 0) {
     return {
@@ -397,15 +527,18 @@ export async function inspectSourcedAssetQuality(
     };
   }
 
+  const briefLine = userContext
+    ? `\nOVERALL USER BRIEF: "${userContext.slice(0, 260)}"`
+    : "";
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a strict Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".
+      text: `You are a strict Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".${briefLine}
 Check EVERY frame carefully for disqualifying defects:
 1. "hasWatermark": true if ANY stock agency watermark/logo/slate appears ANYWHERE (including VideoHive, Envato, CriticalPast, MotionPlaces, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Videezy, 123RF, Adobe Stock, Alamy, iStock, Depositphotos, British Pathé, AP Archive, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, OR black production/B-roll slates with countdowns/timecodes/text like "Broll" or vintage newsreel title cards).
 2. "hasHeavyBars": true if thick black letterbox/pillarbox bars waste >20% of the frame.
-3. "qualityScore": 1-10 (10 = crisp cinema photography/footage matching the brief; <=5 = blurry, pixelated, irrelevant, or amateur).
-4. "matchesBrief": true if the visual genuinely fits "${expectedRole}".
+3. "qualityScore": 1-10 (10 = crisp cinema photography/footage matching the brief; <=5 = blurry, pixelated, near-black blank frame, irrelevant, or amateur).
+4. "matchesBrief": true ONLY if the visual genuinely depicts "${expectedRole}" AND fits the OVERALL USER BRIEF. If the user asked for a specific named game, film, anime, product, or specific place and this clip is clearly unrelated real-world stock footage from somewhere else (e.g. a real-life marina or random stock mountain instead of game/animated/actual subject footage), you MUST set "matchesBrief": false!
 
 Return ONLY valid JSON:
 {"hasWatermark": false, "hasHeavyBars": false, "matchesBrief": true, "qualityScore": 8, "reason": "Crisp watermark-free footage matching brief"}`,

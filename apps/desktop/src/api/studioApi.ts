@@ -2,6 +2,7 @@ import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   sanitizeSessionMemory,
   type AgentMessage,
+  type AgentThinkingStep,
   type AppSettings,
   type ConnectorConfig,
   type LintReport,
@@ -810,9 +811,10 @@ export async function searchOnlineResources(params: {
   query: string;
   orientation?: "landscape" | "portrait";
   limit?: number;
+  searchMode?: "stock_broll" | "named_subject" | "auto";
   pexelsKey?: string;
   pixabayKey?: string;
-}): Promise<{ ok: boolean; query: string; kind: string; candidates: ResourceCandidate[] }> {
+}): Promise<{ ok: boolean; query: string; kind: string; searchMode?: string; candidates: ResourceCandidate[] }> {
   return postJson("/api/resources/search", params);
 }
 
@@ -905,6 +907,106 @@ export function sanitizeMessagesForStorage(messages: AgentMessage[]): AgentMessa
 
 function projectStorageKey(prefix: string, projectDir: string): string {
   return `openvideo.${prefix}.${projectDir}`;
+}
+
+export interface ActiveRunSnapshot {
+  prompt: string;
+  startedAt: number;
+  steps: AgentThinkingStep[];
+  reasoning?: string;
+}
+
+export function saveActiveRunSnapshot(
+  projectDir: string | null | undefined,
+  snapshot: ActiveRunSnapshot | null
+): void {
+  if (!projectDir) return;
+  try {
+    const key = projectStorageKey("activeRun", projectDir);
+    if (!snapshot) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          prompt: snapshot.prompt,
+          startedAt: snapshot.startedAt,
+          steps: (snapshot.steps ?? []).slice(-24),
+          reasoning: snapshot.reasoning ? snapshot.reasoning.slice(-1600) : undefined,
+        })
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadActiveRunSnapshot(
+  projectDir: string | null | undefined
+): ActiveRunSnapshot | null {
+  if (!projectDir) return null;
+  try {
+    const raw = localStorage.getItem(projectStorageKey("activeRun", projectDir));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveRunSnapshot> | null;
+    if (!parsed || typeof parsed.prompt !== "string" || !parsed.prompt.trim()) return null;
+    return {
+      prompt: parsed.prompt,
+      startedAt: Number(parsed.startedAt) || Date.now(),
+      steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+      reasoning: typeof parsed.reasoning === "string" ? parsed.reasoning : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reconcile persisted chat messages on project load/hydration:
+ * If a previous generation was cut off mid-flight (page reload, HMR, crash) leaving either an
+ * unresolved activeRun snapshot or a dangling trailing user turn with no assistant response,
+ * append a clean `run_status: "interrupted"` notice so the user sees what happened and can retry.
+ */
+export function reconcileInterruptedMessages(
+  messages: AgentMessage[],
+  activeRun: ActiveRunSnapshot | null
+): AgentMessage[] {
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length === 0 && !activeRun) return list;
+
+  const last = list[list.length - 1];
+  // Already reconciled or has an assistant reply and no activeRun matching a newer turn
+  if (last && last.role !== "user") {
+    return list;
+  }
+
+  const promptText = (activeRun?.prompt || last?.content || "").trim();
+  if (!promptText) return list;
+
+  const startedAt = activeRun?.startedAt ?? last?.timestamp ?? Date.now();
+  const normalizedSteps: AgentThinkingStep[] = (activeRun?.steps ?? []).map((s) =>
+    s.status === "running" ? { ...s, status: "error" as const } : s
+  );
+
+  const interruptedNotice: AgentMessage = {
+    id: `m-interrupted-${startedAt}`,
+    role: "assistant",
+    content: "",
+    timestamp: Date.now(),
+    run_status: "interrupted",
+    retry_prompt: promptText,
+    ...(normalizedSteps.length > 0 || activeRun?.reasoning
+      ? {
+          thinking: {
+            durationMs: Math.max(100, Date.now() - startedAt),
+            steps: normalizedSteps,
+            reasoning: activeRun?.reasoning || undefined,
+          },
+        }
+      : {}),
+  };
+
+  return [...list, interruptedNotice];
 }
 
 export async function loadProjectWorkspaceState(

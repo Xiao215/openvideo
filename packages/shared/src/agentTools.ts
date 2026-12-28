@@ -1245,6 +1245,10 @@ export async function executeDirectorTool(
                 o.orientation === "portrait" || o.orientation === "landscape"
                   ? (o.orientation as "landscape" | "portrait")
                   : undefined,
+              search_mode:
+                o.search_mode === "named_subject" || o.search_mode === "stock_broll"
+                  ? (o.search_mode as "stock_broll" | "named_subject")
+                  : undefined,
             };
           })
           .filter((t) => t.query.length > 0)

@@ -149,6 +149,7 @@ interface AgentPanelProps {
   connectors: ConnectorConfig[];
   onOpenConnectors: (tab: "gdrive" | "gmail" | "mcp") => void;
   onApproveProposal: (messageId: string, executionPrompt: string) => void;
+  onRetryPrompt?: (messageId: string, prompt: string) => void;
   onCancelCurrent: () => void;
   onRemoveQueued: (id: string) => void;
   onVisualIndex: () => Promise<void>;
@@ -351,6 +352,7 @@ export const AgentPanel = memo(function AgentPanel({
   onClearChat,
   connectors,
   onOpenConnectors,
+  onRetryPrompt,
   onCancelCurrent,
   onRemoveQueued,
   onVisualIndex,
@@ -1364,13 +1366,40 @@ export const AgentPanel = memo(function AgentPanel({
                   ))}
                 </div>
               )}
-              <div className="chat-msg-text">
-                {m.role === "assistant" ? (
-                  <ChatMarkdown content={m.content} />
-                ) : (
-                  <span style={{ whiteSpace: "pre-wrap" }}>{m.content}</span>
-                )}
-              </div>
+              {m.content.trim().length > 0 && (
+                <div className="chat-msg-text">
+                  {m.role === "assistant" ? (
+                    <ChatMarkdown content={m.content} />
+                  ) : (
+                    <span style={{ whiteSpace: "pre-wrap" }}>{m.content}</span>
+                  )}
+                </div>
+              )}
+              {m.role === "assistant" && m.run_status && (
+                <div
+                  className={`chat-run-status-row ${m.run_status}`}
+                  data-testid={`agent-run-status-${m.run_status}`}
+                >
+                  <span className="chat-run-status-label">
+                    {m.run_status === "cancelled"
+                      ? "Generation cancelled"
+                      : "Generation interrupted"}
+                  </span>
+                  {m.retry_prompt && onRetryPrompt && (
+                    <button
+                      type="button"
+                      className="chat-run-retry-icon-btn"
+                      disabled={busy}
+                      onClick={() => onRetryPrompt(m.id, m.retry_prompt!)}
+                      title="Retry"
+                      aria-label="Retry generation"
+                      data-testid="agent-retry-btn"
+                    >
+                      <RotateCcw size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
               {m.steps && m.steps.length > 0 && (
                 <div className="chat-steps">
                   {m.steps.map((s, idx) => (

@@ -2823,6 +2823,7 @@ const server = http.createServer(async (req, res) => {
         query: body.query || "",
         orientation: body.orientation || "landscape",
         limit: body.limit || 6,
+        searchMode: body.searchMode || "auto",
         pexelsKey: body.pexelsKey || "",
         pixabayKey: body.pixabayKey || "",
       });

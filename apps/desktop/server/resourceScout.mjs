@@ -581,15 +581,157 @@ async function searchPixabay(query, kind, apiKey, limit = 6) {
   }
 }
 
-async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
+const NAMED_SUBJECT_MEDIA_HINT_RE =
+  /\b(gameplay|cutscene|trailer|walkthrough|showcase|playthrough|boss|quest|ost|soundtrack|anime|movie|film|tv\s*show|series|episode|character|keynote|demo|official\s*(?:trailer|video|teaser|pv|mv)|concert|interview|speech|documentary|archive|footage\s+of|scene\s+from)\b/i;
+
+const GENERIC_STOCK_ADJECTIVES = new Set([
+  "aerial",
+  "ambient",
+  "autumn",
+  "background",
+  "beach",
+  "beautiful",
+  "blue",
+  "broll",
+  "calm",
+  "chill",
+  "cinematic",
+  "city",
+  "cityscape",
+  "clouds",
+  "coastal",
+  "coffee",
+  "dark",
+  "dawn",
+  "desert",
+  "dramatic",
+  "drone",
+  "dusk",
+  "epic",
+  "evening",
+  "fast",
+  "fire",
+  "flow",
+  "forest",
+  "golden",
+  "green",
+  "happy",
+  "harbor",
+  "high",
+  "instrumental",
+  "lake",
+  "landscape",
+  "light",
+  "lo-fi",
+  "lofi",
+  "minimal",
+  "misty",
+  "modern",
+  "morning",
+  "mountain",
+  "mountains",
+  "music",
+  "nature",
+  "neon",
+  "night",
+  "ocean",
+  "office",
+  "peaceful",
+  "people",
+  "piano",
+  "rain",
+  "relaxing",
+  "river",
+  "road",
+  "rock",
+  "sea",
+  "sky",
+  "skyline",
+  "slow",
+  "snow",
+  "soft",
+  "sound",
+  "spring",
+  "stock",
+  "street",
+  "summer",
+  "sunrise",
+  "sunset",
+  "tech",
+  "technology",
+  "timelapse",
+  "traffic",
+  "travel",
+  "trees",
+  "upbeat",
+  "urban",
+  "valley",
+  "video",
+  "warm",
+  "water",
+  "waterfall",
+  "waves",
+  "wind",
+  "winter",
+  "woods",
+  "working",
+]);
+
+/**
+ * Determine whether a resource search targets a specific named subject (game, film, anime,
+ * product, landmark, event, public figure) vs. generic stock B-roll / mood music.
+ */
+export function inferResourceSearchMode(query, kind = "video", explicitMode = "auto") {
+  if (explicitMode === "named_subject" || explicitMode === "stock_broll") {
+    return explicitMode;
+  }
+  const q = String(query || "").trim();
+  if (!q || kind === "audio_sfx") return "stock_broll";
+  if (NAMED_SUBJECT_MEDIA_HINT_RE.test(q)) return "named_subject";
+
+  // Non-generic capitalized proper-noun tokens (e.g. "Genshin Impact Liyue", "Kyoto Fushimi Inari", "Apollo 11")
+  const words = q.split(/\s+/).filter(Boolean);
+  let properCount = 0;
+  for (const w of words) {
+    const clean = w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+    if (clean.length < 2) continue;
+    const isCapitalized = /^[A-Z][a-z0-9'-]+$/.test(clean) || /^[A-Z0-9]{2,}$/.test(clean);
+    if (isCapitalized && !GENERIC_STOCK_ADJECTIVES.has(clean.toLowerCase()) && !/^(4K|8K|HD|UHD|BGM|SFX|POV|DJI)$/.test(clean)) {
+      properCount++;
+    }
+  }
+  if (properCount >= 2) return "named_subject";
+
+  // Also catch lowercase multi-word non-stock entity terms (e.g. "genshin liyue") where most tokens aren't generic stock vocabulary
+  if (kind === "video" && words.length >= 2) {
+    const nonGeneric = words
+      .map((w) => w.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, ""))
+      .filter((w) => w.length >= 3 && !GENERIC_STOCK_ADJECTIVES.has(w) && !/^(the|and|for|with|from|into|of|in|on|at|to|4k|hd|clip|clips|footage|roll|scene|scenes|view|shot|shots)$/.test(w));
+    if (nonGeneric.length >= 2 && nonGeneric.length >= Math.ceil(words.length * 0.6)) {
+      return "named_subject";
+    }
+  }
+
+  return "stock_broll";
+}
+
+async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stock_broll") {
+  const isNamedSubject = searchMode === "named_subject";
   const runSearch = async (qStr) => {
-    const suffix =
-      kind === "audio_bgm"
-        ? "no copyright music"
-        : kind === "audio_sfx"
-        ? "sound effect"
-        : "4k cinematic b roll";
-    const searchExpr = `ytsearch${Math.min(12, limit + 6)}:${qStr} ${suffix}`;
+    let suffix = "";
+    if (kind === "audio_bgm") {
+      // Never inject "no copyright music" into named soundtrack/OST queries
+      suffix =
+        isNamedSubject || /\b(ost|soundtrack|theme|score|orchestra|symphony)\b/i.test(qStr)
+          ? ""
+          : "no copyright music";
+    } else if (kind === "audio_sfx") {
+      suffix = "sound effect";
+    } else if (!isNamedSubject) {
+      suffix = "4k cinematic b roll";
+    }
+    const finalQuery = suffix ? `${qStr} ${suffix}` : qStr;
+    const searchExpr = `ytsearch${Math.min(14, limit + 8)}:${finalQuery}`;
     const { stdout } = await execFileAsync(
       "yt-dlp",
       ["--dump-single-json", "--flat-playlist", "--no-warnings", "--", searchExpr],
@@ -597,7 +739,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     );
     const parsed = JSON.parse(stdout);
     const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
-    const maxDur = kind === "audio_sfx" ? 90 : 1200;
+    const maxDur = kind === "audio_sfx" ? 90 : isNamedSubject ? 2400 : 1200;
     const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
     const watermarkedRe =
       /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|criticalpast|british\s*path[eé]|ap\s*archive|reuters\s*archive|periscopefilm|motionelements|footage\s*island|\bb[\s-]?roll\s*[-:]|watermark\s*preview|preview\s*only|promo\s*video/i;
@@ -605,11 +747,49 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const qTokens = String(qStr || "")
       .toLowerCase()
       .split(/[^a-z0-9\u4e00-\u9fff]+/)
-      .filter((t) => t.length >= 3 && !["the", "and", "for", "with", "from", "drone", "aerial", "video", "clip", "footage", "cinematic", "broll", "roll"].includes(t));
+      .filter(
+        (t) =>
+          t.length >= 3 &&
+          ![
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "drone",
+            "aerial",
+            "video",
+            "clip",
+            "clips",
+            "footage",
+            "cinematic",
+            "broll",
+            "roll",
+            "official",
+            "trailer",
+            "cutscene",
+            "gameplay",
+            "showcase",
+            "walkthrough",
+            "no",
+            "commentary",
+            "scene",
+            "scenes",
+            "story",
+            "quest",
+            "music",
+            "ost",
+            "soundtrack",
+            "theme",
+            "instrumental",
+          ].includes(t)
+      );
     const listicleNoiseRe =
-      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|podcast|interview|unboxing|shorts?\b/i;
+      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|shorts?\b/i;
     const pureBrollRe =
       /\b(?:drone|aerial|b[\s-]?roll|ambient|timelapse|time[\s-]?lapse|scenic|flyover|flying\s+over|4k|8k|cinematic|stock\s+video|relaxing)\b/i;
+    const cleanSubjectMediaRe =
+      /\b(?:cutscene|trailer|teaser|showcase|gameplay|scenery|cinematic|no\s*commentary|official|ost|theme|4k|60fps|hd|movie|all\s*cutscenes)\b/i;
 
     const filtered = entries.filter((e) => {
       if (!e || !e.id) return false;
@@ -619,23 +799,42 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
       const metaStr = `${e.title || ""} ${e.uploader || ""} ${e.channel || ""}`;
       if (watermarkedRe.test(metaStr)) return false;
       if (/\b24\/7\b|\blive\s*(?:radio|stream)\b/i.test(metaStr)) return false;
+      // For named subjects, reject entries whose title/channel share ZERO core entity tokens
+      if (isNamedSubject && qTokens.length > 0) {
+        const lowerMeta = metaStr.toLowerCase();
+        const hits = qTokens.filter((tok) => lowerMeta.includes(tok)).length;
+        if (hits === 0) return false;
+      }
       return true;
     });
 
-    if (kind === "video") {
+    if (kind === "video" || isNamedSubject) {
       filtered.sort((a, b) => {
         const scoreEntry = (e) => {
           const title = String(e.title || "").toLowerCase();
           const meta = `${title} ${String(e.uploader || e.channel || "").toLowerCase()}`;
           let sc = 0;
+          let matchedTokens = 0;
           for (const tok of qTokens) {
-            if (meta.includes(tok)) sc += 30;
+            if (meta.includes(tok)) {
+              sc += isNamedSubject ? 45 : 30;
+              matchedTokens++;
+            }
           }
-          if (pureBrollRe.test(title)) sc += 22;
-          if (listicleNoiseRe.test(title)) sc -= 42;
+          if (isNamedSubject && qTokens.length >= 2 && matchedTokens >= Math.min(2, qTokens.length)) {
+            sc += 35;
+          }
+          if (isNamedSubject) {
+            if (cleanSubjectMediaRe.test(title)) sc += 20;
+            // Penalize unrelated real-world stock/drone clips on named-subject queries
+            if (/\b(stock\s*footage|royalty\s*free|dji\s*phantom|mavic)\b/i.test(title)) sc -= 35;
+          } else {
+            if (pureBrollRe.test(title)) sc += 22;
+          }
+          if (listicleNoiseRe.test(title)) sc -= 45;
           const dur = Number(e.duration) || 0;
-          if (dur >= 12 && dur <= 240) sc += 12;
-          else if (dur > 480) sc -= 12;
+          if (dur >= 12 && dur <= 300) sc += 12;
+          else if (dur > 900) sc -= 14;
           return sc;
         };
         return scoreEntry(b) - scoreEntry(a);
@@ -651,7 +850,15 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
           (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
           `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`;
         const isAudio = kind === "audio_bgm" || kind === "audio_sfx";
-        const clipStartSec = !isAudio && dur > 30 ? 4 : !isAudio && dur > 20 ? 2 : 0;
+        const clipStartSec = isAudio
+          ? 0
+          : isNamedSubject && dur > 50
+          ? Math.min(14, Math.floor(dur * 0.12))
+          : dur > 30
+          ? 5
+          : dur > 20
+          ? 2
+          : 0;
         const clipEndSec = isAudio
           ? dur > 90
             ? 60
@@ -672,7 +879,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
           pageUrl: ytUrl,
           clipStartSec,
           clipEndSec,
-          tags: [isAudio ? "bgm" : "broll", "youtube"],
+          tags: [isAudio ? "bgm" : isNamedSubject ? "subject" : "broll", "youtube"],
         };
       });
   };
@@ -692,18 +899,21 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
 
 /**
  * Multi-provider online resource search (zero API keys required; automatically boosts with Pexels/Pixabay if configured).
+ * Routes named-subject queries to entity-capable providers (YouTube / Wikipedia / Wikimedia) instead of generic stock!
  */
 export async function searchOnlineResources({
   kind = "video",
   query = "",
   orientation = "landscape",
   limit = 6,
+  searchMode = "auto",
   pexelsKey = "",
   pixabayKey = "",
 }) {
   const q = String(query || "").trim();
-  if (!q) return { query: "", kind, candidates: [] };
+  if (!q) return { query: "", kind, searchMode: "stock_broll", candidates: [] };
   const cap = Math.max(2, Math.min(12, Number(limit) || 6));
+  const resolvedMode = inferResourceSearchMode(q, kind, searchMode);
 
   const wantsSpace =
     /space|earth|planet|nasa|rocket|orbit|galaxy|cosmos|satellite|moon|mars|jupiter|ganymede|mercury|saturn|europa|io|callisto|crater|nebula|solar\s*system|astronomy|hubble|james\s*webb|galileo|juno|太空|宇宙|地球|火箭|星球|木卫|木星|水星|撞击坑|星云|太阳系/i.test(
@@ -712,32 +922,54 @@ export async function searchOnlineResources({
 
   let batches = [];
   if (kind === "audio_bgm" || kind === "audio") {
-    batches = await Promise.all([
-      searchOpenverseAudio(q, false, Math.ceil(cap * 0.6)),
-      searchYouTubeWithYtDlp(q, "audio_bgm", Math.ceil(cap * 0.6)),
-    ]);
+    batches =
+      resolvedMode === "named_subject"
+        ? await Promise.all([
+            searchYouTubeWithYtDlp(q, "audio_bgm", cap, "named_subject"),
+            searchOpenverseAudio(q, false, Math.max(2, Math.floor(cap * 0.4))),
+          ])
+        : await Promise.all([
+            searchOpenverseAudio(q, false, Math.ceil(cap * 0.6)),
+            searchYouTubeWithYtDlp(q, "audio_bgm", Math.ceil(cap * 0.6), "stock_broll"),
+          ]);
   } else if (kind === "audio_sfx") {
     batches = await Promise.all([
       searchOpenverseAudio(q, true, cap),
-      searchYouTubeWithYtDlp(q, "audio_sfx", Math.max(2, Math.floor(cap / 2))),
+      searchYouTubeWithYtDlp(q, "audio_sfx", Math.max(2, Math.floor(cap / 2)), "stock_broll"),
     ]);
   } else if (kind === "photo") {
+    if (resolvedMode === "named_subject") {
+      batches = await Promise.all([
+        wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
+        searchWikipediaPageImages(q, Math.ceil(cap * 0.7)),
+        searchWikimediaImages(q, Math.ceil(cap * 0.6)),
+        searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
+        searchFlickrPublicPhotos(q, Math.ceil(cap * 0.5)),
+      ]);
+    } else {
+      batches = await Promise.all([
+        wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
+        searchWikipediaPageImages(q, Math.ceil(cap * 0.6)),
+        searchFlickrPublicPhotos(q, Math.ceil(cap * 0.6)),
+        searchWikimediaImages(q, Math.ceil(cap * 0.6)),
+        searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
+        searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
+        searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
+      ]);
+    }
+  } else if (resolvedMode === "named_subject") {
+    // Named-subject video: skip generic stock agencies (Pexels/Pixabay) so authentic subject footage is never crowded out
     batches = await Promise.all([
-      wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
-      searchWikipediaPageImages(q, Math.ceil(cap * 0.6)),
-      searchFlickrPublicPhotos(q, Math.ceil(cap * 0.6)),
-      searchWikimediaImages(q, Math.ceil(cap * 0.6)),
-      searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
-      searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
-      searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
+      wantsSpace ? searchNasaVideos(q, 4) : Promise.resolve([]),
+      searchYouTubeWithYtDlp(q, "video", cap, "named_subject"),
     ]);
   } else {
-    // video B-roll
+    // Generic scenic/lifestyle video B-roll
     batches = await Promise.all([
       wantsSpace ? searchNasaVideos(q, 4) : Promise.resolve([]),
       searchPexels(q, "video", orientation, pexelsKey, Math.ceil(cap * 0.5)),
       searchPixabay(q, "video", pixabayKey, Math.ceil(cap * 0.5)),
-      searchYouTubeWithYtDlp(q, "video", cap),
+      searchYouTubeWithYtDlp(q, "video", cap, "stock_broll"),
     ]);
   }
 
@@ -756,7 +988,7 @@ export async function searchOnlineResources({
     if (merged.length >= cap) break;
   }
 
-  return { query: q, kind, candidates: merged };
+  return { query: q, kind, searchMode: resolvedMode, candidates: merged };
 }
 
 // ── Media Probing, Keyframe Extraction & Project Registration ────────────────

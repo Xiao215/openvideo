@@ -1171,7 +1171,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "scout_online_media",
         description:
-          "Search and import verified royalty-free stock video B-roll, archival photos, background music (BGM), or sound effects (SFX) into the Media Bin when the user asks for media that isn't in their local project yet. Returns newly imported asset_ids you can immediately place on the timeline.",
+          "Search and import online video clips, archival/reference photos, background music (BGM), or sound effects (SFX) into the Media Bin when the user asks for media that isn't in their local project yet. Supports BOTH generic scenic B-roll (search_mode='stock_broll') AND specific named subjects such as games, films, shows, software/products, landmarks, or historical events (search_mode='named_subject'). NEVER replace a specific named subject with unrelated generic stock proxies — keep the exact subject name verbatim in query and set search_mode='named_subject'. Returns newly imported asset_ids you can immediately place on the timeline.",
         parameters: {
           type: "object",
           properties: {
@@ -1181,9 +1181,19 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 type: "object",
                 properties: {
                   kind: { type: "string", enum: ["audio_bgm", "audio_sfx", "video", "photo"] },
-                  query: { type: "string", description: "Concise English search keywords." },
-                  role: { type: "string", description: "How this asset will be used in the cut." },
+                  query: {
+                    type: "string",
+                    description:
+                      "Concise search keywords preserving exact named subjects/proper nouns verbatim when searching specific works, places, or products (e.g. '<Title> <Location> gameplay cutscene' or '<Product> official demo', never generic stock substitutes).",
+                  },
+                  role: { type: "string", description: "How this asset will be used in the cut (include the exact subject name)." },
                   orientation: { type: "string", enum: ["landscape", "portrait"] },
+                  search_mode: {
+                    type: "string",
+                    enum: ["stock_broll", "named_subject"],
+                    description:
+                      "Use 'named_subject' for any specific named game, film, anime, show, product, landmark, person, or event; use 'stock_broll' only for generic scenery, lifestyle, or mood footage.",
+                  },
                 },
                 required: ["kind", "query", "role"],
               },

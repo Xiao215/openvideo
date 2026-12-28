@@ -747,4 +747,8 @@ export interface AgentMessage {
   highlights?: HighlightCandidate[];
   sourced_resources?: SourcedResourceSummary[];
   resource_picker?: ResourcePickerPayload;
+  /** Set when an assistant generation was explicitly cancelled or interrupted mid-flight (e.g. reload/disconnect). */
+  run_status?: "cancelled" | "interrupted";
+  /** Original user prompt attached to a cancelled/interrupted notice so one-click Retry re-runs cleanly. */
+  retry_prompt?: string;
 }
