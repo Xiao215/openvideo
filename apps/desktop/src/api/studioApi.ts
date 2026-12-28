@@ -104,6 +104,8 @@ export interface ProjectSummary {
   projectDir: string;
   assetCount: number;
   clipCount?: number;
+  overlayCount?: number;
+  hasPoster?: boolean;
   durationSec?: number;
   width?: number;
   height?: number;
@@ -1029,16 +1031,38 @@ export async function saveProjectWorkspaceState(
   }
 }
 
-export async function saveProjectPoster(projectDir: string, dataUrl: string): Promise<void> {
-  if (!projectDir || !dataUrl) return;
+export async function saveProjectPoster(
+  projectDir: string,
+  dataUrl: string
+): Promise<string | null> {
+  if (!projectDir || !dataUrl) return null;
   try {
     if (isTauri()) {
-      await invoke("save_project_poster", { projectDir, dataUrl });
-    } else {
-      await postJson("/api/project/poster", { projectDir, dataUrl });
+      return await invoke<string>("save_project_poster", { projectDir, dataUrl });
     }
+    const res = await postJson<{ ok: boolean; thumbPath?: string }>("/api/project/poster", {
+      projectDir,
+      dataUrl,
+    });
+    return res.thumbPath || null;
   } catch {
     // non-fatal: gallery falls back gracefully if poster save fails
+    return null;
+  }
+}
+
+export async function discardEmptyProject(projectDir: string): Promise<boolean> {
+  if (!projectDir) return false;
+  try {
+    if (isTauri()) {
+      return await invoke<boolean>("discard_empty_project", { projectDir });
+    }
+    const res = await postJson<{ ok: boolean; discarded?: boolean }>("/api/project/discard-if-empty", {
+      projectDir,
+    });
+    return Boolean(res.discarded);
+  } catch {
+    return false;
   }
 }
 

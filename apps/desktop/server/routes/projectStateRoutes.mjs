@@ -190,6 +190,67 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     return true;
   }
 
+  if (req.method === "POST" && pathname === "/api/project/discard-if-empty") {
+    const body = await readJsonBody(req);
+    const rawDir = String(body.projectDir || "").trim();
+    if (!rawDir) {
+      sendJson(res, 400, { error: "Missing projectDir" }, req);
+      return true;
+    }
+    if (!isAllowedProjectDir(rawDir, true)) {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
+    const safeDir = resolveRealPathSafe(rawDir);
+    const discarded = await withProjectLock(safeDir, async () => {
+      const pfile = path.join(safeDir, "project.json");
+      if (!fs.existsSync(pfile)) return false;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const name = String(parsed?.name || "").trim();
+        if (name && name !== "Untitled Cut") return false;
+        if (Array.isArray(parsed?.assets) && parsed.assets.length > 0) return false;
+        if (parsed?.story_plan) return false;
+        if (parsed?.pending_diff && Array.isArray(parsed.pending_diff.hunks) && parsed.pending_diff.hunks.length > 0) {
+          return false;
+        }
+        const branches = parsed?.branches && typeof parsed.branches === "object"
+          ? Object.values(parsed.branches)
+          : [];
+        for (const tl of branches) {
+          if (!tl || typeof tl !== "object") continue;
+          if (Array.isArray(tl.video_clips) && tl.video_clips.length > 0) return false;
+          if (Array.isArray(tl.audio_clips) && tl.audio_clips.length > 0) return false;
+          if (Array.isArray(tl.overlays) && tl.overlays.length > 0) return false;
+          if (Array.isArray(tl.markers) && tl.markers.length > 0) return false;
+        }
+        const chatPath = path.join(safeDir, "chat_history.json");
+        if (fs.existsSync(chatPath)) {
+          try {
+            const chat = JSON.parse(fs.readFileSync(chatPath, "utf8"));
+            if (Array.isArray(chat) && chat.length > 0) return false;
+          } catch {
+            // unreadable chat file — treat as empty
+          }
+        }
+        const memPath = path.join(safeDir, "OPENVIDEO.md");
+        if (fs.existsSync(memPath)) {
+          try {
+            if (fs.readFileSync(memPath, "utf8").trim().length > 0) return false;
+          } catch {
+            // ignore
+          }
+        }
+        fs.rmSync(safeDir, { recursive: true, force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    sendJson(res, 200, { ok: true, discarded }, req);
+    return true;
+  }
+
   if (req.method === "POST" && pathname === "/api/project/rename") {
     const body = await readJsonBody(req);
     const rawDir = String(body.projectDir || "").trim();

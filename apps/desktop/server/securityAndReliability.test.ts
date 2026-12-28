@@ -2209,4 +2209,61 @@ describe("Security & Reliability Backend Suite", () => {
     });
     expect(badFormatRes.status).toBe(400);
   });
+
+  it("POST /api/project/discard-if-empty removes untouched empty drafts and preserves non-empty projects", async () => {
+    const emptyProjDir = path.join(tmpRoot, `empty_draft_${Date.now()}.vproj`);
+    fs.mkdirSync(path.join(emptyProjDir, "uploads"), { recursive: true });
+    writeJsonAtomic(path.join(emptyProjDir, "project.json"), {
+      version: 1,
+      id: "proj_empty",
+      name: "Untitled Cut",
+      root_dir: path.join(emptyProjDir, "uploads"),
+      project_dir: emptyProjDir,
+      assets: [],
+      branches: {
+        main: {
+          id: "tl-main",
+          name: "main",
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [],
+          markers: [],
+        },
+      },
+      active_branch: "main",
+      story_plan: null,
+      pending_diff: null,
+    });
+    const discardEmpty = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/discard-if-empty",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ projectDir: emptyProjDir }),
+    });
+    expect(discardEmpty.status).toBe(200);
+    expect(JSON.parse(discardEmpty.body.toString("utf8")).discarded).toBe(true);
+    expect(fs.existsSync(emptyProjDir)).toBe(false);
+
+    // Non-empty project (custom name "Security Test") must NEVER be discarded
+    const keepNamed = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/discard-if-empty",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ projectDir: sampleProjectDir }),
+    });
+    expect(keepNamed.status).toBe(200);
+    expect(JSON.parse(keepNamed.body.toString("utf8")).discarded).toBe(false);
+    expect(fs.existsSync(sampleProjectDir)).toBe(true);
+  });
 });

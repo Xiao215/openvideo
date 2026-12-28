@@ -986,12 +986,20 @@ function listAvailableProjects() {
         } catch {
           posterMtimeMs = 0;
         }
+        const reviewFramesDir = path.join(pdir, "review_frames");
+        let reviewDirMtimeMs = 0;
+        try {
+          reviewDirMtimeMs = fs.statSync(reviewFramesDir).mtimeMs;
+        } catch {
+          reviewDirMtimeMs = 0;
+        }
         const cached = projectMetaCache.get(pfile);
         if (
           cached &&
           cached.mtimeMs === st.mtimeMs &&
           cached.size === st.size &&
-          cached.posterMtimeMs === posterMtimeMs
+          cached.posterMtimeMs === posterMtimeMs &&
+          cached.reviewDirMtimeMs === reviewDirMtimeMs
         ) {
           found.push(cached.summary);
           continue;
@@ -1029,7 +1037,8 @@ function listAvailableProjects() {
           if (!candidate || typeof candidate !== "string") return null;
           return fs.existsSync(candidate) ? candidate : null;
         };
-        let thumbPath = posterMtimeMs > 0 ? posterPath : null;
+        const hasPoster = posterMtimeMs > 0;
+        let thumbPath = hasPoster ? posterPath : null;
         if (!thumbPath) {
           for (const c of [...v1Sorted, ...vOtherSorted]) {
             const a = assetMap.get(c?.asset_id);
@@ -1038,6 +1047,28 @@ function listAvailableProjects() {
               thumbPath = hit;
               break;
             }
+          }
+        }
+        // For pure-motion projects that haven't saved thumbs/poster.jpg yet, reuse a rendered
+        // frame from review_frames/ if present (preferring frame _1 over _0 fade-in).
+        if (!thumbPath && overlays.length > 0 && reviewDirMtimeMs > 0) {
+          try {
+            const frames = fs
+              .readdirSync(reviewFramesDir)
+              .filter((f) => /\.(?:jpe?g|png)$/i.test(f))
+              .map((f) => {
+                const full = path.join(reviewFramesDir, f);
+                const fst = fs.statSync(full);
+                return fst.isFile() && fst.size > 0 ? { name: f, full, mtimeMs: fst.mtimeMs } : null;
+              })
+              .filter(Boolean)
+              .sort((a, b) => b.mtimeMs - a.mtimeMs);
+            if (frames.length > 0) {
+              const midFrame = frames.find((f) => /_[12]\.(?:jpe?g|png)$/i.test(f.name));
+              thumbPath = (midFrame || frames[0]).full;
+            }
+          } catch {
+            // ignore review_frames read errors
           }
         }
         // Only fall back to an unused bin asset when the timeline is completely empty
@@ -1059,7 +1090,7 @@ function listAvailableProjects() {
             thumbPath = resolveValidThumb(picked.thumb_path) || resolveValidThumb(picked.keyframes?.[0]?.thumb_path);
           }
         }
-        let thumbUpdatedAt = posterMtimeMs > 0 && thumbPath === posterPath ? Math.round(posterMtimeMs) : undefined;
+        let thumbUpdatedAt = hasPoster && thumbPath === posterPath ? Math.round(posterMtimeMs) : undefined;
         if (!thumbUpdatedAt && thumbPath) {
           try {
             thumbUpdatedAt = Math.round(fs.statSync(thumbPath).mtimeMs);
@@ -1072,6 +1103,8 @@ function listAvailableProjects() {
           projectDir: pdir,
           assetCount: assets.length,
           clipCount: vClips.length,
+          overlayCount: overlays.length,
+          hasPoster,
           durationSec: Math.round(durationSec * 10) / 10,
           width: Number(tl?.width) || 1920,
           height: Number(tl?.height) || 1080,
@@ -1081,7 +1114,13 @@ function listAvailableProjects() {
           thumbPath,
           ...(thumbUpdatedAt ? { thumbUpdatedAt } : {}),
         };
-        projectMetaCache.set(pfile, { mtimeMs: st.mtimeMs, size: st.size, posterMtimeMs, summary });
+        projectMetaCache.set(pfile, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          posterMtimeMs,
+          reviewDirMtimeMs,
+          summary,
+        });
         found.push(summary);
       } catch {
         // skip unreadable or missing project.json

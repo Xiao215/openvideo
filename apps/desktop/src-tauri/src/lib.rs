@@ -31,6 +31,8 @@ struct ProjectSummary {
     project_dir: String,
     asset_count: usize,
     clip_count: usize,
+    overlay_count: usize,
+    has_poster: bool,
     duration_sec: f64,
     width: u32,
     height: u32,
@@ -257,10 +259,15 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
             let mut height: u32 = 1080;
             let mut fps: u32 = 30;
             let poster_path = pdir.join("thumbs").join("poster.jpg");
-            let mut thumb_path: Option<String> = fs::metadata(&poster_path)
+            let has_poster = fs::metadata(&poster_path)
                 .ok()
-                .filter(|m| m.is_file() && m.len() > 0)
-                .map(|_| poster_path.to_string_lossy().to_string());
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            let mut thumb_path: Option<String> = if has_poster {
+                Some(poster_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
 
             if let Some(tl) = tl {
                 clip_count = tl.video_clips.len();
@@ -320,6 +327,56 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                     }
                 }
             }
+            // For pure-motion projects that haven't saved thumbs/poster.jpg yet, reuse a rendered
+            // frame from review_frames/ if present (preferring frame _1/_2 over _0 fade-in).
+            if thumb_path.is_none() && overlay_count > 0 {
+                let review_dir = pdir.join("review_frames");
+                if let Ok(rd) = fs::read_dir(&review_dir) {
+                    let mut frames: Vec<(String, PathBuf, u128)> = rd
+                        .flatten()
+                        .filter_map(|ent| {
+                            let path = ent.path();
+                            let name = ent.file_name().to_string_lossy().to_string();
+                            let low = name.to_ascii_lowercase();
+                            if !(low.ends_with(".jpg")
+                                || low.ends_with(".jpeg")
+                                || low.ends_with(".png"))
+                            {
+                                return None;
+                            }
+                            let meta = fs::metadata(&path).ok()?;
+                            if !meta.is_file() || meta.len() == 0 {
+                                return None;
+                            }
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            Some((name, path, mtime))
+                        })
+                        .collect();
+                    frames.sort_by_key(|a| std::cmp::Reverse(a.2));
+                    if !frames.is_empty() {
+                        let preferred = frames
+                            .iter()
+                            .find(|(name, _, _)| {
+                                let low = name.to_ascii_lowercase();
+                                low.ends_with("_1.jpg")
+                                    || low.ends_with("_1.jpeg")
+                                    || low.ends_with("_1.png")
+                                    || low.ends_with("_2.jpg")
+                                    || low.ends_with("_2.jpeg")
+                                    || low.ends_with("_2.png")
+                            })
+                            .or_else(|| frames.first());
+                        if let Some((_, p, _)) = preferred {
+                            thumb_path = Some(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
             // Only fall back to an unused bin asset when the timeline has neither video clips
             // nor motion/title overlays. Never show an unused/pasted screenshot as the poster
             // for a pure-motion project.
@@ -372,6 +429,8 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                 project_dir: pdir.to_string_lossy().to_string(),
                 asset_count: proj.assets.len(),
                 clip_count,
+                overlay_count,
+                has_poster,
                 duration_sec: (duration_sec * 10.0).round() / 10.0,
                 width,
                 height,
@@ -2174,6 +2233,59 @@ async fn save_project_poster(project_dir: String, data_url: String) -> Result<St
     tauri::async_runtime::spawn_blocking(move || save_project_poster_blocking(project_dir, data_url))
         .await
         .map_err(|e| format!("Save project poster task failed: {e}"))?
+}
+
+fn discard_empty_project_blocking(project_dir: String) -> Result<bool, String> {
+    let safe_dir = validate_safe_project_dir(&project_dir, true)?;
+    let Ok(proj) = load_project(&safe_dir) else {
+        return Ok(false);
+    };
+    let name = proj.name.trim();
+    if !name.is_empty() && name != "Untitled Cut" {
+        return Ok(false);
+    }
+    if !proj.assets.is_empty() {
+        return Ok(false);
+    }
+    if proj.story_plan.is_some() {
+        return Ok(false);
+    }
+    if let Some(diff) = &proj.pending_diff {
+        if !diff.hunks.is_empty() {
+            return Ok(false);
+        }
+    }
+    for tl in proj.branches.values() {
+        if !tl.video_clips.is_empty()
+            || !tl.audio_clips.is_empty()
+            || !tl.overlays.is_empty()
+            || !tl.markers.is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    let chat_path = safe_dir.join("chat_history.json");
+    if let Some(chat) = read_json_optional(&chat_path) {
+        if chat.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            return Ok(false);
+        }
+    }
+    let mem_path = safe_dir.join("OPENVIDEO.md");
+    if let Ok(mem) = fs::read_to_string(&mem_path) {
+        if !mem.trim().is_empty() {
+            return Ok(false);
+        }
+    }
+    fs::remove_dir_all(&safe_dir)
+        .map_err(|e| format!("Failed removing empty project {}: {e}", safe_dir.display()))?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn discard_empty_project(project_dir: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || discard_empty_project_blocking(project_dir))
+        .await
+        .map_err(|e| format!("Discard empty project task failed: {e}"))?
 }
 
 fn normalize_path_for_check(s: &str) -> String {
@@ -4977,6 +5089,7 @@ pub fn run() {
             load_project_workspace_state,
             save_project_workspace_state,
             save_project_poster,
+            discard_empty_project,
             get_updater_status,
             check_channel_update,
             download_channel_update,
@@ -6150,6 +6263,24 @@ mod tests {
             fs::canonicalize(&saved).ok()
         );
         assert!(after[0].thumb_updated_at.is_some());
+        assert!(after[0].has_poster);
+        assert_eq!(after[0].overlay_count, 1);
+
+        // Non-empty project must NOT be discarded by discard_empty_project_blocking
+        assert!(!discard_empty_project_blocking(pdir.to_string_lossy().to_string()).unwrap());
+        assert!(pdir.exists());
+
+        // Untouched blank "Untitled Cut" project MUST be discarded
+        let empty_dir = base.join("empty_blank.vproj");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let blank_proj = Project::new(
+            "Untitled Cut".to_string(),
+            empty_dir.to_string_lossy().to_string(),
+            empty_dir.to_string_lossy().to_string(),
+        );
+        save_project(&blank_proj).unwrap();
+        assert!(discard_empty_project_blocking(empty_dir.to_string_lossy().to_string()).unwrap());
+        assert!(!empty_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

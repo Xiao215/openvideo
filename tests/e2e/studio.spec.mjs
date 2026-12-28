@@ -667,9 +667,23 @@ async function run() {
       );
       console.log("✓ Gallery search empty state ('No projects match') & Clear search restore verified");
 
-      // Throwaway project create -> return to Gallery -> Delete confirmation dialog (Cancel then Confirm)
+      // Untouched blank project is auto-discarded when returning to Gallery without adding anything
       await page.locator('[data-testid="gallery-new-project-btn"]').click();
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
+      await page.locator('[data-testid="topbar-projects-btn"]').click();
+      await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest,
+        { timeout: 10_000 }
+      );
+      console.log("✓ Untouched empty project auto-discarded on '< Projects' verified");
+
+      // Non-empty throwaway project (with a Title overlay) -> persists with rendered poster -> Delete dialog (Cancel then Confirm)
+      await page.locator('[data-testid="gallery-new-project-btn"]').click();
+      await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
+      await page.keyboard.press("t");
+      await page.waitForTimeout(300);
       await page.locator('[data-testid="topbar-projects-btn"]').click();
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
       await page.waitForFunction(
@@ -682,6 +696,7 @@ async function run() {
         .locator('[data-testid="project-gallery-card"].is-recent-active[data-project-name="Untitled Cut"]')
         .first();
       await throwawayCard.waitFor({ state: "visible", timeout: 5_000 });
+      await throwawayCard.locator(".pg-poster-img").waitFor({ state: "visible", timeout: 10_000 });
 
       const deleteDialog = page.locator('[data-testid="pg-delete-dialog"]');
       // First attempt: open menu -> Delete -> verify role="alertdialog" -> Cancel keeps card intact

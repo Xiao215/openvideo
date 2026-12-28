@@ -109,6 +109,7 @@ import {
   callMcpToolApi,
   createBlankProject,
   deleteProject,
+  discardEmptyProject,
   duplicateProject,
   exportFcpxml,
   getHealth,
@@ -172,6 +173,7 @@ import {
   type AppUpdaterController,
 } from "./utils/appUpdater";
 import { stampPinsOnImageDataUrl } from "./utils/pinStamp";
+import { isProjectCompletelyEmpty, renderTimelinePosterDataUrl } from "./utils/projectPoster";
 import {
   loadInitialSettingsFromStorage,
   readStorageWithLegacyFallback,
@@ -1198,8 +1200,14 @@ export default function App() {
   useEffect(() => {
     const pdir = project?.project_dir;
     if (!pdir || chatHydratedDirRef.current !== pdir) return;
+    if (messages.length === 0 && isProjectCompletelyEmpty(projectRef.current, messages)) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       if (chatHydratedDirRef.current === pdir) {
+        if (messages.length === 0 && isProjectCompletelyEmpty(projectRef.current, messages)) {
+          return;
+        }
         void saveProjectWorkspaceState(pdir, { messages });
       }
     }, 320);
@@ -1307,13 +1315,34 @@ export default function App() {
     });
   }
 
-  // Flush any pending debounced project save on reload/tab close so recent edits are never dropped
+  // Flush any pending debounced project save on reload/tab close (or discard untouched empty drafts)
   useEffect(() => {
     let lastKeepaliveProject: Project | null = null;
+    let lastDiscardedDir: string | null = null;
     const flushPendingOnUnload = () => {
+      const latest = projectRef.current;
+      if (latest && isProjectCompletelyEmpty(latest, messagesRef.current)) {
+        if (lastDiscardedDir !== latest.project_dir) {
+          lastDiscardedDir = latest.project_dir;
+          if (!isDesktopApp()) {
+            try {
+              void fetch("/api/project/discard-if-empty", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ projectDir: latest.project_dir }),
+                keepalive: true,
+              }).catch(() => {});
+            } catch {
+              // ignore unload fetch failures
+            }
+          } else {
+            void discardEmptyProject(latest.project_dir);
+          }
+        }
+        return;
+      }
       const saver = projectSaverRef.current;
       if (!saver?.hasPending()) return;
-      const latest = projectRef.current;
       if (!isDesktopApp() && latest && lastKeepaliveProject !== latest) {
         lastKeepaliveProject = latest;
         try {
@@ -1385,6 +1414,76 @@ export default function App() {
     if (diffPreviewMode === "before") return activeBaseTimeline;
     return materializeDiff(activeBaseTimeline, project.pending_diff, true);
   }, [activeBaseTimeline, project?.pending_diff, diffPreviewMode]);
+
+  // Keep thumbs/poster.jpg automatically synced for any edited project with visual tracks
+  useEffect(() => {
+    if (studioView !== "editor") return;
+    const pdir = project?.project_dir;
+    if (!pdir || !displayTimeline) return;
+    const hasVisualTracks =
+      displayTimeline.video_clips.length > 0 || displayTimeline.overlays.length > 0;
+    if (!hasVisualTracks) return;
+    const timer = window.setTimeout(() => {
+      if (projectRef.current?.project_dir !== pdir) return;
+      const dataUrl = previewCanvasRef.current?.capturePosterDataUrl(displayTimeline);
+      if (dataUrl) {
+        void saveProjectPoster(pdir, dataUrl);
+      }
+    }, 950);
+    return () => window.clearTimeout(timer);
+  }, [
+    studioView,
+    project?.project_dir,
+    displayTimeline?.video_clips,
+    displayTimeline?.overlays,
+    displayTimeline?.color_look,
+    displayTimeline?.lut_preset,
+  ]);
+
+  // Quietly backfill rendered posters in the Gallery for pure-motion projects that predate poster saving
+  const posterBackfillAttemptedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (studioView !== "gallery" || availableProjects.length === 0) return;
+    const targets = availableProjects.filter(
+      (p) =>
+        (p.overlayCount ?? 0) > 0 &&
+        (p.clipCount ?? 0) === 0 &&
+        !p.hasPoster &&
+        !posterBackfillAttemptedRef.current.has(p.projectDir)
+    );
+    if (targets.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const item of targets) {
+        if (cancelled) break;
+        posterBackfillAttemptedRef.current.add(item.projectDir);
+        try {
+          const loaded = await loadProject(item.projectDir);
+          if (cancelled) break;
+          const tl =
+            loaded.branches[loaded.active_branch] ?? Object.values(loaded.branches)[0] ?? null;
+          if (!tl) continue;
+          const dataUrl = renderTimelinePosterDataUrl(tl);
+          if (!dataUrl || cancelled) continue;
+          const savedPath = await saveProjectPoster(item.projectDir, dataUrl);
+          if (!savedPath || cancelled) continue;
+          const now = Date.now();
+          setAvailableProjects((prev) =>
+            prev.map((p) =>
+              p.projectDir === item.projectDir
+                ? { ...p, thumbPath: savedPath, hasPoster: true, thumbUpdatedAt: now }
+                : p
+            )
+          );
+        } catch {
+          // non-fatal: leave card fallback untouched
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [studioView, availableProjects]);
 
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
@@ -5034,7 +5133,19 @@ export default function App() {
     const seq = ++switchSeqRef.current;
     setOpeningProjectDir(dir);
     try {
-      await projectSaverRef.current?.flush();
+      const prevProj = projectRef.current;
+      const prevWasEmpty = Boolean(prevProj && isProjectCompletelyEmpty(prevProj, messagesRef.current));
+      if (prevProj && !prevWasEmpty) {
+        const prevPoster = previewCanvasRef.current?.capturePosterDataUrl();
+        if (prevPoster) {
+          void saveProjectPoster(prevProj.project_dir, prevPoster);
+        }
+        await projectSaverRef.current?.flush();
+      } else if (prevProj && prevWasEmpty) {
+        void discardEmptyProject(prevProj.project_dir).then((discarded) => {
+          if (discarded) refreshAvailableProjects();
+        });
+      }
       const loaded = await loadProject(dir);
       if (seq !== switchSeqRef.current) return;
       const normalized = normalizeProjectDetachedAudioTracks(loaded);
@@ -5057,12 +5168,24 @@ export default function App() {
   });
   const stableOpenGallery = useStableCallback(() => {
     const curProj = projectRef.current;
-    const posterDir = curProj?.project_dir;
-    const posterDataUrl = posterDir ? previewCanvasRef.current?.capturePosterDataUrl() : null;
-    const flushPromise = projectSaverRef.current?.flush() ?? Promise.resolve();
+    const isEmptyDraft = Boolean(curProj && isProjectCompletelyEmpty(curProj, messagesRef.current));
     setIsPlaying(false);
     setPlaybackRate(1);
     setStudioView("gallery");
+    if (curProj && isEmptyDraft) {
+      const emptyDir = curProj.project_dir;
+      projectRef.current = null;
+      setProject(null);
+      setLastActiveProjectDir("");
+      writeStorageKey("lastProjectDir", "");
+      void discardEmptyProject(emptyDir).finally(() => {
+        refreshAvailableProjects();
+      });
+      return;
+    }
+    const posterDir = curProj?.project_dir;
+    const posterDataUrl = posterDir ? previewCanvasRef.current?.capturePosterDataUrl() : null;
+    const flushPromise = projectSaverRef.current?.flush() ?? Promise.resolve();
     if (posterDir && posterDataUrl) {
       void Promise.all([flushPromise, saveProjectPoster(posterDir, posterDataUrl)]).then(() => {
         refreshAvailableProjects();
