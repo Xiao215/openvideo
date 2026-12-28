@@ -1,3 +1,4 @@
+import { coerceFiniteNum } from "./agentTools/helpers";
 import type { MotionTemplateId } from "./types";
 
 export interface TemplateFieldSchema {
@@ -76,7 +77,7 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
     id: "comparison_bars",
     label: "Comparison Bars",
     category: "data",
-    tagline: "Frosted-glass vs brushed-steel animated metric bars",
+    tagline: "Animated multi-bar metric comparison card",
     defaultDuration: 4.8,
     defaultProps: {
       title: "KEY COMPARISON",
@@ -159,7 +160,7 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
     id: "bento_grid",
     label: "Bento Grid",
     category: "showcase",
-    tagline: "Apple/SaaS staggered feature cards",
+    tagline: "Staggered multi-card feature & metric grid",
     defaultDuration: 4.5,
     defaultProps: {
       theme: "dark",
@@ -354,7 +355,7 @@ export function compileMotionTemplateToCode(
       );
       const subtitleStr = pickOptStr(raw, ["subtitle", "subtext", "desc"], "");
       const opts = JSON.stringify({
-        backdropDim: Number(props.backdropDim ?? 0.72),
+        backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.72,
         accentColor: String(props.accentColor ?? "#d4af68"),
         showRadar: props.showRadar !== false,
         showBaseline: true,
@@ -377,7 +378,7 @@ export function compileMotionTemplateToCode(
         assetId: pickOptStr(raw, ["rightAssetId"], "") || undefined,
       });
       const opts = JSON.stringify({
-        angleDeg: Number(props.angleDeg ?? 14),
+        angleDeg: coerceFiniteNum(raw.angleDeg) ?? coerceFiniteNum(def.defaultProps.angleDeg) ?? 14,
         centerBadge: String(props.centerBadge ?? "VS"),
         inactiveSide: props.inactiveSide === "left" || props.inactiveSide === "right" ? props.inactiveSide : undefined,
       });
@@ -392,11 +393,11 @@ export function compileMotionTemplateToCode(
         : (def.defaultProps.items as unknown[]);
       const normalizedItems = rawItems.map((entry, idx) => {
         const it = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
-        const val = Number(it.value ?? it.metric ?? it.score ?? 0);
+        const val = coerceFiniteNum(it.value ?? it.metric ?? it.score) ?? 0;
         return {
           ...it,
           label: pickStr(it.label, it.title, it.name, `Item ${idx + 1}`),
-          value: Number.isFinite(val) ? val : 0,
+          value: val,
           unit: pickStr(it.unit, it.suffix) || undefined,
           sublabel: pickStr(it.sublabel, it.subtitle, it.desc) || undefined,
         };
@@ -412,7 +413,7 @@ export function compileMotionTemplateToCode(
         title: pickStr(raw.title, raw.headline, props.title),
         subtitle: subtitleStr || undefined,
         source: sourceStr || undefined,
-        backdropDim: Number(props.backdropDim ?? 0.74),
+        backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.74,
       });
       return `fx.comparisonBars(${JSON.stringify(normalizedItems)}, w*0.07, h*0.09, w*0.86, h*0.82, p, ${opts});`;
     }
@@ -442,7 +443,7 @@ export function compileMotionTemplateToCode(
       const opts = JSON.stringify({
         title: pickStr(raw.title, raw.headline, props.title),
         subtitle: subtitleStr || undefined,
-        backdropDim: Number(props.backdropDim ?? 0.74),
+        backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.74,
         showDots: true,
       });
       return `fx.processFlow(${JSON.stringify(normalizedSteps)}, p, ${opts});`;
@@ -451,9 +452,9 @@ export function compileMotionTemplateToCode(
     case "map_route": {
       const pts = JSON.stringify(Array.isArray(props.points) ? props.points : def.defaultProps.points);
       const geo = {
-        lat: Number(props.lat ?? 35.6762),
-        lon: Number(props.lon ?? 139.6503),
-        zoom: Number(props.zoom ?? 11),
+        lat: coerceFiniteNum(raw.lat) ?? coerceFiniteNum(def.defaultProps.lat) ?? 35.6762,
+        lon: coerceFiniteNum(raw.lon) ?? coerceFiniteNum(def.defaultProps.lon) ?? 139.6503,
+        zoom: coerceFiniteNum(raw.zoom) ?? coerceFiniteNum(def.defaultProps.zoom) ?? 11,
         style: String(props.mapStyle ?? "dark"),
       };
       // Emit explicit `geo: { lat: ..., lon: ..., zoom: ..., style: "..." }` so extractGeoMapRequests matches cleanly!
@@ -485,7 +486,7 @@ export function compileMotionTemplateToCode(
       });
       const defaultCols = normalizedCards.length <= 3 ? Math.max(1, normalizedCards.length) : normalizedCards.length === 4 ? 2 : 3;
       const opts = JSON.stringify({
-        cols: Number(raw.cols ?? (hasCustom ? defaultCols : props.cols ?? 3)),
+        cols: coerceFiniteNum(raw.cols) ?? (hasCustom ? defaultCols : coerceFiniteNum(def.defaultProps.cols) ?? 3),
         theme: props.theme === "light" ? "light" : "dark",
       });
       return `fx.bentoGrid(w*0.07, h*0.12, w*0.86, h*0.76, ${JSON.stringify(normalizedCards)}, p, ${opts});`;
@@ -512,7 +513,7 @@ export function compileMotionTemplateToCode(
         : (def.defaultProps.lines as string[]);
       const opts = JSON.stringify({
         title: pickStr(raw.title, props.title) || "terminal",
-        charsPerSec: Number(props.charsPerSec ?? 28),
+        charsPerSec: coerceFiniteNum(raw.charsPerSec) ?? coerceFiniteNum(def.defaultProps.charsPerSec) ?? 28,
         accentColor: String(props.accentColor ?? "#34d399"),
       });
       return `fx.terminalCard(w*0.14, h*0.16, w*0.72, h*0.66, ${JSON.stringify(linesArr)}, t, Object.assign(${opts}, { progress: p }));`;
@@ -611,9 +612,9 @@ export function compileMotionTemplateToCode(
         label: labelStr,
         sublabel: sublabelStr,
         strokeColor: String(props.strokeColor ?? "#6ea8fe"),
-        strokeWidth: Number(props.strokeWidth ?? 4),
+        strokeWidth: coerceFiniteNum(raw.strokeWidth) ?? coerceFiniteNum(def.defaultProps.strokeWidth) ?? 4,
         fillResolve: props.fillResolve !== false,
-        backdropDim: Number(props.backdropDim ?? 0.45),
+        backdropDim: coerceFiniteNum(raw.backdropDim) ?? coerceFiniteNum(def.defaultProps.backdropDim) ?? 0.45,
       });
       return `fx.svgDrawOn(${paths}, w*0.5, h*0.44, Math.min(w, h)*0.28, p, ${opts});`;
     }

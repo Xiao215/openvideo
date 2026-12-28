@@ -1771,4 +1771,422 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     expect(res.reply).toContain("Edited 1 clip");
     expect(res.diff.hunks.length).toBeGreaterThan(0);
   });
+
+  it("handles parallel SSE tool calls with duplicate index:0 / omitted index and throws on mid-stream chunk.error", async () => {
+    resetNativeToolsSupportCache();
+    const proj = makeTestProject();
+    const makeSse = (chunks: unknown[]) => {
+      const enc = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (const c of chunks) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`));
+          ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+          ctrl.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    };
+
+    let turn = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      turn++;
+      if (turn === 1) {
+        // Provider emits BOTH parallel tool calls with index: 0 (Gemini OpenAI-compat / Ollama quirk),
+        // plus a third tool call with omitted index and no id after complete JSON args
+        return makeSse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_dup_1",
+                      type: "function",
+                      function: { name: "get_timeline_overview", arguments: "{}" },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_dup_2",
+                      type: "function",
+                      function: {
+                        name: "edit_overlays",
+                        arguments: JSON.stringify({
+                          ops: [{ op: "add", kind: "title", text: "Parallel OK", timeline_start: 0, duration: 2 }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      function: { name: "run_timeline_linter", arguments: "{}" },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          },
+        ]);
+      }
+      return makeSse([
+        { choices: [{ delta: { content: "All 3 parallel tools ran cleanly." }, finish_reason: "stop" }] },
+      ]);
+    });
+
+    const res = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "gemini-compat" },
+      proj,
+      "Add a title and lint",
+      { start: 0, end: 12 },
+      null,
+      { autonomy: "autopilot", forceExecute: true, onTextDelta: () => {} }
+    );
+    expect(res.toolLog.map((t) => t.name)).toEqual([
+      "get_timeline_overview",
+      "edit_overlays",
+      "run_timeline_linter",
+    ]);
+    expect(res.proposed.overlays.some((o) => o.text === "Parallel OK")).toBe(true);
+
+    // Mid-stream chunk.error must surface a clear provider error instead of silent empty response
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      makeSse([{ error: { message: "Upstream model overloaded", code: 503 } }])
+    );
+    await expect(
+      runDirectorAgentLoop(
+        { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "gemini-compat" },
+        proj,
+        "Check timeline",
+        { start: 0, end: 12 },
+        null,
+        { autonomy: "autopilot", forceExecute: true, onTextDelta: () => {} }
+      )
+    ).rejects.toThrow(/Provider stream error \(503\): Upstream model overloaded/);
+  });
+
+  it("dynamically unlocks newly eligible tools mid-loop, reports malformed JSON tool args, falls back on step-0 empty response, and retries wrap-up without tool_choice", async () => {
+    resetNativeToolsSupportCache();
+    // 1. Dynamic tool unlocking: start with 0 speech assets and 0 clips -> synthesize_voiceover unlocks generate_word_captions!
+    const baseProj = makeTestProject();
+    const silentProj: Project = {
+      ...baseProj,
+      assets: baseProj.assets.filter((a) => a.kind === "audio"),
+      branches: {
+        main: {
+          ...baseProj.branches.main!,
+          video_clips: [],
+          overlays: [],
+        },
+      },
+    };
+    const seenToolNamesPerStep: string[][] = [];
+    const seenToolMessages: Array<{ role: string; content: string }> = [];
+    let callNum = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      callNum++;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const tNames: string[] = Array.isArray(body.tools)
+        ? body.tools.map((t: { function?: { name?: string } }) => t.function?.name || "")
+        : [];
+      seenToolNamesPerStep.push(tNames);
+      if (Array.isArray(body.messages)) {
+        for (const m of body.messages) {
+          if (m.role === "tool") seenToolMessages.push({ role: m.role, content: String(m.content) });
+        }
+      }
+      if (callNum === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "call_bad_args",
+                      type: "function",
+                      function: { name: "edit_overlays", arguments: '{"ops": [{"op": "add", "text": "trun' },
+                    },
+                    {
+                      id: "call_vo",
+                      type: "function",
+                      function: {
+                        name: "synthesize_voiceover",
+                        arguments: JSON.stringify({
+                          segments: [{ start_sec: 0, text: "Hello world from voiceover" }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "Voiceover synthesized and captions unlocked." } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const unlockRes = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "unlock-model" },
+      silentProj,
+      "Add voiceover and captions",
+      { start: 0, end: 10 },
+      null,
+      {
+        autonomy: "autopilot",
+        forceExecute: true,
+        hosts: {
+          synthesizeVoiceover: async () => {
+            const voAsset: MediaAsset = {
+              ...baseProj.assets.find((a) => a.kind === "audio")!,
+              id: "a_vo_new",
+              filename: "vo.mp3",
+              duration_sec: 4,
+              signals: {
+                ...baseProj.assets.find((a) => a.kind === "audio")!.signals,
+                audio_class: "speech",
+                transcript: "Hello world from voiceover",
+                transcript_words: [
+                  { word: "Hello", start: 0, end: 0.8, filler: false },
+                  { word: "world", start: 0.8, end: 1.6, filler: false },
+                ],
+                speech_segments: [{ start: 0, end: 3.5 }],
+              },
+            };
+            return {
+              asset: voAsset,
+              project: { ...silentProj, assets: [...silentProj.assets, voAsset] },
+              cues: [{ text: "Hello world from voiceover", start_sec: 0, end_sec: 3.5 }],
+              total_duration_sec: 3.5,
+            };
+          },
+        },
+      }
+    );
+
+    expect(seenToolNamesPerStep[0]).not.toContain("generate_word_captions");
+    expect(seenToolNamesPerStep[1]).toContain("generate_word_captions");
+    expect(
+      seenToolMessages.some((m) => /Malformed or truncated JSON tool arguments/i.test(m.content))
+    ).toBe(true);
+    expect(unlockRes.reply).toContain("Voiceover synthesized");
+
+    // 2. Step-0 empty response in native mode falls back seamlessly to JSON-tool mode
+    resetNativeToolsSupportCache();
+    let emptyStepCall = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      emptyStepCall++;
+      if (emptyStepCall === 1) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: JSON.stringify({ thought: "fallback ok", final_reply: "Recovered via JSON mode." }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    const emptyFbRes = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "empty-proxy-model" },
+      baseProj,
+      "Summarize my timeline",
+      { start: 0, end: 12 },
+      null,
+      { autonomy: "autopilot", forceExecute: true }
+    );
+    expect(emptyFbRes.usedFallbackMode).toBe("json_tools");
+    expect(emptyFbRes.reply).toBe("Recovered via JSON mode.");
+
+    // 3. maxSteps wrap-up retries without tool_choice/tools on HTTP 400 and returns clean prose
+    resetNativeToolsSupportCache();
+    let wrapStep = 0;
+    let sawToolFreeRetry = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      wrapStep++;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.tool_choice === "none") {
+        return new Response('{"error":{"message":"tool_choice none not supported"}}', { status: 400 });
+      }
+      if (wrapStep >= 3 && !body.tools && !body.tool_choice) {
+        sawToolFreeRetry = true;
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "Clean wrap-up after retry." } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [
+                  {
+                    id: `w_${wrapStep}`,
+                    type: "function",
+                    function: {
+                      name: "edit_video_clips",
+                      arguments: JSON.stringify({ ops: [{ op: "update", id: "c01", volume: 0 }] }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    const wrapRetryRes = await runDirectorAgentLoop(
+      { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "anthropic-proxy" },
+      baseProj,
+      "Mute clip 1",
+      { start: 0, end: 12 },
+      null,
+      { autonomy: "autopilot", forceExecute: true, maxSteps: 2 }
+    );
+    expect(sawToolFreeRetry).toBe(true);
+    expect(wrapRetryRes.reply).toBe("Clean wrap-up after retry.");
+    expect(wrapRetryRes.replyIsFallback).toBe(false);
+  });
+
+  it("enforces locked-track guards on source & destination tracks and protects edit_overlays from NaN clamping", async () => {
+    const proj = makeTestProject();
+    const tl: Timeline = {
+      ...(JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline),
+      track_states: {
+        V1: { muted: false, locked: false },
+        V2: { muted: false, locked: true },
+        V3: { muted: false, locked: true },
+        A1: { muted: false, locked: true },
+        A2: { muted: false, locked: false },
+        A3: { muted: false, locked: true },
+      },
+    };
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: tl,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    // Moving V1 clip onto locked destination track V2 must be blocked!
+    const moveVid = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "update", id: "c01", track: 2 }],
+    });
+    expect(moveVid.ok).toBe(false);
+    expect(ctx.timeline.video_clips.find((c) => c.id === "c01")!.track).toBe(1);
+
+    // Detaching audio from unlocked V1 onto locked destination track A3 must be blocked!
+    const det = await executeDirectorTool(ctx, "edit_video_clips", {
+      ops: [{ op: "detach_audio", id: "c01" }],
+    });
+    expect(det.ok).toBe(false);
+    expect(ctx.timeline.audio_clips.filter((a) => a.track === 3)).toHaveLength(0);
+
+    // Moving unlocked A2 clip onto locked destination track A1 must be blocked!
+    const moveAu = await executeDirectorTool(ctx, "edit_audio_and_style", {
+      audio_ops: [{ op: "update", id: "au01", track: 1 }],
+    });
+    expect(moveAu.ok).toBe(false);
+    expect(ctx.timeline.audio_clips.find((a) => a.id === "au01")!.track).toBe(2);
+
+    // Adding an adjustment layer on locked track V3 must be blocked!
+    const adj = await executeDirectorTool(ctx, "add_adjustment_layer", {
+      timeline_start: 0,
+      duration: 4,
+      track: 3,
+    });
+    expect(adj.ok).toBe(false);
+
+    // Lock V1 and verify set_keyframes and apply_speed_ramp are blocked!
+    ctx.timeline.track_states = { ...ctx.timeline.track_states, V1: { muted: false, locked: true } };
+    const kf = await executeDirectorTool(ctx, "set_keyframes", {
+      clip_id: "c01",
+      scale: [{ time_sec: 0, value: 1.1 }],
+    });
+    expect(kf.ok).toBe(false);
+    const ramp = await executeDirectorTool(ctx, "apply_speed_ramp", {
+      clip_id: "c01",
+      preset: "beat_drop",
+    });
+    expect(ramp.ok).toBe(false);
+
+    // edit_overlays with NaN/non-numeric x/y/font_size must fall back to defaults (0.5, 0.8, 46), NOT clamp NaN to 0.08/20!
+    const ovRes = await executeDirectorTool(ctx, "edit_overlays", {
+      ops: [
+        {
+          op: "add",
+          kind: "title",
+          text: "Safe Defaults",
+          x: "center",
+          y: "",
+          font_size: "large",
+        },
+      ],
+    });
+    expect(ovRes.ok).toBe(true);
+    const addedOv = ctx.timeline.overlays.find((o) => o.text === "Safe Defaults")!;
+    expect(addedOv.x).toBe(0.5);
+    expect(addedOv.y).toBe(0.8);
+    expect(addedOv.font_size).toBe(46);
+
+    // edit_overlays accepts valid render_code > 20_000 chars up to 32_000 chars without truncating mid-statement
+    const longCode = `ctx.fillStyle = accent;\n${"// ".padEnd(50, "x") + "\n"}`.repeat(340) + "ctx.fillRect(0, 0, w, 10);";
+    expect(longCode.length).toBeGreaterThan(20_000);
+    expect(longCode.length).toBeLessThan(32_000);
+    const longOvRes = await executeDirectorTool(ctx, "edit_overlays", {
+      ops: [{ op: "add", kind: "custom_canvas", text: "Long Valid", render_code: longCode }],
+    });
+    expect(longOvRes.ok).toBe(true);
+    const longOv = ctx.timeline.overlays.find((o) => o.text === "Long Valid")!;
+    expect(longOv.render_code).toBe(longCode.trim());
+  });
 });

@@ -66,6 +66,7 @@ import {
   clamp,
   coerceBool,
   coerceFiniteNum,
+  isTrackLocked,
   nextUniqueId,
   normalizeCrudOp,
   round2,
@@ -1179,12 +1180,10 @@ export async function executeDirectorTool(
         let preserveV1Order = false;
 
         const hasActiveAudioTrack = tl.audio_clips.some((a) => a.volume > 0.05);
-        const isVideoTrackLocked = (trackNum: number) =>
-          Boolean(tl.track_states?.[`V${trackNum}`]?.locked);
         for (const opObj of ops) {
           const op = normalizeCrudOp(opObj.op);
           if (op === "replace_all_v1" && Array.isArray(opObj.clips)) {
-            if (isVideoTrackLocked(1)) {
+            if (isTrackLocked(tl, "V", 1)) {
               warnings.push("Track V1 is locked; unlock it via edit_audio_and_style before replacing V1 clips.");
               continue;
             }
@@ -1235,7 +1234,7 @@ export async function executeDirectorTool(
               warnings.push(`Cannot add clip: invalid or missing asset_id '${String(opObj.asset_id)}'.`);
               continue;
             }
-            if (isVideoTrackLocked(built.track)) {
+            if (isTrackLocked(tl, "V", built.track)) {
               warnings.push(`Track V${built.track} is locked; skipped adding clip '${built.id}'.`);
               continue;
             }
@@ -1263,7 +1262,7 @@ export async function executeDirectorTool(
               continue;
             }
             const cur = tl.video_clips[idx]!;
-            if (isVideoTrackLocked(cur.track)) {
+            if (isTrackLocked(tl, "V", cur.track)) {
               warnings.push(`Track V${cur.track} is locked; skipped updating clip '${cur.id}'.`);
               continue;
             }
@@ -1279,6 +1278,12 @@ export async function executeDirectorTool(
               warnings.push(`Invalid asset_id update for clip '${id}'.`);
               continue;
             }
+            if (isTrackLocked(tl, "V", updated.track)) {
+              warnings.push(
+                `Destination track V${updated.track} is locked; skipped moving clip '${cur.id}'.`
+              );
+              continue;
+            }
             tl.video_clips[idx] = updated;
             if (cur.track === 1 || updated.track === 1) {
               v1Touched = true;
@@ -1292,7 +1297,7 @@ export async function executeDirectorTool(
               warnings.push(`Clip '${id}' not found.`);
               continue;
             }
-            if (isVideoTrackLocked(target.track)) {
+            if (isTrackLocked(tl, "V", target.track)) {
               warnings.push(`Track V${target.track} is locked; skipped removing clip '${target.id}'.`);
               continue;
             }
@@ -1315,7 +1320,7 @@ export async function executeDirectorTool(
               const asset = assetById(ctx.project.assets, cur.asset_id);
               if (filterMode === "sourced_broll" && !isSourcedBrollAsset(asset)) return cur;
               if (filterMode === "non_speech" && hasDetectedSpeech(asset)) return cur;
-              if (isVideoTrackLocked(cur.track)) {
+              if (isTrackLocked(tl, "V", cur.track)) {
                 warnings.push(`Track V${cur.track} is locked; skipped batch_update on '${cur.id}'.`);
                 return cur;
               }
@@ -1352,7 +1357,7 @@ export async function executeDirectorTool(
             const explicitId = typeof opObj.id === "string" && opObj.id.trim() ? opObj.id.trim() : null;
             const explicitClip = explicitId ? tl.video_clips.find((c) => c.id === explicitId) : undefined;
             if (explicitClip && explicitClip.track >= 2) {
-              if (isVideoTrackLocked(explicitClip.track)) {
+              if (isTrackLocked(tl, "V", explicitClip.track)) {
                 warnings.push(`Track V${explicitClip.track} is locked; skipped splitting '${explicitClip.id}'.`);
                 continue;
               }
@@ -1384,7 +1389,7 @@ export async function executeDirectorTool(
                 warnings.push(`Could not split V${explicitClip.track} clip '${explicitClip.id}' at ${splitSec}s.`);
               }
             } else {
-              if (isVideoTrackLocked(1)) {
+              if (isTrackLocked(tl, "V", 1)) {
                 warnings.push("Track V1 is locked; skipped splitting V1 clip.");
                 continue;
               }
@@ -1406,7 +1411,7 @@ export async function executeDirectorTool(
               warnings.push(`Clip '${id}' not found to duplicate.`);
               continue;
             }
-            if (isVideoTrackLocked(target.track)) {
+            if (isTrackLocked(tl, "V", target.track)) {
               warnings.push(`Track V${target.track} is locked; skipped duplicating '${id}'.`);
               continue;
             }
@@ -1424,19 +1429,25 @@ export async function executeDirectorTool(
           } else if (op === "detach_audio") {
             const id = String(opObj.id || "");
             const target = tl.video_clips.find((c) => c.id === id);
-            if (target && isVideoTrackLocked(target.track)) {
+            if (target && isTrackLocked(tl, "V", target.track)) {
               warnings.push(`Track V${target.track} is locked; skipped detaching audio from '${id}'.`);
               continue;
             }
             const det = detachAudioFromClip(tl, id, ctx.project.assets);
             if (det) {
+              if (isTrackLocked(tl, "A", det.audioClip.track)) {
+                warnings.push(
+                  `Destination track A${det.audioClip.track} is locked; skipped detaching audio from '${id}'.`
+                );
+                continue;
+              }
               tl = det.timeline;
               changedIds.push(id, det.audioClip.id);
             } else {
               warnings.push(`Could not detach audio from clip '${id}' (no embedded audio or clip missing).`);
             }
           } else if (op === "reorder" && Array.isArray(opObj.order_ids)) {
-            if (isVideoTrackLocked(1)) {
+            if (isTrackLocked(tl, "V", 1)) {
               warnings.push("Track V1 is locked; skipped reordering V1 clips.");
               continue;
             }
@@ -1547,7 +1558,7 @@ export async function executeDirectorTool(
             let renderCode =
               opObj.render_code !== undefined
                 ? typeof opObj.render_code === "string" && opObj.render_code.trim().length > 0
-                  ? opObj.render_code.slice(0, 20000)
+                  ? opObj.render_code.trim()
                   : null
                 : existing?.render_code ?? null;
             if (renderCode) {
@@ -1566,15 +1577,17 @@ export async function executeDirectorTool(
               ? sanitizeOverlayKind(opObj.kind)
               : existing?.kind ?? "title";
 
+            const rawBoxW = opObj.box_width === null ? null : coerceFiniteNum(opObj.box_width);
+            const rawBoxH = opObj.box_height === null ? null : coerceFiniteNum(opObj.box_height);
             const ov: OverlayClip = {
               id,
               kind,
               timeline_start: Math.max(
                 0,
-                round2(Number(opObj.timeline_start ?? existing?.timeline_start ?? 0) || 0)
+                round2(coerceFiniteNum(opObj.timeline_start) ?? existing?.timeline_start ?? 0)
               ),
               duration: clamp(
-                round2(Number(opObj.duration ?? existing?.duration ?? 3.0) || 3.0),
+                round2(coerceFiniteNum(opObj.duration) ?? existing?.duration ?? 3.0),
                 kind === "custom_canvas" || kind === "stinger_wipe" ? 0.35 : 0.6,
                 180
               ),
@@ -1588,9 +1601,11 @@ export async function executeDirectorTool(
                     ? String(opObj.subtext).slice(0, 320)
                     : null
                   : existing?.subtext ?? null,
-              x: clamp(Number(opObj.x ?? existing?.x ?? 0.5), 0.08, 0.92),
-              y: clamp(Number(opObj.y ?? existing?.y ?? 0.8), 0.08, 0.92),
-              font_size: Math.round(clamp(Number(opObj.font_size ?? existing?.font_size ?? 46), 20, 84)),
+              x: clamp(coerceFiniteNum(opObj.x) ?? existing?.x ?? 0.5, 0.08, 0.92),
+              y: clamp(coerceFiniteNum(opObj.y) ?? existing?.y ?? 0.8, 0.08, 0.92),
+              font_size: Math.round(
+                clamp(coerceFiniteNum(opObj.font_size) ?? existing?.font_size ?? 46, 20, 84)
+              ),
               color: typeof opObj.color === "string" ? opObj.color : existing?.color ?? "#FFFFFF",
               bg_color:
                 typeof opObj.bg_color === "string"
@@ -1608,11 +1623,19 @@ export async function executeDirectorTool(
                   : existing?.accent_color ?? null,
               box_width:
                 opObj.box_width !== undefined
-                  ? clamp(Number(opObj.box_width), 0.08, 0.9)
+                  ? rawBoxW === null
+                    ? null
+                    : rawBoxW !== undefined
+                    ? clamp(rawBoxW, 0.08, 0.9)
+                    : existing?.box_width ?? null
                   : existing?.box_width ?? null,
               box_height:
                 opObj.box_height !== undefined
-                  ? clamp(Number(opObj.box_height), 0.08, 0.9)
+                  ? rawBoxH === null
+                    ? null
+                    : rawBoxH !== undefined
+                    ? clamp(rawBoxH, 0.08, 0.9)
+                    : existing?.box_height ?? null
                   : existing?.box_height ?? null,
               render_code: renderCode,
               // Preserve MOGRT template linkage on timing/position updates so Inspector Props never break!
@@ -1731,6 +1754,17 @@ export async function executeDirectorTool(
             });
           }
           const cur = ctx.timeline.audio_clips[idx]!;
+          if (isTrackLocked(ctx.timeline, "A", cur.track)) {
+            return finish({
+              ok: false,
+              label: `Track A${cur.track} is locked`,
+              summary: `Cannot edit keyframes on locked track A${cur.track}`,
+              data: {
+                ok: false,
+                error: `Track A${cur.track} is locked; unlock it via edit_audio_and_style before editing keyframes on '${aid}'.`,
+              },
+            });
+          }
           const nextVolKf = rawArgs.clear
             ? undefined
             : sanitizeKeyframeList(rawArgs.volume_keyframes, 0, 1.5);
@@ -1758,6 +1792,17 @@ export async function executeDirectorTool(
           });
         }
         const cur = ctx.timeline.video_clips[idx]!;
+        if (isTrackLocked(ctx.timeline, "V", cur.track)) {
+          return finish({
+            ok: false,
+            label: `Track V${cur.track} is locked`,
+            summary: `Cannot edit keyframes on locked track V${cur.track}`,
+            data: {
+              ok: false,
+              error: `Track V${cur.track} is locked; unlock it via edit_audio_and_style before editing keyframes on '${cid}'.`,
+            },
+          });
+        }
         let nextKfs: ClipKeyframes | undefined;
         if (rawArgs.clear) {
           nextKfs = undefined;
@@ -1826,8 +1871,9 @@ export async function executeDirectorTool(
             item.props && typeof item.props === "object"
               ? (item.props as Record<string, unknown>)
               : {};
+          // Preserve only caller-supplied & prior custom props so compileMotionTemplateToCode's
+          // `hasCustom` / `"eyebrow" in raw` / auto-`cols` guards prevent default-copy leaks!
           const mergedProps: Record<string, unknown> = {
-            ...def.defaultProps,
             ...(existing?.template_id === tid ? existing.template_props ?? {} : {}),
             ...incomingProps,
           };
@@ -1870,7 +1916,10 @@ export async function executeDirectorTool(
                 ? mergedProps.accentColor
                 : typeof mergedProps.strokeColor === "string"
                 ? mergedProps.strokeColor
-                : existing?.accent_color ?? "#6ea8fe",
+                : existing?.accent_color ??
+                  (typeof def.defaultProps.accentColor === "string"
+                    ? def.defaultProps.accentColor
+                    : "#6ea8fe"),
             box_width: existing?.box_width ?? null,
             box_height: existing?.box_height ?? null,
             render_code: compiledCode,
@@ -1936,6 +1985,17 @@ export async function executeDirectorTool(
           });
         }
         const cur = ctx.timeline.video_clips[idx]!;
+        if (isTrackLocked(ctx.timeline, "V", cur.track)) {
+          return finish({
+            ok: false,
+            label: `Track V${cur.track} is locked`,
+            summary: `Cannot apply speed ramp on locked track V${cur.track}`,
+            data: {
+              ok: false,
+              error: `Track V${cur.track} is locked; unlock it via edit_audio_and_style before applying a speed ramp to '${cid}'.`,
+            },
+          });
+        }
         const presetRaw = String(rawArgs.preset || (Array.isArray(rawArgs.points) ? "custom" : "beat_drop"));
         let nextRamp: SpeedRampSpec | null = null;
         if (presetRaw === "none") {
@@ -1976,13 +2036,28 @@ export async function executeDirectorTool(
       }
 
       case "add_adjustment_layer": {
+        const targetTrack =
+          rawArgs.track !== undefined
+            ? clamp(Math.round(coerceFiniteNum(rawArgs.track) ?? 3), 2, 8)
+            : 3;
+        if (isTrackLocked(ctx.timeline, "V", targetTrack)) {
+          return finish({
+            ok: false,
+            label: `Track V${targetTrack} is locked`,
+            summary: `Cannot add adjustment layer on locked track V${targetTrack}`,
+            data: {
+              ok: false,
+              error: `Track V${targetTrack} is locked; unlock it via edit_audio_and_style or choose another upper track.`,
+            },
+          });
+        }
         const ids = new Set(ctx.timeline.video_clips.map((c) => c.id));
         const id = nextUniqueId(ids, "adj");
         const built = buildClipFromInput(
           {
             ...rawArgs,
             is_adjustment_layer: true,
-            track: rawArgs.track !== undefined ? clamp(Math.round(Number(rawArgs.track) || 3), 2, 8) : 3,
+            track: targetTrack,
             label: typeof rawArgs.label === "string" && rawArgs.label.trim() ? rawArgs.label : "Adjustment Layer",
           },
           id,
@@ -2082,8 +2157,6 @@ export async function executeDirectorTool(
               .map((a) => a.id)
           );
           const ids = new Set(tl.audio_clips.map((a) => a.id));
-          const isAudioTrackLocked = (trackNum: number) =>
-            Boolean(tl.track_states?.[`A${trackNum}`]?.locked);
           for (const rawOp of rawArgs.audio_ops as Array<Record<string, unknown>>) {
             const op = normalizeCrudOp(rawOp.op);
             if (op === "remove") {
@@ -2093,7 +2166,7 @@ export async function executeDirectorTool(
                 warnings.push(`Audio clip '${id}' not found to remove.`);
                 continue;
               }
-              if (isAudioTrackLocked(existingAu.track)) {
+              if (isTrackLocked(tl, "A", existingAu.track)) {
                 warnings.push(`Track A${existingAu.track} is locked; skipped removing audio '${id}'.`);
                 continue;
               }
@@ -2109,7 +2182,7 @@ export async function executeDirectorTool(
                 warnings.push(`Audio clip '${id}' not found to split.`);
                 continue;
               }
-              if (isAudioTrackLocked(cur.track)) {
+              if (isTrackLocked(tl, "A", cur.track)) {
                 warnings.push(`Track A${cur.track} is locked; skipped splitting audio '${id}'.`);
                 continue;
               }
@@ -2143,7 +2216,7 @@ export async function executeDirectorTool(
                 warnings.push(`Audio clip '${id}' not found to duplicate.`);
                 continue;
               }
-              if (isAudioTrackLocked(cur.track)) {
+              if (isTrackLocked(tl, "A", cur.track)) {
                 warnings.push(`Track A${cur.track} is locked; skipped duplicating audio '${id}'.`);
                 continue;
               }
@@ -2164,10 +2237,14 @@ export async function executeDirectorTool(
               }
               const targetTrack =
                 rawOp.track !== undefined
-                  ? clamp(Math.round(Number(rawOp.track) || 2), 1, 6)
+                  ? clamp(Math.round(coerceFiniteNum(rawOp.track) ?? cur?.track ?? 2), 1, 6)
                   : cur?.track ?? 2;
-              if (isAudioTrackLocked(cur?.track ?? targetTrack)) {
-                warnings.push(`Track A${cur?.track ?? targetTrack} is locked; skipped audio update.`);
+              if (cur && isTrackLocked(tl, "A", cur.track)) {
+                warnings.push(`Track A${cur.track} is locked; skipped audio update.`);
+                continue;
+              }
+              if (isTrackLocked(tl, "A", targetTrack)) {
+                warnings.push(`Destination track A${targetTrack} is locked; skipped audio update.`);
                 continue;
               }
               const assetId =

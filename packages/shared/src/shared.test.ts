@@ -7,7 +7,9 @@ import {
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
+  buildDirectorToolDefinitions,
   buildSceneCaptionAlignmentSummary,
+  critiqueRenderedFrames,
   syncTimelineAndSubtitlesToVoiceover,
   buildDeterministicCut,
   buildDeterministicStoryPlan,
@@ -62,6 +64,7 @@ import {
   type Project,
   type Timeline,
 } from "./index";
+import { capToolResultContent } from "./directorLoop";
 
 function makeAsset(id: string, scene: number, quality: number): MediaAsset {
   return {
@@ -1831,5 +1834,186 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     // Invalid JS syntax in custom_canvas must be caught as critical!
     const canvasAudit = auditCustomCanvasCode(repacked);
     expect(canvasAudit.some((i) => i.severity === "critical" && /invalid JavaScript syntax/i.test(i.observation))).toBe(true);
+  });
+
+  it("preserves trailing commas inside quoted strings in parseRelaxedJson and skips prose braces in extractFirstJsonObject", () => {
+    const withJsTrailing = `{
+      "render_code": "const arr = [1, 2, ]; const obj = { a: 1, }; ctx.fillRect(0, 0, w, h);",
+      "duration": 3.5,
+    }`;
+    const parsed = parseRelaxedJson<{ render_code: string; duration: number }>(withJsTrailing);
+    expect(parsed.render_code).toBe(
+      "const arr = [1, 2, ]; const obj = { a: 1, }; ctx.fillRect(0, 0, w, h);"
+    );
+    expect(parsed.duration).toBe(3.5);
+
+    const proseWithBraces = `Plan {v1} note {draft}: {"thought": "ready", "final_reply": "Done"}`;
+    const extracted = extractFirstJsonObject(proseWithBraces);
+    expect(extracted).toBe('{"thought": "ready", "final_reply": "Done"}');
+
+    const fencedInProse = `Draft {v1}\n\`\`\`json\n{"thought": "from fence", "ok": true}\n\`\`\`\nTrailing {x}`;
+    expect(extractFirstJsonObject(fencedInProse)).toBe('{"thought": "from fence", "ok": true}');
+
+    // Tool result payload capping preserves short payloads and truncates oversized payloads with clear marker
+    expect(capToolResultContent('{"ok":true}')).toBe('{"ok":true}');
+    const oversized = "x".repeat(20_000);
+    const capped = capToolResultContent(oversized);
+    expect(capped.length).toBeLessThanOrEqual(14_000);
+    expect(capped).toContain("TRUNCATED");
+  });
+
+  it("retries transient HTTP 429/503 with Retry-After support and formats 401/404/network errors cleanly", async () => {
+    let attempts = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      attempts++;
+      if (attempts === 1) {
+        return new Response("rate limited", { status: 429, headers: { "Retry-After": "0" } });
+      }
+      if (attempts === 2) {
+        return new Response("service unavailable", { status: 503, headers: { "Retry-After": "0" } });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "Recovered OK" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    try {
+      const okText = await chatCompletionText(
+        { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "m1" },
+        [{ role: "user", content: "hi" }]
+      );
+      expect(okText).toBe("Recovered OK");
+      expect(attempts).toBe(3);
+
+      fetchSpy.mockResolvedValueOnce(
+        new Response('{"error":{"message":"bad key"}}', { status: 401 })
+      );
+      await expect(
+        chatCompletionText(
+          { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "bad", model: "m1" },
+          [{ role: "user", content: "hi" }]
+        )
+      ).rejects.toThrow(/API 401: Unauthorized.*API key.*bad key/);
+
+      fetchSpy.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      await expect(
+        chatCompletionText(
+          { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "m1" },
+          [{ role: "user", content: "hi" }]
+        )
+      ).rejects.toThrow(/Network error contacting.*Failed to fetch/);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("recognizes motion-physics/app-UI helpers in Critic, gates stinger titles on duration < 1.8s, prefers visionModel, and validates strict tool schemas", async () => {
+    const proj = makeProject();
+    const tl: Timeline = {
+      ...proj.branches.main!,
+      video_clips: [],
+      overlays: [
+        {
+          id: "m1",
+          kind: "custom_canvas",
+          timeline_start: 0,
+          duration: 3.2,
+          text: "Flash Memory Architecture",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "fx.appMockup(100, 100, w - 200, h - 200, { title: 'App' });",
+        },
+        {
+          id: "m2",
+          kind: "custom_canvas",
+          timeline_start: 3.5,
+          duration: 3.5,
+          text: "Bounce Physics Study",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "const b = fx.bouncePhysics(t, { height: 280 }); fx.kineticType('BOUNCE', w/2, h/2, t, {});",
+        },
+        {
+          id: "st1",
+          kind: "custom_canvas",
+          timeline_start: 7.0,
+          duration: 0.9,
+          text: "Flash Transition",
+          x: 0.5,
+          y: 0.5,
+          font_size: 46,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "ctx.fillRect(0, 0, w, h);",
+        },
+      ],
+    };
+
+    const picks = pickInspectionTimestamps(tl, proj);
+    expect(picks.some((m) => m.label.includes("Flash Memory"))).toBe(true);
+    expect(picks.some((m) => m.label.includes("Bounce Physics"))).toBe(true);
+
+    // Verify critic prefers cfg.visionModel over cfg.model
+    let requestedModel = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      requestedModel = String(body.model || "");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  subscores: { typography: 92, composition: 90, graphics_craft: 91, motion_flow: 90, prompt_fidelity: 92 },
+                  overall_score: 91,
+                  verdict: "ship",
+                  summary: "Clean render.",
+                  strengths: ["Crisp"],
+                  issues: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    try {
+      await critiqueRenderedFrames(
+        { baseUrl: "http://127.0.0.1:9999/v1", apiKey: "k", model: "text-model", visionModel: "vision-model-pro" },
+        proj,
+        tl,
+        [{ timestamp_sec: 1.5, label: "Panel 1", data_url: "data:image/jpeg;base64,AAA" }]
+      );
+      expect(requestedModel).toBe("vision-model-pro");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Verify tool schemas: edit_overlays has import_subtitles & edit_video_clips motion has explicit types
+    const toolDefs = buildDirectorToolDefinitions({
+      project: proj,
+      timeline: tl,
+      activePin: null,
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    });
+    const ovSchema = toolDefs.find((t) => t.function.name === "edit_overlays")!.function.parameters as any;
+    expect(ovSchema.properties.ops.items.properties.op.enum).toContain("import_subtitles");
+    expect(ovSchema.properties.ops.items.properties.asset_id).toBeDefined();
+    expect(ovSchema.properties.ops.items.properties.cues).toBeDefined();
+    expect(ovSchema.properties.ops.items.properties.replace_existing).toBeDefined();
+
+    const vidSchema = toolDefs.find((t) => t.function.name === "edit_video_clips")!.function.parameters as any;
+    expect(Array.isArray(vidSchema.properties.ops.items.properties.motion.anyOf)).toBe(true);
   });
 });

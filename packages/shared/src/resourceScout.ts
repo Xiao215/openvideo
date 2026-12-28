@@ -50,7 +50,7 @@ export function needsResourceScout(prompt: string): boolean {
       p
     );
   if (hasFindVerb && hasResourceNoun) return true;
-  // Direct explicit Chinese/English requests like "换个暗黑BGM" or "找点东京夜景素材"
+  // Direct explicit Chinese/English requests like "换个轻快BGM" or "找点夜景素材"
   if (/换.*(?:bgm|音乐|配乐|音效)|(?:bgm|配乐|素材|空镜|音效).*(?:找|搜|下载|在线|网上)/i.test(p)) {
     return true;
   }
@@ -137,10 +137,10 @@ RULES:
 3. For online searches (no URL):
    - ALWAYS write crisp, specific **English** search queries (3-6 words) in "query" even if the user wrote in Chinese! (Stock/Openverse/Wikimedia/YouTube royalty-free libraries match English terms 5x better.)
    - Choose exact kind:
-     * "audio_bgm": background music / soundtrack (e.g. "dark suspense documentary ambient", "upbeat lo-fi chill beats", "epic cinematic piano strings")
-     * "audio_sfx": sound effects / ambience (e.g. "rain on window ambience", "mechanical keyboard typing", "newsroom teletype")
-     * "video": real B-roll video footage / 空镜 (e.g. "tokyo night street rain neon", "stock market trading floor", "aerial snow mountain drone")
-     * "photo": archival/editorial/landmark photo (e.g. "New York Stock Exchange Wall Street", "Tokyo Shibuya crossing night")
+     * "audio_bgm": background music / soundtrack (e.g. "warm acoustic instrumental", "upbeat lo-fi chill beats", "cinematic piano strings")
+     * "audio_sfx": sound effects / ambience (e.g. "rain on window ambience", "mechanical keyboard typing", "soft paper rustle")
+     * "video": real B-roll video footage / 空镜 (e.g. "city street night rain", "coastal sunset waves", "aerial mountain landscape drone")
+     * "photo": archival/editorial/landmark photo (e.g. "historic suspension bridge wide view", "mountain observatory night sky")
    - Emit up to 5 focused tasks covering EACH distinct subject/media need mentioned by the user (e.g., 1 BGM + up to 4 distinct visual subjects such as separate photos/videos for two compared subjects or specific archival shots). Avoid duplicating the same subject.
 4. Return ONLY valid JSON:
 {
@@ -150,7 +150,7 @@ RULES:
     {
       "kind": "audio_bgm" | "audio_sfx" | "video" | "photo" | "url_video" | "url_audio" | "url_reference",
       "query": "crisp English search terms",
-      "role": "Short human label in user's language (e.g. 暗黑纪录片BGM / Tokyo Rain B-Roll)",
+      "role": "Short human label in user's language (e.g. 背景音乐 / City Street B-Roll)",
       "targetSlot": "soundtrack" | "sfx" | "v1_broll" | "v2_cutaway" | "photo_insert" | "reference_only",
       "orientation": "${defaultOrient}",
       "url": "optional exact URL from prompt",

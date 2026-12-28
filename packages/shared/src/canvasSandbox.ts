@@ -59,6 +59,20 @@ export const SANDBOX_SHADOWED_GLOBALS = [
   "BroadcastChannel",
   "MessageChannel",
   "postMessage",
+  "webkit",
+  "chrome",
+  "addEventListener",
+  "removeEventListener",
+  "dispatchEvent",
+  "AudioContext",
+  "OfflineAudioContext",
+  "speechSynthesis",
+  "print",
+  "stop",
+  "focus",
+  "blur",
+  "external",
+  "trustedTypes",
   "Function",
   "Reflect",
   "Proxy",
@@ -150,6 +164,10 @@ export const FORBIDDEN_SANDBOX_PROPERTY_NAMES = new Set<string>([
   "__TAURI__",
   "__TAURI_INTERNALS__",
   "__TAURI_IPC__",
+  "webkit",
+  "messageHandlers",
+  "ipc",
+  "postMessage",
   "window",
   "document",
   "globalThis",
@@ -527,6 +545,42 @@ function validateAndCollectEdits(trimmed: string):
               edits.push({ pos: keyStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(` });
               edits.push({ pos: keyEnd, order: 0, text: ")" });
             }
+          }
+        }
+        break;
+      }
+
+      case "MethodDefinition":
+      case "PropertyDefinition": {
+        if (!node.computed) {
+          const keyName =
+            node.key?.type === "Identifier"
+              ? node.key.name
+              : node.key?.type === "Literal"
+              ? String(node.key.value)
+              : "";
+          if (
+            keyName &&
+            FORBIDDEN_SANDBOX_PROPERTY_NAMES.has(keyName) &&
+            !(node.type === "MethodDefinition" && node.kind === "constructor" && !node.static)
+          ) {
+            failureReason = `Blocked unsafe class member '${keyName}' in custom_canvas sandbox`;
+            return;
+          }
+        } else {
+          if (
+            node.key?.type === "Literal" &&
+            typeof node.key.value === "string" &&
+            FORBIDDEN_SANDBOX_PROPERTY_NAMES.has(node.key.value)
+          ) {
+            failureReason = `Blocked unsafe dynamic class member ['${node.key.value}'] in custom_canvas sandbox`;
+            return;
+          }
+          const keyStart = node.key.start - offset;
+          const keyEnd = node.key.end - offset;
+          if (keyStart >= 0 && keyEnd <= trimmed.length && keyStart < keyEnd) {
+            edits.push({ pos: keyStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(` });
+            edits.push({ pos: keyEnd, order: 0, text: ")" });
           }
         }
         break;

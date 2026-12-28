@@ -246,4 +246,70 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     expect(cc).toContain("节奏与缓动");
     expect(cc).not.toContain("ACT ONE");
   });
+
+  it("prevents default-copy leaks via add_or_update_motion_template and guards non-finite map coords", async () => {
+    const proj = makePhase3Project();
+    const ctx: DirectorToolContext = {
+      project: proj,
+      timeline: JSON.parse(JSON.stringify(proj.branches.main!)),
+      allowDialogue: false,
+      sourcedResources: [],
+      pendingVisualFrames: [],
+      toolLog: [],
+    };
+
+    // 1. chapter_card without eyebrow must NOT leak "ACT ONE"
+    const rCh = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      template_id: "chapter_card",
+      timeline_start: 0,
+      duration: 3,
+      props: { num: "01", title: "节奏与缓动" },
+    });
+    expect(rCh.ok).toBe(true);
+    const chOv = ctx.timeline.overlays.find((o) => o.id === rCh.data.id)!;
+    expect(chOv.render_code).toContain("节奏与缓动");
+    expect(chOv.render_code).not.toContain("ACT ONE");
+
+    // 2. comparison_bars without subtitle must NOT leak "Year-over-year growth"
+    const rCb = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      template_id: "comparison_bars",
+      timeline_start: 3,
+      duration: 3,
+      props: {
+        title: "渲染帧率对比",
+        items: [{ label: "CPU", value: 24 }, { label: "GPU", value: 60, highlight: true }],
+      },
+    });
+    expect(rCb.ok).toBe(true);
+    const cbOv = ctx.timeline.overlays.find((o) => o.id === rCb.data.id)!;
+    expect(cbOv.render_code).not.toContain("Year-over-year growth");
+
+    // 3. bento_grid with 2 custom cards must auto-compute cols=2 instead of leaking default cols=3
+    const rBg = await executeDirectorTool(ctx, "add_or_update_motion_template", {
+      template_id: "bento_grid",
+      timeline_start: 6,
+      duration: 3,
+      props: {
+        cards: [
+          { title: "Fast", metric: "60fps" },
+          { title: "Local", metric: "100%" },
+        ],
+      },
+    });
+    expect(rBg.ok).toBe(true);
+    const bgOv = ctx.timeline.overlays.find((o) => o.id === rBg.data.id)!;
+    expect(bgOv.render_code).toContain('"cols":2');
+
+    // 4. map_route with empty/NaN lat/lon must NOT emit Null Island (0) or NaN
+    const mapCode = compileMotionTemplateToCode("map_route", {
+      title: "Journey",
+      lat: "",
+      lon: "not-a-coord",
+      zoom: "",
+    });
+    expect(mapCode).not.toContain("NaN");
+    expect(mapCode).toContain("lat: 35.6762");
+    expect(mapCode).toContain("lon: 139.6503");
+    expect(mapCode).toContain("zoom: 11");
+  });
 });

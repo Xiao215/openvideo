@@ -223,7 +223,15 @@ export interface NarrativePrimitives {
   ) => void;
   editorialNotes: (
     title: string,
-    rows: Array<{ label: string; items: string[] }>,
+    rows: Array<
+      | string
+      | {
+          label?: string;
+          title?: string;
+          items?: string[];
+          lines?: string[];
+        }
+    >,
     progress: number,
     opts?: {
       backdropDim?: number;
@@ -2215,7 +2223,28 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillRect(0, 0, w, h);
     }
 
-    const rowList = rows.slice(0, 4);
+    const safeTitle = String(title ?? "");
+    const rawRows = Array.isArray(rows) ? rows : [];
+    const rowList = rawRows.slice(0, 4).map((entry) => {
+      if (typeof entry === "string") {
+        return { label: entry.trim(), items: [] as string[] };
+      }
+      const r = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+      const rawLabel = r.label ?? r.title ?? r.heading ?? r.name ?? "";
+      const rawItems = r.items ?? r.lines ?? r.points ?? r.bullets;
+      const items = Array.isArray(rawItems)
+        ? rawItems.map((it) => String(it ?? "").trim()).filter(Boolean)
+        : typeof rawItems === "string" && rawItems.trim()
+        ? rawItems
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : [];
+      return {
+        label: String(rawLabel ?? "").trim(),
+        items,
+      };
+    });
     const totalRows = Math.max(1, rowList.length);
     const blockStartY = totalRows === 1 ? h * 0.31 : totalRows === 2 ? h * 0.25 : h * 0.20;
 
@@ -2228,7 +2257,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     ctx.textBaseline = "middle";
     ctx.font = `600 ${Math.round(68 * s)}px ${EDITORIAL_SERIF}`;
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(title, w * 0.5, blockStartY, w * 0.84);
+    ctx.fillText(safeTitle, w * 0.5, blockStartY, w * 0.84);
 
     // Subtle hairline rule beneath title
     const ruleP = easeOut(clamp((p - 0.06) / 0.18, 0, 1));
@@ -2253,9 +2282,10 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       if (rp <= 0.01) return;
 
       const rowY = rowsTopY + rIdx * rowGap;
-      const labelReveal = useTypewriter
-        ? row.label.slice(0, Math.max(1, Math.ceil(row.label.length * easeOut(clamp(rp / 0.65, 0, 1)))))
-        : row.label;
+      const labelReveal =
+        useTypewriter && row.label.length > 0
+          ? row.label.slice(0, Math.max(1, Math.ceil(row.label.length * easeOut(clamp(rp / 0.65, 0, 1)))))
+          : row.label;
 
       ctx.save();
       ctx.globalAlpha = masterAlpha * easeOut(clamp(rp / 0.25, 0, 1));

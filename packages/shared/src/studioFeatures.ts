@@ -1803,13 +1803,23 @@ export function syncTimelineAndSubtitlesToVoiceover(
 }
 
 function formatSrtTimestamp(sec: number): string {
-  const clamped = Math.max(0, sec);
+  const clamped = Number.isFinite(sec) ? Math.max(0, sec) : 0;
   const totalMs = Math.round(clamped * 1000);
   const hrs = Math.floor(totalMs / 3_600_000);
   const mins = Math.floor((totalMs % 3_600_000) / 60_000);
   const secs = Math.floor((totalMs % 60_000) / 1000);
   const ms = totalMs % 1000;
   return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+function sanitizeSrtCueText(raw: string): string {
+  return raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -1830,22 +1840,27 @@ export function exportTimelineToSrt(tl: Timeline, assets: MediaAsset[] = []): st
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
   for (const ov of subOverlays) {
-    const start = Math.max(0, ov.timeline_start);
-    const end = Math.max(start + 0.25, start + ov.duration);
+    const start = Number.isFinite(ov.timeline_start) ? Math.max(0, ov.timeline_start) : 0;
+    const dur = Number.isFinite(ov.duration) ? Math.max(0, ov.duration) : 0;
+    const end = Math.max(start + 0.25, start + dur);
     const rawSub = ov.subtext?.trim() || "";
     const subLine = rawSub.startsWith("caption:") ? "" : rawSub;
-    const lines = [ov.text.trim(), subLine].filter(Boolean).join("\n");
+    const lines = sanitizeSrtCueText([ov.text, subLine].filter(Boolean).join("\n"));
+    if (!lines) continue;
     cues.push({ start, end, text: lines });
   }
 
   if (cues.length === 0 && assets.length > 0) {
     const segs = buildTimelineTranscript(tl, assets);
     for (const seg of segs) {
-      if (!seg.text.trim()) continue;
+      const cleanText = sanitizeSrtCueText(seg.text || "");
+      if (!cleanText) continue;
+      const start = Number.isFinite(seg.timeline_start) ? Math.max(0, seg.timeline_start) : 0;
+      const segEnd = Number.isFinite(seg.timeline_end) ? seg.timeline_end : start + 0.3;
       cues.push({
-        start: Math.max(0, seg.timeline_start),
-        end: Math.max(seg.timeline_start + 0.3, seg.timeline_end),
-        text: seg.text.trim(),
+        start,
+        end: Math.max(start + 0.3, segEnd),
+        text: cleanText,
       });
     }
   }

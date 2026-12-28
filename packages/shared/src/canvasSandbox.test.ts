@@ -123,11 +123,79 @@ describe("CustomCanvas static security sandbox", () => {
       'new FontFace("x", "url(https://evil.test/a)").load();',
       'new RTCPeerConnection({ iceServers: [] });',
       'opener.postMessage("x", "*");',
+      'webkit.messageHandlers.ipc.postMessage({ cmd: "exec" });',
+      'addEventListener("message", () => {});',
+      'removeEventListener("message", () => {});',
+      'dispatchEvent({});',
+      'new AudioContext();',
+      'chrome.runtime.sendMessage("x");',
+      'class BadStatic { ["__proto__"]() {} }',
+      'class BadProp { ["postMessage"] = 1; }',
+      'class BadField { webkit = 1; }',
     ];
     for (const payload of staticAttacks) {
       const res = validateCustomCanvasSandbox(payload);
       expect(res.ok, `Expected payload to be blocked statically: ${payload}`).toBe(false);
       expect(res.reason).toBeTruthy();
+    }
+
+    // Dynamic computed class method & property escapes MUST be blocked at runtime via __ovk instrumentation!
+    for (const clsAttack of [
+      'class C { ["con" + "structor"]() {} }',
+      'class C { ["__pro" + "to__"]() {} }',
+      'class C { ["message" + "Handlers"] = 1; }',
+      'class C { ["post" + "Message"]() {} }',
+    ]) {
+      const clsInst = instrumentCustomCanvasCode(clsAttack);
+      expect(clsInst.ok).toBe(true);
+      if (clsInst.ok) {
+        expect(clsInst.code).toContain(`${SANDBOX_KEY_GUARD_PARAM}(`);
+        const fn = new Function(
+          "ctx",
+          "w",
+          "h",
+          "t",
+          "dur",
+          "p",
+          "accent",
+          "fx",
+          SANDBOX_KEY_GUARD_PARAM,
+          ...SANDBOX_SHADOWED_GLOBALS,
+          `"use strict";\n${clsInst.code}`
+        );
+        expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).toThrow(
+          /Blocked unsafe dynamic property access/
+        );
+      }
+    }
+
+    // Legitimate ES class with standard constructor and safe computed method stays allowed
+    const safeClass = `
+      const m = "draw";
+      class Box {
+        constructor(v) { this.v = v; }
+        [m]() { return this.v * 2; }
+      }
+      const b = new Box(21);
+      if (b.draw() !== 42) throw new Error("bad");
+    `;
+    const safeClsInst = instrumentCustomCanvasCode(safeClass);
+    expect(safeClsInst.ok).toBe(true);
+    if (safeClsInst.ok) {
+      const fn = new Function(
+        "ctx",
+        "w",
+        "h",
+        "t",
+        "dur",
+        "p",
+        "accent",
+        "fx",
+        SANDBOX_KEY_GUARD_PARAM,
+        ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${safeClsInst.code}`
+      );
+      expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).not.toThrow();
     }
 
     // Dynamic computed string-concatenation bypass MUST be blocked at runtime via __ovk instrumentation!
@@ -468,5 +536,32 @@ describe("CustomCanvas static security sandbox", () => {
     expect(srt).toContain("1\n00:00:00,500 --> 00:00:03,750\nHello from Berlin!\n你好柏林");
     expect(srt).toContain("2\n00:00:04,000 --> 00:00:06,500\nLet's explore the city.");
     expect(srt).not.toContain("caption:pop");
+
+    // Edge cases: collapse embedded blank lines inside cue text & guard non-finite timestamps
+    const edgeTl: Timeline = {
+      ...tl,
+      overlays: [
+        {
+          id: "sub_edge_1",
+          kind: "subtitle",
+          timeline_start: Number.NaN,
+          duration: Number.POSITIVE_INFINITY,
+          text: "Line one\n\n\nLine two",
+          subtext: "Line three\r\n\r\nLine four",
+          x: 0.5,
+          y: 0.86,
+          font_size: 36,
+          color: "#fff",
+          bg_color: "rgba(0,0,0,0.6)",
+          animation: "fade",
+        },
+      ],
+    };
+    const edgeSrt = exportTimelineToSrt(edgeTl);
+    expect(edgeSrt).toBe(
+      "1\n00:00:00,000 --> 00:00:00,250\nLine one\nLine two\nLine three\nLine four"
+    );
+    expect(edgeSrt).not.toContain("NaN");
+    expect(edgeSrt.split("\n\n").length).toBe(1);
   });
 });

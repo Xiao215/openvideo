@@ -204,16 +204,38 @@ function pruneStalePreviewFrameMessages(messages: ChatMessage[]): void {
     }
   }
 }
-function parseToolArgs(raw: string): Record<string, unknown> {
+const MAX_TOOL_RESULT_CHARS = 14_000;
+
+export function capToolResultContent(rawJson: string, maxChars = MAX_TOOL_RESULT_CHARS): string {
+  if (rawJson.length <= maxChars) return rawJson;
+  const marker = `\n...[TRUNCATED: tool output was ${rawJson.length} chars; capped at ${maxChars} chars. Inspect specific IDs or paginate if needed.]`;
+  const budget = Math.max(256, maxChars - marker.length);
+  return `${rawJson.slice(0, budget)}${marker}`;
+}
+
+export type ParsedToolArgsResult =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; error: string; rawPreview: string };
+
+export function parseToolArgs(raw: string): ParsedToolArgsResult {
   const trimmed = (raw || "").trim();
-  if (!trimmed) return {};
+  if (!trimmed) return { ok: true, args: {} };
   try {
     const parsed = parseRelaxedJson<unknown>(trimmed);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { ok: true, args: parsed as Record<string, unknown> };
+    }
+    return {
+      ok: false,
+      error: `Tool arguments must be a JSON object, got ${Array.isArray(parsed) ? "array" : typeof parsed}.`,
+      rawPreview: trimmed.slice(0, 200),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Malformed or truncated JSON tool arguments: ${err instanceof Error ? err.message : String(err)}`,
+      rawPreview: trimmed.slice(0, 200),
+    };
   }
 }
 
@@ -328,13 +350,23 @@ export async function runDirectorAgentLoop(
 
   const resolvedSkill = options?.skillId ?? "custom";
   const skill = BUILTIN_SKILLS[resolvedSkill] ?? BUILTIN_SKILLS.custom;
-  const tools = buildDirectorToolDefinitions(ctx);
-  const externalMcpToolNames = new Set(
+  let tools = buildDirectorToolDefinitions(ctx);
+  let externalMcpToolNames = new Set(
     tools.map((t) => t.function.name).filter((n) => n.startsWith("mcp__"))
   );
-  const builtInToolNames = new Set(
+  let builtInToolNames = new Set(
     tools.map((t) => t.function.name).filter((n) => !n.startsWith("mcp__"))
   );
+  const refreshTools = (): ToolDefinition[] => {
+    tools = buildDirectorToolDefinitions(ctx);
+    externalMcpToolNames = new Set(
+      tools.map((t) => t.function.name).filter((n) => n.startsWith("mcp__"))
+    );
+    builtInToolNames = new Set(
+      tools.map((t) => t.function.name).filter((n) => !n.startsWith("mcp__"))
+    );
+    return tools;
+  };
   const maxSteps = Math.max(2, Math.min(20, options?.maxSteps ?? 16));
 
   const cacheKey = `${normalizeBaseUrl(cfg.baseUrl)}::${cfg.model}`;
@@ -422,8 +454,16 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           step -= 1;
           continue;
         }
-        if (step === 0 && isToolsUnsupportedError(err)) {
-          nativeToolsSupportCache.set(cacheKey, false);
+        const isEmptyResponseErr =
+          err instanceof Error && /empty response/i.test(err.message);
+        if (
+          step === 0 &&
+          ctx.toolLog.length === 0 &&
+          (isToolsUnsupportedError(err) || isEmptyResponseErr)
+        ) {
+          if (isToolsUnsupportedError(err)) {
+            nativeToolsSupportCache.set(cacheKey, false);
+          }
           useJsonMode = true;
           usedFallbackMode = "json_tools";
           break;
@@ -458,21 +498,45 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         if (options?.signal?.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
-        const parsedArgs = parseToolArgs(tc.function.arguments);
         const dispatchName = normalizeDirectorToolName(
           tc.function.name,
           builtInToolNames,
           externalMcpToolNames
         );
+        const parsedArgs = parseToolArgs(tc.function.arguments);
+        if (!parsedArgs.ok) {
+          const errPayload = {
+            ok: false,
+            error: `${parsedArgs.error} Retry '${dispatchName}' with complete, valid JSON arguments (split large payloads into smaller ops if truncated).`,
+            raw_preview: parsedArgs.rawPreview,
+          };
+          ctx.toolLog.push({
+            name: dispatchName,
+            label: `Invalid arguments for ${dispatchName}`,
+            ok: false,
+            summary: parsedArgs.error,
+            durationMs: 1,
+          });
+          options?.onToolStep?.(`Invalid arguments for ${dispatchName}`, parsedArgs.error, "error");
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.function.name,
+            content: capToolResultContent(JSON.stringify(errPayload)),
+          });
+          continue;
+        }
         options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`, undefined, "running");
-        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
+        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs.args);
         options?.onToolStep?.(res.label, res.summary, res.ok ? "done" : "error");
+        // Rebuild context-gated tool definitions whenever project assets, transcripts, or timeline clips change
+        refreshTools();
 
         messages.push({
           role: "tool",
           tool_call_id: tc.id,
           name: tc.function.name,
-          content: JSON.stringify(res.data),
+          content: capToolResultContent(JSON.stringify(res.data)),
         });
 
         if (res.frames && res.frames.length > 0) {
@@ -541,14 +605,31 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           content:
             "You have reached the tool step limit for this turn. Do NOT call any more tools. Write a concise, helpful reply to the user explaining what you changed, which items were resolved, and any remaining caveats.",
         });
-        const wrapResp = await chatCompletionWithTools(cfg, messages, tools, {
-          maxTokens: 1500,
-          toolChoice: "none",
-          signal: options?.signal,
-          onReasoning: captureReasoning,
-          onTextDelta: options?.onTextDelta,
-          stream: Boolean(options?.onTextDelta),
-        });
+        let wrapResp;
+        try {
+          wrapResp = await chatCompletionWithTools(cfg, messages, tools, {
+            maxTokens: 1500,
+            toolChoice: "none",
+            signal: options?.signal,
+            onReasoning: captureReasoning,
+            onTextDelta: options?.onTextDelta,
+            stream: Boolean(options?.onTextDelta),
+          });
+        } catch (wrapErr) {
+          if (options?.signal?.aborted) throw wrapErr;
+          const wrapMsg = wrapErr instanceof Error ? wrapErr.message : String(wrapErr);
+          if (/API (?:400|422)/i.test(wrapMsg)) {
+            wrapResp = await chatCompletionWithTools(cfg, messages, [], {
+              maxTokens: 1500,
+              signal: options?.signal,
+              onReasoning: captureReasoning,
+              onTextDelta: options?.onTextDelta,
+              stream: Boolean(options?.onTextDelta),
+            });
+          } else {
+            throw wrapErr;
+          }
+        }
         accumulateUsage(wrapResp.usage);
         finalReply = wrapResp.content.trim();
       } catch (err) {
@@ -645,16 +726,51 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         if (options?.signal?.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
-        const parsedArgs = parseToolArgs(tc.function.arguments);
         const dispatchName = normalizeDirectorToolName(
           tc.function.name,
           builtInToolNames,
           externalMcpToolNames
         );
+        const parsedArgs = parseToolArgs(tc.function.arguments);
+        if (!parsedArgs.ok) {
+          const errPayload = {
+            ok: false,
+            error: `${parsedArgs.error} Retry '${dispatchName}' with complete, valid JSON arguments.`,
+            raw_preview: parsedArgs.rawPreview,
+          };
+          ctx.toolLog.push({
+            name: dispatchName,
+            label: `Invalid arguments for ${dispatchName}`,
+            ok: false,
+            summary: parsedArgs.error,
+            durationMs: 1,
+          });
+          options?.onToolStep?.(`Invalid arguments for ${dispatchName}`, parsedArgs.error, "error");
+          resultsText.push(
+            `Tool ${tc.function.name} -> ${capToolResultContent(JSON.stringify(errPayload))}`
+          );
+          continue;
+        }
         options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`, undefined, "running");
-        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
+        const res = await executeDirectorTool(ctx, dispatchName, parsedArgs.args);
         options?.onToolStep?.(res.label, res.summary, res.ok ? "done" : "error");
-        resultsText.push(`Tool ${tc.function.name} -> ${JSON.stringify(res.data)}`);
+        const prevNames = new Set(tools.map((t) => t.function.name));
+        refreshTools();
+        if (tools.some((t) => !prevNames.has(t.function.name)) && messages[0]?.role === "system") {
+          messages[0] = {
+            role: "system",
+            content: buildDirectorSystemPrompt({
+              skillDirectives: skill.systemDirectives,
+              styleRules: options?.styleRules,
+              range,
+              fullTimeline: options?.fullTimeline,
+              pin,
+              allowDialogue,
+              toolCatalogForJsonMode: tools,
+            }),
+          };
+        }
+        resultsText.push(`Tool ${tc.function.name} -> ${capToolResultContent(JSON.stringify(res.data))}`);
         if (res.frames && res.frames.length > 0) stepFrames.push(...res.frames);
         if (res.terminateLoop) shouldStop = true;
       }

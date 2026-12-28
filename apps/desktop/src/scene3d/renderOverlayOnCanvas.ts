@@ -95,7 +95,7 @@ export function renderOverlayOnCanvas(
     return hitBox;
   }
 
-  if (ov.kind === "custom_canvas" && ov.render_code) {
+  if (ov.kind === "custom_canvas" && Boolean(ov.render_code || ov.template_id)) {
     runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed, assetImgMap);
     ctx.restore();
     return null;

@@ -38,6 +38,10 @@ export function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
+export function isTrackLocked(tl: Timeline, kind: "V" | "A", trackNum: number): boolean {
+  return Boolean(tl.track_states?.[`${kind}${trackNum}`]?.locked);
+}
+
 export function sanitizeTransition(t: unknown): TransitionKind {
   if (
     t === "crossfade" ||

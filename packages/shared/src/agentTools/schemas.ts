@@ -382,7 +382,26 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                   source_in: { type: "number", description: "Offset into source video in seconds." },
                   label: { type: "string" },
                   motion: {
-                    description: "Preset string ('zoom_in'|'zoom_out'|'pan_left'|'pan_right'|'static') OR object {start_scale,end_scale,start_x,start_y,end_x,end_y,easing}.",
+                    description:
+                      "Preset string ('zoom_in'|'zoom_out'|'pan_left'|'pan_right'|'static') OR object {start_scale,end_scale,start_x,start_y,end_x,end_y,easing}.",
+                    anyOf: [
+                      {
+                        type: "string",
+                        enum: ["zoom_in", "zoom_out", "pan_left", "pan_right", "static"],
+                      },
+                      {
+                        type: "object",
+                        properties: {
+                          start_scale: { type: "number" },
+                          end_scale: { type: "number" },
+                          start_x: { type: "number" },
+                          start_y: { type: "number" },
+                          end_x: { type: "number" },
+                          end_y: { type: "number" },
+                          easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
+                        },
+                      },
+                    ],
                   },
                   transition_in: {
                     type: "string",
@@ -492,8 +511,32 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               items: {
                 type: "object",
                 properties: {
-                  op: { type: "string", enum: ["add", "update", "remove", "duplicate", "clear"] },
+                  op: {
+                    type: "string",
+                    enum: ["add", "update", "remove", "duplicate", "clear", "import_subtitles"],
+                  },
                   id: { type: "string" },
+                  asset_id: {
+                    type: "string",
+                    description: "For op='import_subtitles': Media Bin data asset ID of an attached .srt/.vtt file.",
+                  },
+                  cues: {
+                    type: "array",
+                    description: "For op='import_subtitles': explicit timed subtitle cues [{start, end, text}].",
+                    items: {
+                      type: "object",
+                      properties: {
+                        start: { type: "number" },
+                        end: { type: "number" },
+                        text: { type: "string" },
+                      },
+                      required: ["start", "end", "text"],
+                    },
+                  },
+                  replace_existing: {
+                    type: "boolean",
+                    description: "For op='import_subtitles': replace existing subtitle overlays (default true).",
+                  },
                   kind: {
                     type: "string",
                     enum: [
@@ -1110,7 +1153,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
           properties: {
             dir_path: {
               type: "string",
-              description: "Absolute or ~/ folder path (e.g. '~/Downloads/BerlinTrip').",
+              description: "Absolute or ~/ folder path (e.g. '~/Movies/ProjectFootage').",
             },
           },
           required: ["dir_path"],

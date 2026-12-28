@@ -146,21 +146,12 @@ export function filterChatModels(models: string[]): string[] {
   return filtered.length > 0 ? filtered : deduped;
 }
 
-export function extractFirstJsonObject(text: string): string | null {
-  // Strip outer markdown fence if present at start/end, without breaking on backticks inside JSON strings
-  const trimmed = text.trim();
-  const candidate = trimmed.startsWith("```")
-    ? trimmed
-        .replace(/^```(?:json)?\s*/i, "")
-        .replace(/\s*```\s*$/, "")
-    : text;
-  const start = candidate.indexOf("{");
-  if (start < 0) return null;
+function findBalancedObjectEnd(source: string, start: number): number {
   let depth = 0;
   let inString = false;
   let escaped = false;
-  for (let i = start; i < candidate.length; i++) {
-    const ch = candidate[i]!;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i]!;
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -171,10 +162,68 @@ export function extractFirstJsonObject(text: string): string | null {
     else if (ch === "{") depth++;
     else if (ch === "}") {
       depth--;
-      if (depth === 0) return candidate.slice(start, i + 1);
+      if (depth === 0) return i;
     }
   }
-  return null;
+  return -1;
+}
+
+function scanCandidateJsonObject(source: string): { valid: string | null; firstBalanced: string | null } {
+  let firstBalanced: string | null = null;
+  let cursor = 0;
+  let attempts = 0;
+  while (cursor < source.length && attempts < 24) {
+    const start = source.indexOf("{", cursor);
+    if (start < 0) break;
+    attempts++;
+    const end = findBalancedObjectEnd(source, start);
+    if (end < 0) {
+      cursor = start + 1;
+      continue;
+    }
+    const slice = source.slice(start, end + 1);
+    if (firstBalanced === null) firstBalanced = slice;
+    try {
+      const parsed = parseRelaxedJson<unknown>(slice);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { valid: slice, firstBalanced };
+      }
+    } catch {
+      // Not valid JSON (e.g. prose `{v1}`); keep scanning subsequent `{...}` spans
+    }
+    cursor = start + 1;
+  }
+  return { valid: null, firstBalanced };
+}
+
+export function extractFirstJsonObject(text: string): string | null {
+  const trimmed = text.trim();
+  // 1. If the entire response is wrapped in an outer markdown fence, strip it without breaking on backticks inside JSON strings
+  if (trimmed.startsWith("```") && trimmed.endsWith("```")) {
+    const unwrapped = trimmed
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```\s*$/, "");
+    const outerScan = scanCandidateJsonObject(unwrapped);
+    if (outerScan.valid) return outerScan.valid;
+    if (outerScan.firstBalanced) return outerScan.firstBalanced;
+  }
+
+  // 2. Prefer fenced ```json ... ``` (or ``` ... ```) blocks embedded inside prose
+  const fencedJsonRe = /```json\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fencedJsonRe.exec(text)) !== null) {
+    const res = scanCandidateJsonObject(m[1] || "");
+    if (res.valid) return res.valid;
+  }
+  const fencedAnyRe = /```[a-zA-Z0-9_-]*\s*([\s\S]*?)```/g;
+  while ((m = fencedAnyRe.exec(text)) !== null) {
+    const res = scanCandidateJsonObject(m[1] || "");
+    if (res.valid) return res.valid;
+  }
+
+  // 3. Scan candidate `{...}` spans in raw text, skipping non-JSON prose braces like `Plan {v1}: {"thought": ...}`
+  const rawScan = scanCandidateJsonObject(text);
+  return rawScan.valid ?? rawScan.firstBalanced;
 }
 
 /**
@@ -185,7 +234,7 @@ export function parseRelaxedJson<T>(raw: string): T {
   try {
     return JSON.parse(raw) as T;
   } catch {
-    // Sanitize unescaped control characters inside quoted strings & strip trailing commas before } or ]
+    // Sanitize unescaped control characters inside quoted strings & strip trailing commas ONLY outside strings
     let out = "";
     let inStr = false;
     let esc = false;
@@ -212,13 +261,173 @@ export function parseRelaxedJson<T>(raw: string): T {
           out += code < 0x20 ? " " : ch;
         }
       } else {
-        if (ch === '"') inStr = true;
-        out += ch;
+        if (ch === '"') {
+          inStr = true;
+          out += ch;
+        } else if (ch === ",") {
+          let j = i + 1;
+          while (j < raw.length && /\s/.test(raw[j]!)) j++;
+          if (raw[j] === "}" || raw[j] === "]") {
+            continue;
+          }
+          out += ch;
+        } else {
+          out += ch;
+        }
       }
     }
-    const noTrailing = out.replace(/,\s*([}\]])/g, "$1");
-    return JSON.parse(noTrailing) as T;
+    return JSON.parse(out) as T;
   }
+}
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const MAX_TRANSIENT_RETRIES = 2;
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(15_000, Math.round(secs * 1000));
+  }
+  const ts = Date.parse(trimmed);
+  if (Number.isFinite(ts)) {
+    return Math.min(15_000, Math.max(0, ts - Date.now()));
+  }
+  return null;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function extractProviderErrorDetail(errText: string): string {
+  const trimmed = errText.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: string | { message?: string; code?: string | number; type?: string };
+      message?: string;
+      detail?: string;
+    };
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error.trim().slice(0, 260);
+    }
+    if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
+      return parsed.error.message.trim().slice(0, 260);
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim().slice(0, 260);
+    }
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return parsed.detail.trim().slice(0, 260);
+    }
+  } catch {
+    // Plain text error body
+  }
+  return trimmed.slice(0, 260);
+}
+
+function formatApiHttpError(status: number, errText: string, model: string): Error {
+  const detail = extractProviderErrorDetail(errText);
+  const suffix = detail ? ` (${detail})` : "";
+  if (status === 401) {
+    return new Error(
+      `API 401: Unauthorized — invalid or missing API key. Check your API key in Settings.${suffix}`
+    );
+  }
+  if (status === 403) {
+    return new Error(
+      `API 403: Forbidden — access denied for model "${model}" or endpoint. Check API permissions/billing in Settings.${suffix}`
+    );
+  }
+  if (status === 404) {
+    return new Error(
+      `API 404: Not Found — model "${model}" or endpoint URL was not found. Check Base URL and model name in Settings.${suffix}`
+    );
+  }
+  if (status === 429) {
+    return new Error(
+      `API 429: Rate limited or quota exceeded — wait briefly or check provider quota/billing.${suffix}`
+    );
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return new Error(
+      `API ${status}: Upstream AI provider temporarily unavailable. Retry in a moment.${suffix}`
+    );
+  }
+  return new Error(`API ${status}: ${detail || "Request failed"}`);
+}
+
+async function fetchWithTransientRetry(
+  doFetch: () => Promise<Response>,
+  opts: {
+    signal: AbortSignal;
+    externalSignal?: AbortSignal;
+    baseUrl: string;
+    timeoutMs: number;
+  }
+): Promise<Response> {
+  for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+    if (opts.signal.aborted) {
+      if (opts.externalSignal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      throw new Error(
+        `Request timed out after ${Math.round(opts.timeoutMs / 1000)}s contacting ${opts.baseUrl}.`
+      );
+    }
+    let res: Response;
+    try {
+      res = await doFetch();
+    } catch (err) {
+      if (opts.externalSignal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (opts.signal.aborted) {
+        throw new Error(
+          `Request timed out after ${Math.round(opts.timeoutMs / 1000)}s contacting ${opts.baseUrl}.`
+        );
+      }
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Network error contacting ${opts.baseUrl}: ${msg}. Check your connection, Base URL, or local server status.`
+      );
+    }
+
+    if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === MAX_TRANSIENT_RETRIES) {
+      return res;
+    }
+
+    const retryAfterMs = parseRetryAfterMs(res.headers?.get("retry-after") ?? null);
+    const delayMs = retryAfterMs ?? 300 * Math.pow(2, attempt);
+    // Drain/cancel body to free socket before retry
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    await sleepWithSignal(delayMs, opts.signal);
+  }
+  throw new Error(`Network error contacting ${opts.baseUrl}: retries exhausted.`);
 }
 
 function shouldUseLocalDevProxy(): boolean {
@@ -320,37 +529,44 @@ export async function chatCompletionText(
     }
     opts.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const timer = setTimeout(
-    () => controller.abort(),
-    cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  );
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = shouldUseLocalDevProxy()
-      ? await fetch("/api/ai/proxy", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            url,
-            method: "POST",
-            apiKey: cfg.apiKey.trim(),
-            payload,
-          }),
-        })
-      : await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
-          },
-          signal: controller.signal,
-          body: JSON.stringify(payload),
-        });
+    const res = await fetchWithTransientRetry(
+      () =>
+        shouldUseLocalDevProxy()
+          ? fetch("/api/ai/proxy", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                url,
+                method: "POST",
+                apiKey: cfg.apiKey.trim(),
+                payload,
+              }),
+            })
+          : fetch(url, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
+              },
+              signal: controller.signal,
+              body: JSON.stringify(payload),
+            }),
+      {
+        signal: controller.signal,
+        externalSignal: opts?.signal,
+        baseUrl: normalizeBaseUrl(cfg.baseUrl),
+        timeoutMs,
+      }
+    );
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`API ${res.status}: ${errText.slice(0, 260)}`);
+      throw formatApiHttpError(res.status, errText, model);
     }
 
     const body = (await res.json()) as {
@@ -547,12 +763,27 @@ async function parseSseChatCompletionStream(
   let lastVisibleEmitted = "";
   let lastReasoningLen = 0;
 
-  const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+  const toolSlots: Array<{ id: string; hasExplicitId: boolean; name: string; arguments: string }> = [];
+  const activeSlotByRawIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  let lastActiveSlot = -1;
+
+  const isCompleteJson = (s: string): boolean => {
+    const t = s.trim();
+    if (!t) return false;
+    try {
+      JSON.parse(t);
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const processDataLine = (payloadStr: string) => {
     const trimmed = payloadStr.trim();
     if (!trimmed || trimmed === "[DONE]") return;
     let chunk: {
+      error?: string | { message?: string; code?: string | number; type?: string };
       model?: string;
       usage?: unknown;
       choices?: Array<{
@@ -574,6 +805,17 @@ async function parseSseChatCompletionStream(
       chunk = JSON.parse(trimmed);
     } catch {
       return;
+    }
+    if (chunk.error) {
+      const errObj = typeof chunk.error === "object" && chunk.error !== null ? chunk.error : null;
+      const errMsg =
+        typeof chunk.error === "string"
+          ? chunk.error
+          : errObj?.message || JSON.stringify(chunk.error).slice(0, 260);
+      const errCode = errObj?.code ?? errObj?.type;
+      throw new Error(
+        `Provider stream error${errCode ? ` (${errCode})` : ""}: ${errMsg}`
+      );
     }
     if (typeof chunk.model === "string" && chunk.model.trim()) {
       reportedModel = chunk.model.trim();
@@ -617,7 +859,7 @@ async function parseSseChatCompletionStream(
         opts.onReasoning(thinkSoFar);
       }
       // Only emit live assistant text when no tool_calls have started streaming
-      if (toolAcc.size === 0 && opts?.onTextDelta) {
+      if (toolSlots.length === 0 && opts?.onTextDelta) {
         if (visible !== lastVisibleEmitted) {
           lastVisibleEmitted = visible;
           opts.onTextDelta(visible);
@@ -627,25 +869,57 @@ async function parseSseChatCompletionStream(
 
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
-        const isArgContinuation =
-          !tc.id && (!tc.function?.name || tc.function.name.length === 0) && toolAcc.size > 0;
-        const idx =
-          typeof tc.index === "number"
-            ? tc.index
-            : isArgContinuation
-            ? Math.max(0, toolAcc.size - 1)
-            : toolAcc.size;
-        const cur = toolAcc.get(idx) ?? {
-          id: `call_${Date.now()}_${idx}`,
-          name: "",
-          arguments: "",
-        };
-        if (typeof tc.id === "string" && tc.id.trim()) cur.id = tc.id.trim();
-        if (typeof tc.function?.name === "string") cur.name += tc.function.name;
-        if (typeof tc.function?.arguments === "string") cur.arguments += tc.function.arguments;
-        toolAcc.set(idx, cur);
+        const incomingId = typeof tc.id === "string" && tc.id.trim() ? tc.id.trim() : "";
+        const incomingName = typeof tc.function?.name === "string" ? tc.function.name : "";
+        const incomingArgs = typeof tc.function?.arguments === "string" ? tc.function.arguments : "";
+        const hasRawIdx = typeof tc.index === "number" && Number.isFinite(tc.index);
+
+        let slotIdx: number;
+        if (incomingId && slotById.has(incomingId)) {
+          slotIdx = slotById.get(incomingId)!;
+        } else {
+          const candIdx = hasRawIdx
+            ? activeSlotByRawIndex.get(tc.index!)
+            : lastActiveSlot >= 0
+            ? lastActiveSlot
+            : undefined;
+          const cur = candIdx !== undefined ? toolSlots[candIdx] : undefined;
+          const needsNewSlot =
+            !cur ||
+            (incomingId.length > 0 && cur.hasExplicitId && incomingId !== cur.id) ||
+            (incomingId.length > 0 && !cur.hasExplicitId && (cur.name.length > 0 || cur.arguments.length > 0)) ||
+            (incomingName.length > 0 &&
+              cur.name.length > 0 &&
+              cur.arguments.trim().length > 0 &&
+              (isCompleteJson(cur.arguments) || incomingArgs.trim().startsWith("{")));
+
+          if (needsNewSlot) {
+            slotIdx = toolSlots.length;
+            toolSlots.push({
+              id: incomingId || `call_${Date.now()}_${slotIdx}`,
+              hasExplicitId: Boolean(incomingId),
+              name: "",
+              arguments: "",
+            });
+          } else {
+            slotIdx = candIdx!;
+          }
+        }
+
+        const slot = toolSlots[slotIdx]!;
+        if (hasRawIdx) {
+          activeSlotByRawIndex.set(tc.index!, slotIdx);
+        }
+        lastActiveSlot = slotIdx;
+        if (incomingId) {
+          slot.id = incomingId;
+          slot.hasExplicitId = true;
+          slotById.set(incomingId, slotIdx);
+        }
+        if (incomingName) slot.name += incomingName;
+        if (incomingArgs) slot.arguments += incomingArgs;
       }
-      if (toolAcc.size > 0 && lastVisibleEmitted && opts?.onTextDelta) {
+      if (toolSlots.length > 0 && lastVisibleEmitted && opts?.onTextDelta) {
         // Clear streamed preamble once tool calls start so UI doesn't flash partial tool prose
         lastVisibleEmitted = "";
         opts.onTextDelta("");
@@ -653,28 +927,35 @@ async function parseSseChatCompletionStream(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nlIdx: number;
-    while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, nlIdx).replace(/\r$/, "");
-      buffer = buffer.slice(nlIdx + 1);
-      if (line.startsWith("data:")) {
-        processDataLine(line.slice(5));
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx: number;
+      while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nlIdx).replace(/\r$/, "");
+        buffer = buffer.slice(nlIdx + 1);
+        if (line.startsWith("data:")) {
+          processDataLine(line.slice(5));
+        }
       }
     }
-  }
-  const rem = (buffer + decoder.decode()).trim();
-  if (rem.startsWith("data:")) {
-    processDataLine(rem.slice(5));
+    const rem = (buffer + decoder.decode()).trim();
+    if (rem.startsWith("data:")) {
+      processDataLine(rem.slice(5));
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors on completed/errored stream
+    }
   }
 
-  const toolCalls: ToolCall[] = [...toolAcc.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .filter(([, tc]) => tc.name.trim().length > 0)
-    .map(([, tc]) => ({
+  const toolCalls: ToolCall[] = toolSlots
+    .filter((tc) => tc.name.trim().length > 0)
+    .map((tc) => ({
       id: tc.id,
       type: "function" as const,
       function: {
@@ -743,33 +1024,41 @@ export async function chatCompletionWithTools(
     }
     opts.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const timer = setTimeout(
-    () => controller.abort(),
-    cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  );
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const normalizedBase = normalizeBaseUrl(cfg.baseUrl);
 
   const sendRequest = async (payloadObj: Record<string, unknown>): Promise<Response> =>
-    shouldUseLocalDevProxy()
-      ? fetch("/api/ai/proxy", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            url,
-            method: "POST",
-            apiKey: cfg.apiKey.trim(),
-            payload: payloadObj,
-          }),
-        })
-      : fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
-          },
-          signal: controller.signal,
-          body: JSON.stringify(payloadObj),
-        });
+    fetchWithTransientRetry(
+      () =>
+        shouldUseLocalDevProxy()
+          ? fetch("/api/ai/proxy", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                url,
+                method: "POST",
+                apiKey: cfg.apiKey.trim(),
+                payload: payloadObj,
+              }),
+            })
+          : fetch(url, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${cfg.apiKey.trim() || "local-bridge"}`,
+              },
+              signal: controller.signal,
+              body: JSON.stringify(payloadObj),
+            }),
+      {
+        signal: controller.signal,
+        externalSignal: opts?.signal,
+        baseUrl: normalizedBase,
+        timeoutMs,
+      }
+    );
 
   try {
     let payload = buildPayload(true);
@@ -782,13 +1071,13 @@ export async function chatCompletionWithTools(
         payload = buildPayload(false);
         res = await sendRequest(payload);
       } else {
-        throw new Error(`API ${res.status}: ${errText.slice(0, 320)}`);
+        throw formatApiHttpError(res.status, errText, model);
       }
     }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(`API ${res.status}: ${errText.slice(0, 320)}`);
+      throw formatApiHttpError(res.status, errText, model);
     }
 
     const resContentType = (res.headers?.get("content-type") || "").toLowerCase();

@@ -17,6 +17,12 @@ import type {
   VisualReviewReport,
 } from "./types";
 
+const HERO_FX_PATTERN =
+  /fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|kineticType|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard|bouncePhysics|morphShape|appMockup|drawParticleText|steppedWipe|circleReveal|keycap)\s*\(/;
+
+const FULL_SCENE_FX_PATTERN =
+  /fx\.(paperBg|auroraBg|mapRoute|tacticalMap|dataChart|bentoGrid|browserWindow|terminalCard|svgDrawOn|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow|flowDiagram|timelineRibbon|splitCard|kineticType|bouncePhysics|morphShape|appMockup|drawParticleText|steppedWipe|circleReveal|keycap)\s*\(/;
+
 export interface InspectionMoment {
   timeSec: number;
   label: string;
@@ -51,12 +57,6 @@ export function pickInspectionTimestamps(
     .filter((o) => o.kind === "custom_canvas")
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
-const HERO_FX_PATTERN =
-  /fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/;
-
-const FULL_SCENE_FX_PATTERN =
-  /fx\.(paperBg|auroraBg|mapRoute|tacticalMap|dataChart|bentoGrid|browserWindow|terminalCard|svgDrawOn|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow|flowDiagram|timelineRibbon|splitCard)\s*\(/;
-
   // If the timeline has multiple custom_canvas overlays, prioritize distinct HERO graphic scenes
   // evenly across the FULL timeline (NEVER waste inspection slots on subtitle bars, credits, or scrims!).
   if (customOverlays.length >= 2) {
@@ -68,7 +68,9 @@ const FULL_SCENE_FX_PATTERN =
         !HERO_FX_PATTERN.test(o.render_code ?? "")) ||
       /^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`);
     const isStinger = (o: Timeline["overlays"][number]) =>
-      o.duration < 1.3 || /fx\.stinger\s*\(/.test(o.render_code ?? "") || /burn|stinger|wipe|flash/i.test(o.text ?? "");
+      o.duration < 1.3 ||
+      /fx\.stinger\s*\(/.test(o.render_code ?? "") ||
+      (o.duration < 1.8 && /burn|stinger|wipe|flash/i.test(o.text ?? ""));
     const isFullAmbient = (o: Timeline["overlays"][number]) =>
       o.duration >= total * 0.8 &&
       !FULL_SCENE_FX_PATTERN.test(o.render_code ?? "");
@@ -243,9 +245,7 @@ export function isSubtitleOverlay(o: Timeline["overlays"][number]): boolean {
     o.kind === "subtitle" ||
     (o.kind === "custom_canvas" &&
       /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/.test(
-        o.render_code ?? ""
-      ))
+      !HERO_FX_PATTERN.test(o.render_code ?? ""))
   );
 }
 
@@ -254,18 +254,13 @@ export function isHeroSceneOverlay(o: Timeline["overlays"][number]): boolean {
   if (o.duration < 2.0) return false;
   if (isSubtitleOverlay(o)) return false;
   const code = o.render_code ?? "";
-  if (
-    /fx\.sourceCredit\s*\(/.test(code) &&
-    !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/.test(
-      code
-    )
-  ) {
+  if (/fx\.sourceCredit\s*\(/.test(code) && !HERO_FX_PATTERN.test(code)) {
     return false;
   }
   if (/^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`)) {
     return false;
   }
-  if (/fx\.stinger\s*\(/.test(code) || /burn|stinger|wipe|flash/i.test(o.text ?? "")) {
+  if (/fx\.stinger\s*\(/.test(code) || (o.duration < 1.8 && /burn|stinger|wipe|flash/i.test(o.text ?? ""))) {
     return false;
   }
   return true;
@@ -1041,10 +1036,10 @@ export async function critiqueRenderedFrames(
     };
   }
 
-  // Use the flagship Director model (e.g. Claude Sonnet) for high-craft visual judgment & reliable JSON!
+  // Prefer dedicated visionModel when configured (matching agent.ts & resourceScout.ts)
   const criticCfg: OpenAiConfig = {
     ...cfg,
-    model: cfg.model || cfg.visionModel || "",
+    model: cfg.visionModel || cfg.model || "",
   };
 
   const activeSubtitleAt = (ts: number): string => {
