@@ -16,9 +16,11 @@ import {
   solveBouncePhysics,
   solveCubicBezier,
   solveKeyframeTrack,
+  solveLerpRect,
   solvePulse,
   solveSpring,
   solveStagger,
+  wrapCjkLatinLines,
 } from "../../../apps/desktop/src/scene3d/motionPhysicsToolkit";
 
 function makeBlankProject(): { project: Project; timeline: Timeline } {
@@ -58,6 +60,57 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
     }
     expect(maxVal).toBeGreaterThan(105);
     expect(solveSpring(2.0, { from: 0, to: 100, stiffness: 220, damping: 14 })).toBeCloseTo(100, 1);
+  });
+
+  it("solveSpring supports Framer/SwiftUI perceptual duration + bounce parameters", () => {
+    // bounce: 0 -> critically damped (monotone approach, zero overshoot, ~98.6% settled at t = duration)
+    let maxCrit = 0;
+    for (let t = 0.02; t <= 1.2; t += 0.02) {
+      maxCrit = Math.max(maxCrit, solveSpring(t, { duration: 0.6, bounce: 0, from: 0, to: 100 }));
+    }
+    expect(maxCrit).toBeLessThanOrEqual(100.01);
+    expect(solveSpring(0.6, { duration: 0.6, bounce: 0, from: 0, to: 100 })).toBeGreaterThan(97);
+
+    // bounce: 0.45 -> lively underdamped overshoot then settles cleanly
+    let maxBounce = 0;
+    for (let t = 0.02; t <= 1.2; t += 0.02) {
+      maxBounce = Math.max(maxBounce, solveSpring(t, { duration: 0.6, bounce: 0.45, from: 0, to: 100 }));
+    }
+    expect(maxBounce).toBeGreaterThan(108);
+    expect(solveSpring(1.8, { duration: 0.6, bounce: 0.45, from: 0, to: 100 })).toBeCloseTo(100, 1);
+  });
+
+  it("solveLerpRect morphs layout rects cleanly including spring overshoot and center/scale helpers", () => {
+    const a = { x: 100, y: 200, w: 300, h: 150, r: 12, opacity: 0.5 };
+    const b = { x: 400, y: 100, w: 600, h: 450, r: 24, opacity: 1 };
+    const mid = solveLerpRect(a, b, 0.5);
+    expect(mid.x).toBe(250);
+    expect(mid.y).toBe(150);
+    expect(mid.w).toBe(450);
+    expect(mid.h).toBe(300);
+    expect(mid.r).toBe(18);
+    expect(mid.opacity).toBeCloseTo(0.75, 4);
+    expect(mid.cx).toBe(475);
+    expect(mid.cy).toBe(300);
+    expect(mid.scaleX).toBeCloseTo(1.5, 4);
+    expect(mid.scaleY).toBeCloseTo(2.0, 4);
+    // Spring overshoot past 1.0 preserves motion overshoot while keeping opacity clamped in [0, 1]
+    const over = solveLerpRect(a, b, 1.08);
+    expect(over.w).toBeGreaterThan(600);
+    expect(over.opacity).toBe(1);
+  });
+
+  it("wrapCjkLatinLines wraps mixed CJK/Latin text cleanly and respects maxLines ellipsis", () => {
+    const measure = (str: string) =>
+      Array.from(str).reduce((sum, ch) => sum + (/[\u3000-\u9fff]/.test(ch) ? 20 : 10), 0);
+    const wrapped = wrapCjkLatinLines("OpenVideo 动效引擎 supports CJK and Latin wrapping smoothly", 160, measure);
+    expect(wrapped.length).toBeGreaterThanOrEqual(3);
+    for (const line of wrapped) {
+      expect(measure(line)).toBeLessThanOrEqual(160);
+    }
+    const capped = wrapCjkLatinLines("Line one that is quite long and keeps going forever into multiple lines", 120, measure, 2);
+    expect(capped.length).toBe(2);
+    expect(capped[1]?.endsWith("…")).toBe(true);
   });
 
   it("solveBouncePhysics computes exact gravity impactTimes and volume-preserving squash on contact", () => {
@@ -322,6 +375,35 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
         mockCtx.fillRect(740, 320, 440, 440);
       });
     });
+
+    // Elevated surface + auto-wrapping textBox preserve ctx balance & reset shadowColor
+    let innerCalled = false;
+    const mockCtxWithText = Object.assign(mockCtx, {
+      font: "",
+      textAlign: "left",
+      textBaseline: "top",
+      shadowColor: "transparent",
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      measureText: (txt: string) => ({ width: txt.length * 16 }),
+      fillText: () => {
+        fillCalls++;
+      },
+    });
+    void mockCtxWithText;
+    prims.surface(100, 100, 480, 260, { theme: "light", elevation: 2, padding: 24 }, (inner) => {
+      innerCalled = true;
+      const metrics = prims.textBox("Framer-grade 动效卡片 surface with CJK wrapping", inner.x, inner.y, inner.w, {
+        fontSize: 28,
+        color: "#0f172a",
+        reveal: 0.75,
+      });
+      expect(metrics.lines.length).toBeGreaterThanOrEqual(2);
+      expect(metrics.height).toBeGreaterThan(50);
+    });
+    expect(innerCalled).toBe(true);
+    expect(mockCtx.shadowColor).toBe("transparent");
 
     expect(saves).toBe(restores);
     expect(strokeCalls).toBeGreaterThan(0);

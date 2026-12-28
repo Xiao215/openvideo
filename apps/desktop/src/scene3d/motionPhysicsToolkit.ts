@@ -79,20 +79,89 @@ export type MorphShapeKind =
   | "star"
   | "hexagon";
 
+export interface LayoutRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r?: number;
+  opacity?: number;
+}
+
+export interface LerpRectResult {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  r: number;
+  opacity: number;
+  cx: number;
+  cy: number;
+  scaleX: number;
+  scaleY: number;
+}
+
+export interface TextBoxMetrics {
+  lines: string[];
+  width: number;
+  height: number;
+  lineHeight: number;
+}
+
 export interface MotionPhysicsPrimitives {
-  /** Real damped harmonic oscillator (Remotion/Apple Spring physics). */
+  /** Real damped harmonic oscillator (supports physics stiffness/damping OR perceptual Framer Motion duration/bounce). */
   spring: (
     t: number,
     opts?: {
       stiffness?: number;
       damping?: number;
       mass?: number;
+      duration?: number;
+      bounce?: number;
       from?: number;
       to?: number;
       velocity?: number;
       delay?: number;
     }
   ) => number;
+  /** FLIP / shared-element rect interpolator (smoothly morphs x, y, w, h, radius & opacity across layout states; supports spring overshoot). */
+  lerpRect: (from: LayoutRect, to: LayoutRect, progress: number) => LerpRectResult;
+  /** Elevated UI surface/card with layered ambient+contact shadows, crisp border, optional specular top highlight & optional clipped content callback. */
+  surface: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    opts?: {
+      radius?: number;
+      bg?: string;
+      theme?: "light" | "dark";
+      border?: string;
+      highlight?: boolean;
+      elevation?: 0 | 1 | 2 | 3;
+      opacity?: number;
+      padding?: number;
+    },
+    drawContent?: (inner: { x: number; y: number; w: number; h: number; pad: number }) => void
+  ) => void;
+  /** CJK + Latin word-aware auto-wrapping text primitive with optional measurement-only mode and masked line reveal. */
+  textBox: (
+    text: string,
+    x: number,
+    y: number,
+    maxWidth: number,
+    opts?: {
+      fontSize?: number;
+      weight?: number;
+      font?: "sans" | "serif" | "mono";
+      color?: string;
+      align?: CanvasTextAlign;
+      lineHeight?: number;
+      maxLines?: number;
+      measureOnly?: boolean;
+      reveal?: number;
+    }
+  ) => TextBoxMetrics;
   /** Gravity-drop & damped restitution bounce solver with volume-preserving squash & stretch. */
   bouncePhysics: (
     t: number,
@@ -363,13 +432,19 @@ export function solveKeyframeTrack(t: number, keyframes: KeyframeTrackPoint[]): 
   return last.v;
 }
 
-/** Closed-form damped harmonic oscillator spring solver. */
+/**
+ * Closed-form damped harmonic oscillator spring solver.
+ * Supports both classic physics (`stiffness`, `damping`, `mass`) AND Framer Motion / SwiftUI
+ * perceptual parameters (`duration` in seconds, `bounce` in [-0.95, 0.95]).
+ */
 export function solveSpring(
   t: number,
   opts?: {
     stiffness?: number;
     damping?: number;
     mass?: number;
+    duration?: number;
+    bounce?: number;
     from?: number;
     to?: number;
     velocity?: number;
@@ -382,9 +457,21 @@ export function solveSpring(
   const localT = t - delay;
   if (localT <= 0) return from;
 
-  const k = Math.max(1, opts?.stiffness ?? 180);
-  const c = Math.max(0.1, opts?.damping ?? 18);
   const m = Math.max(0.1, opts?.mass ?? 1);
+  let k: number;
+  let c: number;
+  const usePerceptual = opts?.duration !== undefined || opts?.bounce !== undefined;
+  if (usePerceptual && opts?.stiffness === undefined && opts?.damping === undefined) {
+    const dur = Math.max(0.08, opts?.duration ?? 0.6);
+    const bounce = Math.max(-0.95, Math.min(0.95, opts?.bounce ?? 0.2));
+    const omega0Perceptual = (2 * Math.PI) / dur;
+    const zetaPerceptual = bounce >= 0 ? 1 - bounce : 1 / (1 + bounce);
+    k = m * omega0Perceptual * omega0Perceptual;
+    c = 2 * zetaPerceptual * omega0Perceptual * m;
+  } else {
+    k = Math.max(1, opts?.stiffness ?? 180);
+    c = Math.max(0.1, opts?.damping ?? 18);
+  }
   const v0 = opts?.velocity ?? 0;
 
   const x0 = from - to;
@@ -413,6 +500,141 @@ export function solveSpring(
   }
 
   return Math.abs(displacement) < 1e-4 && localT > 0.25 ? to : to + displacement;
+}
+
+/**
+ * FLIP / shared-element rect interpolator (Framer Motion `layoutId` equivalent).
+ * Accepts raw eased or overshooting spring progress so cards/pills morph fluidly between states.
+ */
+export function solveLerpRect(
+  from: LayoutRect,
+  to: LayoutRect,
+  progress: number
+): LerpRectResult {
+  const p = Number.isFinite(progress) ? progress : 0;
+  const x = from.x + (to.x - from.x) * p;
+  const y = from.y + (to.y - from.y) * p;
+  const w = Math.max(0, from.w + (to.w - from.w) * p);
+  const h = Math.max(0, from.h + (to.h - from.h) * p);
+  const r0 = from.r ?? 0;
+  const r1 = to.r ?? r0;
+  const r = Math.max(0, r0 + (r1 - r0) * p);
+  const op0 = from.opacity ?? 1;
+  const op1 = to.opacity ?? 1;
+  const opacity = Math.max(0, Math.min(1, op0 + (op1 - op0) * p));
+  return {
+    x,
+    y,
+    w,
+    h,
+    r,
+    opacity,
+    cx: x + w / 2,
+    cy: y + h / 2,
+    scaleX: from.w > 0 ? w / from.w : 1,
+    scaleY: from.h > 0 ? h / from.h : 1,
+  };
+}
+
+const CJK_CHAR_RE = /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/;
+
+/**
+ * Pure CJK + Latin word-aware line wrapper.
+ * Wraps Latin text cleanly on whitespace (splitting long words only if a single word exceeds maxWidth),
+ * wraps CJK text character-by-character, preserves explicit newlines, and supports maxLines ellipsis.
+ */
+export function wrapCjkLatinLines(
+  text: string,
+  maxWidth: number,
+  measureWidth: (s: string) => number,
+  maxLines?: number
+): string[] {
+  const safeText = typeof text === "string" ? text : text == null ? "" : String(text);
+  if (!safeText) return [];
+  const limitW = Math.max(16, maxWidth);
+  const paragraphs = safeText.split(/\r?\n/);
+  const out: string[] = [];
+
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      out.push("");
+      continue;
+    }
+    // Tokenize into CJK individual chars, whitespace runs, and non-whitespace Latin runs
+    const tokens: string[] = [];
+    let buf = "";
+    const flushBuf = () => {
+      if (buf) {
+        tokens.push(buf);
+        buf = "";
+      }
+    };
+    for (const ch of Array.from(para)) {
+      if (/\s/.test(ch)) {
+        flushBuf();
+        tokens.push(" ");
+      } else if (CJK_CHAR_RE.test(ch)) {
+        flushBuf();
+        tokens.push(ch);
+      } else {
+        buf += ch;
+      }
+    }
+    flushBuf();
+
+    let line = "";
+    for (const tok of tokens) {
+      if (tok === " " && line.length === 0) continue;
+      const candidate = line + tok;
+      if (measureWidth(candidate) <= limitW) {
+        line = candidate;
+      } else if (line.length > 0) {
+        out.push(line.trimEnd());
+        if (tok === " ") {
+          line = "";
+        } else if (measureWidth(tok) <= limitW) {
+          line = tok;
+        } else {
+          // Single token wider than maxWidth: break by character
+          let chunk = "";
+          for (const ch of Array.from(tok)) {
+            if (chunk && measureWidth(chunk + ch) > limitW) {
+              out.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          line = chunk;
+        }
+      } else {
+        // Empty line, single token exceeds limitW: break by character
+        let chunk = "";
+        for (const ch of Array.from(tok)) {
+          if (chunk && measureWidth(chunk + ch) > limitW) {
+            out.push(chunk);
+            chunk = ch;
+          } else {
+            chunk += ch;
+          }
+        }
+        line = chunk;
+      }
+    }
+    if (line.length > 0) out.push(line.trimEnd());
+  }
+
+  if (maxLines && maxLines > 0 && out.length > maxLines) {
+    const truncated = out.slice(0, maxLines);
+    let last = truncated[maxLines - 1] ?? "";
+    const ell = "…";
+    while (last.length > 0 && measureWidth(last + ell) > limitW) {
+      last = Array.from(last).slice(0, -1).join("").trimEnd();
+    }
+    truncated[maxLines - 1] = last + ell;
+    return truncated;
+  }
+  return out;
 }
 
 /**
@@ -1684,8 +1906,182 @@ export function createMotionPhysicsPrimitives(deps: {
     }
   };
 
+  const surface: MotionPhysicsPrimitives["surface"] = (
+    x,
+    y,
+    cw,
+    ch,
+    opts,
+    drawContent
+  ) => {
+    if (cw <= 0.5 || ch <= 0.5) return;
+    const theme = opts?.theme ?? "dark";
+    const isLight = theme === "light";
+    const radius = (opts?.radius ?? 16) * s;
+    const bg = opts?.bg ?? (isLight ? "#ffffff" : "rgba(18, 20, 28, 0.94)");
+    const border =
+      opts?.border ?? (isLight ? "rgba(15, 23, 42, 0.09)" : "rgba(255, 255, 255, 0.12)");
+    const highlight = opts?.highlight ?? true;
+    const elevation = opts?.elevation ?? 2;
+    const opacity = clamp(opts?.opacity ?? 1, 0, 1);
+    const pad = (opts?.padding ?? 24) * s;
+
+    ctx.save();
+    ctx.globalAlpha *= opacity;
+
+    // 2-pass layered ambient + crisp contact shadow (Figma/Linear/Apple-grade elevation)
+    if (elevation > 0) {
+      const layers: Array<{ blur: number; dy: number; alpha: number }> =
+        elevation === 1
+          ? [
+              { blur: 10, dy: 3, alpha: isLight ? 0.06 : 0.24 },
+              { blur: 3, dy: 1, alpha: isLight ? 0.05 : 0.18 },
+            ]
+          : elevation === 2
+            ? [
+                { blur: 34, dy: 14, alpha: isLight ? 0.1 : 0.36 },
+                { blur: 8, dy: 3, alpha: isLight ? 0.06 : 0.22 },
+              ]
+            : [
+                { blur: 58, dy: 24, alpha: isLight ? 0.14 : 0.48 },
+                { blur: 14, dy: 6, alpha: isLight ? 0.08 : 0.28 },
+              ];
+      for (const layer of layers) {
+        ctx.save();
+        drawRoundedRectPath(ctx, x, y, cw, ch, radius);
+        ctx.shadowColor = `rgba(0, 0, 0, ${layer.alpha})`;
+        ctx.shadowBlur = layer.blur * s;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = layer.dy * s;
+        ctx.fillStyle = bg;
+        ctx.fill();
+        ctx.shadowColor = "transparent";
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.restore();
+      }
+    }
+
+    // Main surface fill
+    drawRoundedRectPath(ctx, x, y, cw, ch, radius);
+    ctx.fillStyle = bg;
+    ctx.fill();
+
+    // Optional clipped inner content callback
+    if (drawContent) {
+      ctx.save();
+      drawRoundedRectPath(ctx, x, y, cw, ch, radius);
+      ctx.clip();
+      try {
+        drawContent({
+          x: x + pad,
+          y: y + pad,
+          w: Math.max(0, cw - pad * 2),
+          h: Math.max(0, ch - pad * 2),
+          pad,
+        });
+      } finally {
+        ctx.restore();
+      }
+    }
+
+    // Subtle specular top-edge inner highlight (gives crisp UI-card sheen without heaviness)
+    if (highlight && cw > 16 * s) {
+      ctx.save();
+      drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
+      ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(x + radius * 0.6, y + 1 * s);
+      ctx.lineTo(x + cw - radius * 0.6, y + 1 * s);
+      ctx.strokeStyle = isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.16)";
+      ctx.lineWidth = Math.max(1, 1.2 * s);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Crisp outer hairline border
+    if (border && border !== "none") {
+      drawRoundedRectPath(ctx, x + 0.5 * s, y + 0.5 * s, cw - s, ch - s, Math.max(0, radius - 0.5 * s));
+      ctx.strokeStyle = border;
+      ctx.lineWidth = Math.max(1, 1.1 * s);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  };
+
+  const textBox: MotionPhysicsPrimitives["textBox"] = (text, x, y, maxWidth, opts) => {
+    const safeText = typeof text === "string" ? text : text == null ? "" : String(text);
+    const fontSize = (opts?.fontSize ?? 32) * s;
+    const weight = opts?.weight ?? 500;
+    const fontFamily =
+      opts?.font === "serif" ? EDITORIAL_SERIF : opts?.font === "mono" ? MONO_FONT : CJK_SANS;
+    const color = opts?.color ?? "#ffffff";
+    const align = opts?.align ?? "left";
+    const lineHeight = fontSize * (opts?.lineHeight ?? 1.38);
+    const measureOnly = Boolean(opts?.measureOnly);
+    const reveal = opts?.reveal === undefined ? 1 : clamp(opts.reveal, 0, 1);
+
+    ctx.save();
+    ctx.font = `${weight} ${Math.round(fontSize)}px ${fontFamily}`;
+    const lines = wrapCjkLatinLines(
+      safeText,
+      maxWidth,
+      (str) => ctx.measureText(str).width,
+      opts?.maxLines
+    );
+    let maxMeasuredW = 0;
+    for (const line of lines) {
+      maxMeasuredW = Math.max(maxMeasuredW, ctx.measureText(line).width);
+    }
+    const totalH = lines.length > 0 ? (lines.length - 1) * lineHeight + fontSize * 1.15 : 0;
+
+    if (!measureOnly && lines.length > 0 && reveal > 0.001) {
+      ctx.fillStyle = color;
+      ctx.textAlign = align;
+      ctx.textBaseline = "top";
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+      const drawX = align === "center" ? x + maxWidth / 2 : align === "right" ? x + maxWidth : x;
+
+      for (let i = 0; i < lines.length; i++) {
+        const ly = y + i * lineHeight;
+        if (reveal >= 0.999) {
+          ctx.fillText(lines[i]!, drawX, ly);
+        } else {
+          // Staggered masked rise reveal per line
+          const staggerSpan = Math.min(0.45, Math.max(0, (lines.length - 1) * 0.08));
+          const lineStart = lines.length > 1 ? (i / (lines.length - 1)) * staggerSpan : 0;
+          const localP = clamp((reveal - lineStart) / Math.max(0.15, 1 - staggerSpan), 0, 1);
+          const eased = 1 - Math.pow(1 - localP, 3);
+          if (eased <= 0.001) continue;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - 4 * s, ly - fontSize * 0.15, maxWidth + 8 * s, lineHeight + fontSize * 0.15);
+          ctx.clip();
+          ctx.globalAlpha *= eased;
+          ctx.fillText(lines[i]!, drawX, ly + (1 - eased) * fontSize * 0.65);
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+    return {
+      lines,
+      width: maxMeasuredW,
+      height: totalH,
+      lineHeight,
+    };
+  };
+
   return {
     spring: solveSpring,
+    lerpRect: solveLerpRect,
+    surface,
+    textBox,
     bouncePhysics: solveBouncePhysics,
     withSquash,
     stagger: solveStagger,
