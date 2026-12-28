@@ -580,10 +580,19 @@ export interface SourcedQualityCheck {
 export const ESTIMATED_SIGNALS_TAG = "signals_estimated";
 /** Minimum short-side resolution (px) for sourced footage/photos to hold up on a 1080p canvas. */
 export const SOURCED_MIN_SHORT_SIDE = 720;
-/** Rust center-weighted Laplacian sharpness (0..100) below which footage reads as soft/blurry. */
-export const SOURCED_SOFT_SHARPNESS = 10;
+/**
+ * Rust center-weighted Laplacian sharpness (0..100) thresholds, calibrated on real sourced 1080p clips
+ * and box-blurred derivatives: crisp scenic footage 100, crisp game cinematics with shallow DoF ~58,
+ * boxblur r=3 ~73, r=5 ~41, r=8 (unusably soft) ~23.
+ * - Below SOURCED_BLURRY_SHARPNESS: hard reject (well under any real usable footage).
+ * - Below SOURCED_SOFT_SHARPNESS: cap the VLM score at 6 so strict scouting tries a sharper alternate first.
+ */
+export const SOURCED_BLURRY_SHARPNESS = 12;
+export const SOURCED_SOFT_SHARPNESS = 26;
 /** Quality score reported when the measured technical gate fails (below the hard-fail threshold of 5). */
 const TECHNICAL_FAIL_QUALITY_SCORE = 4;
+/** Rust cull reasons that describe a defect in the asset itself (blur / exposure / unusable frames). */
+const SOURCED_DEFECT_CULL_RE = /blur|underexposed|overexposed|blank|unusable/i;
 
 type SourcedAssetLike = Pick<MediaAsset, "id" | "filename" | "kind"> &
   Partial<Pick<MediaAsset, "width" | "height" | "signals" | "keyframes" | "thumb_path">>;
@@ -605,12 +614,14 @@ export function assessSourcedTechnicalQuality(asset: SourcedAssetLike): { ok: bo
     return { ok: false, reason: `Low resolution ${w}x${h} (short side < ${SOURCED_MIN_SHORT_SIDE}px)` };
   }
   if (hasMeasuredSignals(asset)) {
-    if (asset.signals!.culled && asset.signals!.cull_reason) {
-      return { ok: false, reason: `Measured defect: ${asset.signals!.cull_reason}` };
+    // Only per-asset quality culls count; project-relative culls (e.g. "burst duplicate") are not defects
+    const cullReason = asset.signals!.cull_reason || "";
+    if (asset.signals!.culled && SOURCED_DEFECT_CULL_RE.test(cullReason)) {
+      return { ok: false, reason: `Measured defect: ${cullReason}` };
     }
     const sharp = Number(asset.signals!.sharpness);
-    if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_SOFT_SHARPNESS) {
-      return { ok: false, reason: `Soft/blurry footage (measured sharpness ${Math.round(sharp)}/100)` };
+    if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_BLURRY_SHARPNESS) {
+      return { ok: false, reason: `Blurry footage (measured sharpness ${Math.round(sharp)}/100)` };
     }
   }
   return { ok: true };
@@ -668,23 +679,33 @@ export function wantsVocalMusic(text: string): boolean {
 }
 
 /**
- * Suggest where the music actually starts by skipping quiet intros / spoken bumpers using the measured
- * per-second energy curve. Returns 0 when the track opens strongly or the curve is unavailable.
+ * Suggest where the music body starts by skipping a near-silent lead-in (digital silence, room tone, a
+ * faint fade-up) using the measured per-second energy curve. Quiet-but-real intros (a soft guitar
+ * opening) are kept: the threshold is relative to the track's MEDIAN energy, not its loudest peak.
+ * Returns 0 when the track opens with music or the curve is unavailable.
  */
 export function suggestMusicStartSec(energyCurve: number[] | undefined, maxSkipSec = 30): number {
   const curve = (energyCurve ?? []).filter((v) => Number.isFinite(v));
   if (curve.length < 6) return 0;
-  const peak = Math.max(...curve);
-  if (peak <= 0) return 0;
-  const threshold = peak * 0.45;
-  const limit = Math.min(maxSkipSec, curve.length - 4);
+  const sorted = [...curve].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)]!;
+  if (median <= 0) return 0;
+  const threshold = median * 0.35;
+  const limit = Math.min(maxSkipSec, curve.length - 2);
   for (let i = 0; i <= limit; i++) {
     // Require 2 consecutive seconds above threshold so a single transient doesn't count as the start
     if (curve[i]! >= threshold && (curve[i + 1] ?? 0) >= threshold) {
-      return i <= 2 ? 0 : i;
+      return i <= 1 ? 0 : i;
     }
   }
   return 0;
+}
+
+/** Default source_in for a newly placed music clip (0 for speech/voiceover or unmeasured audio). */
+export function defaultMusicSourceIn(asset: Pick<MediaAsset, "kind" | "signals"> | undefined): number {
+  if (!asset || asset.kind !== "audio" || !hasMeasuredSignals(asset)) return 0;
+  if (asset.signals.audio_class === "speech" || (asset.signals.tags ?? []).includes("voiceover")) return 0;
+  return suggestMusicStartSec(asset.signals.energy_curve);
 }
 
 /**
@@ -802,7 +823,7 @@ Return ONLY valid JSON:
     // Blend measured sharpness: preview thumbnails hide softness, so cap the VLM score on soft-ish footage
     if (hasMeasuredSignals(asset) && (asset.kind === "video" || asset.kind === "photo")) {
       const sharp = Number(asset.signals!.sharpness);
-      if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_SOFT_SHARPNESS * 1.6) {
+      if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_SOFT_SHARPNESS) {
         qualityScore = Math.min(qualityScore, 6);
       }
     }

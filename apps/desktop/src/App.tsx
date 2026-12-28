@@ -14,7 +14,6 @@ import {
   canvasDimensionsForPreset,
   captionMediaBatch,
   captionVideoKeyframes,
-  detectRepeatedTakeGroups,
   duckingMultiplierForStrength,
   commitDiffToProject,
   compactSessionMemory,
@@ -104,18 +103,14 @@ import {
 import {
   addAudioUrl,
   analyzeReferenceVideo,
-  browseLocalFolder,
   buildAssetContactSheet,
-  callMcpToolApi,
   createBlankProject,
   deleteProject,
   discardEmptyProject,
   duplicateProject,
   exportFcpxml,
-  fetchCandidateThumbnails,
   getHealth,
   getStudioSettings,
-  importLocalMediaPaths,
   importOnlineResource,
   importProjectFilePaths,
   indexFolder,
@@ -125,7 +120,6 @@ import {
   loadActiveRunSnapshot,
   loadProject,
   loadProjectWorkspaceState,
-  readProjectDataAsset,
   readThumbBase64,
   reconcileInterruptedMessages,
   removeProjectAsset,
@@ -136,8 +130,6 @@ import {
   saveProjectPoster,
   saveProjectWorkspaceState,
   saveStudioSettings,
-  searchOnlineResources,
-  synthesizeSfx,
   synthesizeVoiceover,
   transcribeAsset,
   uploadProjectFile,
@@ -172,11 +164,13 @@ import {
 } from "./hooks/useProjectHistory";
 import { useClipAttributes } from "./hooks/useClipAttributes";
 import { webAudioPreviewBus } from "./utils/webAudioPreviewBus";
-import { createScoutMediaHost } from "./scout/scoutMediaHost";
+import { createDirectorHostHooks } from "./director/directorHostHooks";
 import {
   buildSourcedResourceSummary,
   describeSourcedSummary,
   importCandidatesWithQc,
+  inspectAndEnrichImportedAsset,
+  SILENT_PROGRESS,
   type ProgressReporter,
   type SourcedImportContext,
 } from "./scout/sourcedImport";
@@ -1142,6 +1136,8 @@ export default function App() {
     thinkingRef.current = null;
     setLiveThinking(null);
   }, [setBusy, setBusyLabel, setLiveThinking, thinkingRef]);
+  /** Controllers for user-initiated media imports (URL paste, alternate swap); aborted on project switch. */
+  const mediaImportControllersRef = useRef(new Set<AbortController>());
   /** Delete a rejected sourced download from disk and drop it from live state (null when project switched). */
   const discardSourcedAsset = useCallback(
     async (targetDir: string, assetId: string): Promise<Project | null> => {
@@ -1954,6 +1950,8 @@ export default function App() {
       void projectSaverRef.current?.flush();
       abortRef.current?.abort();
       abortRef.current = null;
+      mediaImportControllersRef.current.forEach((c) => c.abort());
+      mediaImportControllersRef.current.clear();
       activeRunPromptRef.current = null;
       resetBusyOp();
       chatHydratedDirRef.current = "";
@@ -3846,266 +3844,42 @@ export default function App() {
             activeSessionMem,
             8
           );
-          const buildHostsForTurn = (projForHost: Project): DirectorHostHooks => ({
-            captureFrames: previewCanvasRef.current
-              ? async (tl, timestamps) => {
-                  const cap = await previewCanvasRef.current!.captureCompositedStrip(
-                    tl,
-                    timestamps.map((t, i) => ({ timeSec: t, label: `Check #${i + 1}` }))
-                  );
-                  return cap.frames;
-                }
-              : undefined,
-            indexProjectMedia: aiConnected
-              ? async ({ assetIds, includeKeyframes = true }) =>
-                  runVisualDailiesIndexing({
-                    baseProject:
-                      shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
-                        ? projectRef.current
-                        : projForHost,
-                    assetIds,
-                    includeKeyframes,
-                    signal: controller.signal,
-                    onProgress: (lbl) => opThinking.step(lbl),
-                  })
-              : undefined,
-            inspectAssetFrames: async ({ assetId, startSec = 0, endSec = 0, count = 6 }) => {
-              const curProj = shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
-                ? projectRef.current
-                : projForHost;
-              const asset = curProj.assets.find((a) => a.id === assetId);
-              if (!asset) return null;
-              opThinking.step(
-                `Source Monitor: inspecting ${asset.id}${endSec > startSec ? ` (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s)` : ""}...`
-              );
-              if (asset.kind === "photo") {
-                const srcThumb = asset.thumb_path || asset.proxy_path;
-                if (!srcThumb) return null;
-                const b64 = await readThumbBase64(srcThumb);
-                return {
-                  dataUrl: `data:image/jpeg;base64,${b64}`,
-                  timestamps: [0],
-                  label: `Source Monitor: ${asset.id} (${asset.filename})`,
-                };
-              }
-              const cs = await buildAssetContactSheet({
-                projectDir: targetDir,
-                assetId: asset.id,
-                startSec,
-                endSec,
-                count,
-              });
-              if (!cs.ok || !cs.base64) return null;
-              return {
-                dataUrl: `data:image/jpeg;base64,${cs.base64}`,
-                timestamps: cs.timestamps,
-                label: `Source Monitor: ${asset.id} (${asset.filename}) [${cs.timestamps.map((t) => `${t.toFixed(1)}s`).join(", ")}]`,
-              };
-            },
-            transcribeAssets: async ({ assetIds }) => {
-              let curProj = shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
-                ? projectRef.current
-                : projForHost;
-              const allowed = assetIds && assetIds.length > 0 ? new Set(assetIds) : null;
-              const candidates = curProj.assets.filter((a) => {
-                if (a.kind !== "video" && a.kind !== "audio") return false;
-                if (!a.has_audio || a.signals.culled) return false;
-                if (allowed) return allowed.has(a.id);
-                if (a.signals.transcript && a.signals.transcript.trim().length > 0) return false;
-                if (a.attribution && a.kind === "video") return false;
-                return a.signals.audio_class === "speech" || a.signals.speech_segments.length > 0;
-              });
-              let transcribedCount = 0;
-              for (let i = 0; i < candidates.length; i++) {
-                if (controller.signal.aborted) break;
-                if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
-                const target = candidates[i]!;
-                opThinking.step(`Transcribing ${target.id} (${i + 1}/${candidates.length})...`);
-                try {
-                  const tr = await transcribeAsset({
-                    projectDir: targetDir,
-                    assetId: target.id,
-                    openaiBaseUrl: aiConfig.baseUrl,
-                    openaiApiKey: aiConfig.apiKey,
-                    model: aiConfig.model,
-                  });
-                  const liveProj = projectRef.current;
-                  if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) break;
-                  const updatedAsset =
-                    tr.asset ?? tr.project?.assets.find((a) => a.id === target.id) ?? null;
-                  if (updatedAsset) {
-                    curProj = mergeAssetTranscriptIntoProject(liveProj, updatedAsset);
-                    transcribedCount += 1;
-                    await persistProject(curProj, false);
+          const buildHostsForTurn = (projForHost: Project): DirectorHostHooks =>
+            createDirectorHostHooks({
+              projectDir: targetDir,
+              initialProject: projForHost,
+              getLiveProject: () =>
+                shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
+                  ? projectRef.current
+                  : null,
+              persistProject,
+              flushProjectSaves: async () => {
+                await projectSaverRef.current?.flush();
+              },
+              mergeTranscriptIntoProject: mergeAssetTranscriptIntoProject,
+              appendAsset: appendAssetIfMissing,
+              appendAssets: appendAssetsIfMissing,
+              discardSourcedAsset: (assetId) => discardSourcedAsset(targetDir, assetId),
+              aiConfig,
+              aiConnected,
+              signal: controller.signal,
+              briefContext: prompt,
+              sourcingPolicy,
+              audioSettings: effectiveSettingsRef.current.audio,
+              integrations: effectiveSettingsRef.current.integrations,
+              connectors,
+              progress: { step: (l) => opThinking.step(l), reasoning: opThinking.reasoning },
+              captureCompositedFrames: previewCanvasRef.current
+                ? async (tl, timestamps) => {
+                    const cap = await previewCanvasRef.current!.captureCompositedStrip(
+                      tl,
+                      timestamps.map((t, i) => ({ timeSec: t, label: `Check #${i + 1}` }))
+                    );
+                    return cap.frames;
                   }
-                } catch {
-                  // skip clips that fail transcription cleanly
-                }
-              }
-              const liveAfter = projectRef.current;
-              if (!shouldApplyAsyncProjectMutation(liveAfter, targetDir)) {
-                return {
-                  project: curProj,
-                  transcribedCount,
-                  summary: "Transcription stopped because the active project changed.",
-                };
-              }
-              curProj = liveAfter;
-              // Automatically detect repeated spoken takes across all transcribed clips
-              const takeGroups = detectRepeatedTakeGroups(curProj.assets);
-              if (takeGroups.size > 0) {
-                curProj = {
-                  ...curProj,
-                  assets: curProj.assets.map((a) => {
-                    const tg = takeGroups.get(a.id);
-                    return tg ? { ...a, signals: { ...a.signals, take_group: tg } } : a;
-                  }),
-                };
-                await persistProject(curProj, false);
-              }
-              return {
-                project: curProj,
-                transcribedCount,
-                summary:
-                  transcribedCount === 0
-                    ? "No untranscribed speech clips found."
-                    : `Transcribed ${transcribedCount} clip(s)${takeGroups.size > 0 ? ` and grouped ${takeGroups.size} repeated takes` : ""}.`,
-              };
-            },
-            readDataAsset: async ({ assetId, startLine, limit, query, parseSubtitles }) => {
-              return readProjectDataAsset({
-                projectDir: targetDir,
-                assetId,
-                startLine,
-                limit,
-                query,
-                parseSubtitles,
-              });
-            },
-            browseLocalFolder: async ({ dirPath }) => {
-              opThinking.step(`Browsing local folder ${dirPath}...`);
-              return browseLocalFolder({ dirPath });
-            },
-            importLocalMedia: async ({ paths }) => {
-              opThinking.step(`Importing ${paths.length} local file${paths.length === 1 ? "" : "s"}...`);
-              await projectSaverRef.current?.flush();
-              const res = await importLocalMediaPaths({
-                projectDir: targetDir,
-                paths,
-              });
-              const liveProj = projectRef.current;
-              if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) {
-                return res;
-              }
-              const merged: Project = {
-                ...liveProj,
-                assets: appendAssetsIfMissing(liveProj.assets, res.assets ?? []),
-              };
-              await persistProject(merged, false);
-              return { ...res, project: merged };
-            },
-            synthesizeVoiceover: async (voReq) => {
-              const ttsCfg = getActiveTtsConfig(effectiveSettingsRef.current.audio);
-              const resolvedVoice =
-                voReq.voice && voReq.voice !== "auto"
-                  ? voReq.voice
-                  : ttsCfg.voice;
-              const resolvedSpeed =
-                typeof voReq.speed === "number" && voReq.speed !== 1.0
-                  ? voReq.speed
-                  : ttsCfg.speed;
-              const ttsOut = await synthesizeVoiceover({
-                projectDir: targetDir,
-                segments: voReq.segments,
-                provider: ttsCfg.provider,
-                baseUrl: ttsCfg.baseUrl,
-                apiKey: ttsCfg.apiKey,
-                model: ttsCfg.model,
-                voice: resolvedVoice,
-                style: ttsCfg.style,
-                speed: resolvedSpeed,
-              });
-              if (!ttsOut.ok || !ttsOut.asset) return null;
-              const liveProj = projectRef.current;
-              const mergedProj = shouldApplyAsyncProjectMutation(liveProj, targetDir)
-                ? {
-                    ...liveProj,
-                    assets: appendAssetIfMissing(liveProj.assets, ttsOut.asset),
-                  }
-                : ttsOut.project;
-              return {
-                project: mergedProj,
-                asset: ttsOut.asset,
-                cues: ttsOut.cues ?? [],
-                total_duration_sec: ttsOut.total_duration_sec,
-              };
-            },
-            synthesizeSfx: async (sfxReq) => {
-              const sfxOut = await synthesizeSfx({
-                projectDir: targetDir,
-                name: sfxReq.name,
-                durationSec: sfxReq.duration_sec,
-                roomReverb: sfxReq.room_reverb,
-                cues: sfxReq.cues as Parameters<typeof synthesizeSfx>[0]["cues"],
-              });
-              if (!sfxOut.ok || !sfxOut.asset) return null;
-              const liveProj = projectRef.current;
-              const mergedProj = shouldApplyAsyncProjectMutation(liveProj, targetDir)
-                ? {
-                    ...liveProj,
-                    assets: appendAssetIfMissing(liveProj.assets, sfxOut.asset),
-                  }
-                : sfxOut.project;
-              return {
-                project: mergedProj,
-                asset: sfxOut.asset,
-                duration_sec: sfxOut.duration_sec,
-                cue_count: sfxOut.cue_count,
-              };
-            },
-            scoutMedia:
-              sourcingPolicy !== "local_only"
-                ? createScoutMediaHost({
-                    projectDir: targetDir,
-                    aiConfig,
-                    aiConnected,
-                    signal: controller.signal,
-                    briefContext: prompt,
-                    progress: { step: (l) => opThinking.step(l), reasoning: opThinking.reasoning },
-                    api: {
-                      searchOnlineResources,
-                      fetchCandidateThumbnails,
-                      importOnlineResource,
-                      readThumbBase64,
-                    },
-                    isStale: () => !shouldApplyAsyncProjectMutation(projectRef.current, targetDir),
-                    initialProject: shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
-                      ? projectRef.current
-                      : projForHost,
-                    pexelsKey: effectiveSettingsRef.current.integrations.pexelsApiKey || "",
-                    pixabayKey: effectiveSettingsRef.current.integrations.pixabayApiKey || "",
-                    commitAsset: async (asset) => {
-                      const live = projectRef.current;
-                      if (!shouldApplyAsyncProjectMutation(live, targetDir)) return null;
-                      const next = { ...live, assets: appendAssetIfMissing(live.assets, asset) };
-                      await persistProject(next, false);
-                      return next;
-                    },
-                    discardAsset: (assetId) => discardSourcedAsset(targetDir, assetId),
-                  })
                 : undefined,
-            mcpConnectors: connectors,
-            callMcpTool: async (conn, toolName, args) => {
-              const out = await callMcpToolApi({
-                mcpUrl: conn.mcpUrl,
-                toolName,
-                args,
-                authToken: conn.authToken,
-              });
-              if (!out.ok) throw new Error(out.error || `MCP tool ${toolName} failed`);
-              return out.result;
-            },
-          });
+              runVisualDailiesIndexing,
+            });
 
           const res = await runDirectorAgentLoop(
             aiConfig,
@@ -5989,6 +5763,8 @@ export default function App() {
       const curProj = projectRef.current;
       if (!curProj) return null;
       const targetDir = curProj.project_dir;
+      const controller = new AbortController();
+      mediaImportControllersRef.current.add(controller);
       setBusyAudio(true);
       try {
         await projectSaverRef.current?.flush();
@@ -5997,15 +5773,29 @@ export default function App() {
           projectDir: targetDir,
           ...params,
         });
+        // The user asked for this exact media: never reject, but attach caption/lighting/technical facts
+        const role = params.title || params.url;
+        const { asset, qc } = await inspectAndEnrichImportedAsset(
+          buildSourcedImportContext({
+            targetDir,
+            signal: controller.signal,
+            briefContext: role,
+            progress: SILENT_PROGRESS,
+          }),
+          res.asset,
+          role
+        );
         const liveProj = projectRef.current;
         if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return null;
         const merged: Project = {
           ...liveProj,
-          assets: appendAssetIfMissing(liveProj.assets, res.asset),
+          assets: appendAssetIfMissing(liveProj.assets, asset),
         };
         await persistProject(merged);
-        flashToast(`Imported ${res.asset.filename} (${res.asset.id})`);
-        return res.asset;
+        flashToast(
+          `Imported ${asset.filename} (${asset.id})${qc && !qc.passed ? ` — QC warning: ${qc.reason}` : ""}`
+        );
+        return asset;
       } catch (err) {
         if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
           pushMsg(
@@ -6015,16 +5805,19 @@ export default function App() {
         }
         return null;
       } finally {
+        mediaImportControllersRef.current.delete(controller);
         setBusyAudio(false);
       }
     }
   );
 
   const stableSwapSourcedResource = useStableCallback(
-    async (oldAssetId: string, candidate: ResourceCandidate) => {
+    async (oldAssetId: string, candidate: ResourceCandidate, role?: string) => {
       const curProj = projectRef.current;
       if (!curProj) return;
       const targetDir = curProj.project_dir;
+      const controller = new AbortController();
+      mediaImportControllersRef.current.add(controller);
       setBusyAudio(true);
       try {
         await projectSaverRef.current?.flush();
@@ -6033,11 +5826,11 @@ export default function App() {
         const { accepted, lastError } = await importCandidatesWithQc(
           buildSourcedImportContext({
             targetDir,
-            signal: new AbortController().signal,
-            briefContext: candidate.title,
-            progress: { step: () => {}, reasoning: () => {} },
+            signal: controller.signal,
+            briefContext: role || candidate.title,
+            progress: SILENT_PROGRESS,
           }),
-          { candidates: [candidate], role: candidate.title, policy: "lenient" }
+          { candidates: [candidate], role: role || candidate.title, policy: "lenient" }
         );
         if (!accepted) throw new Error(lastError || "Swap failed");
         const liveProj = projectRef.current;
@@ -6069,6 +5862,7 @@ export default function App() {
           flashToast(err instanceof Error ? err.message : "Swap failed");
         }
       } finally {
+        mediaImportControllersRef.current.delete(controller);
         setBusyAudio(false);
       }
     }

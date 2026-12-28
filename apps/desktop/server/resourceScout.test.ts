@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BGM_AUDIO_CAP_SEC,
   chooseSmartClipWindow,
+  chooseSmartClipWindows,
+  concatSectionFiles,
   fetchCandidateThumbnailsDataUrls,
   inferResourceSearchMode,
   LONG_SOURCE_WINDOW_SEC,
@@ -287,5 +289,46 @@ describe("Server Resource Scout search mode inference & smart clip slicing", () 
     expect(validOut["https://example.com/valid.jpg"]).toMatch(/^data:image\/jpeg;base64,/);
     expect(validOut["https://example.com/valid.png"]).toMatch(/^data:image\/png;base64,/);
     expect(validOut["https://example.com/valid.webp"]).toMatch(/^data:image\/webp;base64,/);
+  });
+
+  it("splits long sources (>=4min) into two well-separated highlight windows and cleans up section files", async () => {
+    const wins = chooseSmartClipWindows(
+      {
+        duration: 600,
+        heatmap: [
+          { start_time: 100, end_time: 110, value: 0.9 },
+          { start_time: 400, end_time: 410, value: 0.72 },
+        ],
+      },
+      "",
+      30
+    );
+    expect(wins).toHaveLength(2);
+    expect(wins[1]!.startSec - wins[0]!.endSec!).toBeGreaterThanOrEqual(20);
+    expect(wins[0]!.endSec! - wins[0]!.startSec).toBeCloseTo(15, 1);
+    expect(wins[1]!.endSec! - wins[1]!.startSec).toBeCloseTo(15, 1);
+
+    // Sources under 4 minutes remain a single contiguous window
+    const single = chooseSmartClipWindows({ duration: 150 }, "", 30);
+    expect(single).toHaveLength(1);
+
+    // concatSectionFiles joins two parts and deletes intermediate section files & list.txt
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ov-concat-test-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "clip.sec1.mp4"), "part1");
+      fs.writeFileSync(path.join(tmpDir, "clip.sec2.mp4"), "part2");
+      const outPath = path.join(tmpDir, "clip.mp4");
+      const fakeExec = vi.fn(async (_bin: string, args: string[]) => {
+        const dest = args[args.length - 1]!;
+        fs.writeFileSync(dest, "joined");
+        return { stdout: "", stderr: "" };
+      });
+      await concatSectionFiles(tmpDir, "clip.sec", outPath, fakeExec);
+      expect(fakeExec).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(outPath, "utf8")).toBe("joined");
+      expect(fs.readdirSync(tmpDir)).toEqual(["clip.mp4"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

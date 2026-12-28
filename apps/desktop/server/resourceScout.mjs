@@ -347,79 +347,6 @@ async function searchWikipediaPageImages(query, limit = 5) {
   }
 }
 
-/**
- * Zero-API-key Flickr Public Photo Feed — reliable fallback for lifestyle, travel, cafes, streets & seasons!
- */
-async function searchFlickrPublicPhotos(query, limit = 6) {
-  try {
-    const rawTags = String(query || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, " ")
-      .split(/\s+/)
-      .filter(
-        (w) =>
-          w.length >= 2 &&
-          !/^(the|and|for|with|photo|image|high|resolution|hd|4k|real|stock|footage|aesthetic|cinematic|portrait|archival|historical|vintage|monochrome)$/.test(
-            w
-          )
-      )
-      .slice(0, 3);
-    if (rawTags.length === 0) return [];
-    const fetchTags = async (tagsArr) => {
-      const u = `https://www.flickr.com/services/feeds/photos_public.gne?format=json&nojsoncallback=1&tagmode=all&tags=${encodeURIComponent(
-        tagsArr.join(",")
-      )}`;
-      const data = await fetchJsonWithTimeout(u, {}, 6500);
-      return Array.isArray(data?.items) ? data.items : [];
-    };
-    let items = await fetchTags(rawTags);
-    if (items.length < 2 && rawTags.length > 2) {
-      items = [...items, ...(await fetchTags(rawTags.slice(0, 2)))];
-    }
-    // Never fall back to a single tag when the user gave a multi-word subject (e.g. "philibert tsiranana" -> "philibert" returns French abbeys!)
-    if (items.length === 0 && rawTags.length === 1) {
-      items = await fetchTags([rawTags[0]]);
-    }
-    const allowGraphic = wantsNonPhotoGraphic(query);
-    const out = [];
-    const seen = new Set();
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      const mUrl = it?.media?.m;
-      if (typeof mUrl !== "string" || !mUrl.startsWith("http")) continue;
-      if (!allowGraphic && NON_PHOTO_GRAPHICS_RE.test(String(it.title || ""))) continue;
-      // Upgrade _m.jpg (240px) -> _b.jpg (1024px high-res)
-      const hiUrl = mUrl.replace(/_m\.jpg$/i, "_b.jpg");
-      if (seen.has(hiUrl)) continue;
-      seen.add(hiUrl);
-      const authorClean = String(it.author || "")
-        .replace(/^nobody@flickr\.com\s*\("?|"?\)$/g, "")
-        .trim();
-      out.push({
-        id: `flk_${i}_${safeSlug(it.title || rawTags[0], String(i)).slice(0, 12)}`,
-        kind: "photo",
-        title: String(it.title || query).trim().slice(0, 90) || `${query} photo`,
-        source: "flickr",
-        license: "Flickr Public (check creator terms)",
-        creator: authorClean.slice(0, 60),
-        // Public feed exposes at most ~1024px renditions with no reliable size metadata; leave dimensions
-        // unknown so downstream resolution gates measure the real download instead of trusting fake values.
-        downloadUrl: hiUrl,
-        thumbnailUrl: mUrl,
-        pageUrl: it.link || hiUrl,
-        tags: String(it.tags || "")
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, 5),
-      });
-      if (out.length >= limit) break;
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 async function searchNasaImages(query, limit = 5) {
   try {
     const u = `https://images-api.nasa.gov/search?q=${encodeURIComponent(query)}&media_type=image&page_size=${Math.min(12, limit * 2)}`;
@@ -835,6 +762,62 @@ export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = DEFAUL
   return { startSec: Math.round(st * 10) / 10, endSec: Math.round(en * 10) / 10, reason: "golden_third" };
 }
 
+/** Sources at least this long yield two distinct highlight windows instead of one contiguous span. */
+export const MULTI_WINDOW_MIN_SOURCE_SEC = 240;
+
+/**
+ * Choose 1-2 non-overlapping highlight windows totalling ~`totalLenSec`. Long sources (>= 4 min) split
+ * the budget across two distinct moments (best chapter/heatmap match + the next strongest, well-separated
+ * heatmap peak or a later golden-ratio point) so one import offers real shot variety at equal download cost.
+ */
+export function chooseSmartClipWindows(info, roleHint = "", totalLenSec = LONG_SOURCE_WINDOW_SEC) {
+  const dur = Number(info?.duration) || 0;
+  if (dur < MULTI_WINDOW_MIN_SOURCE_SEC) {
+    return [chooseSmartClipWindow(info, roleHint, totalLenSec)];
+  }
+  const half = Math.max(10, totalLenSec / 2);
+  const primary = chooseSmartClipWindow(info, roleHint, half);
+  const minGap = 20;
+  const overlaps = (st) =>
+    st < (primary.endSec ?? 0) + minGap && st + half > primary.startSec - minGap;
+  const safeMin = Math.max(6, dur * 0.08);
+  const safeMax = dur * 0.88 - half;
+
+  let secondStart = null;
+  let secondReason = "";
+  const heatmap = Array.isArray(info?.heatmap) ? info.heatmap : [];
+  const peaks = heatmap
+    .map((seg) => ({ st: Number(seg?.start_time), en: Number(seg?.end_time), val: Number(seg?.value) }))
+    .filter((p) => Number.isFinite(p.st) && Number.isFinite(p.val) && p.val >= 0.3)
+    .sort((a, b) => b.val - a.val);
+  for (const pk of peaks) {
+    const mid = (pk.st + (Number.isFinite(pk.en) ? pk.en : pk.st)) / 2;
+    const st = Math.max(safeMin, Math.min(safeMax, mid - half * 0.35));
+    if (!overlaps(st)) {
+      secondStart = st;
+      secondReason = "heatmap_peak_2";
+      break;
+    }
+  }
+  if (secondStart == null) {
+    for (const frac of [0.62, 0.4, 0.75]) {
+      const st = Math.max(safeMin, Math.min(safeMax, dur * frac));
+      if (!overlaps(st)) {
+        secondStart = st;
+        secondReason = "golden_ratio";
+        break;
+      }
+    }
+  }
+  if (secondStart == null) return [chooseSmartClipWindow(info, roleHint, totalLenSec)];
+  const second = {
+    startSec: Math.round(secondStart * 10) / 10,
+    endSec: Math.round(Math.min(dur, secondStart + half) * 10) / 10,
+    reason: secondReason,
+  };
+  return [primary, second].sort((a, b) => a.startSec - b.startSec);
+}
+
 function detectImageMimeFromMagicBytes(buf) {
   if (!Buffer.isBuffer(buf) || buf.byteLength < 12) return null;
   // JPEG: FF D8 FF
@@ -1141,7 +1124,6 @@ export async function searchOnlineResources({
       searchYouTubeWithYtDlp(q, "audio_sfx", Math.max(2, Math.floor(cap / 2)), "stock_broll"),
     ]);
   } else if (kind === "photo") {
-    // Flickr's public feed caps at ~1024px, so it only backfills when higher-resolution providers return nothing.
     if (resolvedMode === "named_subject") {
       batches = await Promise.all([
         wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
@@ -1158,9 +1140,6 @@ export async function searchOnlineResources({
         searchWikimediaImages(q, Math.ceil(cap * 0.6)),
         searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
       ]);
-    }
-    if (batches.every((b) => b.length === 0)) {
-      batches = [await searchFlickrPublicPhotos(q, cap)];
     }
   } else if (resolvedMode === "named_subject") {
     // Named-subject video: skip generic stock agencies (Pexels/Pixabay) so authentic subject footage is never crowded out
@@ -1290,6 +1269,39 @@ function nextAssetId(project, prefix) {
 }
 
 /**
+ * Join yt-dlp section downloads (`<prefix><n>.<ext>`, same source stream) into one MP4 via the concat
+ * demuxer, falling back to the first section if stream parameters differ. Section files are removed.
+ */
+export async function concatSectionFiles(dir, prefix, outPath, execFileImpl = execFileAsync) {
+  const parts = fs
+    .readdirSync(dir)
+    .filter((f) => f.startsWith(prefix))
+    .sort((a, b) => (parseInt(a.slice(prefix.length), 10) || 0) - (parseInt(b.slice(prefix.length), 10) || 0))
+    .map((f) => path.join(dir, f));
+  if (parts.length === 0) throw new Error("Video sections could not be saved locally.");
+  const listPath = path.join(dir, `${prefix}list.txt`);
+  try {
+    if (parts.length === 1) {
+      fs.renameSync(parts[0], outPath);
+      return;
+    }
+    fs.writeFileSync(listPath, parts.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n"));
+    try {
+      await execFileImpl(
+        "ffmpeg",
+        ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", outPath],
+        { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }
+      );
+    } catch {
+      fs.copyFileSync(parts[0], outPath);
+    }
+  } finally {
+    fs.rmSync(listPath, { force: true });
+    for (const p of parts) fs.rmSync(p, { force: true });
+  }
+}
+
+/**
  * Resolve the effective clip window for a yt-dlp video download.
  * Falls back to a bounded 6s..22s window if `--dump-json` fails for an unsliced video
  * so a metadata lookup failure can never download & transcode a 1-hour video.
@@ -1305,6 +1317,8 @@ export async function resolveYtDlpVideoWindow({
   let effStart = clipStart;
   let effEnd = clipEnd;
   let resolvedTitle = title;
+  /** Disjoint highlight windows to download (1 for short sources / explicit ranges, up to 2 for long ones). */
+  let sections = [];
   const hasExplicitRange = effStart != null && effEnd != null && effEnd > effStart;
   if (!hasExplicitRange) {
     try {
@@ -1320,9 +1334,13 @@ export async function resolveYtDlpVideoWindow({
         // Pick the highest-craft visual window using chapter matching -> Most-Replayed heatmap -> golden third.
         // Long sources yield a wider window so the editor can cut several distinct shots from one import.
         const targetLen = dur >= 120 ? LONG_SOURCE_WINDOW_SEC : DEFAULT_SOURCE_WINDOW_SEC;
-        const win = chooseSmartClipWindow(info, roleHint || title, targetLen);
-        effStart = win.startSec;
-        effEnd = win.endSec ?? Math.min(dur, win.startSec + targetLen);
+        const windows = chooseSmartClipWindows(info, roleHint || title, targetLen);
+        sections = windows.map((w) => ({
+          startSec: w.startSec,
+          endSec: w.endSec ?? Math.min(dur, w.startSec + targetLen / windows.length),
+        }));
+        effStart = sections[0].startSec;
+        effEnd = sections[sections.length - 1].endSec;
       }
     } catch {
       if (effStart == null && effEnd == null) {
@@ -1331,7 +1349,10 @@ export async function resolveYtDlpVideoWindow({
       }
     }
   }
-  return { startSec: effStart, endSec: effEnd, title: resolvedTitle };
+  if (sections.length === 0 && effStart != null && effEnd != null && effEnd > effStart) {
+    sections = [{ startSec: effStart, endSec: effEnd }];
+  }
+  return { startSec: effStart, endSec: effEnd, sections, title: resolvedTitle };
 }
 
 /**
@@ -1767,41 +1788,65 @@ export async function importOnlineResource({
       roleHint,
       title: finalTitle,
     });
-    const effStart = resolvedWin.startSec;
-    const effEnd = resolvedWin.endSec;
+    const sections = resolvedWin.sections;
+    const multiSection = sections.length > 1;
     finalTitle = resolvedWin.title;
 
-    const args = [
-      "--no-playlist",
-      "--no-warnings",
-      // Prefer the sharpest stream whose SHORT side is <=1080 (so vertical 1080x1920 is kept instead of
-      // downgrading to 608x1080), avoiding AV1 when an equivalent VP9/H.264 stream exists.
-      "-f",
-      "bv*[vcodec!*=av01]+ba/bv*+ba/b",
-      "-S",
-      "res:1080,fps",
-      "--merge-output-format",
-      "mp4",
-      "-o",
-      localVideoPath,
-    ];
-    if (isBilibiliUrl(cleanUrl)) {
-      args.push("--referer", "https://www.bilibili.com/", "--user-agent", USER_AGENT);
-    }
-    if (effStart !== null && effEnd !== null && effEnd > effStart) {
-      args.push(
-        "--download-sections",
-        `*${formatSectionTime(effStart)}-${formatSectionTime(effEnd)}`,
-        "--force-keyframes-at-cuts"
-      );
-    }
-    args.push("--", cleanUrl);
+    const buildYtDlpArgs = (outPath, section) => {
+      const a = [
+        "--no-playlist",
+        "--no-warnings",
+        // Prefer the sharpest stream whose SHORT side is <=1080 (so vertical 1080x1920 is kept instead of
+        // downgrading to 608x1080), avoiding AV1 when an equivalent VP9/H.264 stream exists.
+        "-f",
+        "bv*[vcodec!*=av01]+ba/bv*+ba/b",
+        "-S",
+        "res:1080,fps",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        outPath,
+      ];
+      if (isBilibiliUrl(cleanUrl)) {
+        a.push("--referer", "https://www.bilibili.com/", "--user-agent", USER_AGENT);
+      }
+      if (section) {
+        a.push(
+          "--download-sections",
+          `*${formatSectionTime(section.startSec)}-${formatSectionTime(section.endSec)}`,
+          "--force-keyframes-at-cuts"
+        );
+      }
+      a.push("--", cleanUrl);
+      return a;
+    };
+
     try {
-      await execFileAsync("yt-dlp", args, {
-        timeout: 90000,
-        maxBuffer: 12 * 1024 * 1024,
-      });
+      if (multiSection) {
+        // Download each highlight window to its own explicit file in parallel so yt-dlp never overwrites
+        // or collapses sections regardless of yt-dlp version, then join via concat demuxer.
+        await Promise.all(
+          sections.map((sec, idx) =>
+            execFileAsync(
+              "yt-dlp",
+              buildYtDlpArgs(path.join(uploadDir, `v_${slug}_${stamp}.sec${idx + 1}.mp4`), sec),
+              { timeout: 90000, maxBuffer: 12 * 1024 * 1024 }
+            )
+          )
+        );
+      } else {
+        await execFileAsync("yt-dlp", buildYtDlpArgs(localVideoPath, sections[0] || null), {
+          timeout: 90000,
+          maxBuffer: 12 * 1024 * 1024,
+        });
+      }
     } catch (err) {
+      if (multiSection) {
+        // Clean up any partial section files if one parallel download failed
+        for (let idx = 0; idx < sections.length; idx++) {
+          fs.rmSync(path.join(uploadDir, `v_${slug}_${stamp}.sec${idx + 1}.mp4`), { force: true });
+        }
+      }
       const msg = err?.stderr || err?.message || String(err);
       if (
         isBilibiliUrl(cleanUrl) &&
@@ -1815,6 +1860,9 @@ export async function importOnlineResource({
       throw new Error(`Video download failed: ${cleanMsg.slice(0, 220)}`);
     }
 
+    if (multiSection) {
+      await concatSectionFiles(uploadDir, `v_${slug}_${stamp}.sec`, localVideoPath);
+    }
     // Normalize VP9/AV1 downloads to crisp high-bitrate H.264 BT.709 MP4 so WebView & FFmpeg playback is 100% native
     await normalizeVideoToH264(localVideoPath);
   } else {

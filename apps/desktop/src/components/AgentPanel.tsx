@@ -137,7 +137,7 @@ interface AgentPanelProps {
   onColorMatchClips?: () => void;
   onAddSourceCredits?: () => void;
   onForkHighlight?: (cand: HighlightCandidate) => void;
-  onSwapSourcedResource?: (oldAssetId: string, candidate: ResourceCandidate) => Promise<void>;
+  onSwapSourcedResource?: (oldAssetId: string, candidate: ResourceCandidate, role?: string) => Promise<void>;
   onConfirmResourcePicker?: (
     messageId: string,
     picker: ResourcePickerPayload,
@@ -1985,7 +1985,7 @@ export const AgentPanel = memo(function AgentPanel({
                                 style={{ fontSize: 10, padding: "2px 7px", flexShrink: 0 }}
                                 onClick={() => {
                                   stopPreviewAudio();
-                                  void onSwapSourcedResource(sr.assetId, alt);
+                                  void onSwapSourcedResource(sr.assetId, alt, sr.role);
                                 }}
                                 title={`Swap ${sr.assetId} with "${alt.title}"`}
                               >

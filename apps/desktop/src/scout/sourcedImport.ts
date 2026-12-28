@@ -24,6 +24,9 @@ export interface ProgressReporter {
   reasoning: (text: string) => void;
 }
 
+/** Progress sink for background imports that don't stream a thinking trace. */
+export const SILENT_PROGRESS: ProgressReporter = { step: () => {}, reasoning: () => {} };
+
 export interface SourcedImportContext {
   projectDir: string;
   aiConfig: OpenAiConfig;
@@ -54,6 +57,10 @@ export interface ImportCandidatesOptions {
   policy: SourcedImportPolicy;
   /** Prefer instrumental beds unless the brief explicitly asks for a song. */
   auditBgmVocals?: boolean;
+  /** Reject silent or over-long sound effects while alternates remain. */
+  auditSfx?: boolean;
+  /** Requested framing; mismatched visuals move on to an alternate while one remains. */
+  orientation?: "landscape" | "portrait";
   /** Atomically claim a candidate before downloading; return false to skip it (e.g. duplicate URL). */
   claim?: (candidate: ResourceCandidate) => boolean;
 }
@@ -86,6 +93,41 @@ export function candidateImportParams(candidate: ResourceCandidate, roleHint?: s
   };
 }
 
+/** Max usable length for a sourced sound effect (longer files are ambience beds or full tracks). */
+export const SFX_MAX_DURATION_SEC = 45;
+
+/** Non-QC audits on measured asset facts; returns a reason when the asset should yield to an alternate. */
+export function auditImportedAsset(
+  asset: MediaAsset,
+  opts: Pick<ImportCandidatesOptions, "auditSfx" | "orientation">,
+  allowVocals: boolean
+): string | null {
+  if (asset.kind === "audio") {
+    if (!allowVocals && asset.signals.bgm_has_vocals === true) {
+      return "contains vocals that would compete with narration/dialogue";
+    }
+    if (opts.auditSfx) {
+      if (asset.signals.audio_class === "silent") return "sound effect is silent";
+      if (asset.duration_sec > SFX_MAX_DURATION_SEC) {
+        return `sound effect is ${Math.round(asset.duration_sec)}s long (likely a bed/track, not a one-shot)`;
+      }
+    }
+    return null;
+  }
+  if (
+    opts.orientation &&
+    (asset.kind === "video" || asset.kind === "photo") &&
+    asset.width > 0 &&
+    asset.height > 0
+  ) {
+    const isPortrait = asset.height > asset.width;
+    if ((opts.orientation === "portrait") !== isPortrait) {
+      return `framing is ${asset.width}x${asset.height} but ${opts.orientation} was requested`;
+    }
+  }
+  return null;
+}
+
 function rejectionLabel(qc: SourcedQualityCheck): string {
   if (qc.technicalIssue) return "technical: ";
   if (qc.hasWatermark) return "watermark: ";
@@ -94,8 +136,10 @@ function rejectionLabel(qc: SourcedQualityCheck): string {
   return "";
 }
 
+type QcContext = Pick<SourcedImportContext, "aiConfig" | "aiConnected" | "signal" | "briefContext" | "api">;
+
 async function runVisualQc(
-  ctx: SourcedImportContext,
+  ctx: QcContext,
   asset: MediaAsset,
   role: string
 ): Promise<SourcedQualityCheck> {
@@ -105,6 +149,23 @@ async function runVisualQc(
     )
   ).filter(Boolean);
   return inspectSourcedAssetQuality(ctx.aiConfig, asset, frames, role, ctx.signal, ctx.briefContext);
+}
+
+/**
+ * QC + enrich an asset that was already imported by the caller (e.g. a pasted URL with auto kind
+ * detection). Never rejects — the user asked for this exact media — but attaches caption, lighting,
+ * letterbox and technical facts plus the QC verdict so warnings can be surfaced.
+ */
+export async function inspectAndEnrichImportedAsset(
+  ctx: QcContext,
+  asset: MediaAsset,
+  role: string
+): Promise<{ asset: MediaAsset; qc: SourcedQualityCheck | null }> {
+  if (!ctx.aiConnected || (asset.kind !== "video" && asset.kind !== "photo")) {
+    return { asset, qc: null };
+  }
+  const qc = await runVisualQc(ctx, asset, role);
+  return { asset: enrichSourcedAssetWithQc(asset, qc), qc };
 }
 
 /**
@@ -167,20 +228,24 @@ export async function importCandidatesWithQc(
       }
     }
 
-    if (!allowVocals && asset.kind === "audio" && asset.signals.bgm_has_vocals === true && hasNext) {
-      ctx.progress.reasoning(
-        `"${cand.title}" contains vocals that would compete with narration/dialogue — trying an instrumental alternate.`
-      );
+    const auditIssue = auditImportedAsset(asset, opts, allowVocals);
+    if (auditIssue && hasNext) {
+      ctx.progress.reasoning(`"${cand.title}": ${auditIssue} — trying next candidate.`);
       rejectedIds.add(cand.id);
       await ctx.discardAsset(asset.id);
       continue;
     }
 
-    const reason = !qc
-      ? "Imported"
-      : qc.passed
-      ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
-      : `Kept despite QC warning (${qc.qualityScore}/10 · ${qc.reason})`;
+    const reason = [
+      !qc
+        ? "Imported"
+        : qc.passed
+        ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
+        : `Kept despite QC warning (${qc.qualityScore}/10 · ${qc.reason})`,
+      auditIssue ? `note: ${auditIssue}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     return {
       accepted: { asset: enrichSourcedAssetWithQc(asset, qc), candidate: cand, qc, reason },
       rejectedIds,
@@ -220,6 +285,6 @@ export function describeSourcedSummary(s: SourcedResourceSummary): string {
     s.visualCaption ? ` — ${s.visualCaption}` : "",
     s.hasSubtleBars ? " [subtle cinema letterbox bars]" : "",
     s.hasVocals ? " [contains vocals]" : "",
-    s.suggestedSourceInSec ? ` [music starts ~${s.suggestedSourceInSec}s — consider source_in]` : "",
+    s.suggestedSourceInSec ? ` [music starts ~${s.suggestedSourceInSec}s — used as default source_in]` : "",
   ].join("");
 }

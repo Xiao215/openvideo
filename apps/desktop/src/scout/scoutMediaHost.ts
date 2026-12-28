@@ -243,6 +243,8 @@ export function createScoutMediaHost(deps: ScoutMediaHostDeps) {
           roleHint: `${t.role} ${query}`,
           policy: "strict",
           auditBgmVocals: t.kind === "audio_bgm",
+          auditSfx: t.kind === "audio_sfx",
+          orientation: t.kind === "video" || t.kind === "photo" ? t.orientation : undefined,
           claim: registry.claim,
         });
         if (!accepted) {

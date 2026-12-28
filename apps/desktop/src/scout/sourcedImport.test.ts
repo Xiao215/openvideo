@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  auditImportedAsset,
   buildSourcedResourceSummary,
   describeSourcedSummary,
   importCandidatesWithQc,
+  inspectAndEnrichImportedAsset,
   type SourcedImportContext,
 } from "./sourcedImport";
 import { makeAsset, makeResourceCandidate, TEST_AI_CONFIG } from "../test/fixtures";
@@ -219,5 +221,31 @@ describe("sourcedImport download -> QC -> discard/accept pipeline", () => {
     expect(note).toContain("[subtle cinema letterbox bars]");
     expect(note).toContain("[contains vocals]");
     expect(note).toContain("music starts ~4.5s");
+  });
+
+  it("audits silent/over-long SFX and mismatched orientation, and enriches direct URL imports without rejecting", async () => {
+    const silentSfx = makeAsset({
+      id: "sfx_silent",
+      kind: "audio",
+      duration_sec: 3,
+      signals: { audio_class: "silent" },
+    });
+    const longSfx = makeAsset({
+      id: "sfx_long",
+      kind: "audio",
+      duration_sec: 90,
+      signals: { audio_class: "ambient" },
+    });
+    const landscapeClip = makeAsset({ id: "v_land", kind: "video", width: 1920, height: 1080 });
+
+    expect(auditImportedAsset(silentSfx, { auditSfx: true }, true)).toContain("silent");
+    expect(auditImportedAsset(longSfx, { auditSfx: true }, true)).toContain("90s long");
+    expect(auditImportedAsset(landscapeClip, { orientation: "portrait" }, true)).toContain("portrait was requested");
+    expect(auditImportedAsset(landscapeClip, { orientation: "landscape" }, true)).toBeNull();
+
+    const { ctx } = makeContext({ aiConnected: false });
+    const directRes = await inspectAndEnrichImportedAsset(ctx, landscapeClip, "Direct URL");
+    expect(directRes.asset.id).toBe("v_land");
+    expect(directRes.qc).toBeNull();
   });
 });

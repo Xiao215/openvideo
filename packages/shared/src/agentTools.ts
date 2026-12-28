@@ -1,3 +1,4 @@
+import { defaultMusicSourceIn } from "./resourceScout";
 import { validateCustomCanvasSandbox } from "./canvasSandbox";
 import {
   auditAudioMix,
@@ -2420,7 +2421,17 @@ export async function executeDirectorTool(
                   0.5,
                   round2(Number(rawOp.duration ?? cur?.duration ?? Math.max(10, timelineDuration(tl))) || 15)
                 ),
-                source_in: Math.max(0, round2(Number(rawOp.source_in ?? cur?.source_in ?? 0) || 0)),
+                source_in: Math.max(
+                  0,
+                  round2(
+                    Number(
+                      rawOp.source_in ??
+                        cur?.source_in ??
+                        // New music clips default to where the measured music body starts (skips near-silent intros)
+                        defaultMusicSourceIn(ctx.project.assets.find((a) => a.id === assetId))
+                    ) || 0
+                  )
+                ),
                 volume: clamp(
                   rawOp.volume !== undefined ? Number(rawOp.volume) : cur?.volume ?? 0.85,
                   0,

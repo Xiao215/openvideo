@@ -421,6 +421,13 @@ describe("Sourced asset technical gate & music audit", () => {
     expect(suggestMusicStartSec([0.9, 0.95, 0.9, 0.8, 0.9, 0.85, 0.9])).toBe(0);
     expect(suggestMusicStartSec([0.05, 0.05, 0.08, 0.1, 0.06, 0.07, 0.8, 0.9, 0.85, 0.9, 0.88, 0.9])).toBe(6);
     expect(suggestMusicStartSec([])).toBe(0);
+    // Real soft acoustic-guitar intro (measured live): quiet but genuinely musical, so nothing is skipped
+    expect(
+      suggestMusicStartSec([
+        0.13, 0.21, 0.17, 0.17, 0.27, 0.17, 0.17, 0.27, 0.22, 0.15, 0.14, 0.27, 0.3, 0.14, 0.13, 0.12, 0.35,
+        0.4, 0.29, 0.27, 0.32, 0.4, 0.28, 0.28, 0.36, 0.37, 0.26, 0.24, 0.32, 0.3,
+      ])
+    ).toBe(0);
 
     expect(wantsVocalMusic("upbeat pop song with lyrics")).toBe(true);
     expect(wantsVocalMusic("用一首流行歌曲做配乐")).toBe(true);
