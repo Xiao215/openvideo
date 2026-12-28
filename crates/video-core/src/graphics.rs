@@ -1563,7 +1563,7 @@ pub fn extract_stat_number(text: &str) -> Option<(String, f64, usize, String)> {
 
 fn parse_hex_rgba(hex: &str, alpha: u8) -> [u8; 4] {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
+    if clean.len() == 6 && clean.is_ascii() && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
@@ -1807,5 +1807,16 @@ mod tests {
         };
         let asset = render_animated_overlay_mov(&ov, 640, 360, 12, &out_mov).unwrap();
         assert!(fs::metadata(&asset.path).unwrap().len() > 500);
+    }
+
+    #[test]
+    fn parse_hex_rgba_guards_non_ascii_six_byte_strings_without_panicking() {
+        // "红色" is 6 UTF-8 bytes; slicing [0..2] without an ASCII check panics on a char boundary.
+        assert_eq!("红色".len(), 6);
+        assert_eq!(parse_hex_rgba("红色", 245), [108, 140, 255, 245]);
+        assert_eq!(parse_hex_rgba("#红色", 200), [108, 140, 255, 200]);
+        assert_eq!(parse_hex_rgba("zzzzzz", 180), [108, 140, 255, 180]);
+        assert_eq!(parse_hex_rgba("#ff8020", 245), [255, 128, 32, 245]);
+        assert_eq!(parse_hex_rgba("  #0A1b2C ", 128), [10, 27, 44, 128]);
     }
 }

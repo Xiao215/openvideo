@@ -16,8 +16,74 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Prepare Draft Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Validate release tag & semver version
+        id: meta
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "Invalid semver release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create staging draft release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          RELEASE_BODY="$(cat <<'EOF'
+          ## OpenVideo Desktop Installers
+
+          Download the installer for your platform from the **Assets** section below:
+
+          - **macOS (Apple Silicon — M1/M2/M3/M4):** `*_aarch64.dmg`
+          - **macOS (Intel):** `*_x64.dmg`
+          - **Windows (64-bit):** `*_x64-setup.exe` (recommended) or `*_x64_en-US.msi`
+          - **Linux (x86_64):** `*_amd64.AppImage` or `*_amd64.deb`
+
+          ### Requirements
+          OpenVideo uses local **FFmpeg** for media indexing and 1080p MP4 export:
+          - **macOS:** `brew install ffmpeg`
+          - **Windows:** `winget install Gyan.FFmpeg`
+          - **Ubuntu / Debian:** `sudo apt install ffmpeg`
+
+          > **Note (unsigned open-source build):** On macOS, if Gatekeeper warns that the app is from an unidentified developer, right-click **OpenVideo.app** → **Open** (or run `xattr -cr /Applications/OpenVideo.app`).
+          EOF
+          )"
+
+          RELEASE_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="OpenVideo ${RELEASE_TAG}" \
+            -f body="${RELEASE_BODY}" \
+            -F draft=true \
+            -F prerelease=false \
+            --jq '.id')"
+
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Failed to create staging draft release" >&2
+            exit 1
+          fi
+          echo "Created staging draft release ID: $RELEASE_ID for ${RELEASE_TAG}"
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
     name: Build (${{ matrix.label }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -84,15 +150,11 @@ jobs:
       - name: Stamp release version from git tag
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          VERSION="${RELEASE_TAG#v}"
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
-            echo "Invalid semver release tag: $RELEASE_TAG" >&2
-            exit 1
-          fi
-          echo "Stamping release version: $VERSION (from tag $RELEASE_TAG)"
-          RELEASE_VERSION="$VERSION" node -e '
+          echo "Stamping release version: $RELEASE_VERSION (from tag $RELEASE_TAG)"
+          node -e '
             const fs = require("node:fs");
             const v = process.env.RELEASE_VERSION;
 
@@ -159,7 +221,7 @@ jobs:
             fi
           fi
 
-      - name: Build and publish Tauri installer
+      - name: Build and upload Tauri installer to staging draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -169,26 +231,42 @@ jobs:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          releaseName: "OpenVideo ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
-          releaseBody: |
-            ## OpenVideo Desktop Installers
-
-            Download the installer for your platform from the **Assets** section below:
-
-            - **macOS (Apple Silicon — M1/M2/M3/M4):** `*_aarch64.dmg`
-            - **macOS (Intel):** `*_x64.dmg`
-            - **Windows (64-bit):** `*_x64-setup.exe` (recommended) or `*_x64_en-US.msi`
-            - **Linux (x86_64):** `*_amd64.AppImage` or `*_amd64.deb`
-
-            ### Requirements
-            OpenVideo uses local **FFmpeg** for media indexing and 1080p MP4 export:
-            - **macOS:** `brew install ffmpeg`
-            - **Windows:** `winget install Gyan.FFmpeg`
-            - **Ubuntu / Debian:** `sudo apt install ffmpeg`
-
-            > **Note (unsigned open-source build):** On macOS, if Gatekeeper warns that the app is from an unidentified developer, right-click **OpenVideo.app** → **Open** (or run `xattr -cr /Applications/OpenVideo.app`).
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.updater-cfg.outputs.extra_args }}
+
+  finalize:
+    name: Atomically Publish Release
+    needs: [prepare, publish-tauri]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish populated draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_ID: ${{ needs.prepare.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          # Publish the fully populated draft release with all 4 OS installers & signed latest.json
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+            -F draft=false \
+            -F prerelease=false \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq '"Published " + .name + " (" + .html_url + ")"'
+
+  cleanup-draft:
+    name: Cleanup Failed Release Draft
+    needs: [prepare, publish-tauri]
+    if: ${{ always() && needs.prepare.outputs.release_id != '' && needs.publish-tauri.result != 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete unpublished staging draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_ID: ${{ needs.prepare.outputs.release_id }}
+        run: |
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" 2>/dev/null || true

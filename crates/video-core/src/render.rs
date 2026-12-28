@@ -51,19 +51,72 @@ pub(crate) fn effective_duck_multiplier(raw: f64) -> f64 {
     }
 }
 
+/// Sanitize an arbitrary identifier (branch name, clip ID, etc.) into a cross-platform,
+/// Windows-safe single path segment containing only `[A-Za-z0-9_-]` plus a deterministic
+/// 8-hex-char FNV-1a hash suffix to prevent collisions, path traversal, and reserved names.
+pub fn sanitize_path_segment(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let stem = cleaned.trim_matches('_');
+    let prefix = if stem.is_empty() { "item" } else { stem };
+    format!("{prefix}_{:08x}", (hash & 0xffff_ffff) as u32)
+}
+
+pub(crate) fn safe_seek_sec(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn clip_has_active_transition(c: &VideoClip) -> bool {
+    c.transition_in != TransitionKind::Cut
+        && (c.transition_sec > 0.05 || c.transition_in == TransitionKind::WhipPan)
+}
+
+fn effective_stitch_clip_duration(clip: &VideoClip) -> f64 {
+    if clip.id.starts_with("__gap_") {
+        clip.duration.max(0.05)
+    } else {
+        clip.duration.max(0.4)
+    }
+}
+
 pub(crate) fn compute_overlay_only_duration(timeline: &Timeline) -> f64 {
-    let mut end = 0.0_f64;
+    let mut visual_end = 0.0_f64;
     for c in &timeline.video_clips {
         if c.track >= 2 {
-            end = end.max(c.timeline_start.max(0.0) + c.duration.max(0.1));
+            visual_end = visual_end.max(c.timeline_start.max(0.0) + c.duration.max(0.1));
         }
     }
     for ov in &timeline.overlays {
-        end = end.max(ov.timeline_start.max(0.0) + ov.duration.max(0.1));
+        visual_end = visual_end.max(ov.timeline_start.max(0.0) + ov.duration.max(0.1));
     }
-    for au in &timeline.audio_clips {
-        if au.track == 1 {
+    let mut end = visual_end;
+    if visual_end <= 0.0 {
+        for au in &timeline.audio_clips {
             end = end.max(au.timeline_start.max(0.0) + au.duration.max(0.1));
+        }
+    } else {
+        for au in &timeline.audio_clips {
+            if au.track == 1 {
+                end = end.max(au.timeline_start.max(0.0) + au.duration.max(0.1));
+            }
         }
     }
     end.max(0.5)
@@ -278,7 +331,10 @@ pub fn render_timeline_to_mp4(
 
     let mut v1: Vec<&VideoClip> = timeline.video_clips.iter().filter(|c| c.track == 1).collect();
     v1.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
-    if v1.is_empty() && timeline.overlays.is_empty() {
+    if timeline.video_clips.is_empty()
+        && timeline.overlays.is_empty()
+        && timeline.audio_clips.is_empty()
+    {
         return Err(anyhow!("Cannot render an empty timeline"));
     }
 
@@ -287,8 +343,8 @@ pub fn render_timeline_to_mp4(
         fs::create_dir_all(parent)?;
     }
 
-    let w = timeline.width.max(320);
-    let h = timeline.height.max(320);
+    let w = timeline.width.max(320) & !1;
+    let h = timeline.height.max(320) & !1;
     let fps = timeline.fps.clamp(24, 60);
 
     // Stage 1 & 2: Render & stitch V1 segments (or synthesize a clean black base for pure-overlay timelines).
@@ -329,14 +385,15 @@ pub fn render_timeline_to_mp4(
         let has_v1_transitions = owned_stitch_clips
             .iter()
             .skip(1)
-            .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
+            .any(clip_has_active_transition);
 
+        let min_xfade_sec = (1.5 / fps.max(1) as f64).max(0.04);
         let seg_paths: Vec<Result<PathBuf>> = owned_stitch_clips
             .par_iter()
             .enumerate()
             .map(|(idx, clip)| {
                 let extra_tail = if has_v1_transitions && idx + 1 < owned_stitch_clips.len() {
-                    transition_overlap_sec(&owned_stitch_clips[idx + 1]).max(0.04)
+                    transition_overlap_sec(&owned_stitch_clips[idx + 1]).max(min_xfade_sec)
                 } else {
                     0.0
                 };
@@ -490,10 +547,12 @@ pub fn render_timeline_to_mp4(
                     }
                 }
             };
-            let v_path = opts.work_dir.join(format!("v{}_{idx:02}_{}.mp4", clip.track, clip.id));
-            if render_single_segment(clip, asset, cw, ch, fps, 0.0, &v_path).is_ok() {
-                upper_rendered.push(UpperEntry::Media(v_path, clip, cw, ch));
-            }
+            let safe_id = sanitize_path_segment(&clip.id);
+            let v_path = opts
+                .work_dir
+                .join(format!("v{}_{idx:02}_{safe_id}.mp4", clip.track));
+            render_single_segment(clip, asset, cw, ch, fps, 0.0, &v_path)?;
+            upper_rendered.push(UpperEntry::Media(v_path, clip, cw, ch));
         }
     }
 
@@ -565,7 +624,7 @@ pub fn render_timeline_to_mp4(
             if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
                 let speed = clip.speed.clamp(0.25, 4.0);
                 let j_lead = effective_j_cut_lead(clip, speed);
-                let seek_in = (clip.source_in - j_lead * speed).max(0.0);
+                let seek_in = safe_seek_sec(clip.source_in - j_lead * speed);
                 cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
                     .arg(&asset.path);
                 dialogue_inputs.push((next_input_idx, clip, j_lead));
@@ -586,7 +645,8 @@ pub fn render_timeline_to_mp4(
         }
         if let Some(asset) = asset_map.get(au.asset_id.as_str()) {
             if Path::new(&asset.path).exists() {
-                cmd.args(["-ss", &format!("{:.3}", au.source_in), "-i"])
+                let seek_in = safe_seek_sec(au.source_in);
+                cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
                     .arg(&asset.path);
                 valid_audio.push((next_input_idx, au));
                 next_input_idx += 1;
@@ -1193,7 +1253,7 @@ fn build_video_motion_crop_filter(
     {
         format!("max(1.0,{})", build_keyframe_expr(skf, s0))
     } else {
-        format!("({s0:.4}+({:.4})*{t_expr})", s1 - s0)
+        format!("max(1.0,({s0:.4}+({:.4})*{t_expr}))", s1 - s0)
     };
     let fx_expr = if let Some(xkf) = clip
         .keyframes
@@ -1205,7 +1265,7 @@ fn build_video_motion_crop_filter(
     } else {
         let sx = clip.motion.start_x.clamp(0.15, 0.85);
         let ex = clip.motion.end_x.clamp(0.15, 0.85);
-        format!("({sx:.3}+({:.3})*{t_expr})", ex - sx)
+        format!("clip(({sx:.3}+({:.3})*{t_expr}),0,1)", ex - sx)
     };
     let fy_expr = if let Some(ykf) = clip
         .keyframes
@@ -1217,7 +1277,7 @@ fn build_video_motion_crop_filter(
     } else {
         let sy = clip.motion.start_y.clamp(0.15, 0.85);
         let ey = clip.motion.end_y.clamp(0.15, 0.85);
-        format!("({sy:.3}+({:.3})*{t_expr})", ey - sy)
+        format!("clip(({sy:.3}+({:.3})*{t_expr}),0,1)", ey - sy)
     };
     Some(format!(
         "scale='trunc(iw*{z_expr}/2)*2:trunc(ih*{z_expr}/2)*2':eval=frame,crop={target_w}:{target_h}:'(iw-{target_w})*{fx_expr}':'(ih-{target_h})*{fy_expr}'"
@@ -1403,17 +1463,17 @@ fn render_single_segment(
             let z_expr = if let Some(pts) = kf_scale {
                 format!("clip({},1,3)", build_keyframe_expr_with_var(pts, s0, &photo_t_var))
             } else {
-                format!("{s0:.4}+({ds:.4})*{t_expr}")
+                format!("max(1.0,{s0:.4}+({ds:.4})*{t_expr})")
             };
             let x_expr = if let Some(pts) = kf_x {
                 format!("(iw-iw/zoom)*clip({},0,1)", build_keyframe_expr_with_var(pts, sx, &photo_t_var))
             } else {
-                format!("(iw-iw/zoom)*({sx:.3}+({:.3})*{t_expr})", ex - sx)
+                format!("(iw-iw/zoom)*clip({sx:.3}+({:.3})*{t_expr},0,1)", ex - sx)
             };
             let y_expr = if let Some(pts) = kf_y {
                 format!("(ih-ih/zoom)*clip({},0,1)", build_keyframe_expr_with_var(pts, sy, &photo_t_var))
             } else {
-                format!("(ih-ih/zoom)*({sy:.3}+({:.3})*{t_expr})", ey - sy)
+                format!("(ih-ih/zoom)*clip({sy:.3}+({:.3})*{t_expr},0,1)", ey - sy)
             };
 
             if mismatch {
@@ -1456,14 +1516,15 @@ fn render_single_segment(
         }
         MediaKind::Video | MediaKind::Scene3d => {
             let baked_crop = detect_baked_pillarbox(&asset.thumb_path);
+            let seek_in = safe_seek_sec(clip.source_in);
             match build_video_segment_filter(clip, asset, w, h, fps, dur, frames, baked_crop, &eq) {
                 VideoSegmentFilter::Complex(fc) => {
-                    cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
+                    cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
                         .arg(src)
                         .args(["-filter_complex", &fc, "-map", "[v]", "-t", &format!("{dur:.3}"), "-an"]);
                 }
                 VideoSegmentFilter::Simple(vf) => {
-                    cmd.args(["-ss", &format!("{:.3}", clip.source_in), "-i"])
+                    cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
                         .arg(src)
                         .args(["-t", &format!("{dur:.3}"), "-vf", &vf, "-an"]);
                 }
@@ -1583,7 +1644,7 @@ pub fn compute_stitched_duration(clips: &[&VideoClip]) -> f64 {
     }
     // Every transition overlap is compensated by an equal tail handle on the preceding segment,
     // so stitched V1 duration preserves the exact timeline duration with 0.00s audio/overlay drift.
-    clips.iter().map(|c| c.duration.max(0.4)).sum()
+    clips.iter().map(|c| effective_stitch_clip_duration(c)).sum()
 }
 
 fn transition_overlap_sec(clip: &VideoClip) -> f64 {
@@ -1626,7 +1687,7 @@ fn clamp_audio_clip_duration(duration: f64, timeline_start: f64, total_dur: f64)
 fn escape_ffmpeg_filter_path(path: &str) -> String {
     path.replace('\\', "/")
         .replace(':', "\\:")
-        .replace('\'', "'\\''")
+        .replace('\'', r"'\\\''")
 }
 
 /// Helper for plane-aware pixel sampling inside FFmpeg `xfade=transition=custom`
@@ -2087,13 +2148,14 @@ fn stitch_segments(
 ) -> Result<f64> {
     if segments.len() == 1 {
         fs::copy(&segments[0], out_path)?;
-        return Ok(clips[0].duration.max(0.4));
+        return Ok(effective_stitch_clip_duration(clips[0]));
     }
 
     let has_transitions = clips
         .iter()
         .skip(1)
-        .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
+        .copied()
+        .any(clip_has_active_transition);
 
     if !has_transitions {
         let list_path = out_path.with_extension("txt");
@@ -2132,9 +2194,10 @@ fn stitch_segments(
         .iter()
         .enumerate()
         .map(|(i, seg)| {
+            let fallback = effective_stitch_clip_duration(clips[i]);
             crate::media::probe_media(seg)
-                .map(|(_, _, d, _, _, _)| if d > 0.3 { d } else { clips[i].duration.max(0.4) })
-                .unwrap_or_else(|_| clips[i].duration.max(0.4))
+                .map(|(_, _, d, _, _, _)| if d > 0.04 { d } else { fallback })
+                .unwrap_or(fallback)
         })
         .collect();
 
@@ -2148,12 +2211,13 @@ fn stitch_segments(
     let mut prev_label = "[s0]".to_string();
     let mut running_dur = actual_durs[0];
 
+    let min_xfade_sec = (1.5 / fps.max(1) as f64).max(0.04);
     for (i, clip) in clips.iter().enumerate().take(segments.len()).skip(1) {
         let seg_dur = actual_durs[i];
         let trans_d = transition_overlap_sec(clip)
             .min(running_dur * 0.4)
             .min(seg_dur * 0.4)
-            .max(0.04);
+            .max(min_xfade_sec);
         let offset = (running_dur - trans_d).max(0.05);
         let xfade_filter = build_xfade_filter(clip.transition_in, trans_d, offset);
         let out_label = if i + 1 == segments.len() {
@@ -2856,10 +2920,10 @@ mod tests {
         assert!((clamp_audio_clip_duration(8.0, 0.0, 10.0) - 8.0).abs() < 1e-6);
         assert!((clamp_audio_clip_duration(8.0, 10.5, 10.0) - 0.2).abs() < 1e-6);
 
-        // FFmpeg lut3d single-quote escaping
+        // FFmpeg lut3d two-level single-quote escaping
         assert_eq!(
             escape_ffmpeg_filter_path(r"C:\LUTs\O'Brien's\film.cube"),
-            r"C\:/LUTs/O'\''Brien'\''s/film.cube"
+            r"C\:/LUTs/O'\\\''Brien'\\\''s/film.cube"
         );
     }
 
@@ -3382,12 +3446,14 @@ mod tests {
         assert!(build_xfade_filter(TransitionKind::BlurDissolve, 0.4, 2.0).contains("transition=hblur"));
 
         // P4: opt-in smooth slow-mo frame blending
-        let mut clip = VideoClip::default();
-        clip.id = "c_slow".to_string();
-        clip.asset_id = "v01".to_string();
-        clip.duration = 4.0;
-        clip.speed = 0.5;
-        clip.smooth_slowmo = true;
+        let mut clip = VideoClip {
+            id: "c_slow".to_string(),
+            asset_id: "v01".to_string(),
+            duration: 4.0,
+            speed: 0.5,
+            smooth_slowmo: true,
+            ..VideoClip::default()
+        };
         let asset = MediaAsset {
             id: "v01".to_string(),
             path: "/tmp/v01.mp4".to_string(),
@@ -3413,5 +3479,534 @@ mod tests {
         clip.smooth_slowmo = false;
         let seg_off = build_video_segment_filter(&clip, &asset, 1920, 1080, 30, 4.0, 120, None, "");
         assert!(!seg_off.as_str().contains("minterpolate="));
+    }
+
+    #[test]
+    fn back_out_zoom_out_clamps_scale_and_pan_in_live_ffmpeg_for_video_and_photo() {
+        let dir = tempdir().unwrap();
+
+        let mut clip = mk_clip("backout_zoom_out", 1.2, TransitionKind::Cut, 0.0);
+        clip.motion.start_scale = 1.10;
+        clip.motion.end_scale = 1.0;
+        clip.motion.start_x = 0.2;
+        clip.motion.end_x = 0.8;
+        clip.motion.start_y = 0.8;
+        clip.motion.end_y = 0.2;
+        clip.motion.easing = EasingKind::BackOut;
+
+        // 1. Video motion crop filter must clamp z >= 1.0 and fx/fy in [0, 1]
+        let motion_vf = build_video_motion_crop_filter(&clip, 320, 180, 1.2).unwrap();
+        assert!(motion_vf.contains("max(1.0,"), "expected max(1.0,...) guard: {motion_vf}");
+        assert!(motion_vf.contains("clip("), "expected clip(...,0,1) guard: {motion_vf}");
+
+        let out_video = dir.path().join("backout_video.mp4");
+        let vf = format!("scale=320:180,{motion_vf},format=yuv420p");
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=24:duration=1.2",
+                "-vf",
+                &vf,
+                "-t",
+                "1.2",
+            ])
+            .arg(&out_video)
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(st.success(), "FFmpeg crashed on BackOut zoom-out video filter: {vf}");
+        assert!(fs::metadata(&out_video).unwrap().len() > 512);
+
+        // 2. Photo zoompan path must also succeed with BackOut zoom-out
+        let photo_png = dir.path().join("photo.png");
+        image::RgbImage::from_pixel(320, 180, image::Rgb([60, 120, 200]))
+            .save(&photo_png)
+            .unwrap();
+        let photo_asset = MediaAsset {
+            id: "p01".into(),
+            path: photo_png.to_string_lossy().to_string(),
+            filename: "photo.png".into(),
+            kind: MediaKind::Photo,
+            width: 320,
+            height: 180,
+            duration_sec: 3.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: photo_png.to_string_lossy().to_string(),
+            thumb_path: photo_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                orientation: Orientation::Landscape,
+                ..Default::default()
+            },
+        };
+        let out_photo = dir.path().join("backout_photo.mp4");
+        render_single_segment(&clip, &photo_asset, 320, 180, 24, 0.0, &out_photo).unwrap();
+        assert!(fs::metadata(&out_photo).unwrap().len() > 512);
+    }
+
+    #[test]
+    fn lut3d_with_apostrophe_directory_succeeds_in_live_ffmpeg() {
+        let dir = tempdir().unwrap();
+        let cube_content = "\
+TITLE \"Identity\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+        // Test both even (2 apostrophes) and odd (1 apostrophe) paths in real FFmpeg
+        for subdir in ["O'Brien's", "O'Brien"] {
+            let lut_dir = dir.path().join(subdir);
+            fs::create_dir_all(&lut_dir).unwrap();
+            let lut_file = lut_dir.join("film.cube");
+            fs::write(&lut_file, cube_content).unwrap();
+
+            let cg = ColorGrade {
+                lut_path: Some(lut_file.to_string_lossy().to_string()),
+                ..ColorGrade::default()
+            };
+            let vf = build_color_grade_filter(&cg).unwrap();
+            assert!(vf.starts_with("lut3d=file='"), "unexpected filter: {vf}");
+
+            let out_mp4 = dir.path().join(format!("lut_{}.mp4", sanitize_path_segment(subdir)));
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=160x120:rate=24:duration=0.4",
+                    "-vf",
+                    &vf,
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&out_mp4)
+                .output()
+                .expect("ffmpeg must be installed");
+            assert!(
+                output.status.success(),
+                "FFmpeg lut3d failed for {subdir} ({vf}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(fs::metadata(&out_mp4).unwrap().len() > 512);
+        }
+    }
+
+    #[test]
+    fn odd_timeline_dimensions_round_to_even_for_yuv420p_render() {
+        let dir = tempdir().unwrap();
+        let mut tl = Timeline::new("odd-dims", 325, 323, 24);
+        tl.overlays.push(crate::schema::OverlayClip {
+            id: "ov1".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.0,
+            duration: 0.6,
+            text: "Odd".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 32,
+            color: "#ffffff".into(),
+            bg_color: "transparent".into(),
+            animation: crate::schema::OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        let out_mp4 = dir.path().join("odd.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            &[],
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: dir.path().join("work_odd"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (pw, ph, _, _, _, _) = crate::media::probe_media(&out_mp4).unwrap();
+        assert_eq!((pw, ph), (324, 322));
+    }
+
+    #[test]
+    fn v2_only_audio_only_and_v2_error_propagation_work() {
+        let dir = tempdir().unwrap();
+        let photo_png = dir.path().join("v2_photo.png");
+        image::RgbImage::from_pixel(320, 180, image::Rgb([20, 180, 90]))
+            .save(&photo_png)
+            .unwrap();
+        let photo_asset = MediaAsset {
+            id: "p_v2".into(),
+            path: photo_png.to_string_lossy().to_string(),
+            filename: "v2_photo.png".into(),
+            kind: MediaKind::Photo,
+            width: 320,
+            height: 180,
+            duration_sec: 3.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: photo_png.to_string_lossy().to_string(),
+            thumb_path: photo_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        // 1. V2-only timeline (no V1, no overlays) with unsafe clip ID characters renders cleanly
+        let mut v2_tl = Timeline::new("v2-only", 320, 180, 24);
+        let mut v2_clip = mk_clip("v2:bad/id*1", 0.8, TransitionKind::Cut, 0.0);
+        v2_clip.track = 2;
+        v2_clip.asset_id = "p_v2".into();
+        v2_tl.video_clips.push(v2_clip);
+        assert!((compute_overlay_only_duration(&v2_tl) - 0.8).abs() < 1e-6);
+
+        let v2_out = dir.path().join("v2_only.mp4");
+        render_timeline_to_mp4(
+            &v2_tl,
+            std::slice::from_ref(&photo_asset),
+            &RenderOptions {
+                out_path: v2_out.clone(),
+                work_dir: dir.path().join("work_v2"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fs::metadata(&v2_out).unwrap().len() > 512);
+
+        // 2. Corrupt V2 source must propagate render_single_segment error instead of swallowing it
+        let corrupt_photo = dir.path().join("corrupt.png");
+        fs::write(&corrupt_photo, b"not-a-valid-png").unwrap();
+        let corrupt_asset = MediaAsset {
+            id: "p_bad".into(),
+            path: corrupt_photo.to_string_lossy().to_string(),
+            proxy_path: corrupt_photo.to_string_lossy().to_string(),
+            ..photo_asset
+        };
+        let mut bad_v2_tl = Timeline::new("v2-err", 320, 180, 24);
+        let mut bad_v2_clip = mk_clip("v2_fail", 0.8, TransitionKind::Cut, 0.0);
+        bad_v2_clip.track = 2;
+        bad_v2_clip.asset_id = "p_bad".into();
+        bad_v2_tl.video_clips.push(bad_v2_clip);
+        let v2_err = render_timeline_to_mp4(
+            &bad_v2_tl,
+            &[corrupt_asset],
+            &RenderOptions {
+                out_path: dir.path().join("v2_fail.mp4"),
+                work_dir: dir.path().join("work_v2_fail"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        );
+        assert!(v2_err.is_err(), "corrupt V2 clip render error must be propagated");
+
+        // 3. Audio-only timeline (A2 music only, zero video clips, zero overlays)
+        let wav_path = dir.path().join("tone.wav");
+        let wav_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.4",
+            ])
+            .arg(&wav_path)
+            .status()
+            .unwrap();
+        assert!(wav_status.success());
+
+        let audio_asset = MediaAsset {
+            id: "a_bgm".into(),
+            path: wav_path.to_string_lossy().to_string(),
+            filename: "tone.wav".into(),
+            kind: MediaKind::Audio,
+            width: 0,
+            height: 0,
+            duration_sec: 1.4,
+            fps: 0.0,
+            has_audio: true,
+            proxy_path: wav_path.to_string_lossy().to_string(),
+            thumb_path: String::new(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        let mut au_tl = Timeline::new("audio-only", 320, 180, 24);
+        au_tl.audio_clips.push(crate::schema::AudioClip {
+            id: "a2_only".into(),
+            asset_id: "a_bgm".into(),
+            track: 2,
+            timeline_start: 0.0,
+            source_in: 0.0,
+            duration: 1.4,
+            volume: 0.85,
+            fade_in: 0.1,
+            fade_out: 0.1,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+        assert!((compute_overlay_only_duration(&au_tl) - 1.4).abs() < 1e-6);
+
+        let au_out = dir.path().join("audio_only.mp4");
+        render_timeline_to_mp4(
+            &au_tl,
+            &[audio_asset],
+            &RenderOptions {
+                out_path: au_out.clone(),
+                work_dir: dir.path().join("work_au"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, dur, _, has_audio, _) = crate::media::probe_media(&au_out).unwrap();
+        assert!(has_audio, "audio-only timeline must produce audible output");
+        assert!(
+            (1.2..=1.7).contains(&dur),
+            "expected ~1.4s audio-only render, got {dur:.3}s"
+        );
+    }
+
+    #[test]
+    fn short_v1_gap_and_whip_pan_default_duration_stitch_accurately() {
+        // 1. Short __gap_ (< 0.40s) preserves its true duration instead of inflating to 0.40s
+        let c1 = mk_clip("c1", 1.0, TransitionKind::Cut, 0.0);
+        let gap = mk_clip("__gap_1", 0.20, TransitionKind::Cut, 0.0);
+        let c2 = mk_clip("c2", 1.0, TransitionKind::Cut, 0.0);
+        let dur = compute_stitched_duration(&[&c1, &gap, &c2]);
+        assert!(
+            (dur - 2.20).abs() < 1e-6,
+            "expected 2.20s stitched duration with 0.20s gap, got {dur:.3}s"
+        );
+
+        // 2. WhipPan with transition_sec == 0.0 still activates transitions (0.24s default overlap)
+        let whip_default = mk_clip("whip", 2.0, TransitionKind::WhipPan, 0.0);
+        assert!(clip_has_active_transition(&whip_default));
+        assert!((transition_overlap_sec(&whip_default) - 0.24).abs() < 1e-6);
+
+        let cut = mk_clip("cut", 2.0, TransitionKind::Cut, 0.5);
+        assert!(!clip_has_active_transition(&cut));
+        let zero_fade = mk_clip("zf", 2.0, TransitionKind::Crossfade, 0.0);
+        assert!(!clip_has_active_transition(&zero_fade));
+
+        // 3. Live end-to-end stitch with a 0.20s V1 gap AND a WhipPan(transition_sec=0.0) transition
+        let dir = tempdir().unwrap();
+        let photo_png = dir.path().join("frame.png");
+        image::RgbImage::from_pixel(320, 180, image::Rgb([180, 80, 40]))
+            .save(&photo_png)
+            .unwrap();
+        let asset = MediaAsset {
+            id: "p01".into(),
+            path: photo_png.to_string_lossy().to_string(),
+            filename: "frame.png".into(),
+            kind: MediaKind::Photo,
+            width: 320,
+            height: 180,
+            duration_sec: 3.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: photo_png.to_string_lossy().to_string(),
+            thumb_path: photo_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        let mut tl = Timeline::new("short-gap-whip", 320, 180, 24);
+        let mut s1 = mk_clip("s1", 0.8, TransitionKind::Cut, 0.0);
+        s1.timeline_start = 0.0;
+        let mut s2 = mk_clip("s2", 0.8, TransitionKind::Cut, 0.0);
+        s2.timeline_start = 1.0; // 0.20s short gap (0.05 < 0.20 < 0.40)
+        let mut s3 = mk_clip("s3", 0.8, TransitionKind::WhipPan, 0.0);
+        s3.timeline_start = 1.8;
+        tl.video_clips = vec![s1, s2, s3];
+
+        let out_mp4 = dir.path().join("short_gap_whip.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            &[asset],
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: dir.path().join("work_short_gap"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, probed_dur, _, _, _) = crate::media::probe_media(&out_mp4).unwrap();
+        assert!(
+            (probed_dur - 2.6).abs() < 0.25,
+            "expected ~2.6s output (0.8 + 0.20 gap + 0.8 + 0.8), got {probed_dur:.3}s"
+        );
+    }
+
+    #[test]
+    fn negative_source_in_clamps_to_zero_and_path_sanitizer_is_windows_safe() {
+        assert_eq!(safe_seek_sec(-3.5), 0.0);
+        assert_eq!(safe_seek_sec(f64::NAN), 0.0);
+        assert_eq!(safe_seek_sec(f64::NEG_INFINITY), 0.0);
+        assert_eq!(safe_seek_sec(f64::INFINITY), 0.0);
+        assert!((safe_seek_sec(1.25) - 1.25).abs() < 1e-9);
+
+        // Collision-safe & Windows-safe path segments
+        let seg_a = sanitize_path_segment("branch/a:1");
+        let seg_b = sanitize_path_segment("branch\\a*1");
+        let seg_non_ascii = sanitize_path_segment("红色/剪辑");
+        let seg_traversal = sanitize_path_segment("../../etc/passwd");
+        for seg in [&seg_a, &seg_b, &seg_non_ascii, &seg_traversal] {
+            assert!(!seg.is_empty());
+            assert!(seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            assert!(!seg.contains(".."));
+        }
+        assert_ne!(seg_a, seg_b);
+        assert_eq!(sanitize_path_segment("main"), sanitize_path_segment("main"));
+
+        // Live render with negative source_in on both video and audio clips
+        let dir = tempdir().unwrap();
+        let vid_mp4 = dir.path().join("src.mp4");
+        let wav_path = dir.path().join("src.wav");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=24:duration=1.2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&vid_mp4)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.2",
+            ])
+            .arg(&wav_path)
+            .status()
+            .unwrap()
+            .success());
+
+        let assets = vec![
+            MediaAsset {
+                id: "v01".into(),
+                path: vid_mp4.to_string_lossy().to_string(),
+                filename: "src.mp4".into(),
+                kind: MediaKind::Video,
+                width: 320,
+                height: 180,
+                duration_sec: 1.2,
+                fps: 24.0,
+                has_audio: false,
+                proxy_path: vid_mp4.to_string_lossy().to_string(),
+                thumb_path: String::new(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "a01".into(),
+                path: wav_path.to_string_lossy().to_string(),
+                filename: "src.wav".into(),
+                kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                duration_sec: 1.2,
+                fps: 0.0,
+                has_audio: true,
+                proxy_path: wav_path.to_string_lossy().to_string(),
+                thumb_path: String::new(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+        ];
+
+        let mut tl = Timeline::new("neg-seek", 320, 180, 24);
+        let mut vc = mk_clip("v_neg", 0.8, TransitionKind::Cut, 0.0);
+        vc.asset_id = "v01".into();
+        vc.source_in = -2.5;
+        tl.video_clips.push(vc);
+        tl.audio_clips.push(crate::schema::AudioClip {
+            id: "a_neg".into(),
+            asset_id: "a01".into(),
+            track: 2,
+            timeline_start: 0.0,
+            source_in: -1.75,
+            duration: 0.8,
+            volume: 0.8,
+            fade_in: 0.05,
+            fade_out: 0.05,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+
+        let out_mp4 = dir.path().join("neg_seek_out.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            &assets,
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: dir.path().join("work_neg_seek"),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fs::metadata(&out_mp4).unwrap().len() > 512);
     }
 }

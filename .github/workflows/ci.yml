@@ -48,7 +48,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Check server route syntax
-        run: node --check apps/desktop/server/devServer.mjs apps/desktop/server/routes/*.mjs
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(apps/desktop/server/*.mjs apps/desktop/server/routes/*.mjs)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No server .mjs files found to syntax-check" >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            node --check "$f"
+          done
       - name: Typecheck
         run: pnpm typecheck
       - name: Unit tests

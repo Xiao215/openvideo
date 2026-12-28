@@ -6,7 +6,9 @@ use video_core::media::{
     build_contact_sheet_jpeg, classify_extension, extract_video_contact_sheet, fetch_audio_from_url,
     ingest_media_batch, IndexOptions,
 };
-use video_core::render::{export_fcpxml, render_timeline_to_mp4, RenderOptions};
+use video_core::render::{
+    export_fcpxml, render_timeline_to_mp4, sanitize_path_segment, RenderOptions,
+};
 use video_core::schema::MediaKind;
 use video_core::{index_project_folder, load_project, save_project};
 
@@ -179,7 +181,9 @@ fn main() -> Result<()> {
             let tl = proj
                 .active_timeline()
                 .ok_or_else(|| anyhow!("Missing active branch"))?;
-            let work_dir = project.join("render_cache").join(&tl.name);
+            let work_dir = project
+                .join("render_cache")
+                .join(sanitize_path_segment(&tl.name));
             let final_path = render_timeline_to_mp4(
                 tl,
                 &proj.assets,
@@ -272,16 +276,11 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                 }
-                // Photo assets: render a single labeled still cleanly instead of video frame extraction
+                // Photo assets: render a single labeled still cleanly instead of video frame extraction.
+                // Prefer the upright-baked JPEG proxy/thumb over the raw path so HEIC/HEIF photos decode cleanly.
                 if asset.kind == MediaKind::Photo {
-                    let img_src = [
-                        PathBuf::from(&asset.path),
-                        PathBuf::from(&asset.proxy_path),
-                        PathBuf::from(&asset.thumb_path),
-                    ]
-                    .into_iter()
-                    .find(|p| !p.as_os_str().is_empty() && p.exists())
-                    .ok_or_else(|| anyhow!("No readable image file found for photo asset '{aid}'"))?;
+                    let img_src = pick_photo_contact_sheet_source(asset)
+                        .ok_or_else(|| anyhow!("No readable image file found for photo asset '{aid}'"))?;
                     let (w, h) = build_contact_sheet_jpeg(&[(0.0, img_src)], &out)?;
                     println!(
                         "{}",
@@ -367,4 +366,75 @@ fn attach_audio_to_project(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("Failed to probe audio file"))
+}
+
+fn pick_photo_contact_sheet_source(asset: &video_core::schema::MediaAsset) -> Option<PathBuf> {
+    [&asset.proxy_path, &asset.thumb_path, &asset.path]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use video_core::schema::{AssetSignals, MediaAsset};
+
+    #[test]
+    fn contact_sheet_prioritizes_proxy_then_thumb_over_raw_heic() {
+        let dir = std::env::temp_dir().join(format!(
+            "openvideo_cli_heic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_heic = dir.join("photo.heic");
+        let proxy_jpg = dir.join("p01_proxy.jpg");
+        let thumb_jpg = dir.join("p01_thumb.jpg");
+        fs::write(&raw_heic, b"fake-heic").unwrap();
+        fs::write(&proxy_jpg, b"fake-jpg-proxy").unwrap();
+        fs::write(&thumb_jpg, b"fake-jpg-thumb").unwrap();
+
+        let mut asset = MediaAsset {
+            id: "p01".into(),
+            path: raw_heic.to_string_lossy().to_string(),
+            filename: "photo.heic".into(),
+            kind: MediaKind::Photo,
+            width: 1920,
+            height: 1080,
+            duration_sec: 3.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: proxy_jpg.to_string_lossy().to_string(),
+            thumb_path: thumb_jpg.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        assert_eq!(pick_photo_contact_sheet_source(&asset), Some(proxy_jpg.clone()));
+
+        fs::remove_file(&proxy_jpg).unwrap();
+        assert_eq!(pick_photo_contact_sheet_source(&asset), Some(thumb_jpg.clone()));
+
+        asset.thumb_path.clear();
+        assert_eq!(pick_photo_contact_sheet_source(&asset), Some(raw_heic));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_cache_branch_dir_uses_windows_safe_sanitized_segment() {
+        let a = sanitize_path_segment("feat/v2:cut*1");
+        let b = sanitize_path_segment("feat\\v2?cut|1");
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_ne!(a, b);
+    }
 }

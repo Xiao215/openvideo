@@ -145,7 +145,7 @@ fn measure_image_frame(path: &Path) -> Option<FrameMetrics> {
 
 fn parse_dominant_hex_rgb(hex: &str) -> Option<[f64; 3]> {
     let trimmed = hex.trim().trim_start_matches('#');
-    if trimmed.len() != 6 {
+    if trimmed.len() != 6 || !trimmed.is_ascii() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&trimmed[0..2], 16).ok()? as f64 / 255.0;
@@ -1217,5 +1217,18 @@ mod tests {
             !assets[3].signals.beats.is_empty(),
             "music track >1.2s with empty beats should be analyzed for beat grid"
         );
+    }
+
+    #[test]
+    fn parse_dominant_hex_rgb_guards_non_ascii_six_byte_strings() {
+        assert_eq!("红色".len(), 6);
+        assert_eq!(parse_dominant_hex_rgb("红色"), None);
+        assert_eq!(parse_dominant_hex_rgb("#红色"), None);
+        assert_eq!(parse_dominant_hex_rgb("gggggg"), None);
+        assert_eq!(parse_dominant_hex_rgb("#ff0000"), Some([1.0, 0.0, 0.0]));
+        let rgb = parse_dominant_hex_rgb("  #336699 ").unwrap();
+        assert!((rgb[0] - 0.2).abs() < 1e-6);
+        assert!((rgb[1] - 0.4).abs() < 1e-6);
+        assert!((rgb[2] - 0.6).abs() < 1e-6);
     }
 }

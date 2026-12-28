@@ -886,8 +886,34 @@ pub fn extract_video_contact_sheet(
     res
 }
 
+pub(crate) fn validate_audio_fetch_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Audio URL must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!(
+            "Audio URL must not contain whitespace or control characters"
+        ));
+    }
+    let scheme_end = trimmed.find("://").ok_or_else(|| {
+        anyhow!("Unsupported audio URL scheme (only http:// and https:// are allowed)")
+    })?;
+    let scheme = &trimmed[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(anyhow!(
+            "Unsupported audio URL scheme (only http:// and https:// are allowed)"
+        ));
+    }
+    if trimmed[scheme_end + 3..].is_empty() {
+        return Err(anyhow!("Audio URL must include a host"));
+    }
+    Ok(trimmed)
+}
+
 /// Download an audio track from a URL (e.g. YouTube) using locally installed yt-dlp.
 pub fn fetch_audio_from_url(url: &str, out_dir: &Path) -> Result<PathBuf> {
+    let safe_url = validate_audio_fetch_url(url)?;
     fs::create_dir_all(out_dir)?;
     let out_template = out_dir.join("%(title).60s.%(ext)s");
     let output = Command::new("yt-dlp")
@@ -904,7 +930,8 @@ pub fn fetch_audio_from_url(url: &str, out_dir: &Path) -> Result<PathBuf> {
             "-o",
         ])
         .arg(&out_template)
-        .arg(url)
+        .arg("--")
+        .arg(safe_url)
         .output()
         .context("Failed to execute yt-dlp (ensure yt-dlp is installed)")?;
 
@@ -1499,5 +1526,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fetch_audio_from_url_rejects_cli_flags_bad_schemes_and_control_chars() {
+        let dir = tempdir().unwrap();
+        let bad_inputs = [
+            "",
+            "   ",
+            "--exec=touch /tmp/pwned",
+            "-o /tmp/out.mp3",
+            "file:///etc/passwd",
+            "ftp://example.com/track.mp3",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/a\n--exec=id",
+            "https://example.com/a\0b",
+            "https://",
+            "红色://example.com/track",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                validate_audio_fetch_url(bad).is_err(),
+                "expected validate_audio_fetch_url to reject {bad:?}"
+            );
+            let out_dir = dir.path().join("should_not_exist");
+            assert!(
+                fetch_audio_from_url(bad, &out_dir).is_err(),
+                "expected fetch_audio_from_url to reject {bad:?}"
+            );
+            assert!(
+                !out_dir.exists(),
+                "rejected URL {bad:?} must fail before creating output dir or spawning yt-dlp"
+            );
+        }
+
+        assert_eq!(
+            validate_audio_fetch_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            validate_audio_fetch_url("  http://example.com/song.mp3  ").unwrap(),
+            "http://example.com/song.mp3"
+        );
     }
 }
