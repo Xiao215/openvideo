@@ -1,4 +1,4 @@
-import { Trash2, X, Zap } from "lucide-react";
+import { Mic, Music, Trash2, Volume2, X, Zap } from "lucide-react";
 import type { AudioClip, MediaAsset } from "@video-editor/shared";
 import { StudioSelect } from "../StudioSelect";
 import { StudioSwitch } from "../StudioSwitch";
@@ -34,11 +34,20 @@ export function AudioInspectorBar({
     <div className="inspector-bar" data-testid="audio-inspector-bar">
       <span
         style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 5,
           fontWeight: 600,
           color: isVoClip ? "#38bdf8" : "var(--green)",
         }}
       >
-        {isVoClip ? "🎙 " : isDetachedOrExtra ? "🔊 " : "♪ "}
+        {isVoClip ? (
+          <Mic size={12} strokeWidth={2.1} />
+        ) : isDetachedOrExtra ? (
+          <Volume2 size={12} strokeWidth={2.1} />
+        ) : (
+          <Music size={12} strokeWidth={2.1} />
+        )}
         {audioAsset?.filename ?? primaryAudio.asset_id}
       </span>
       <StudioSelect

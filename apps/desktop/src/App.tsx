@@ -1010,7 +1010,7 @@ export default function App() {
         const didSplit = handleSplitAtPlayhead();
         flashToast(
           didSplit
-            ? `✂ Split clip at ${currentTimeRef.current.toFixed(1)}s`
+            ? `Split clip at ${currentTimeRef.current.toFixed(1)}s`
             : "Move playhead inside a clip to split"
         );
         return;
@@ -1139,12 +1139,12 @@ export default function App() {
                 },
               },
             });
-            flashToast(nextVol === 0 ? "🔇 Muted clip (M)" : "🔊 Unmuted clip (M)");
+            flashToast(nextVol === 0 ? "Muted clip (M)" : "Unmuted clip (M)");
             return;
           }
         }
         const nowMuted = previewCanvasRef.current?.toggleMute();
-        flashToast(nowMuted ? "🔇 Preview muted (M)" : "🔊 Preview unmuted (M)");
+        flashToast(nowMuted ? "Preview muted (M)" : "Preview unmuted (M)");
       } else if (!mod && (e.key === "[" || e.key === "]") && selectedClipId && project && activeBaseTimeline) {
         e.preventDefault();
         const delta = e.key === "[" ? -0.2 : 0.2;
@@ -1263,7 +1263,7 @@ export default function App() {
     const prevUpdateChannel = appSettings.updates.channel;
     setAppSettings(cleanUser);
     syncSettingsToLocalStorage(cleanUser);
-    if (prevUpdateChannel !== cleanUser.updates.channel && updaterRef.current) {
+    if (prevUpdateChannel !== cleanUser.updates.channel && updaterRef.current && isDesktopApp()) {
       void updaterRef.current.checkForUpdates({
         channel: cleanUser.updates.channel,
         silent: true,
@@ -5114,7 +5114,7 @@ export default function App() {
                 },
               },
             });
-            flashToast(`🎙 Added voiceover (${voClip.duration.toFixed(1)}s) on A1 VO + Studio Voice EQ`);
+            flashToast(`Added voiceover (${voClip.duration.toFixed(1)}s) on A1 VO + Studio Voice EQ`);
           }
         }
       }}
@@ -5470,7 +5470,7 @@ export default function App() {
         const didSplit = handleSplitAtPlayhead();
         flashToast(
           didSplit
-            ? `✂ Split clip at ${currentTimeRef.current.toFixed(1)}s`
+            ? `Split clip at ${currentTimeRef.current.toFixed(1)}s`
             : "Move playhead inside a clip to split"
         );
         break;

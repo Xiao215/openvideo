@@ -8,6 +8,7 @@ import {
   FileText,
   FlipHorizontal,
   Layers,
+  Lock,
   Magnet,
   MapPin,
   Mic,
@@ -3236,15 +3237,15 @@ export function TimelinePanel({
                     {isLocked && (
                       <button
                         type="button"
-                        className="btn btn-ghost"
-                        style={{ padding: "0 2px", fontSize: 10, lineHeight: 1 }}
+                        className="track-lock-icon-btn"
                         title={`Track ${tKey} is locked — click to unlock`}
+                        aria-label={`Unlock ${tKey}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           onToggleTrackLock?.(tKey);
                         }}
                       >
-                        🔒
+                        <Lock size={10} strokeWidth={2.3} />
                       </button>
                     )}
                   </div>
@@ -3403,15 +3404,15 @@ export function TimelinePanel({
                 {v2Locked && (
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ padding: "0 2px", fontSize: 10, lineHeight: 1 }}
+                    className="track-lock-icon-btn"
                     title="Track V2 is locked — click to unlock"
+                    aria-label="Unlock V2"
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleTrackLock?.("V2");
                     }}
                   >
-                    🔒
+                    <Lock size={10} strokeWidth={2.3} />
                   </button>
                 )}
               </div>
@@ -3647,15 +3648,15 @@ export function TimelinePanel({
                 {v1Locked && (
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ padding: "0 2px", fontSize: 10, lineHeight: 1 }}
+                    className="track-lock-icon-btn"
                     title="Track V1 is locked — click to unlock"
+                    aria-label="Unlock V1"
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleTrackLock?.("V1");
                     }}
                   >
-                    🔒
+                    <Lock size={10} strokeWidth={2.3} />
                   </button>
                 )}
               </div>
@@ -4221,7 +4222,21 @@ export function TimelinePanel({
                   onClick={(e) => handleTrackHeaderClick("A1", e)}
                   onContextMenu={(e) => handleTrackHeaderContextMenu("A1", e)}
                 >
-                  A1 VO{a1Muted ? " ×" : ""}{a1Locked ? " 🔒" : ""}
+                  <span>A1 VO{a1Muted ? " ×" : ""}</span>
+                  {a1Locked && (
+                    <button
+                      type="button"
+                      className="track-lock-icon-btn"
+                      title="Track A1 is locked — click to unlock"
+                      aria-label="Unlock A1"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleTrackLock?.("A1");
+                      }}
+                    >
+                      <Lock size={10} strokeWidth={2.3} />
+                    </button>
+                  )}
                 </div>
                 <div
                   className="track-lane"
@@ -4390,15 +4405,15 @@ export function TimelinePanel({
                 {a2Locked && (
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ padding: "0 2px", fontSize: 10, lineHeight: 1 }}
+                    className="track-lock-icon-btn"
                     title="Track A2 is locked — click to unlock"
+                    aria-label="Unlock A2"
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleTrackLock?.("A2");
                     }}
                   >
-                    🔒
+                    <Lock size={10} strokeWidth={2.3} />
                   </button>
                 )}
               </div>
@@ -4795,7 +4810,21 @@ export function TimelinePanel({
                   onClick={(e) => handleTrackHeaderClick(tKey, e)}
                   onContextMenu={(e) => handleTrackHeaderContextMenu(tKey, e)}
                 >
-                  {tKey}{aMuted ? " ×" : ""}{aLocked ? " 🔒" : ""}
+                  <span>{tKey}{aMuted ? " ×" : ""}</span>
+                  {aLocked && (
+                    <button
+                      type="button"
+                      className="track-lock-icon-btn"
+                      title={`Track ${tKey} is locked — click to unlock`}
+                      aria-label={`Unlock ${tKey}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleTrackLock?.(tKey);
+                      }}
+                    >
+                      <Lock size={10} strokeWidth={2.3} />
+                    </button>
+                  )}
                 </div>
                 <div
                   className="track-lane"

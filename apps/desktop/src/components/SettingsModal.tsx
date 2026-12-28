@@ -690,10 +690,10 @@ export function SettingsModal({
   }, [initialTab]);
 
   useEffect(() => {
-    if (updateState?.phase === "idle" && onCheckForUpdates) {
+    if (isDesktopApp() && updateState?.phase === "idle" && onCheckForUpdates) {
       void onCheckForUpdates(draft.updates.channel);
     }
-    // Run once when Settings opens if no check has completed yet
+    // Run once when Settings opens in Desktop app if no check has completed yet
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
