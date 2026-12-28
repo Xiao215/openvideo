@@ -646,6 +646,13 @@ export function SettingsModal({
   const [jsonScope, setJsonScope] = useState<"user" | "project">("user");
   const [jsonText, setJsonText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const id = window.setTimeout(() => setConfirmReset(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [confirmReset]);
 
   // AI provider model discovery
   const [models, setModels] = useState<string[]>([]);
@@ -1556,6 +1563,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       role="switch"
+                      aria-label="Auto-Index Uploads (Film Dailies)"
                       aria-checked={draft.director.autoIndexUploads}
                       className={`studio-switch ${draft.director.autoIndexUploads ? "on" : ""}`}
                       onClick={() =>
@@ -1658,6 +1666,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       role="switch"
+                      aria-label="Channel Brand Kit"
                       aria-checked={draft.brandKit.enabled}
                       className={`studio-switch ${draft.brandKit.enabled ? "on" : ""}`}
                       onClick={() =>
@@ -2614,17 +2623,27 @@ export function SettingsModal({
         <div className="settings-modal-footer">
           <button
             type="button"
-            className="btn btn-sm"
+            className={`btn btn-sm${confirmReset ? " btn-red" : ""}`}
             onClick={() => {
+              if (!confirmReset) {
+                setConfirmReset(true);
+                return;
+              }
               const reset = sanitizeAppSettings(DEFAULT_APP_SETTINGS);
               setDraft(reset);
               if (jsonMode && jsonScope === "user") {
                 setJsonText(JSON.stringify(reset, null, 2));
               }
+              setConfirmReset(false);
             }}
-            title="Reset all user settings to OpenVideo defaults"
+            title={
+              confirmReset
+                ? "Click again to confirm resetting all user settings and API keys to defaults"
+                : "Reset all user settings to OpenVideo defaults"
+            }
+            data-testid="settings-reset-defaults-btn"
           >
-            <RotateCcw size={12} /> Reset Defaults
+            <RotateCcw size={12} /> {confirmReset ? "Confirm Reset?" : "Reset Defaults"}
           </button>
 
           <div style={{ display: "flex", gap: 8 }}>

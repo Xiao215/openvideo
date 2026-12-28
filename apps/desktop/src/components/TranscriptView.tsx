@@ -1,11 +1,13 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Captions,
   Film,
   Mic,
   Scissors,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   buildTimelineTranscript,
@@ -68,6 +70,7 @@ export const TranscriptView = memo(function TranscriptView({
   const [scriptOpen, setScriptOpen] = useState(false);
   const [scriptDraft, setScriptDraft] = useState("");
   const [transcribing, setTranscribing] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useEffect(() => {
     const onOpenScript = () => setScriptOpen(true);
@@ -117,6 +120,7 @@ export const TranscriptView = memo(function TranscriptView({
     const clean = scriptDraft.trim();
     if (!clean) return;
     setTranscribing(true);
+    setErrMsg(null);
     try {
       if (hasSpeechSource) {
         await onTranscribeSpeech(clean);
@@ -125,6 +129,8 @@ export const TranscriptView = memo(function TranscriptView({
       }
       setScriptOpen(false);
       setScriptDraft("");
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setTranscribing(false);
     }
@@ -217,8 +223,11 @@ export const TranscriptView = memo(function TranscriptView({
               disabled={busy || transcribing}
               onClick={async () => {
                 setTranscribing(true);
+                setErrMsg(null);
                 try {
                   await onTranscribeSpeech();
+                } catch (e) {
+                  setErrMsg(e instanceof Error ? e.message : String(e));
                 } finally {
                   setTranscribing(false);
                 }
@@ -240,6 +249,28 @@ export const TranscriptView = memo(function TranscriptView({
           </button>
         </div>
       </div>
+
+      {errMsg && (
+        <div
+          className="transcript-error-bar"
+          role="alert"
+          data-testid="transcript-error-bar"
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{errMsg}</span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setErrMsg(null)}
+            aria-label="Dismiss transcript error"
+            style={{ padding: "1px 4px", flexShrink: 0 }}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
 
       {scriptOpen && (
         <div className="transcript-script-box" data-testid="transcript-script-box">
@@ -304,6 +335,7 @@ export const TranscriptView = memo(function TranscriptView({
                   style={{ padding: "1px 5px", marginLeft: "auto" }}
                   onClick={() => onDeleteRange(seg.timeline_start, seg.timeline_end)}
                   title="Cut this entire sentence from the timeline"
+                  aria-label="Cut sentence"
                 >
                   <Scissors size={10} />
                 </button>

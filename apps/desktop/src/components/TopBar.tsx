@@ -1,18 +1,28 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
+  CheckCircle2,
   ChevronLeft,
   Download,
   HelpCircle,
   Loader2,
   Pencil,
+  Redo2,
   RotateCw,
   Settings,
+  Undo2,
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
 import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 import { StudioSelect } from "./StudioSelect";
+
+export interface TopBarExportStatus {
+  busy: boolean;
+  percent: number;
+  ready: boolean;
+  stage?: string;
+}
 
 interface TopBarProps {
   project: Project | null;
@@ -23,6 +33,11 @@ interface TopBarProps {
   onOpenAiSettings: () => void;
   onOpenSettings?: () => void;
   onOpenExport: () => void;
+  exportStatus?: TopBarExportStatus | null;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   aiConnected: boolean;
   aiModel: string;
   onOpenShortcuts: () => void;
@@ -39,6 +54,11 @@ export const TopBar = memo(function TopBar({
   onOpenAiSettings,
   onOpenSettings,
   onOpenExport,
+  exportStatus,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
   aiConnected,
   aiModel,
   onOpenShortcuts,
@@ -210,6 +230,33 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
 
+        {project && onUndo && onRedo && (
+          <div className="topbar-history-group" role="group" aria-label="Edit history">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!canUndo}
+              onClick={onUndo}
+              title="Undo (⌘Z)"
+              aria-label="Undo"
+              data-testid="topbar-undo-btn"
+            >
+              <Undo2 size={13} color="var(--text-2)" />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!canRedo}
+              onClick={onRedo}
+              title="Redo (⌘⇧Z)"
+              aria-label="Redo"
+              data-testid="topbar-redo-btn"
+            >
+              <Redo2 size={13} color="var(--text-2)" />
+            </button>
+          </div>
+        )}
+
         <button
           className="btn btn-sm"
           onClick={onOpenShortcuts}
@@ -243,18 +290,54 @@ export const TopBar = memo(function TopBar({
         </button>
 
         <button
-          className="btn btn-primary btn-sm topbar-export-btn"
+          className={`btn btn-sm topbar-export-btn${
+            exportStatus?.busy
+              ? " exporting"
+              : exportStatus?.ready
+              ? " ready"
+              : " btn-primary"
+          }`}
           disabled={
-            !activeTl ||
-            (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0)
+            !exportStatus?.busy &&
+            !exportStatus?.ready &&
+            (!activeTl ||
+              (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0))
           }
           onClick={onOpenExport}
-          title="Export Video (⌘E)"
-          aria-label="Export MP4"
+          title={
+            exportStatus?.busy
+              ? exportStatus.stage || "Export in progress — click to view progress"
+              : exportStatus?.ready
+              ? "Export ready — click to preview or download MP4"
+              : "Export Video (⌘E)"
+          }
+          aria-label={
+            exportStatus?.busy
+              ? "Export in progress"
+              : exportStatus?.ready
+              ? "Export ready"
+              : "Export MP4"
+          }
           data-testid="export-mp4-btn"
         >
-          <Download size={13} strokeWidth={2.2} />
-          <span>Export</span>
+          {exportStatus?.busy ? (
+            <>
+              <Loader2 size={13} className="spin" />
+              <span>
+                {exportStatus.percent > 0 ? `Exporting ${exportStatus.percent}%` : "Exporting…"}
+              </span>
+            </>
+          ) : exportStatus?.ready ? (
+            <>
+              <CheckCircle2 size={13} />
+              <span>Export Ready</span>
+            </>
+          ) : (
+            <>
+              <Download size={13} strokeWidth={2.2} />
+              <span>Export</span>
+            </>
+          )}
         </button>
       </div>
     </header>

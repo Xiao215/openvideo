@@ -14,6 +14,7 @@ import {
   Mic,
   Minus,
   MoreHorizontal,
+  Music,
   Palette,
   Plus,
   RefreshCw,
@@ -526,6 +527,7 @@ export function TimelinePanel({
   const [recordingVo, setRecordingVo] = useState(false);
   const [voElapsed, setVoElapsed] = useState(0);
   const voRecorderRef = useRef<MediaRecorder | null>(null);
+  const voStreamRef = useRef<MediaStream | null>(null);
   const voChunksRef = useRef<Blob[]>([]);
   const voStartMetaRef = useRef<{ atSec: number; startedMs: number }>({ atSec: 0, startedMs: 0 });
   const v2DragRef = useRef<{ clip: VideoClip; mode: "move" | "resize"; startX: number } | null>(null);
@@ -602,6 +604,7 @@ export function TimelinePanel({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -626,6 +629,7 @@ export function TimelinePanel({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -656,6 +660,7 @@ export function TimelinePanel({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (e.key === "Escape") {
         setClipColorOpen(false);
         setClipKfOpen(false);
@@ -743,6 +748,28 @@ export function TimelinePanel({
     return () => window.clearInterval(id);
   }, [recordingVo]);
 
+  // Ensure active mic MediaRecorder & MediaStream tracks are released on unmount
+  useEffect(() => {
+    return () => {
+      const rec = voRecorderRef.current;
+      voRecorderRef.current = null;
+      if (rec) {
+        rec.ondataavailable = null;
+        rec.onstop = null;
+        try {
+          if (rec.state !== "inactive") rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      const stream = voStreamRef.current;
+      voStreamRef.current = null;
+      if (stream) {
+        stream.getTracks().forEach((tr) => tr.stop());
+      }
+    };
+  }, []);
+
   const handleToggleVoiceover = async () => {
     if (recordingVo) {
       voRecorderRef.current?.stop();
@@ -758,6 +785,7 @@ export function TimelinePanel({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voStreamRef.current = stream;
       const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : MediaRecorder.isTypeSupported("audio/mp4")
@@ -771,6 +799,8 @@ export function TimelinePanel({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((tr) => tr.stop());
+        if (voStreamRef.current === stream) voStreamRef.current = null;
+        if (voRecorderRef.current === recorder) voRecorderRef.current = null;
         const durSec = Math.max(0.5, (Date.now() - voStartMetaRef.current.startedMs) / 1000);
         const blob = new Blob(voChunksRef.current, { type: recorder.mimeType || "audio/webm" });
         if (blob.size > 0) {
@@ -781,7 +811,7 @@ export function TimelinePanel({
       recorder.start(250);
       setRecordingVo(true);
       window.dispatchEvent(
-        new CustomEvent("cutgraph:toast", { detail: "● Recording voiceover — click Stop when done" })
+        new CustomEvent("cutgraph:toast", { detail: "Recording voiceover — click Stop when done" })
       );
     } catch {
       window.dispatchEvent(
@@ -810,6 +840,7 @@ export function TimelinePanel({
   // Pro NLE Timeline Keybindings: +/- Zoom, Shift+Z Fit Timeline, Delete selected FX/A2, Esc deselect
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const isInput =
         target?.tagName === "INPUT" ||
@@ -2278,7 +2309,8 @@ export function TimelinePanel({
                           });
                         }}
                       >
-                        ✦ Preset: Zoom In → Hold → Out
+                        <Sparkles size={11} style={{ flexShrink: 0 }} aria-hidden="true" />
+                        <span>Preset: Zoom In → Hold → Out</span>
                       </button>
                       <button
                         type="button"
@@ -2300,7 +2332,8 @@ export function TimelinePanel({
                           });
                         }}
                       >
-                        ✦ Preset: Smooth Fade In / Out
+                        <Sparkles size={11} style={{ flexShrink: 0 }} aria-hidden="true" />
+                        <span>Preset: Smooth Fade In / Out</span>
                       </button>
                       {kfCount > 0 && (
                         <>
@@ -4434,11 +4467,15 @@ export function TimelinePanel({
               <div
                 className={`track-label track-accent-a2${a2Muted ? " track-muted" : ""}${a2Locked ? " track-locked" : ""}`}
                 style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                title={trackHeaderTooltip("A2 ♪", a2Muted, a2Locked)}
+                title={trackHeaderTooltip("A2 Music", a2Muted, a2Locked)}
                 onClick={(e) => handleTrackHeaderClick("A2", e)}
                 onContextMenu={(e) => handleTrackHeaderContextMenu("A2", e)}
               >
-                <span>A2 ♪{a2Muted ? " ×" : ""}</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                  A2
+                  <Music size={10} strokeWidth={2.2} aria-hidden="true" />
+                  {a2Muted ? " ×" : ""}
+                </span>
                 {a2Locked && (
                   <button
                     type="button"
@@ -4754,8 +4791,9 @@ export function TimelinePanel({
                           zIndex: 3,
                         }}
                       >
+                        <Music size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} aria-hidden="true" />
                         <span className="a2-track-badge-text">
-                          ♪ {a2Asset?.filename ?? a2Clip.asset_id}
+                          {a2Asset?.filename ?? a2Clip.asset_id}
                         </span>
                         {audioWidthPx >= 220 && a2Asset?.signals.bpm ? (
                           <span className="a2-track-badge-meta">

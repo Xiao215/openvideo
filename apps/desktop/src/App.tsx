@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Upload } from "lucide-react";
+import { AlertTriangle, RefreshCw, Upload, X } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyVisualDailiesToAsset,
@@ -9,7 +9,6 @@ import {
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
   buildDeterministicCut,
-  buildDeterministicStoryPlan,
   buildRefinementInstruction,
   CANVAS_PRESETS,
   canvasDimensionsForPreset,
@@ -142,17 +141,20 @@ import {
 } from "./api/studioApi";
 import { AgentPanel } from "./components/AgentPanel";
 import { ConnectorsModal } from "./components/ConnectorsModal";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
 import {
+  defaultExportFileStem,
   ExportModal,
   OpenFolderModal,
   ShortcutsModal,
+  type ExportJobState,
 } from "./components/Modals";
 import { PreviewCanvas, type PinnedTarget, type PreviewCanvasHandle } from "./components/PreviewCanvas";
 import { ProjectGallery } from "./components/ProjectGallery";
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
-import { TopBar } from "./components/TopBar";
+import { TopBar, type TopBarExportStatus } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { useThinkingTrace } from "./hooks/useThinkingTrace";
 import { useProjectHistory } from "./hooks/useProjectHistory";
@@ -369,9 +371,35 @@ export default function App() {
   const [showOpenModal, setShowOpenModal] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const showExportModalRef = useRef(false);
+  showExportModalRef.current = showExportModal;
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
-  const [shortcutToast, setShortcutToast] = useState<string | null>(null);
+  const [ffmpegMissing, setFfmpegMissing] = useState(false);
+  const [ffmpegBannerDismissed, setFfmpegBannerDismissed] = useState(false);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [backendBannerDismissed, setBackendBannerDismissed] = useState(false);
+  const [retryingHealth, setRetryingHealth] = useState(false);
+  const [exportJob, setExportJob] = useState<ExportJobState>({
+    projectDir: null,
+    fileStem: "",
+    crf: loadInitialSettingsFromStorage().studio.defaultExportCrf,
+    audioMasterLoudnorm: true,
+    busy: false,
+    startedAt: null,
+    liveProgress: null,
+    renderedPath: "",
+    xmlPath: "",
+    downloaded: false,
+    err: "",
+  });
+  const exportJobRef = useRef<ExportJobState>(exportJob);
+  exportJobRef.current = exportJob;
+  const exportBusyRef = useRef(false);
+  const [shortcutToast, setShortcutToast] = useState<{
+    text: string;
+    tone?: "default" | "error" | "success";
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [nativeDragOver, setNativeDragOver] = useState<{
     zone: "stage" | "mediabin" | "timeline" | "agent";
@@ -393,11 +421,16 @@ export default function App() {
   );
   const notifiedReadyVersionRef = useRef<string | null>(null);
 
-  const flashToast = useCallback((text: string) => {
-    setShortcutToast(text);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setShortcutToast(null), 1400);
-  }, []);
+  const flashToast = useCallback(
+    (text: string, opts?: { durationMs?: number; tone?: "default" | "error" | "success" }) => {
+      const tone = opts?.tone ?? "default";
+      const durationMs = opts?.durationMs ?? (tone === "error" ? 3800 : 1500);
+      setShortcutToast({ text, tone });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setShortcutToast(null), durationMs);
+    },
+    []
+  );
 
   useEffect(() => {
     const controller = updaterRef.current;
@@ -410,7 +443,9 @@ export default function App() {
         notifiedReadyVersionRef.current !== next.update.version
       ) {
         notifiedReadyVersionRef.current = next.update.version;
-        flashToast(`✦ OpenVideo v${next.update.version} ready — click Restart to update`);
+        flashToast(`OpenVideo v${next.update.version} ready — click Restart to update`, {
+          durationMs: 3800,
+        });
       }
     });
     return () => {
@@ -490,8 +525,16 @@ export default function App() {
 
   useEffect(() => {
     const onToast = (e: Event) => {
-      const detail = (e as CustomEvent<string>).detail;
-      if (typeof detail === "string" && detail) flashToast(detail);
+      const detail = (
+        e as CustomEvent<
+          string | { text: string; durationMs?: number; tone?: "default" | "error" | "success" }
+        >
+      ).detail;
+      if (typeof detail === "string" && detail) {
+        flashToast(detail);
+      } else if (detail && typeof detail === "object" && typeof detail.text === "string" && detail.text) {
+        flashToast(detail.text, { durationMs: detail.durationMs, tone: detail.tone });
+      }
     };
     window.addEventListener("cutgraph:toast", onToast);
     return () => window.removeEventListener("cutgraph:toast", onToast);
@@ -733,6 +776,8 @@ export default function App() {
   const refreshAvailableProjects = useCallback(() => {
     void getHealth()
       .then((h) => {
+        setBackendError(null);
+        setFfmpegMissing(h.ffmpegAvailable === false);
         if (h.projects) setAvailableProjects(h.projects);
       })
       .catch(() => {});
@@ -744,17 +789,20 @@ export default function App() {
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshAvailableProjects]);
 
-  useEffect(() => {
-    void getHealth()
-      .then(async (h) => {
-        if (h.projects) setAvailableProjects(h.projects);
-        setGalleryLoading(false);
-        if (h.ffmpegAvailable === false) {
-          pushMsg(
-            "assistant",
-            "**FFmpeg not detected on this machine.** Video indexing and MP4 export require FFmpeg & FFprobe.\n\n- **macOS:** `brew install ffmpeg`\n- **Windows:** `winget install Gyan.FFmpeg`\n- **Linux:** `sudo apt install ffmpeg`\n\nRestart OpenVideo after installing."
-          );
-        }
+  const checkStudioHealth = useCallback(async (isInitialBoot = false) => {
+    if (!isInitialBoot) setRetryingHealth(true);
+    try {
+      const h = await getHealth();
+      setBackendError(null);
+      setBackendBannerDismissed(false);
+      setFfmpegMissing(h.ffmpegAvailable === false);
+      if (h.ffmpegAvailable !== false) {
+        setFfmpegBannerDismissed(false);
+      }
+      if (h.projects) setAvailableProjects(h.projects);
+      setGalleryLoading(false);
+
+      if (isInitialBoot) {
         const params = (() => {
           try {
             return new URLSearchParams(window.location.search);
@@ -787,14 +835,24 @@ export default function App() {
             setStudioView("editor");
           }
         }
-      })
-      .catch(() => {
-        setGalleryLoading(false);
-      });
-  }, [pushMsg]);
+      }
+    } catch (err) {
+      setBackendError(
+        err instanceof Error ? err.message : "Could not connect to the local OpenVideo backend."
+      );
+      setBackendBannerDismissed(false);
+      setGalleryLoading(false);
+    } finally {
+      if (!isInitialBoot) setRetryingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkStudioHealth(true);
+  }, [checkStudioHealth]);
 
   const persistProject = useCallback(
-    async (next: Project, recordUndo = true) => {
+    async (next: Project, recordUndo = true): Promise<boolean> => {
       const prev = projectRef.current;
       if (recordUndo && prev) {
         projectHistory.pushUndoSnapshot(prev);
@@ -803,23 +861,30 @@ export default function App() {
       setProject(next);
       try {
         await saveProject(next);
-      } catch {
-        // non-fatal during local preview
+        return true;
+      } catch (err) {
+        flashToast(
+          `Save failed: ${err instanceof Error ? err.message : String(err)}`,
+          { durationMs: 3800, tone: "error" }
+        );
+        return false;
       }
     },
-    [projectHistory.pushUndoSnapshot]
+    [projectHistory.pushUndoSnapshot, flashToast]
   );
 
-  const handleUndo = useCallback(() => {
+  const handleUndo = useCallback((): boolean => {
     const previous = projectHistory.popUndo(projectRef.current);
-    if (!previous) return;
+    if (!previous) return false;
     void persistProject(previous, false);
+    return true;
   }, [projectHistory.popUndo, persistProject]);
 
-  const handleRedo = useCallback(() => {
+  const handleRedo = useCallback((): boolean => {
     const nextProj = projectHistory.popRedo(projectRef.current);
-    if (!nextProj) return;
+    if (!nextProj) return false;
     void persistProject(nextProj, false);
+    return true;
   }, [projectHistory.popRedo, persistProject]);
 
   const activeBaseTimeline = project ? project.branches[project.active_branch] ?? null : null;
@@ -891,11 +956,21 @@ export default function App() {
 
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
+      const domModalOpen = Boolean(document.querySelector('[aria-modal="true"]'));
+      const anyModalOpen = Boolean(
+        showUpdateModal ||
+          showShortcutsModal ||
+          showExportModal ||
+          settingsModalTab ||
+          showOpenModal ||
+          connectorsModalTab ||
+          domModalOpen
+      );
 
       // Universal modal / overlay escape
       if (e.key === "Escape") {
-        if (showUpdateModal && updateState.phase !== "installing") {
-          setShowUpdateModal(false);
+        if (showUpdateModal) {
+          if (updateState.phase !== "installing") setShowUpdateModal(false);
           return;
         }
         if (showShortcutsModal) {
@@ -911,11 +986,14 @@ export default function App() {
           return;
         }
         if (showOpenModal) {
-          setShowOpenModal(false);
+          if (!busyRef.current) setShowOpenModal(false);
           return;
         }
         if (connectorsModalTab) {
           setConnectorsModalTab(null);
+          return;
+        }
+        if (domModalOpen) {
           return;
         }
         if (cmdKOpen) {
@@ -933,12 +1011,21 @@ export default function App() {
         return;
       }
 
+      // Block global playback, editing, and studio hotkeys while any modal dialog is open
+      if (anyModalOpen) return;
+
       // Cmd/Ctrl+S: Save project explicitly (never open browser "Save Page As")
       if (mod && key === "s") {
         e.preventDefault();
         if (project) {
-          void saveProject(project);
-          flashToast("✓ Project saved (⌘S)");
+          void saveProject(project)
+            .then(() => flashToast("Project saved (⌘S)"))
+            .catch((err) =>
+              flashToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, {
+                durationMs: 3800,
+                tone: "error",
+              })
+            );
         }
         return;
       }
@@ -947,10 +1034,36 @@ export default function App() {
       if (mod && key === "e" && !isInput) {
         e.preventDefault();
         if (
-          project &&
-          activeBaseTimeline &&
-          (activeBaseTimeline.video_clips.length > 0 || activeBaseTimeline.overlays.length > 0)
+          exportBusyRef.current ||
+          (project &&
+            activeBaseTimeline &&
+            (activeBaseTimeline.video_clips.length > 0 || activeBaseTimeline.overlays.length > 0))
         ) {
+          const cur = projectRef.current;
+          if (cur) {
+            setExportJob((prev) => {
+              if (prev.busy) return prev;
+              if (prev.projectDir !== cur.project_dir) {
+                return {
+                  projectDir: cur.project_dir,
+                  fileStem: defaultExportFileStem(cur.name),
+                  crf: effectiveSettingsRef.current.studio.defaultExportCrf,
+                  audioMasterLoudnorm: true,
+                  busy: false,
+                  startedAt: null,
+                  liveProgress: null,
+                  renderedPath: "",
+                  xmlPath: "",
+                  downloaded: false,
+                  err: "",
+                };
+              }
+              return {
+                ...prev,
+                fileStem: prev.fileStem || defaultExportFileStem(cur.name),
+              };
+            });
+          }
           setShowExportModal(true);
         }
         return;
@@ -994,18 +1107,15 @@ export default function App() {
       if (mod && key === "z" && !isInput) {
         e.preventDefault();
         if (e.shiftKey) {
-          handleRedo();
-          flashToast("Redid edit (⌘⇧Z)");
+          if (handleRedo()) flashToast("Redid edit (⌘⇧Z)");
         } else {
-          handleUndo();
-          flashToast("Undid edit (⌘Z)");
+          if (handleUndo()) flashToast("Undid edit (⌘Z)");
         }
         return;
       }
       if (mod && key === "y" && !isInput) {
         e.preventDefault();
-        handleRedo();
-        flashToast("Redid edit");
+        if (handleRedo()) flashToast("Redid edit");
         return;
       }
 
@@ -1247,7 +1357,7 @@ export default function App() {
         // Nudge playhead +0.45s inside the entrance animation so the new title is immediately visible on canvas!
         handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
-        flashToast(`✦ Added title at ${tStart.toFixed(1)}s (T)`);
+        flashToast(`Added title at ${tStart.toFixed(1)}s (T)`);
       } else if ((e.key === "Delete" || e.key === "Backspace") && !e.defaultPrevented && selectedClipId && project && activeBaseTimeline) {
         const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
         if (targetClip && activeBaseTimeline.track_states?.[`V${targetClip.track}`]?.locked) {
@@ -1386,6 +1496,10 @@ export default function App() {
       ]);
       setMessages([]);
       flashToast(`Created "${proj.name}"`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      flashToast(`Failed to create project: ${msg}`, { durationMs: 3800, tone: "error" });
+      throw err;
     } finally {
       setBusy(false);
       setBusyLabel("");
@@ -1482,7 +1596,7 @@ export default function App() {
           added.signals.bpm ?? 0
         )} BPM, ${added.signals.beats.length} detected beats)${autoPlaced ? " and placed it on A2." : "."}`
       );
-      if (autoPlaced) flashToast(`♪ Added "${added.filename}" to A2`);
+      if (autoPlaced) flashToast(`Added "${added.filename}" to A2`);
     } catch (e) {
       pushMsg(
         "assistant",
@@ -2116,6 +2230,15 @@ export default function App() {
         undefined,
         attachments && attachments.length > 0 ? { attachments } : undefined
       );
+
+      if (!aiConnected) {
+        pushMsg(
+          "assistant",
+          "**No AI model is connected yet.** Connect an OpenAI-compatible provider (Ollama, OpenAI, OpenRouter, or a local bridge) via **Connect AI** in the top bar or **Settings → AI** — your timeline was left untouched."
+        );
+        return;
+      }
+
       busyRef.current = true;
       setBusy(true);
       startThinking(
@@ -2603,53 +2726,35 @@ export default function App() {
             },
           });
 
-          const res = aiConnected
-            ? await runDirectorAgentLoop(
-                aiConfig,
-                workingProjInit,
-                directorPrompt,
-                { start: 0, end: total },
-                turnPrimaryPin,
-                {
-                  skillId: skill,
-                  styleRules: [
-                    effectiveSettingsRef.current.effectiveStyleRules,
-                    sessionMemBlock,
-                    sourcingPolicy === "local_only"
-                      ? "MEDIA POLICY: Local media only — never expect or reference external stock downloads; work exclusively with existing project assets and programmatic graphics."
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join("\n\n"),
-                  history: recentHistory,
-                  signal: controller.signal,
-                  autonomy: effectiveAutonomy,
-                  forceExecute: forceExecute || effectiveAutonomy === "autopilot",
-                  fullTimeline: true,
-                  attachments: effectiveAttachments,
-                  onReasoning: addThinkingReasoning,
-                  onTextDelta: setThinkingStreamText,
-                  onToolStep: (label, detail, status) => stepThinking(label, detail, status),
-                  hosts: buildHostsForTurn(workingProjInit),
-                }
-              )
-            : {
-                mode: "edit" as const,
-                project: workingProjInit,
-                ...buildDeterministicCut(
-                  workingProjInit,
-                  workingProjInit.story_plan ??
-                    buildDeterministicStoryPlan(workingProjInit, prompt, skill)
-                ),
-                reply: "Re-assembled timeline.",
-                thought: undefined as string | undefined,
-                highlights: undefined as HighlightCandidate[] | undefined,
-                sourcedResources: undefined as SourcedResourceSummary[] | undefined,
-                branchForked: undefined as string | undefined,
-                lockedVo: undefined,
-                toolLog: [],
-                usage: undefined,
-              };
+          const res = await runDirectorAgentLoop(
+            aiConfig,
+            workingProjInit,
+            directorPrompt,
+            { start: 0, end: total },
+            turnPrimaryPin,
+            {
+              skillId: skill,
+              styleRules: [
+                effectiveSettingsRef.current.effectiveStyleRules,
+                sessionMemBlock,
+                sourcingPolicy === "local_only"
+                  ? "MEDIA POLICY: Local media only — never expect or reference external stock downloads; work exclusively with existing project assets and programmatic graphics."
+                  : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              history: recentHistory,
+              signal: controller.signal,
+              autonomy: effectiveAutonomy,
+              forceExecute: forceExecute || effectiveAutonomy === "autopilot",
+              fullTimeline: true,
+              attachments: effectiveAttachments,
+              onReasoning: addThinkingReasoning,
+              onTextDelta: setThinkingStreamText,
+              onToolStep: (label, detail, status) => stepThinking(label, detail, status),
+              hosts: buildHostsForTurn(workingProjInit),
+            }
+          );
 
           if (res.thought) addThinkingReasoning(res.thought);
 
@@ -3870,7 +3975,188 @@ export default function App() {
   const stableOpenFolder = useCallback(() => setShowOpenModal(true), []);
   const stableOpenAiSettings = useCallback(() => setSettingsModalTab("ai"), []);
   const stableOpenStudioSettings = useCallback(() => setSettingsModalTab("director"), []);
-  const stableOpenExport = useCallback(() => setShowExportModal(true), []);
+  const stableOpenExport = useCallback(() => {
+    const cur = projectRef.current;
+    if (cur) {
+      setExportJob((prev) => {
+        if (prev.busy) return prev;
+        if (prev.projectDir !== cur.project_dir) {
+          return {
+            projectDir: cur.project_dir,
+            fileStem: defaultExportFileStem(cur.name),
+            crf: effectiveSettingsRef.current.studio.defaultExportCrf,
+            audioMasterLoudnorm: true,
+            busy: false,
+            startedAt: null,
+            liveProgress: null,
+            renderedPath: "",
+            xmlPath: "",
+            downloaded: false,
+            err: "",
+          };
+        }
+        return {
+          ...prev,
+          fileStem: prev.fileStem || defaultExportFileStem(cur.name),
+        };
+      });
+    }
+    setShowExportModal(true);
+  }, []);
+
+  const handleUpdateExportConfig = useCallback(
+    (patch: { fileStem?: string; crf?: number; audioMasterLoudnorm?: boolean }) => {
+      setExportJob((prev) => ({ ...prev, ...patch }));
+    },
+    []
+  );
+
+  const handleStartExportRender = useStableCallback(
+    async (opts: { acceptPendingFirst?: boolean }) => {
+      if (exportBusyRef.current) return;
+      const latest = projectRef.current;
+      if (!latest) return;
+      const jobSnap = exportJobRef.current;
+      const stem = (jobSnap.fileStem.trim() || defaultExportFileStem(latest.name)).replace(
+        /\.mp4$/i,
+        ""
+      );
+      const cleanFileName = `${stem}.mp4`;
+      const crf = jobSnap.crf || effectiveSettingsRef.current.studio.defaultExportCrf;
+      const audioMasterLoudnorm = jobSnap.audioMasterLoudnorm;
+
+      exportBusyRef.current = true;
+      setExportJob((prev) => ({
+        ...prev,
+        projectDir: latest.project_dir,
+        fileStem: stem,
+        busy: true,
+        startedAt: Date.now(),
+        renderedPath: "",
+        downloaded: false,
+        err: "",
+        liveProgress: {
+          status: "running",
+          percent: 1,
+          stage: "Preparing project & timeline…",
+          detail: "",
+        },
+      }));
+
+      try {
+        if (opts.acceptPendingFirst) {
+          setExportJob((prev) => ({
+            ...prev,
+            liveProgress: {
+              status: "running",
+              percent: 2,
+              stage: "Applying pending edits…",
+              detail: "",
+            },
+          }));
+          await handleAcceptAllDiff();
+        }
+        const currentProj = projectRef.current ?? latest;
+        await saveProject(currentProj);
+        const eff = effectiveSettingsRef.current;
+        const res = await renderMp4({
+          projectDir: currentProj.project_dir,
+          crf,
+          fileName: cleanFileName,
+          exportDir: eff.studio.defaultExportDir || undefined,
+          duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
+          audioMasterLoudnorm,
+          onProgress: (ev) => {
+            setExportJob((prev) => ({ ...prev, liveProgress: ev }));
+          },
+        });
+        setExportJob((prev) => ({
+          ...prev,
+          busy: false,
+          startedAt: null,
+          liveProgress: null,
+          renderedPath: res.output,
+          err: "",
+        }));
+        if (!showExportModalRef.current) {
+          flashToast("Export ready — click Export Ready in the top bar", {
+            durationMs: 3800,
+            tone: "success",
+          });
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setExportJob((prev) => ({
+          ...prev,
+          busy: false,
+          startedAt: null,
+          liveProgress: null,
+          err: msg,
+        }));
+        if (!showExportModalRef.current) {
+          flashToast(`Export failed: ${msg}`, { durationMs: 3800, tone: "error" });
+        }
+      } finally {
+        exportBusyRef.current = false;
+      }
+    }
+  );
+
+  const handleStartExportXml = useStableCallback(async () => {
+    if (exportBusyRef.current) return;
+    const latest = projectRef.current;
+    if (!latest) return;
+    exportBusyRef.current = true;
+    setExportJob((prev) => ({
+      ...prev,
+      projectDir: latest.project_dir,
+      busy: true,
+      startedAt: Date.now(),
+      err: "",
+      liveProgress: { status: "running", percent: 50, stage: "Exporting .fcpxml…", detail: "" },
+    }));
+    try {
+      await saveProject(latest);
+      const eff = effectiveSettingsRef.current;
+      const res = await exportFcpxml({
+        projectDir: latest.project_dir,
+        exportDir: eff.studio.defaultExportDir || undefined,
+      });
+      setExportJob((prev) => ({
+        ...prev,
+        busy: false,
+        startedAt: null,
+        liveProgress: null,
+        xmlPath: res.output,
+      }));
+    } catch (e) {
+      setExportJob((prev) => ({
+        ...prev,
+        busy: false,
+        startedAt: null,
+        liveProgress: null,
+        err: e instanceof Error ? e.message : String(e),
+      }));
+    } finally {
+      exportBusyRef.current = false;
+    }
+  });
+
+  const handleResetExportRendered = useCallback(() => {
+    setExportJob((prev) => ({ ...prev, renderedPath: "", downloaded: false, err: "" }));
+  }, []);
+
+  const handleMarkExportDownloaded = useCallback(() => {
+    setExportJob((prev) => ({ ...prev, downloaded: true }));
+  }, []);
+
+  const stableTopBarUndo = useCallback(() => {
+    if (handleUndo()) flashToast("Undid edit (⌘Z)");
+  }, [handleUndo, flashToast]);
+
+  const stableTopBarRedo = useCallback(() => {
+    if (handleRedo()) flashToast("Redid edit (⌘⇧Z)");
+  }, [handleRedo, flashToast]);
   const stableOpenShortcuts = useCallback(() => setShowShortcutsModal(true), []);
   const stableToggleAutoReview = useCallback(() => setAutoReview((v) => !v), []);
   const stableOpenConnectors = useCallback((tab: "gdrive" | "gmail" | "mcp") => setConnectorsModalTab(tab), []);
@@ -4068,7 +4354,9 @@ export default function App() {
       flashToast(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   });
-  const stableCreateBlankProject = useStableCallback(() => void handleCreateBlankProject("Untitled Cut"));
+  const stableCreateBlankProject = useStableCallback(
+    () => void handleCreateBlankProject("Untitled Cut").catch(() => {})
+  );
   const stableSwitchBranch = useStableCallback((b: string) => {
     const cur = projectRef.current;
     if (!cur || cur.active_branch === b) return;
@@ -4710,7 +4998,13 @@ export default function App() {
   );
 
   const previewEl = (
-    <PreviewCanvas
+    <ErrorBoundary
+      compact
+      title="Preview Canvas Error"
+      description="The live preview encountered a render error. Your project and timeline are safe."
+      onReturnToProjects={stableOpenGallery}
+    >
+      <PreviewCanvas
       ref={previewCanvasRef}
       timeline={displayTimeline}
       beforeTimeline={activeBaseTimeline}
@@ -4813,6 +5107,7 @@ export default function App() {
       }}
       duckMultiplier={duckingMultiplierForStrength(effectiveSettings.audio.duckingStrength)}
     />
+    </ErrorBoundary>
   );
 
   const agentEl = (
@@ -4892,7 +5187,13 @@ export default function App() {
   );
 
   const timelineEl = (
-    <TimelinePanel
+    <ErrorBoundary
+      compact
+      title="Timeline Panel Error"
+      description="The timeline encountered a render error. Your project data is safe."
+      onReturnToProjects={stableOpenGallery}
+    >
+      <TimelinePanel
       timeline={displayTimeline}
       assets={project?.assets ?? []}
       pendingDiff={project?.pending_diff ?? null}
@@ -5490,6 +5791,7 @@ export default function App() {
       defaultSnapEnabled={effectiveSettings.studio.snapByDefault}
       defaultCaptionStyle={effectiveSettings.audio.defaultCaptionStyle}
     />
+    </ErrorBoundary>
   );
 
   const handleAddGraphicAt = useCallback(
@@ -5603,32 +5905,37 @@ export default function App() {
         break;
       case "menu.save_project":
         if (curProj) {
-          void saveProject(curProj);
-          flashToast("✓ Project saved (⌘S)");
+          void saveProject(curProj)
+            .then(() => flashToast("Project saved (⌘S)"))
+            .catch((err) =>
+              flashToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`, {
+                durationMs: 3800,
+                tone: "error",
+              })
+            );
         }
         break;
       case "menu.export_video":
         if (
-          curProj &&
-          curTl &&
-          (curTl.video_clips.length > 0 || curTl.overlays.length > 0)
+          exportBusyRef.current ||
+          (curProj &&
+            curTl &&
+            (curTl.video_clips.length > 0 || curTl.overlays.length > 0))
         ) {
-          setShowExportModal(true);
+          stableOpenExport();
         } else {
           flashToast("Add clips or graphics to the timeline before exporting");
         }
         break;
       case "menu.undo_timeline":
-        if (projectHistory.canUndo) {
-          handleUndo();
+        if (handleUndo()) {
           flashToast("Undid edit");
         } else {
           flashToast("Nothing to undo");
         }
         break;
       case "menu.redo_timeline":
-        if (projectHistory.canRedo) {
-          handleRedo();
+        if (handleRedo()) {
           flashToast("Redid edit");
         } else {
           flashToast("Nothing to redo");
@@ -5799,6 +6106,89 @@ export default function App() {
     </>
   );
 
+  const ffmpegInstallCmd = (() => {
+    const ua = typeof navigator !== "undefined" ? `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase() : "";
+    if (ua.includes("mac")) return "brew install ffmpeg";
+    if (ua.includes("win")) return "winget install Gyan.FFmpeg";
+    return "sudo apt install ffmpeg";
+  })();
+
+  const statusBannerEl =
+    backendError && !backendBannerDismissed ? (
+      <div className="studio-status-banner error" role="alert" data-testid="backend-error-banner">
+        <div className="studio-status-banner-left">
+          <AlertTriangle size={14} style={{ flexShrink: 0 }} aria-hidden="true" />
+          <span className="studio-status-banner-text">
+            <strong>Local backend unreachable:</strong> {backendError}
+          </span>
+        </div>
+        <div className="studio-status-banner-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={retryingHealth}
+            onClick={() => void checkStudioHealth(false)}
+          >
+            <RefreshCw size={11} className={retryingHealth ? "spin" : ""} />
+            <span>{retryingHealth ? "Retrying…" : "Retry"}</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setBackendBannerDismissed(true)}
+            aria-label="Dismiss backend warning"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+    ) : ffmpegMissing && !ffmpegBannerDismissed ? (
+      <div className="studio-status-banner warn" role="status" data-testid="ffmpeg-missing-banner">
+        <div className="studio-status-banner-left">
+          <AlertTriangle size={14} style={{ flexShrink: 0 }} aria-hidden="true" />
+          <span className="studio-status-banner-text">
+            <strong>FFmpeg not detected.</strong> Video indexing and MP4 export require FFmpeg &amp; FFprobe — install with{" "}
+            <code>{ffmpegInstallCmd}</code> then recheck.
+          </span>
+        </div>
+        <div className="studio-status-banner-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={retryingHealth}
+            onClick={() => void checkStudioHealth(false)}
+          >
+            <RefreshCw size={11} className={retryingHealth ? "spin" : ""} />
+            <span>{retryingHealth ? "Checking…" : "Recheck"}</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setFfmpegBannerDismissed(true)}
+            aria-label="Dismiss FFmpeg notice"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+    ) : null;
+
+  const topBarExportStatus: TopBarExportStatus | null =
+    exportJob.busy && exportJob.projectDir === project?.project_dir
+      ? {
+          busy: true,
+          percent: Math.max(0, Math.min(100, Math.round(exportJob.liveProgress?.percent ?? 0))),
+          ready: false,
+          stage: exportJob.liveProgress?.stage,
+        }
+      : exportJob.renderedPath && exportJob.projectDir === project?.project_dir
+      ? {
+          busy: false,
+          percent: 100,
+          ready: true,
+        }
+      : null;
+
   if (studioView === "gallery") {
     return (
       <>
@@ -5820,11 +6210,16 @@ export default function App() {
           onOpenSettings={stableOpenStudioSettings}
           onOpenShortcuts={stableOpenShortcuts}
           onClickUpdate={stableOpenUpdateModal}
+          statusBanner={statusBannerEl}
         />
         {sharedModalsEl}
         {shortcutToast && (
-          <div className="shortcut-toast" role="status" data-testid="shortcut-toast">
-            {shortcutToast}
+          <div
+            className={`shortcut-toast${shortcutToast.tone && shortcutToast.tone !== "default" ? ` ${shortcutToast.tone}` : ""}`}
+            role="status"
+            data-testid="shortcut-toast"
+          >
+            {shortcutToast.text}
           </div>
         )}
       </>
@@ -5840,21 +6235,29 @@ export default function App() {
           : undefined
       }
     >
-      <TopBar
-        project={project}
-        onOpenGallery={stableOpenGallery}
-        onRenameProject={stableRenameCurrentProject}
-        onSwitchBranch={stableSwitchBranch}
-        onCreateVerticalBranch={stableCreateVerticalBranch}
-        onOpenAiSettings={stableOpenAiSettings}
-        onOpenSettings={stableOpenStudioSettings}
-        onOpenExport={stableOpenExport}
-        aiConnected={aiConnected}
-        aiModel={activeModelInfo.name || aiConfig.model}
-        onOpenShortcuts={stableOpenShortcuts}
-        updateState={updateState}
-        onClickUpdate={stableOpenUpdateModal}
-      />
+      <div className="studio-top-stack">
+        <TopBar
+          project={project}
+          onOpenGallery={stableOpenGallery}
+          onRenameProject={stableRenameCurrentProject}
+          onSwitchBranch={stableSwitchBranch}
+          onCreateVerticalBranch={stableCreateVerticalBranch}
+          onOpenAiSettings={stableOpenAiSettings}
+          onOpenSettings={stableOpenStudioSettings}
+          onOpenExport={stableOpenExport}
+          exportStatus={topBarExportStatus}
+          canUndo={projectHistory.canUndo}
+          canRedo={projectHistory.canRedo}
+          onUndo={stableTopBarUndo}
+          onRedo={stableTopBarRedo}
+          aiConnected={aiConnected}
+          aiModel={activeModelInfo.name || aiConfig.model}
+          onOpenShortcuts={stableOpenShortcuts}
+          updateState={updateState}
+          onClickUpdate={stableOpenUpdateModal}
+        />
+        {statusBannerEl}
+      </div>
 
       {layoutMode === "compact" ? (
         <>
@@ -6019,32 +6422,12 @@ export default function App() {
           }
           defaultCrf={effectiveSettings.studio.defaultExportCrf}
           defaultExportDir={effectiveSettings.studio.defaultExportDir}
-          onAcceptAllDiff={handleAcceptAllDiff}
-          onRenderMp4={async (crf, onProgress, opts) => {
-            const latest = projectRef.current ?? project;
-            await saveProject(latest);
-            const eff = effectiveSettingsRef.current;
-            const res = await renderMp4({
-              projectDir: latest.project_dir,
-              crf,
-              fileName: opts?.fileName,
-              exportDir: eff.studio.defaultExportDir || undefined,
-              duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
-              audioMasterLoudnorm: opts?.audioMasterLoudnorm ?? true,
-              onProgress,
-            });
-            return res.output;
-          }}
-          onExportXml={async () => {
-            const latest = projectRef.current ?? project;
-            await saveProject(latest);
-            const eff = effectiveSettingsRef.current;
-            const res = await exportFcpxml({
-              projectDir: latest.project_dir,
-              exportDir: eff.studio.defaultExportDir || undefined,
-            });
-            return res.output;
-          }}
+          job={exportJob}
+          onUpdateJobConfig={handleUpdateExportConfig}
+          onStartRenderMp4={handleStartExportRender}
+          onStartExportXml={handleStartExportXml}
+          onResetRendered={handleResetExportRendered}
+          onMarkDownloaded={handleMarkExportDownloaded}
           onClose={() => setShowExportModal(false)}
         />
       )}
@@ -6066,8 +6449,12 @@ export default function App() {
         </div>
       )}
       {shortcutToast && (
-        <div className="shortcut-toast" role="status" data-testid="shortcut-toast">
-          {shortcutToast}
+        <div
+          className={`shortcut-toast${shortcutToast.tone && shortcutToast.tone !== "default" ? ` ${shortcutToast.tone}` : ""}`}
+          role="status"
+          data-testid="shortcut-toast"
+        >
+          {shortcutToast.text}
         </div>
       )}
     </div>

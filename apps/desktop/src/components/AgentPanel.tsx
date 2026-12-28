@@ -1206,6 +1206,73 @@ export const AgentPanel = memo(function AgentPanel({
 
         {/* Conversation History — Clean Editorial Studio Stream with Visual Option Cards */}
         <div className="chat-stream">
+          {messages.length === 0 && !busy && !storyPlan && openDuels.length === 0 && (
+            !aiConnected ? (
+              <div className="agent-onboarding-card" data-testid="agent-onboarding-card">
+                <div className="agent-onboarding-icon" aria-hidden="true">
+                  <Sparkles size={16} color="var(--accent)" />
+                </div>
+                <div className="agent-onboarding-title">Connect an AI Provider</div>
+                <p className="agent-onboarding-desc">
+                  Bring your own model — works with Ollama, OpenAI, OpenRouter, or any local OpenAI-compatible bridge. API keys stay on your machine.
+                </p>
+                <div className="agent-onboarding-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={onOpenAiSettings}
+                    data-testid="agent-connect-ai-btn"
+                  >
+                    <Cpu size={13} />
+                    <span>Connect AI Provider</span>
+                  </button>
+                </div>
+                <div className="agent-onboarding-hint">
+                  You can still import media, trim clips, add titles, and export offline.
+                </div>
+              </div>
+            ) : (
+              <div className="agent-empty-state" data-testid="agent-empty-state">
+                <div className="agent-empty-title">
+                  <Sparkles size={13} color="var(--accent)" />
+                  <span>OpenVideo Director</span>
+                </div>
+                <p className="agent-empty-sub">
+                  Describe the edit, pacing, graphics, or audio you want — or pick a quick start:
+                </p>
+                <div className="agent-starter-chips">
+                  {[
+                    {
+                      label: "Assemble a tight first cut",
+                      prompt: "Build a tight, well-paced first cut from my project media with clean transitions.",
+                    },
+                    {
+                      label: "Create an animated title card",
+                      prompt: "Add a crisp animated title card at 0s that matches my project style.",
+                    },
+                    {
+                      label: "Tighten pacing & rhythm",
+                      prompt: "Review the timeline pacing, trim slack frames, and tighten the rhythm.",
+                    },
+                    {
+                      label: "Reframe for 9:16 vertical",
+                      prompt: "Create a 9:16 vertical branch and reframe the active timeline for mobile.",
+                    },
+                  ].map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      className="agent-starter-chip"
+                      onClick={() => prefillComposer(chip.prompt)}
+                    >
+                      <span>{chip.label}</span>
+                      <ChevronRight size={11} aria-hidden="true" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )
+          )}
           {messages.map((m) => (
             <div key={m.id} className={`chat-msg ${m.role}`}>
               {m.role === "assistant" && (
@@ -1356,7 +1423,10 @@ export const AgentPanel = memo(function AgentPanel({
                     </div>
                   )}
                   {m.proposal.pacing_and_audio && (
-                    <div className="proposal-audio">♪ {m.proposal.pacing_and_audio}</div>
+                    <div className="proposal-audio">
+                      <Music size={11} style={{ flexShrink: 0 }} aria-hidden="true" />
+                      <span>{m.proposal.pacing_and_audio}</span>
+                    </div>
                   )}
                   {m.proposal.approved ? (
                     <div className="proposal-approved">

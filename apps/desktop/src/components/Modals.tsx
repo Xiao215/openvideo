@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Check,
   CheckCircle2,
   Download,
   FileCode2,
@@ -12,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  downloadMediaUrl,
   getRevealInFolderLabel,
   isDesktopApp,
   mediaUrl,
@@ -63,13 +65,13 @@ export function OpenFolderModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Open Media Folder" onClick={(e) => e.stopPropagation()}>
         <div className="artifact-title" style={{ fontSize: 15, marginBottom: 14 }}>
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <FolderOpen size={16} color="var(--accent)" /> Open Media Folder
           </span>
-          <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close modal">
+          <button className="btn btn-ghost btn-sm" disabled={busy} onClick={onClose} aria-label="Close modal">
             <X size={15} />
           </button>
         </div>
@@ -166,7 +168,7 @@ export function OpenFolderModal({
             <span />
           )}
           <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn" onClick={onClose}>
+            <button className="btn" disabled={busy} onClick={onClose}>
               Cancel
             </button>
             <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>
@@ -186,6 +188,29 @@ function formatExportDuration(sec?: number): string {
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
 
+export interface ExportJobState {
+  projectDir: string | null;
+  fileStem: string;
+  crf: number;
+  audioMasterLoudnorm: boolean;
+  busy: boolean;
+  startedAt: number | null;
+  liveProgress: RenderProgressEvent | null;
+  renderedPath: string;
+  xmlPath: string;
+  downloaded: boolean;
+  err: string;
+}
+
+export function defaultExportFileStem(projectName?: string): string {
+  return (
+    (projectName || "")
+      .trim()
+      .replace(/[\\/:*?"<>|]+/g, "_")
+      .replace(/\s+/g, "_") || "OpenVideo_Cut"
+  );
+}
+
 export function ExportModal({
   projectName = "OpenVideo_Cut",
   branchName,
@@ -196,9 +221,12 @@ export function ExportModal({
   srtText = "",
   defaultCrf = 19,
   defaultExportDir = "",
-  onAcceptAllDiff,
-  onRenderMp4,
-  onExportXml,
+  job,
+  onUpdateJobConfig,
+  onStartRenderMp4,
+  onStartExportXml,
+  onResetRendered,
+  onMarkDownloaded,
   onClose,
 }: {
   projectName?: string;
@@ -210,43 +238,36 @@ export function ExportModal({
   srtText?: string;
   defaultCrf?: number;
   defaultExportDir?: string;
-  onAcceptAllDiff?: () => Promise<void>;
-  onRenderMp4: (
-    crf: number,
-    onProgress?: (ev: RenderProgressEvent) => void,
-    opts?: { audioMasterLoudnorm?: boolean; fileName?: string }
-  ) => Promise<string>;
-  onExportXml: () => Promise<string>;
+  job: ExportJobState;
+  onUpdateJobConfig: (patch: { fileStem?: string; crf?: number; audioMasterLoudnorm?: boolean }) => void;
+  onStartRenderMp4: (opts: { acceptPendingFirst?: boolean }) => Promise<void>;
+  onStartExportXml: () => Promise<void>;
+  onResetRendered: () => void;
+  onMarkDownloaded: () => void;
   onClose: () => void;
 }) {
-  const defaultStem =
-    projectName
-      .trim()
-      .replace(/[\\/:*?"<>|]+/g, "_")
-      .replace(/\s+/g, "_") || "OpenVideo_Cut";
-  const [fileStem, setFileStem] = useState(defaultStem);
-  const [crf, setCrf] = useState(defaultCrf);
-  const [audioMasterLoudnorm, setAudioMasterLoudnorm] = useState(true);
+  const defaultStem = defaultExportFileStem(projectName);
+  const fileStem = job.fileStem || defaultStem;
+  const crf = job.crf || defaultCrf;
+  const audioMasterLoudnorm = job.audioMasterLoudnorm;
+  const { busy, startedAt, liveProgress, renderedPath, xmlPath, downloaded, err } = job;
   const [copiedCredits, setCopiedCredits] = useState(false);
-  const [downloaded, setDownloaded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [liveProgress, setLiveProgress] = useState<RenderProgressEvent | null>(null);
-  const [renderedPath, setRenderedPath] = useState("");
-  const [xmlPath, setXmlPath] = useState("");
-  const [err, setErr] = useState("");
+  const [elapsedSec, setElapsedSec] = useState(() =>
+    busy && startedAt ? Math.max(0, (Date.now() - startedAt) / 1000) : 0
+  );
 
   useEffect(() => {
     if (!busy) {
       setElapsedSec(0);
       return;
     }
-    const t0 = Date.now();
+    const t0 = startedAt ?? Date.now();
+    setElapsedSec(Math.max(0, (Date.now() - t0) / 1000));
     const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - t0) / 1000);
+      setElapsedSec(Math.max(0, (Date.now() - t0) / 1000));
     }, 250);
     return () => window.clearInterval(id);
-  }, [busy]);
+  }, [busy, startedAt]);
 
   const hasRealProgress = Boolean(liveProgress && liveProgress.percent > 0);
   const renderStage = liveProgress?.stage || "Starting export…";
@@ -266,43 +287,7 @@ export function ExportModal({
     : "configure";
 
   const cleanFileName = `${(fileStem.trim() || defaultStem).replace(/\.mp4$/i, "")}.mp4`;
-
-  const handleRender = async (acceptPendingFirst = false) => {
-    setRenderedPath("");
-    setDownloaded(false);
-    setBusy(true);
-    setLiveProgress({ status: "running", percent: 1, stage: "Preparing project & timeline…", detail: "" });
-    setErr("");
-    try {
-      if (acceptPendingFirst && onAcceptAllDiff) {
-        setLiveProgress({ status: "running", percent: 2, stage: "Applying pending edits…", detail: "" });
-        await onAcceptAllDiff();
-      }
-      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev), {
-        audioMasterLoudnorm,
-        fileName: cleanFileName,
-      });
-      setRenderedPath(out);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-      setLiveProgress(null);
-    }
-  };
-
-  const handleXml = async () => {
-    setBusy(true);
-    setErr("");
-    try {
-      const out = await onExportXml();
-      setXmlPath(out);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const desktopBuild = isDesktopApp();
 
   const handleDownloadSrt = () => {
     if (!srtText.trim()) return;
@@ -317,7 +302,7 @@ export function ExportModal({
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   };
 
-  const renderedFileName = renderedPath.split("/").pop() || cleanFileName;
+  const renderedFileName = renderedPath.split(/[\\/]/).pop() || cleanFileName;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -325,6 +310,7 @@ export function ExportModal({
         className="modal-card export-modal-card"
         role="dialog"
         aria-modal="true"
+        aria-label="Export Video"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -369,17 +355,15 @@ export function ExportModal({
             <span>
               {pendingDiffCount} pending AI edit{pendingDiffCount === 1 ? "" : "s"} won&apos;t be included unless applied first.
             </span>
-            {onAcceptAllDiff && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy}
-                onClick={() => void handleRender(true)}
-                style={{ flexShrink: 0, color: "#fef3c7", borderColor: "rgba(251, 191, 36, 0.45)" }}
-              >
-                Apply &amp; Export
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() => void onStartRenderMp4({ acceptPendingFirst: true })}
+              style={{ flexShrink: 0, color: "#fef3c7", borderColor: "rgba(251, 191, 36, 0.45)" }}
+            >
+              Apply &amp; Export
+            </button>
           </div>
         )}
 
@@ -395,8 +379,8 @@ export function ExportModal({
                   id="export-file-stem"
                   type="text"
                   className="export-filename-input"
-                  value={fileStem}
-                  onChange={(e) => setFileStem(e.target.value)}
+                  value={job.fileStem}
+                  onChange={(e) => onUpdateJobConfig({ fileStem: e.target.value })}
                   placeholder={defaultStem}
                   data-testid="export-filename-input"
                 />
@@ -419,7 +403,7 @@ export function ExportModal({
                   { value: "19", label: "YouTube / Bilibili · Balanced", meta: "CRF 19 · Recommended" },
                   { value: "23", label: "Shorts / Reels · Fast Social", meta: "CRF 23 · Compact" },
                 ]}
-                onChange={(val) => setCrf(Number(val))}
+                onChange={(val) => onUpdateJobConfig({ crf: Number(val) })}
                 minMenuWidth={360}
               />
             </div>
@@ -436,9 +420,10 @@ export function ExportModal({
               <button
                 type="button"
                 role="switch"
+                aria-label="Broadcast Loudness Mastering (-14 LUFS)"
                 aria-checked={audioMasterLoudnorm}
                 className={`studio-switch ${audioMasterLoudnorm ? "on" : ""}`}
-                onClick={() => setAudioMasterLoudnorm((v) => !v)}
+                onClick={() => onUpdateJobConfig({ audioMasterLoudnorm: !audioMasterLoudnorm })}
                 data-testid="export-loudnorm-toggle"
               >
                 <span className="studio-switch-thumb" />
@@ -483,16 +468,20 @@ export function ExportModal({
                     {renderedFileName}
                   </div>
                   <div className="export-ready-path">
-                    {downloaded ? "Downloaded" : "Ready to download"}
+                    {downloaded
+                      ? "Downloaded"
+                      : desktopBuild
+                      ? "Saved to exports folder"
+                      : "Ready to download"}
                   </div>
                 </div>
               </div>
-              {downloaded && (
+              {(desktopBuild || downloaded) && (
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() =>
-                    void revealInFolder(renderedPath, { preferDownloads: !isDesktopApp() }).catch(
+                    void revealInFolder(renderedPath, { preferDownloads: !desktopBuild }).catch(
                       () => {}
                     )
                   }
@@ -526,12 +515,23 @@ export function ExportModal({
               marginBottom: 10,
             }}
           >
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={xmlPath}>
-              ✓ Exported XML: {xmlPath.split("/").pop()}
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={xmlPath}
+            >
+              <Check size={12} style={{ flexShrink: 0 }} />
+              Exported XML: {xmlPath.split(/[\\/]/).pop()}
             </span>
             <a
-              href={`${mediaUrl(xmlPath)}&download=1`}
-              download={xmlPath.split("/").pop() || "openvideo_export.fcpxml"}
+              href={downloadMediaUrl(xmlPath)}
+              download={xmlPath.split(/[\\/]/).pop() || "openvideo_export.fcpxml"}
               className="btn btn-sm"
               style={{ textDecoration: "none", flexShrink: 0 }}
             >
@@ -598,7 +598,7 @@ export function ExportModal({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setRenderedPath("")}
+                onClick={onResetRendered}
                 data-testid="export-again-btn"
               >
                 <RotateCcw size={13} />
@@ -609,7 +609,7 @@ export function ExportModal({
                 <button
                   className="btn"
                   disabled={busy}
-                  onClick={() => void handleXml()}
+                  onClick={() => void onStartExportXml()}
                   title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
                 >
                   <FileCode2 size={13} /> Export .fcpxml
@@ -639,11 +639,11 @@ export function ExportModal({
 
             {stage === "ready" ? (
               <a
-                href={`${mediaUrl(renderedPath)}&download=1`}
+                href={downloadMediaUrl(renderedPath)}
                 download={renderedFileName}
                 className="btn btn-primary"
                 style={{ textDecoration: "none" }}
-                onClick={() => setDownloaded(true)}
+                onClick={onMarkDownloaded}
                 data-testid="download-rendered-mp4-link"
               >
                 <Download size={14} />
@@ -653,7 +653,7 @@ export function ExportModal({
               <button
                 className="btn btn-primary"
                 disabled={busy}
-                onClick={() => void handleRender(false)}
+                onClick={() => void onStartRenderMp4({ acceptPendingFirst: false })}
                 data-testid="confirm-render-mp4-btn"
               >
                 {busy ? <Loader2 size={13} className="spin" /> : <Film size={13} />}

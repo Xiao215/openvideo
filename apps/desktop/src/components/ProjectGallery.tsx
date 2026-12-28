@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUpCircle,
   ArrowUpDown,
@@ -40,6 +40,7 @@ interface ProjectGalleryProps {
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
   onClickUpdate?: () => void;
+  statusBanner?: ReactNode;
 }
 
 function formatDurationBadge(sec?: number): string {
@@ -94,6 +95,7 @@ export const ProjectGallery = memo(function ProjectGallery({
   onOpenSettings,
   onOpenShortcuts,
   onClickUpdate,
+  statusBanner,
 }: ProjectGalleryProps) {
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
@@ -104,6 +106,10 @@ export const ProjectGallery = memo(function ProjectGallery({
   const [renameDraft, setRenameDraft] = useState("");
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setBrokenThumbs({});
+  }, [projects]);
 
   useEffect(() => {
     if (!menuDir) return;
@@ -252,6 +258,8 @@ export const ProjectGallery = memo(function ProjectGallery({
           </button>
         </div>
       </header>
+
+      {statusBanner}
 
       <main className="pg-main">
         <div className="pg-container">

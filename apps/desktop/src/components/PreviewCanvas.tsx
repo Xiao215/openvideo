@@ -226,12 +226,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const globeRendererRef = useRef<TravelGlobeRendererType | null>(null);
   const globeLoadingRef = useRef(false);
   const globeConfigSigRef = useRef<string>("");
+  const isMountedRef = useRef(true);
   const [pinMode, setPinMode] = useState(false);
   const [fullPage, setFullPage] = useState(false);
   const fullPageScrubRef = useRef(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       const isInput =
         target?.tagName === "INPUT" ||
@@ -401,13 +403,53 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
   };
 
-  // Clear pending media retry timers on unmount
+  // Helper to release an HTMLVideoElement decoder & backing buffers cleanly
+  const releaseVideoEl = (vid: HTMLVideoElement) => {
+    try {
+      vid.pause();
+      vid.onloadeddata = null;
+      vid.oncanplay = null;
+      vid.onerror = null;
+      vid.onseeked = null;
+      vid.removeAttribute("src");
+      vid.load();
+    } catch {
+      // ignore teardown errors
+    }
+  };
+
+  // Clear media caches, WebGL2 globe renderer, and retry timers on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       for (const timerId of mediaRetryTimersRef.current.values()) {
         window.clearTimeout(timerId);
       }
       mediaRetryTimersRef.current.clear();
+      for (const vid of videoCacheRef.current.values()) {
+        releaseVideoEl(vid);
+      }
+      videoCacheRef.current.clear();
+      for (const img of imgCacheRef.current.values()) {
+        img.onload = null;
+        img.onerror = null;
+        img.src = "";
+      }
+      imgCacheRef.current.clear();
+      lastFrameCacheRef.current.clear();
+      clipSnapshotCacheRef.current.clear();
+      pendingSeekRef.current.clear();
+      cropCacheRef.current.clear();
+      if (globeRendererRef.current) {
+        try {
+          globeRendererRef.current.dispose();
+        } catch {
+          // ignore WebGL2 dispose error
+        }
+        globeRendererRef.current = null;
+      }
+      globeLoadingRef.current = false;
     };
   }, []);
 
@@ -434,7 +476,33 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
   // Preload proxy images & live <video> elements used on the timeline for silky 60fps Canvas playback
   useEffect(() => {
-    if (!timeline) return;
+    const activeVideoSrcs = new Set<string>();
+    const activeImgSrcs = new Set<string>();
+
+    const pruneUnusedMedia = () => {
+      for (const [src, vid] of videoCacheRef.current.entries()) {
+        if (!activeVideoSrcs.has(src)) {
+          releaseVideoEl(vid);
+          videoCacheRef.current.delete(src);
+          lastFrameCacheRef.current.delete(src);
+          pendingSeekRef.current.delete(src);
+        }
+      }
+      for (const [src, img] of imgCacheRef.current.entries()) {
+        if (!activeImgSrcs.has(src)) {
+          img.onload = null;
+          img.onerror = null;
+          img.src = "";
+          imgCacheRef.current.delete(src);
+        }
+      }
+    };
+
+    if (!timeline) {
+      pruneUnusedMedia();
+      return;
+    }
+
     const scheduleMediaRetry = (src: string, kind: "video" | "image") => {
       const prev = mediaErrorRef.current.get(src) ?? { attempts: 0, failed: false };
       const attempts = prev.attempts + 1;
@@ -445,6 +513,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const timerId = window.setTimeout(() => {
         mediaRetryTimersRef.current.delete(src);
         if (kind === "video") {
+          const oldVid = videoCacheRef.current.get(src);
+          if (oldVid) releaseVideoEl(oldVid);
           videoCacheRef.current.delete(src);
         } else {
           imgCacheRef.current.delete(src);
@@ -459,6 +529,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (!asset) continue;
       if (asset.kind === "video") {
         const vSrc = mediaUrl(asset.proxy_path || asset.path);
+        if (vSrc) activeVideoSrcs.add(vSrc);
         if (vSrc && !videoCacheRef.current.has(vSrc)) {
           const vid = document.createElement("video");
           vid.crossOrigin = "anonymous";
@@ -502,6 +573,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ? asset.thumb_path
           : asset.proxy_path || asset.thumb_path;
       const src = mediaUrl(targetPath);
+      if (src) activeImgSrcs.add(src);
       if (!src || imgCacheRef.current.has(src)) continue;
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -523,6 +595,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ? asset.thumb_path
           : asset.proxy_path || asset.thumb_path || asset.path;
       const src = mediaUrl(targetPath);
+      if (src) activeImgSrcs.add(src);
       if (!src || imgCacheRef.current.has(src)) continue;
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -541,6 +614,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (ov.kind !== "custom_canvas" || !ov.render_code) continue;
       for (const req of extractGeoMapRequests(ov.render_code)) {
         const src = mapSnapshotUrl(req.lat, req.lon, req.zoom, req.style);
+        activeImgSrcs.add(src);
         if (imgCacheRef.current.has(src)) continue;
         const img = new Image();
         img.crossOrigin = "anonymous";
@@ -549,6 +623,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         imgCacheRef.current.set(src, img);
       }
     }
+
+    pruneUnusedMedia();
   }, [timeline, assets, mediaRetryTick]);
 
   // Decoupled 60fps Playback Engine:
@@ -1125,11 +1201,18 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             globeLoadingRef.current = true;
             void import("../scene3d/TravelGlobeRenderer")
               .then(({ TravelGlobeRenderer }) => {
+                if (!isMountedRef.current) return;
                 const r = new TravelGlobeRenderer(cw, ch, "/textures/earth");
+                if (!isMountedRef.current) {
+                  r.dispose();
+                  return;
+                }
                 globeRendererRef.current = r;
                 return r.waitUntilReady();
               })
-              .then(() => setImgLoadTick((k) => k + 1))
+              .then(() => {
+                if (isMountedRef.current) setImgLoadTick((k) => k + 1);
+              })
               .catch(() => {
                 globeLoadingRef.current = false;
               });

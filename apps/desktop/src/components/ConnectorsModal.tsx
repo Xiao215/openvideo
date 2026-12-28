@@ -92,6 +92,16 @@ export function ConnectorsModal({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const credFileRef = useRef<HTMLInputElement | null>(null);
+  const popupPollRef = useRef<number | null>(null);
+
+  const clearPopupPoll = () => {
+    if (popupPollRef.current !== null) {
+      window.clearInterval(popupPollRef.current);
+      popupPollRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearPopupPoll(), []);
 
   const refreshState = async () => {
     try {
@@ -110,8 +120,15 @@ export function ConnectorsModal({
 
   // Listen for OAuth popup completion via window.postMessage
   useEffect(() => {
+    const allowedOrigins = new Set<string>([
+      window.location.origin,
+      "http://127.0.0.1:4242",
+      "http://localhost:4242",
+    ]);
     const onMessage = (e: MessageEvent) => {
+      if (!allowedOrigins.has(e.origin)) return;
       if (!e.data || e.data.type !== "cutgraph-oauth-done") return;
+      clearPopupPoll();
       setAuthorizing(false);
       if (e.data.ok) {
         setErrMsg(null);
@@ -156,7 +173,15 @@ export function ConnectorsModal({
       );
       if (!popup) {
         setAuthorizing(false);
-        setErrMsg("Popup was blocked by browser — allow popups for localhost:1425 and try again.");
+        setErrMsg("Popup was blocked by the browser — allow popups for OpenVideo and try again.");
+      } else {
+        clearPopupPoll();
+        popupPollRef.current = window.setInterval(() => {
+          if (popup.closed) {
+            clearPopupPoll();
+            setAuthorizing(false);
+          }
+        }, 400);
       }
     } catch (err) {
       setAuthorizing(false);
@@ -315,6 +340,9 @@ export function ConnectorsModal({
     <div className="modal-backdrop" onClick={onClose} data-testid="connectors-modal">
       <div
         className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Connectors & MCP Servers"
         style={{ width: 680, maxWidth: "94vw", overflowX: "hidden" }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -438,6 +466,7 @@ export function ConnectorsModal({
                     className="btn btn-red btn-sm"
                     onClick={() => handleRemoveCustom(active.id)}
                     title="Remove server"
+                    aria-label="Remove MCP server"
                   >
                     <Trash2 size={11} />
                   </button>

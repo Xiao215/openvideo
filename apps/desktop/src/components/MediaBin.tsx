@@ -18,6 +18,7 @@ import {
   Search,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Upload,
   X,
@@ -613,7 +614,7 @@ export const MediaBin = memo(function MediaBin({
           <div className="media-dailies-strip">
             {a.signals.usability === "hero" && (
               <span className="media-dailies-chip hero" title={a.signals.usability_reason || "Hero shot"}>
-                ★ Hero
+                <Star size={9} fill="currentColor" aria-hidden="true" /> Hero
               </span>
             )}
             {a.signals.usability === "reject" && (
@@ -1082,7 +1083,7 @@ export const MediaBin = memo(function MediaBin({
                     className={`dailies-filter-pill hero ${dailiesFilter === "hero" ? "active" : ""}`}
                     onClick={() => setDailiesFilter((f) => (f === "hero" ? "all" : "hero"))}
                   >
-                    ★ Hero ({dailiesCounts.hero})
+                    <Star size={10} fill="currentColor" aria-hidden="true" /> Hero ({dailiesCounts.hero})
                   </button>
                 )}
                 {dailiesCounts.speech > 0 && (

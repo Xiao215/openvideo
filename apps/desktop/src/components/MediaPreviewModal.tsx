@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Film, Image as ImageIcon, Plus, Sparkles, X } from "lucide-react";
+import { Film, Image as ImageIcon, Plus, Sparkles, Star, X } from "lucide-react";
 import type { MediaAsset } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
 
@@ -146,7 +146,9 @@ export function MediaPreviewModal({
           <div className="media-preview-dailies" data-testid="media-preview-dailies">
             <div className="media-preview-dailies-tags">
               {sig.usability === "hero" && (
-                <span className="dailies-pill hero">★ Hero</span>
+                <span className="dailies-pill hero">
+                  <Star size={10} fill="currentColor" aria-hidden="true" /> Hero
+                </span>
               )}
               {sig.usability === "reject" && (
                 <span className="dailies-pill reject">Skip</span>

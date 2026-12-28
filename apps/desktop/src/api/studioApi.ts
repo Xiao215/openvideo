@@ -49,17 +49,54 @@ export function mediaUrl(filePath: string): string {
   return `/api/media?path=${encodeURIComponent(filePath)}`;
 }
 
+export function downloadMediaUrl(filePath: string): string {
+  const url = mediaUrl(filePath);
+  if (!url) return "";
+  if (
+    isTauri() ||
+    url.startsWith("asset:") ||
+    url.startsWith("tauri:") ||
+    url.startsWith("http://asset.localhost") ||
+    url.startsWith("https://asset.localhost")
+  ) {
+    return url;
+  }
+  return `${url}${url.includes("?") ? "&" : "?"}download=1`;
+}
+
+async function readJsonResponse<T>(res: Response): Promise<T> {
+  const rawText = await res.text();
+  let parsed: unknown = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok) {
+    const serverErr =
+      parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
+        ? (parsed as { error: string }).error
+        : "";
+    const trimmed = rawText.trim();
+    const textHint = trimmed && !trimmed.startsWith("<") ? trimmed.slice(0, 180) : "";
+    const statusLabel = `${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+    throw new Error(serverErr || textHint || `Request failed (${statusLabel})`);
+  }
+  if (parsed === null && rawText.trim()) {
+    throw new Error(`Unexpected non-JSON response (${res.status})`);
+  }
+  return (parsed ?? {}) as T;
+}
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(apiUrl(url), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
-  }
-  return data as T;
+  return readJsonResponse<T>(res);
 }
 
 export interface ProjectSummary {
@@ -93,7 +130,13 @@ export async function getHealth(): Promise<{
     }>("get_health");
   }
   const res = await fetch("/api/health");
-  return res.json();
+  return readJsonResponse<{
+    ok: boolean;
+    defaultProjectDir: string | null;
+    projects?: ProjectSummary[];
+    ffmpegAvailable?: boolean;
+    ytDlpAvailable?: boolean;
+  }>(res);
 }
 
 export async function indexFolder(params: {
@@ -267,9 +310,11 @@ export async function renderMp4(params: {
       const resolvedDir = payload.exportDir?.trim()
         ? payload.exportDir.trim().replace(/\/+$/, "")
         : `${payload.projectDir}/exports`;
+      const rawName = (payload.fileName?.trim() || "cut.mp4").replace(/[\\/]+/g, "_");
+      const safeName = /\.mp4$/i.test(rawName) ? rawName : `${rawName}.mp4`;
       const output = await invoke<string>("render_mp4", {
         projectDir: payload.projectDir,
-        outPath: payload.outPath || `${resolvedDir}/cut.mp4`,
+        outPath: payload.outPath || `${resolvedDir}/${safeName}`,
         crf: payload.crf ?? 19,
         audioMasterLoudnorm: payload.audioMasterLoudnorm ?? true,
       });
