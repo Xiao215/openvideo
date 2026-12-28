@@ -5328,6 +5328,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .thinking-body.live {
@@ -5340,12 +5342,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .thinking-step-row {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   font-size: 11px;
   color: var(--text-2);
 }
@@ -5375,17 +5380,31 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .thinking-step-label {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.thinking-step-label:empty {
+  display: none;
+}
+
 .thinking-step-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
   font-size: 10px;
   color: var(--text-3);
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thinking-step-label:empty + .thinking-step-detail {
+  flex: 1 1 auto;
+  max-width: none;
 }
 
 .thinking-step-dur {

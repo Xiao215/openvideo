@@ -228,8 +228,8 @@ function ThinkingDisclosure({ trace }: { trace: AgentThinkingTrace }) {
                       <Loader2 size={10} className="spin-live" />
                     )}
                   </span>
-                  <span className="thinking-step-label">{s.label}</span>
-                  {s.detail && <span className="thinking-step-detail">{s.detail}</span>}
+                  <span className="thinking-step-label" title={s.label}>{s.label}</span>
+                  {s.detail && <span className="thinking-step-detail" title={s.detail}>{s.detail}</span>}
                   {typeof s.durationMs === "number" && (
                     <span className="thinking-step-dur">
                       {(s.durationMs / 1000).toFixed(1)}s
@@ -2245,7 +2245,7 @@ export const AgentPanel = memo(function AgentPanel({
                                   <Loader2 size={10} className="spin-live" />
                                 )}
                               </span>
-                              <span className="thinking-step-label">{s.label}</span>
+                              <span className="thinking-step-label" title={s.label}>{s.label}</span>
                               {s.detail && (
                                 <span className="thinking-step-detail" title={s.detail}>
                                   {s.detail}
