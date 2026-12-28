@@ -1,3 +1,4 @@
+import { validateCustomCanvasSandbox } from "./canvasSandbox";
 import { chatCompletionJson, type ChatContentPart } from "./openaiClient";
 import { assetById, timelineDuration } from "./diffUtils";
 import type {
@@ -574,7 +575,20 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
     const code = ov.render_code;
     const midT = Math.round((ov.timeline_start + ov.duration * 0.5) * 100) / 100;
 
-    // 0. Deterministic JS syntax verification — catches broken/truncated custom_canvas code that would render blank!
+    // 0a. Static sandbox security guard — blocks DOM/network/Tauri/prototype escapes
+    const sandboxCheck = validateCustomCanvasSandbox(code);
+    if (!sandboxCheck.ok) {
+      issues.push({
+        severity: "critical",
+        timestamp_sec: midT,
+        axis: "graphics_craft",
+        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") failed sandbox validation (${sandboxCheck.reason}) and will not execute.`,
+        fix_directive: `Rewrite ${ov.id} using pure Canvas2D drawing / fx.* helpers with no host globals or dynamic code evaluation, or use add_or_update_motion_template.`,
+      });
+      continue;
+    }
+
+    // 0b. Deterministic JS syntax verification — catches broken/truncated custom_canvas code that would render blank!
     try {
       // eslint-disable-next-line @typescript-eslint/no-implied-eval
       new Function("ctx", "w", "h", "t", "dur", "fx", "progress", code);
@@ -984,7 +998,8 @@ export async function critiqueRenderedFrames(
   pass = 1,
   signal?: AbortSignal,
   contactSheetDataUrl?: string,
-  projectMemory?: string
+  projectMemory?: string,
+  reviewVideoDataUrl?: string
 ): Promise<VisualReviewReport> {
   if (frames.length === 0) {
     return {
@@ -1108,23 +1123,42 @@ Return ONLY raw valid JSON (no markdown fences):
     },
   ];
 
+  const baseParts = [...parts];
   if (contactSheetDataUrl) {
-    parts.push({
+    baseParts.push({
       type: "image_url",
       image_url: { url: contactSheetDataUrl, detail: cfg.visionDetail ?? "high" },
     });
   } else {
     for (const frame of frames) {
-      parts.push({
+      baseParts.push({
         type: "text",
         text: `Frame ${frame.label} at t=${frame.timestamp_sec.toFixed(1)}s:`,
       });
-      parts.push({
+      baseParts.push({
         type: "image_url",
         image_url: { url: frame.data_url, detail: cfg.visionDetail ?? "high" },
       });
     }
   }
+
+  // Optional native Video+Audio critique mode (for video-capable models like Gemini 2.5):
+  // attaches a lightweight rendered review proxy alongside the contact sheet so the Critic
+  // can directly watch motion fluidity, transitions, and listen to audio balance — with
+  // automatic fallback to contact-sheet-only if the model rejects `video_url`.
+  const fullParts: ChatContentPart[] = reviewVideoDataUrl
+    ? [
+        ...baseParts,
+        {
+          type: "text",
+          text: "Attached rendered review proxy clip (inspect motion smoothness, transition timing, and real audio mix directly):",
+        },
+        {
+          type: "video_url",
+          video_url: { url: reviewVideoDataUrl },
+        },
+      ]
+    : baseParts;
 
   type RawCritique = {
     subscores?: Partial<CraftSubscores>;
@@ -1139,15 +1173,15 @@ Return ONLY raw valid JSON (no markdown fences):
   try {
     raw = await chatCompletionJson<RawCritique>(
       criticCfg,
-      [{ role: "user", content: parts }],
+      [{ role: "user", content: fullParts }],
       { maxTokens: 3200, signal }
     );
   } catch (firstErr) {
     if (signal?.aborted) throw firstErr;
-    // One clean automatic retry (handles occasional cli-bridge empty response)
+    // Graceful fallback: if video_url was attached and rejected, retry with contact sheet only
     raw = await chatCompletionJson<RawCritique>(
       criticCfg,
-      [{ role: "user", content: parts }],
+      [{ role: "user", content: baseParts }],
       { maxTokens: 3200, signal }
     );
   }

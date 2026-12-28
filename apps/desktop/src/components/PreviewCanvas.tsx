@@ -21,6 +21,7 @@ import {
   LUT_PRESETS,
   resolveAudioTrackLanes,
   timelineDuration,
+  type AudioClip,
   type BlendMode,
   type ChromaKeySpec,
   type InspectionMoment,
@@ -2364,31 +2365,36 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             />
             {(() => {
               let level = 0;
+              const sampleAudioClipPeak = (
+                clip: AudioClip | undefined,
+                asset: MediaAsset | undefined,
+                trackMuted: boolean
+              ) => {
+                if (!clip || !asset || trackMuted) return;
+                const rel = currentTime - clip.timeline_start;
+                if (rel < 0 || rel > clip.duration) return;
+                const wf = getCachedWaveform(mediaUrl(asset.proxy_path || asset.path));
+                if (!wf || wf.peaks.length === 0) return;
+                const idx = Math.min(
+                  wf.peaks.length - 1,
+                  Math.max(0, Math.floor((clip.source_in + rel) * wf.bucketsPerSec))
+                );
+                const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
+                let env = 1;
+                if (clip.fade_in > 0 && rel < clip.fade_in) env *= rel / clip.fade_in;
+                const rem = clip.duration - rel;
+                if (clip.fade_out > 0 && rem < clip.fade_out) env *= Math.max(0, rem / clip.fade_out);
+                level = Math.max(level, norm * clip.volume * env);
+              };
+
               if (!muted && timeline && isPlaying) {
-                // Sample exact cached PCM peak from soundtrack + active V1 video audio
-                if (primaryAudio && primaryAudioAsset && currentTime >= primaryAudio.timeline_start) {
-                  const rel = currentTime - primaryAudio.timeline_start;
-                  if (rel >= 0 && rel <= primaryAudio.duration) {
-                    const wf = getCachedWaveform(mediaUrl(primaryAudioAsset.path));
-                    if (wf && wf.peaks.length > 0) {
-                      const idx = Math.min(
-                        wf.peaks.length - 1,
-                        Math.max(0, Math.floor((primaryAudio.source_in + rel) * wf.bucketsPerSec))
-                      );
-                      const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
-                      let env = 1;
-                      if (primaryAudio.fade_in > 0 && rel < primaryAudio.fade_in) {
-                        env *= rel / primaryAudio.fade_in;
-                      }
-                      const rem = primaryAudio.duration - rel;
-                      if (primaryAudio.fade_out > 0 && rem < primaryAudio.fade_out) {
-                        env *= Math.max(0, rem / primaryAudio.fade_out);
-                      }
-                      level = Math.max(level, norm * primaryAudio.volume * env);
-                    }
-                  }
-                }
-                const activeClip = findActiveClipAt(timeline, currentTime, 1);
+                sampleAudioClipPeak(primaryAudio, primaryAudioAsset, isTrackMuted("A2"));
+                sampleAudioClipPeak(voiceAudio, voiceAudioAsset, isTrackMuted("A1"));
+                sampleAudioClipPeak(extraAudio, extraAudioAsset, extraAudioTrackMuted);
+
+                const activeClip = !isTrackMuted("V1")
+                  ? findActiveClipAt(timeline, currentTime, 1)
+                  : null;
                 if (activeClip && activeClip.volume > 0.05) {
                   const a = assetById(assets, activeClip.asset_id);
                   if (a?.kind === "video" && a.has_audio) {
@@ -2408,25 +2414,42 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 }
                 level = Math.min(1, level * masterVol);
               }
+              const db = level > 0.001 ? Math.max(-48, Math.round(20 * Math.log10(level))) : -Infinity;
+              const dbLabel = Number.isFinite(db) ? `${db}dB` : "−∞";
               const litCount = Math.round(level * 10);
               return (
                 <div
-                  className="vu-meter"
-                  title={isPlaying ? `Live audio level · ${Math.round(level * 100)}%` : "Audio level meter (active during playback)"}
-                  aria-label="Audio level meter"
-                  data-testid="transport-vu-meter"
-                  data-level={Math.round(level * 100)}
+                  className="vu-meter-wrap"
+                  title={
+                    isPlaying
+                      ? `Live master audio peak · ${dbLabel} (A1 + A2 + A3 + V1)`
+                      : "Master audio dBFS peak meter (active during playback)"
+                  }
                 >
-                  {Array.from({ length: 10 }).map((_, idx) => {
-                    const on = idx < litCount;
-                    const zone = idx >= 8 ? "hot" : idx >= 6 ? "warm" : "ok";
-                    return (
-                      <span
-                        key={idx}
-                        className={`vu-seg ${zone} ${on ? "on" : ""}`}
-                      />
-                    );
-                  })}
+                  <div
+                    className="vu-meter"
+                    aria-label="Audio level meter"
+                    data-testid="transport-vu-meter"
+                    data-level={Math.round(level * 100)}
+                    data-db={dbLabel}
+                  >
+                    {Array.from({ length: 10 }).map((_, idx) => {
+                      const on = idx < litCount;
+                      const zone = idx >= 8 ? "hot" : idx >= 6 ? "warm" : "ok";
+                      return (
+                        <span
+                          key={idx}
+                          className={`vu-seg ${zone} ${on ? "on" : ""}`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <span
+                    className={`vu-db-readout ${db >= -3 ? "hot" : db >= -9 ? "warm" : ""}`}
+                    data-testid="transport-vu-db"
+                  >
+                    {dbLabel}
+                  </span>
                 </div>
               );
             })()}

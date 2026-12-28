@@ -554,12 +554,176 @@ export function parseSubtitleCues(
   return cues;
 }
 
+export interface SearchProjectMediaOptions {
+  query?: string;
+  kind?: "video" | "photo" | "audio" | "data" | "any";
+  usability?: "hero" | "usable" | "marginal" | "reject";
+  editorial_role?: string;
+  shot_scale?: string;
+  audio_class?: "speech" | "music" | "ambient" | "silent";
+  min_stability?: number;
+  exclude_rejects?: boolean;
+  limit?: number;
+}
+
+export function searchProjectMedia(
+  assets: MediaAsset[],
+  opts: SearchProjectMediaOptions = {}
+): {
+  total_matches: number;
+  matches: Array<Record<string, unknown>>;
+} {
+  const takeGroups = detectRepeatedTakeGroups(assets);
+  const queryTokens = (opts.query ?? "")
+    .toLowerCase()
+    .split(/[^a-z0-9\u4e00-\u9fff]+/i)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  const wantKind = opts.kind && opts.kind !== "any" ? opts.kind : null;
+  const excludeRejects =
+    opts.exclude_rejects !== undefined
+      ? opts.exclude_rejects
+      : opts.usability !== "reject";
+  const limit = Math.max(1, Math.min(40, Math.round(opts.limit ?? 15)));
+
+  const scored: Array<{ asset: MediaAsset; score: number }> = [];
+  for (const a of assets) {
+    if (a.signals.culled) continue;
+    if (wantKind && a.kind !== wantKind) continue;
+    if (excludeRejects && a.signals.usability === "reject") continue;
+    if (opts.usability && a.signals.usability !== opts.usability) continue;
+    if (
+      opts.editorial_role &&
+      (a.signals.editorial_role || "").toLowerCase() !== opts.editorial_role.toLowerCase()
+    ) {
+      continue;
+    }
+    if (
+      opts.shot_scale &&
+      (a.signals.shot_scale || "").toLowerCase() !== opts.shot_scale.toLowerCase()
+    ) {
+      continue;
+    }
+    if (opts.audio_class && a.signals.audio_class !== opts.audio_class) continue;
+    if (
+      typeof opts.min_stability === "number" &&
+      typeof a.signals.camera_stability === "number" &&
+      a.signals.camera_stability < opts.min_stability
+    ) {
+      continue;
+    }
+
+    let score = 0;
+    if (queryTokens.length > 0) {
+      const titleHay = `${a.id} ${a.filename}`.toLowerCase();
+      const captionHay = `${a.signals.visual_caption ?? ""} ${a.signals.tags.join(" ")} ${a.signals.editorial_role ?? ""} ${a.signals.audio_mood ?? ""}`.toLowerCase();
+      const kfHay = (a.keyframes ?? [])
+        .map((k) => k.caption ?? "")
+        .join(" ")
+        .toLowerCase();
+      const transcriptHay = (a.signals.transcript ?? "").toLowerCase();
+      const dataHay = (a.data_preview ?? "").slice(0, 1200).toLowerCase();
+
+      let tokenHits = 0;
+      for (const tok of queryTokens) {
+        let hit = false;
+        if (captionHay.includes(tok)) {
+          score += 6;
+          hit = true;
+        }
+        if (titleHay.includes(tok)) {
+          score += 4;
+          hit = true;
+        }
+        if (transcriptHay.includes(tok)) {
+          score += 5;
+          hit = true;
+        }
+        if (kfHay.includes(tok)) {
+          score += 3;
+          hit = true;
+        }
+        if (dataHay.includes(tok)) {
+          score += 3;
+          hit = true;
+        }
+        if (hit) tokenHits++;
+      }
+      if (tokenHits === 0) continue;
+      score += (tokenHits / queryTokens.length) * 8;
+    } else {
+      score = 1;
+    }
+
+    // Editorial quality tie-breakers
+    if (a.signals.usability === "hero") score += 4;
+    else if (a.signals.usability === "usable") score += 1.5;
+    score += Math.min(3, (a.signals.quality_score || 0) / 35);
+    if (typeof a.signals.hook_score === "number") {
+      score += Math.min(2, a.signals.hook_score / 50);
+    }
+
+    scored.push({ asset: a, score });
+  }
+
+  scored.sort((x, y) => y.score - x.score);
+
+  const matches = scored.slice(0, limit).map(({ asset: a, score }) => ({
+    id: a.id,
+    file: a.filename,
+    kind: a.kind,
+    dur: a.duration_sec > 0 ? Number(a.duration_sec.toFixed(1)) : undefined,
+    relevance: Math.round(score * 10) / 10,
+    qual: Math.round(a.signals.quality_score),
+    verdict: a.signals.usability || undefined,
+    role: a.signals.editorial_role || undefined,
+    scale: a.signals.shot_scale || undefined,
+    stability:
+      typeof a.signals.camera_stability === "number"
+        ? Math.round(a.signals.camera_stability)
+        : undefined,
+    audio_class: a.signals.audio_class || undefined,
+    audio_mood: a.signals.audio_mood || undefined,
+    bgm_has_vocals: a.signals.bgm_has_vocals === true ? true : undefined,
+    take_group: a.signals.take_group || takeGroups.get(a.id) || undefined,
+    caption:
+      a.signals.visual_caption && !isPlaceholderVisualCaption(a.signals.visual_caption)
+        ? a.signals.visual_caption
+        : undefined,
+    best_windows:
+      Array.isArray(a.signals.recommended_subclips) && a.signals.recommended_subclips.length > 0
+        ? a.signals.recommended_subclips.slice(0, 3).map((sc) => [sc.start, sc.end, sc.label])
+        : undefined,
+    transcript: a.signals.transcript ? a.signals.transcript.slice(0, 220) : undefined,
+  }));
+
+  return { total_matches: scored.length, matches };
+}
+
+const LARGE_BIN_INLINE_LIMIT = 24;
+
 export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
   const takeGroups = detectRepeatedTakeGroups(assets);
   const visualRaw = assets.filter((a) => a.kind !== "audio" && a.kind !== "data" && !a.signals.culled);
   const unindexedCount = visualRaw.filter((a) => needsVisualDailiesIndex(a)).length;
 
-  const visual = visualRaw.map((a) => {
+  // For huge 25–300+ clip bins, send the top 24 highest-value clips inline and let the Director
+  // query the full bin on demand via `search_project_media` to avoid prompt bloat!
+  const isLargeBin = visualRaw.length > LARGE_BIN_INLINE_LIMIT;
+  const visualSelected = isLargeBin
+    ? [...visualRaw]
+        .sort((a, b) => {
+          const rank = (x: MediaAsset) =>
+            (x.signals.usability === "hero" ? 40 : x.signals.usability === "reject" ? -30 : 0) +
+            (needsVisualDailiesIndex(x) ? 15 : 0) +
+            (x.signals.quality_score || 0) * 0.4 +
+            (x.signals.hook_score || 0) * 0.3;
+          return rank(b) - rank(a);
+        })
+        .slice(0, LARGE_BIN_INLINE_LIMIT)
+    : visualRaw;
+
+  const visual = visualSelected.map((a) => {
     const isUnindexed = needsVisualDailiesIndex(a);
     const hasSubclips =
       Array.isArray(a.signals.recommended_subclips) && a.signals.recommended_subclips.length > 0;
@@ -661,6 +825,11 @@ export function summarizeMediaForPrompt(assets: MediaAsset[]): string {
 
   return JSON.stringify({
     unindexed_visual_count: unindexedCount > 0 ? unindexedCount : undefined,
+    total_visual_assets: isLargeBin ? visualRaw.length : undefined,
+    omitted_visual_count: isLargeBin ? visualRaw.length - visualSelected.length : undefined,
+    large_bin_hint: isLargeBin
+      ? "Large Media Bin: only top 24 visual clips shown inline. Call search_project_media to retrieve clips by keyword, role, usability, scale, stability, or spoken transcript."
+      : undefined,
     visual_assets: visual,
     data_assets: data.length > 0 ? data : undefined,
     audio_assets: audio,

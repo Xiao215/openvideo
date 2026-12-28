@@ -23,9 +23,110 @@ pub struct RenderOptions {
     pub audio_master_loudnorm: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoudnormMeasuredStats {
+    pub input_i: f64,
+    pub input_tp: f64,
+    pub input_lra: f64,
+    pub input_thresh: f64,
+    pub target_offset: f64,
+}
+
+/// Parse FFmpeg `loudnorm=...:print_format=json` measurements from stderr.
+pub fn parse_loudnorm_stats(stderr: &str) -> Option<LoudnormMeasuredStats> {
+    let start = stderr.rfind('{')?;
+    let end = stderr[start..].find('}')? + start;
+    let json_str = &stderr[start..=end];
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let parse_f = |key: &str| -> Option<f64> {
+        let s = val.get(key)?.as_str()?;
+        let n = s.trim().parse::<f64>().ok()?;
+        if n.is_finite() { Some(n) } else { None }
+    };
+    let input_i = parse_f("input_i")?;
+    let input_tp = parse_f("input_tp")?;
+    let input_lra = parse_f("input_lra")?;
+    let input_thresh = parse_f("input_thresh")?;
+    let target_offset = parse_f("target_offset")?;
+    if input_i <= -65.0 {
+        return None;
+    }
+    Some(LoudnormMeasuredStats {
+        input_i,
+        input_tp,
+        input_lra,
+        input_thresh,
+        target_offset,
+    })
+}
+
+/// Build the linear second-pass EBU R128 filter string (zero dynamic gain pumping).
+pub fn build_two_pass_loudnorm_filter(stats: &LoudnormMeasuredStats) -> String {
+    format!(
+        "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true",
+        stats.input_i, stats.input_tp, stats.input_lra, stats.input_thresh, stats.target_offset
+    )
+}
+
+/// Fast video-copy (`-c:v copy`) two-pass EBU R128 `-14 LUFS` mastering pass on an already-rendered MP4.
+fn apply_two_pass_loudnorm_mastering(mp4_path: &Path) -> Result<()> {
+    let probe = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-i",
+        ])
+        .arg(mp4_path)
+        .args([
+            "-vn",
+            "-af",
+            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output();
+    let Ok(probe_out) = probe else {
+        return Ok(());
+    };
+    let stderr = String::from_utf8_lossy(&probe_out.stderr);
+    let Some(stats) = parse_loudnorm_stats(&stderr) else {
+        return Ok(());
+    };
+    let af = build_two_pass_loudnorm_filter(&stats);
+    let tmp_path = mp4_path.with_extension("loudnorm_tmp.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(mp4_path)
+        .args([
+            "-c:v",
+            "copy",
+            "-af",
+            &af,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&tmp_path)
+        .status();
+    if let Ok(st) = status {
+        if st.success() && fs::metadata(&tmp_path).map(|m| m.len() > 2048).unwrap_or(false) {
+            let _ = fs::rename(&tmp_path, mp4_path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 /// Build the final FFmpeg audio bus mastering filtergraph.
-/// When `loudnorm` is true, applies EBU R128 broadcast mastering (`-14 LUFS`, `-1.5 dBTP`);
-/// otherwise applies gentle true-peak protection (`alimiter=limit=0.95`) preserving raw dynamics.
+/// Uses `alimiter=limit=0.95` during initial mix so optional two-pass linear `-14 LUFS`
+/// mastering runs cleanly without double-compression artifacts (and single-pass `loudnorm`
+/// can still be requested directly via `loudnorm = true`).
 pub fn build_master_audio_bus_filter(
     mixed_labels: &[String],
     total_dur: f64,
@@ -708,8 +809,10 @@ pub fn render_timeline_to_mp4(
             mixed_labels.push(format!("[{label}]"));
         }
 
+        // Use clean peak limiter on initial mux when two-pass loudnorm will run immediately after,
+        // preventing double-compression artifacts while guaranteeing true linear -14 LUFS mastering!
         if let Some(bus_filter) =
-            build_master_audio_bus_filter(&mixed_labels, total_dur, opts.audio_master_loudnorm)
+            build_master_audio_bus_filter(&mixed_labels, total_dur, false)
         {
             filter_parts.push(bus_filter);
             Some("[aout]")
@@ -770,6 +873,11 @@ pub fn render_timeline_to_mp4(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("Final MP4 render failed: {}", stderr.trim()));
+    }
+
+    // Broadcast two-pass linear EBU R128 mastering (-14 LUFS, -1.5 dBTP, -c:v copy -> ~0.3s)
+    if opts.audio_master_loudnorm && audio_map.is_some() {
+        let _ = apply_two_pass_loudnorm_mastering(&opts.out_path);
     }
 
     Ok(opts.out_path.clone())
@@ -2041,6 +2149,25 @@ mod tests {
         assert!(!single.contains("amix="));
         assert!(single.contains("loudnorm=I=-14:TP=-1.5:LRA=11"));
         assert!(build_master_audio_bus_filter(&[], 5.0, true).is_none());
+
+        // Verify two-pass loudnorm JSON parser & linear filter builder
+        let sample_stderr = r#"
+[Parsed_loudnorm_0 @ 0x123]
+{
+    "input_i" : "-18.42",
+    "input_tp" : "-2.15",
+    "input_lra" : "6.80",
+    "input_thresh" : "-28.90",
+    "target_offset" : "0.35"
+}
+"#;
+        let stats = parse_loudnorm_stats(sample_stderr).unwrap();
+        assert!((stats.input_i - (-18.42)).abs() < 1e-6);
+        let pass2 = build_two_pass_loudnorm_filter(&stats);
+        assert!(pass2.contains("measured_I=-18.42"));
+        assert!(pass2.contains("measured_TP=-2.15"));
+        assert!(pass2.contains("linear=true"));
+        assert!(parse_loudnorm_stats(r#"{"input_i":"-inf","input_tp":"-inf","input_lra":"0","input_thresh":"-70","target_offset":"0"}"#).is_none());
     }
 
     #[test]

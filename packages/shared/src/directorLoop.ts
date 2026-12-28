@@ -698,6 +698,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     "inspect_preview_frames",
     "inspect_asset_details",
     "inspect_item_details",
+    "search_project_media",
     "index_project_media",
     "run_timeline_linter",
   ]);

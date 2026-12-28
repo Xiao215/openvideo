@@ -4850,6 +4850,30 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 /* Live Transport Micro LED Audio VU Meter */
+.vu-meter-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.vu-db-readout {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  min-width: 30px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.vu-db-readout.warm {
+  color: #fbbf24;
+}
+
+.vu-db-readout.hot {
+  color: #f87171;
+  font-weight: 600;
+}
+
 .vu-meter {
   display: inline-flex;
   align-items: center;

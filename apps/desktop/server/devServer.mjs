@@ -43,6 +43,10 @@ import {
   saveProjectSettingsRaw,
   saveUserSettingsRaw,
 } from "./settingsStore.mjs";
+import { handleAiProxyRoute } from "./routes/aiProxyRoute.mjs";
+import { handleConnectorRoutes } from "./routes/connectorRoutes.mjs";
+import { handleLocalMediaRoutes } from "./routes/localMediaRoutes.mjs";
+import { handleSettingsAndUtilityRoutes } from "./routes/settingsRoutes.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1202,71 +1206,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (req.method === "POST" && pathname === "/api/ai/proxy") {
-      const body = await readJsonBody(req);
-      const targetUrl = String(body.url || "");
-      const method = body.method === "GET" ? "GET" : "POST";
-      if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-        return sendJson(res, 400, { error: "Invalid target URL" });
-      }
-      const headers = {};
-      if (body.apiKey) {
-        headers["Authorization"] = `Bearer ${body.apiKey}`;
-      } else {
-        headers["Authorization"] = "Bearer local-bridge";
-      }
-      if (method === "POST") {
-        headers["Content-Type"] = "application/json";
-      }
-      const proxyAbort = new AbortController();
-      req.on("close", () => {
-        if (!res.writableEnded) proxyAbort.abort();
-      });
-      const upstream = await fetch(targetUrl, {
-        method,
-        headers,
-        body: method === "POST" ? JSON.stringify(body.payload ?? {}) : undefined,
-        signal: proxyAbort.signal,
-      });
-      const contentType = upstream.headers.get("content-type") || "application/json";
-      const extraHeaders = {};
-      const openaiModel = upstream.headers.get("openai-model");
-      const xModel = upstream.headers.get("x-model");
-      if (openaiModel) extraHeaders["openai-model"] = openaiModel;
-      if (xModel) extraHeaders["x-model"] = xModel;
-
-      // Pass through Server-Sent Events (SSE) incrementally for live agent streaming
-      if (upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body) {
-        res.writeHead(upstream.status, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          "Connection": "keep-alive",
-          "X-Accel-Buffering": "no",
-          "Access-Control-Allow-Origin": resolveCorsOrigin(req),
-          "Vary": "Origin",
-          ...extraHeaders,
-        });
-        try {
-          for await (const chunk of upstream.body) {
-            if (res.writableEnded) break;
-            res.write(chunk);
-          }
-        } catch {
-          // Client aborted or upstream closed cleanly
-        } finally {
-          if (!res.writableEnded) res.end();
-        }
-        return;
-      }
-
-      const text = await upstream.text();
-      res.writeHead(upstream.status, {
-        "Content-Type": contentType,
-        "Access-Control-Allow-Origin": resolveCorsOrigin(req),
-        "Vary": "Origin",
-        ...extraHeaders,
-      });
-      res.end(text);
+    if (await handleAiProxyRoute(req, res, pathname, { readJsonBody, sendJson, resolveCorsOrigin })) {
       return;
     }
 
@@ -1655,234 +1595,27 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, asset, project, textExcerpt });
     }
 
-    // ── MCP & External Connectors (Google OAuth 2.0 + PKCE, Drive, Gmail, Custom MCP) ──
-    if (req.method === "GET" && pathname === "/api/connectors") {
-      const appCfg = loadGoogleOAuthApp();
-      return sendJson(res, 200, {
-        connectors: loadConnectorConfigs(),
-        googleOAuth: {
-          configured: Boolean(appCfg.clientId),
-          clientIdPreview: appCfg.clientId ? `${appCfg.clientId.slice(0, 14)}…` : "",
-          redirectUri: appCfg.redirectUri,
-        },
-      });
-    }
-
-    if (req.method === "POST" && pathname === "/api/oauth/google/config") {
-      const body = await readJsonBody(req);
-      const saved = saveGoogleOAuthApp({
-        clientId: body.clientId,
-        clientSecret: body.clientSecret,
-      });
-      return sendJson(res, 200, {
-        ok: true,
-        configured: Boolean(saved.clientId),
-        redirectUri: saved.redirectUri,
-      });
-    }
-
-    if (req.method === "POST" && pathname === "/api/oauth/google/start") {
-      const body = await readJsonBody(req);
-      const kind = body.kind === "gmail" ? "gmail" : "gdrive";
-      const session = createGoogleAuthSession(kind);
-      return sendJson(res, 200, session);
-    }
-
-    if (req.method === "GET" && pathname === "/api/oauth/google/callback") {
-      const code = url.searchParams.get("code") || "";
-      const state = url.searchParams.get("state") || "";
-      const errParam = url.searchParams.get("error") || "";
-      try {
-        const done = await completeGoogleAuthCallback({ code, state, error: errParam });
-        const list = loadConnectorConfigs();
-        const updated = list.map((c) =>
-          c.kind === done.connectorKind
-            ? {
-                ...c,
-                enabled: true,
-                status: "connected",
-                authToken: done.accessToken,
-                refreshToken: done.refreshToken || c.refreshToken || "",
-                expiresAt: done.expiresAt,
-                accountEmail: done.profile.email || c.accountEmail || "",
-                accountName: done.profile.name || c.accountName || "",
-                accountPicture: done.profile.picture || c.accountPicture || "",
-              }
-            : c
-        );
-        saveConnectorConfigs(updated);
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(
-          renderOAuthCallbackHtml({
-            ok: true,
-            connectorKind: done.connectorKind,
-            email: done.profile.email,
-          })
-        );
-        return;
-      } catch (oauthErr) {
-        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(
-          renderOAuthCallbackHtml({
-            ok: false,
-            connectorKind: "gdrive",
-            error: oauthErr instanceof Error ? oauthErr.message : String(oauthErr),
-          })
-        );
-        return;
-      }
-    }
-
-    if (req.method === "POST" && pathname === "/api/oauth/google/disconnect") {
-      const body = await readJsonBody(req);
-      const kind = body.kind === "gmail" ? "gmail" : "gdrive";
-      const updated = loadConnectorConfigs().map((c) =>
-        c.kind === kind
-          ? {
-              ...c,
-              enabled: false,
-              status: "disconnected",
-              authToken: "",
-              refreshToken: "",
-              expiresAt: 0,
-              accountEmail: "",
-              accountName: "",
-              accountPicture: "",
-            }
-          : c
-      );
-      saveConnectorConfigs(updated);
-      return sendJson(res, 200, { ok: true, connectors: updated });
-    }
-
-    if (req.method === "POST" && pathname === "/api/connectors/save") {
-      const body = await readJsonBody(req);
-      const saved = saveConnectorConfigs(Array.isArray(body.connectors) ? body.connectors : []);
-      return sendJson(res, 200, { ok: true, connectors: saved });
-    }
-
-    if (req.method === "POST" && pathname === "/api/mcp/test") {
-      const body = await readJsonBody(req);
-      const result = await testMcpServer(String(body.mcpUrl || ""), String(body.authToken || ""));
-      return sendJson(res, 200, result);
-    }
-
-    if (req.method === "POST" && pathname === "/api/mcp/call") {
-      const body = await readJsonBody(req);
-      const called = await callMcpTool(
-        String(body.mcpUrl || ""),
-        String(body.toolName || ""),
-        body.args || {},
-        String(body.authToken || "")
-      );
-      return sendJson(res, 200, called);
-    }
-
+    // ── MCP & External Connectors (delegated to routes/connectorRoutes.mjs) ──
     if (
-      req.method === "POST" &&
-      (pathname === "/api/connectors/gdrive/import" || pathname === "/api/connectors/gmail/import")
+      await handleConnectorRoutes(req, res, url, pathname, {
+        readJsonBody,
+        sendJson,
+        safeJsonStringify,
+        loadGoogleOAuthApp,
+        saveGoogleOAuthApp,
+        createGoogleAuthSession,
+        completeGoogleAuthCallback,
+        refreshGoogleAccessToken,
+        renderOAuthCallbackHtml,
+        loadConnectorConfigs,
+        saveConnectorConfigs,
+        testMcpServer,
+        callMcpTool,
+        queryGmailDirect,
+        queryGoogleDriveDirect,
+      })
     ) {
-      const body = await readJsonBody(req);
-      const isGmail = pathname.includes("/gmail/");
-      const query = String(body.query || "");
-      const mcpUrl = String(body.mcpUrl || "").trim();
-      let authToken = String(body.authToken || "").trim();
-      const projectDir = String(body.projectDir || "");
-
-      // Auto-resolve & auto-refresh stored Google OAuth token if caller didn't pass an explicit token
-      const savedConns = loadConnectorConfigs();
-      const savedConn = savedConns.find((c) => c.kind === (isGmail ? "gmail" : "gdrive"));
-      if (!authToken && savedConn?.authToken) {
-        authToken = savedConn.authToken;
-        if (
-          savedConn.refreshToken &&
-          savedConn.expiresAt &&
-          Date.now() > Number(savedConn.expiresAt) - 60_000
-        ) {
-          const refreshed = await refreshGoogleAccessToken(savedConn.refreshToken);
-          authToken = refreshed.accessToken;
-          saveConnectorConfigs(
-            savedConns.map((c) =>
-              c.id === savedConn.id
-                ? { ...c, authToken: refreshed.accessToken, expiresAt: refreshed.expiresAt }
-                : c
-            )
-          );
-        }
-      }
-
-      let imported;
-      if (mcpUrl) {
-        const listed = await testMcpServer(mcpUrl, authToken);
-        const preferred = listed.tools.find((t) =>
-          isGmail
-            ? /search|list|message|email|gmail/i.test(t.name)
-            : /search|list|read|drive|file/i.test(t.name)
-        );
-        if (!preferred) {
-          throw new Error(`No matching search/read tool found on MCP server (${listed.tools.length} tools).`);
-        }
-        const callRes = await callMcpTool(mcpUrl, preferred.name, { query, q: query }, authToken);
-        imported = {
-          filename: `${isGmail ? "gmail" : "gdrive"}_mcp_${Date.now()}.md`,
-          content: callRes.text,
-          matchCount: 1,
-        };
-      } else if (isGmail) {
-        imported = await queryGmailDirect(query, authToken);
-      } else {
-        imported = await queryGoogleDriveDirect(query, authToken);
-      }
-
-      if (projectDir && fs.existsSync(path.join(projectDir, "project.json"))) {
-        const uploadDir = path.join(projectDir, "uploads");
-        fs.mkdirSync(uploadDir, { recursive: true });
-        const filePath = path.join(uploadDir, imported.filename);
-        fs.writeFileSync(filePath, imported.content, "utf8");
-        const pfile = path.join(projectDir, "project.json");
-        const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
-        const count = project.assets.filter((a) => a.kind === "data").length + 1;
-        const asset = {
-          id: `d${String(count).padStart(2, "0")}`,
-          path: filePath,
-          filename: imported.filename,
-          kind: "data",
-          width: 0,
-          height: 0,
-          duration_sec: 0,
-          fps: 0,
-          has_audio: false,
-          proxy_path: "",
-          thumb_path: "",
-          keyframes: [],
-          captured_at: null,
-          data_preview: imported.content.slice(0, 6000),
-          scene_config: null,
-          signals: {
-            sharpness: 100,
-            brightness: 0.5,
-            contrast: 0.5,
-            saturation: 0.5,
-            quality_score: 100,
-            orientation: "landscape",
-            scene_group: 0,
-            culled: false,
-            cull_reason: null,
-            dominant_hex: "#20242c",
-            beats: [],
-            bpm: null,
-            energy_curve: [],
-            speech_segments: [],
-            transcript: null,
-            visual_caption: `${isGmail ? "Gmail" : "Google Drive"} import (${imported.matchCount} matches, ${(imported.content.length / 1024).toFixed(1)} KB)`,
-            tags: ["data", isGmail ? "gmail" : "gdrive", "connector"],
-          },
-        };
-        project.assets.push(asset);
-        fs.writeFileSync(pfile, safeJsonStringify(project, 2));
-        return sendJson(res, 200, { ok: true, asset, project, content: imported.content });
-      }
-      return sendJson(res, 200, { ok: true, ...imported });
+      return;
     }
 
     if (req.method === "GET" && pathname === "/api/map/snapshot") {
@@ -2040,253 +1773,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...resSearch }, req);
     }
 
-    if (req.method === "POST" && pathname === "/api/project/read-data-asset") {
-      const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
-      const assetId = String(body.assetId || "").trim();
-      const startLine = Math.max(1, Math.round(Number(body.startLine) || 1));
-      const limit = Math.max(1, Math.min(300, Math.round(Number(body.limit) || 120)));
-      const query = typeof body.query === "string" && body.query.trim() ? body.query.trim().toLowerCase() : "";
-      const pfile = path.join(projectDir, "project.json");
-      if (!projectDir || !assetId || !fs.existsSync(pfile)) {
-        return sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
-      }
-      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      const asset = (proj.assets || []).find((a) => a.id === assetId);
-      if (!asset) return sendJson(res, 404, { error: `Asset ${assetId} not found` }, req);
-
-      const extractedPath = path.join(projectDir, "uploads", `${asset.id}_extracted.txt`);
-      let fullText = "";
-      if (fs.existsSync(extractedPath)) {
-        fullText = fs.readFileSync(extractedPath, "utf8");
-      } else if (asset.path && fs.existsSync(asset.path)) {
-        const ext = path.extname(asset.path).replace(/^\./, "").toLowerCase();
-        const buf = fs.readFileSync(asset.path);
-        fullText = ["pdf", "docx", "doc", "rtf", "odt"].includes(ext)
-          ? await extractDocumentText(asset.path, ext, buf)
-          : buf.toString("utf8");
-      } else {
-        fullText = String(asset.data_preview || "");
-      }
-
-      const allLines = fullText.split(/\r?\n/);
-      const filtered = query
-        ? allLines
-            .map((line, i) => ({ line, num: i + 1 }))
-            .filter((x) => x.line.toLowerCase().includes(query))
-        : allLines.map((line, i) => ({ line, num: i + 1 }));
-      const slice = filtered.slice(startLine - 1, startLine - 1 + limit);
-      const wantSubs = Boolean(body.parseSubtitles) || /\.(srt|vtt)$/i.test(asset.filename || "");
-      const cues = wantSubs ? parseSrtVttCues(fullText).slice(0, 240) : undefined;
-      return sendJson(
-        res,
-        200,
-        {
-          ok: true,
-          filename: asset.filename,
-          totalLines: allLines.length,
-          matchedLines: query ? filtered.length : undefined,
-          startLine,
-          endLine: startLine + Math.max(0, slice.length - 1),
-          content: slice.map((x) => (query ? `${x.num}: ${x.line}` : x.line)).join("\n").slice(0, 16000),
-          cues,
-        },
-        req
-      );
-    }
-
-    if (req.method === "POST" && pathname === "/api/local/browse-folder") {
-      const body = await readJsonBody(req);
-      let rawDir = String(body.dirPath || "").trim();
-      if (!rawDir) return sendJson(res, 400, { error: "Missing dirPath" }, req);
-      if (rawDir.startsWith("~")) rawDir = path.join(os.homedir(), rawDir.slice(1));
-      const resolved = path.resolve(rawDir);
-      if (isBlockedSensitivePath(resolved)) {
-        return sendJson(res, 403, { error: "Access to sensitive system/credential directory is blocked." }, req);
-      }
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-        return sendJson(res, 404, { error: `Folder not found: ${resolved}` }, req);
-      }
-      const entries = fs.readdirSync(resolved, { withFileTypes: true });
-      const files = [];
-      for (const ent of entries) {
-        if (ent.name.startsWith(".") || !ent.isFile()) continue;
-        const kind = classifyLocalFileKind(path.extname(ent.name));
-        if (!kind) continue;
-        const full = path.join(resolved, ent.name);
-        try {
-          const st = fs.statSync(full);
-          files.push({
-            name: ent.name,
-            path: full,
-            kind,
-            sizeBytes: st.size,
-            mtimeIso: st.mtime.toISOString(),
-          });
-        } catch {
-          // ignore unreadable entry
-        }
-      }
-      files.sort((a, b) => a.name.localeCompare(b.name));
-      return sendJson(
-        res,
-        200,
-        {
-          ok: true,
-          dirPath: resolved,
-          files: files.slice(0, 120),
-          truncated: files.length > 120,
-        },
-        req
-      );
-    }
-
-    if (req.method === "POST" && pathname === "/api/project/import-local-media") {
-      const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
-      const rawPaths = Array.isArray(body.paths) ? body.paths.map(String).slice(0, 20) : [];
-      const pfile = path.join(projectDir, "project.json");
-      if (!projectDir || !fs.existsSync(pfile) || rawPaths.length === 0) {
-        return sendJson(res, 400, { error: "Missing projectDir or paths" }, req);
-      }
-      const uploadDir = path.join(projectDir, "uploads");
-      fs.mkdirSync(uploadDir, { recursive: true });
-      const addedAssets = [];
-      let latestProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-
-      for (const rawP of rawPaths) {
-        const expanded = rawP.startsWith("~") ? path.join(os.homedir(), rawP.slice(1)) : rawP;
-        const resolved = path.resolve(expanded);
-        if (isBlockedSensitivePath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-          continue;
-        }
-        const origName = path.basename(resolved);
-        const ext = path.extname(origName).replace(/^\./, "").toLowerCase();
-        const kind = classifyLocalFileKind(ext);
-        if (!kind) continue;
-        const safeName = origName.replace(/[^a-zA-Z0-9._-]/g, "_");
-        const dest = path.join(uploadDir, `${Date.now()}_${safeName}`);
-        fs.copyFileSync(resolved, dest);
-
-        if (kind === "data") {
-          const buf = fs.readFileSync(dest);
-          const decoded = await extractDocumentText(dest, ext, buf);
-          const takenIds = new Set((latestProj.assets || []).map((a) => a.id));
-          let n = 1;
-          let id = `d01`;
-          while (takenIds.has(id)) {
-            n += 1;
-            id = `d${String(n).padStart(2, "0")}`;
-          }
-          if (["pdf", "docx", "doc", "rtf", "odt"].includes(ext)) {
-            fs.writeFileSync(path.join(uploadDir, `${id}_extracted.txt`), decoded, "utf8");
-          }
-          const dataAsset = {
-            id,
-            path: dest,
-            filename: origName,
-            kind: "data",
-            width: 0,
-            height: 0,
-            duration_sec: 0,
-            fps: 0,
-            has_audio: false,
-            proxy_path: "",
-            thumb_path: "",
-            keyframes: [],
-            captured_at: null,
-            data_preview: decoded.slice(0, 6000),
-            scene_config: null,
-            signals: {
-              sharpness: 100,
-              brightness: 0.5,
-              contrast: 0.5,
-              saturation: 0.5,
-              quality_score: 100,
-              orientation: "landscape",
-              scene_group: 0,
-              culled: false,
-              cull_reason: null,
-              dominant_hex: "#20242c",
-              beats: [],
-              bpm: null,
-              energy_curve: [],
-              speech_segments: [],
-              transcript: null,
-              visual_caption: `${ext.toUpperCase()} document (${decoded.split("\n").length} lines)`,
-              tags: ["data", ext],
-            },
-          };
-          latestProj.assets.push(dataAsset);
-          fs.writeFileSync(pfile, JSON.stringify(latestProj, null, 2));
-          addedAssets.push(dataAsset);
-        } else {
-          const ingested = await runCli([
-            "ingest-media",
-            "--file",
-            dest,
-            "--project",
-            projectDir,
-            "--filename",
-            origName,
-            "--kind",
-            kind,
-          ]);
-          if (ingested?.asset && ingested?.project) {
-            addedAssets.push(ingested.asset);
-            latestProj = ingested.project;
-          }
-        }
-      }
-      return sendJson(res, 200, { ok: true, assets: addedAssets, project: latestProj }, req);
-    }
-
-    if (req.method === "POST" && pathname === "/api/media/contact-sheet") {
-      const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
-      const assetId = String(body.assetId || "");
-      const startSec = Number(body.startSec) || 0;
-      const endSec = Number(body.endSec) || 0;
-      const count = Math.max(1, Math.min(9, Number(body.count) || 6));
-      const pfile = path.join(projectDir, "project.json");
-      const safeAssetId = assetId.replace(/[^a-zA-Z0-9_-]/g, "");
-      if (!projectDir || !safeAssetId || !fs.existsSync(pfile)) {
-        return sendJson(res, 400, { error: "Missing projectDir or valid assetId" }, req);
-      }
-      const outDir = path.join(projectDir, "thumbs", "contact_sheets");
-      fs.mkdirSync(outDir, { recursive: true });
-      const outPath = path.join(
-        outDir,
-        `${safeAssetId}_${Math.round(startSec * 10)}_${Math.round(endSec * 10)}_${count}.jpg`
-      );
-      const csRes = await runCli([
-        "contact-sheet",
-        "--project",
-        projectDir,
-        "--asset-id",
-        assetId,
-        "--out",
-        outPath,
-        "--start",
-        String(startSec),
-        "--end",
-        String(endSec),
-        "--count",
-        String(count),
-      ]);
-      const base64 = fs.existsSync(outPath) ? fs.readFileSync(outPath).toString("base64") : "";
-      return sendJson(
-        res,
-        200,
-        {
-          ok: Boolean(base64),
-          base64,
-          timestamps: Array.isArray(csRes?.timestamps) ? csRes.timestamps : [],
-          width: csRes?.width || 1280,
-          height: csRes?.height || 720,
-        },
-        req
-      );
+    if (
+      await handleLocalMediaRoutes(req, res, pathname, {
+        readJsonBody,
+        sendJson,
+        safeJsonStringify,
+        runCli,
+        extractDocumentText,
+        parseSrtVttCues,
+        isBlockedSensitivePath,
+        classifyLocalFileKind,
+      })
+    ) {
+      return;
     }
 
     if (req.method === "POST" && pathname === "/api/resources/import") {
@@ -2305,32 +1804,6 @@ const server = http.createServer(async (req, res) => {
         runCli,
       });
       return sendJson(res, 200, imported, req);
-    }
-
-    if (req.method === "POST" && pathname === "/api/project/remove-asset") {
-      const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
-      const assetId = String(body.assetId || "");
-      const pfile = path.join(projectDir, "project.json");
-      if (!projectDir || !assetId || !fs.existsSync(pfile)) {
-        return sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
-      }
-      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      const target = (proj.assets || []).find((a) => a.id === assetId);
-      if (target) {
-        const cleanFile = (p) => {
-          if (p && typeof p === "string" && p.startsWith(projectDir) && fs.existsSync(p)) {
-            fs.rmSync(p, { force: true });
-          }
-        };
-        cleanFile(target.path);
-        cleanFile(target.proxy_path);
-        cleanFile(target.thumb_path);
-        for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
-        proj.assets = (proj.assets || []).filter((a) => a.id !== assetId);
-        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
-      }
-      return sendJson(res, 200, { ok: true, project: proj }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {
@@ -2389,68 +1862,24 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (req.method === "GET" && pathname === "/api/settings") {
-      const projectDir = url.searchParams.get("projectDir") || "";
-      return sendJson(res, 200, {
-        user: loadUserSettingsRaw(),
-        project: projectDir ? loadProjectSettingsRaw(projectDir) : null,
-        settingsPath: USER_SETTINGS_FILE,
-        projectSettingsPath: projectDir ? projectSettingsPath(projectDir) : "",
-      });
-    }
-
-    if (req.method === "POST" && pathname === "/api/settings") {
-      const body = await readJsonBody(req);
-      if (body.user !== undefined) {
-        saveUserSettingsRaw(body.user);
-      }
-      if (body.projectDir && body.project !== undefined) {
-        saveProjectSettingsRaw(String(body.projectDir), body.project);
-      }
-      return sendJson(res, 200, {
-        ok: true,
-        user: loadUserSettingsRaw(),
-        project: body.projectDir ? loadProjectSettingsRaw(String(body.projectDir)) : null,
-        settingsPath: USER_SETTINGS_FILE,
-        projectSettingsPath: body.projectDir ? projectSettingsPath(String(body.projectDir)) : "",
-      });
-    }
-
-    if (req.method === "GET" && pathname === "/api/cache/stats") {
-      const projectDir = url.searchParams.get("projectDir") || "";
-      return sendJson(res, 200, getRenderCacheStats(REPO_ROOT, projectDir));
-    }
-
-    if (req.method === "POST" && pathname === "/api/cache/clear") {
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, clearRenderCache(REPO_ROOT, String(body.projectDir || "")));
-    }
-
-    if (req.method === "POST" && pathname === "/api/audio/tts-probe") {
-      const body = await readJsonBody(req);
-      const probed = await probeTtsProvider({
-        provider: body.provider,
-        baseUrl: body.baseUrl,
-        apiKey: body.apiKey,
-      });
-      return sendJson(res, 200, probed);
-    }
-
-    if (req.method === "POST" && pathname === "/api/audio/tts-preview") {
-      const body = await readJsonBody(req);
-      const preview = await synthesizeVoicePreviewBase64({
-        text: body.text,
-        provider: body.provider,
-        baseUrl: body.baseUrl,
-        apiKey: body.apiKey,
-        model: body.model,
-        voice: body.voice || "",
-        style: body.style || "",
-        speed: body.speed || 1.0,
-        openaiBaseUrl: body.openaiBaseUrl,
-        openaiApiKey: body.openaiApiKey,
-      });
-      return sendJson(res, 200, preview);
+    if (
+      await handleSettingsAndUtilityRoutes(req, res, url, pathname, {
+        readJsonBody,
+        sendJson,
+        REPO_ROOT,
+        USER_SETTINGS_FILE,
+        projectSettingsPath,
+        loadUserSettingsRaw,
+        saveUserSettingsRaw,
+        loadProjectSettingsRaw,
+        saveProjectSettingsRaw,
+        getRenderCacheStats,
+        clearRenderCache,
+        probeTtsProvider,
+        synthesizeVoicePreviewBase64,
+      })
+    ) {
+      return;
     }
 
     sendJson(res, 404, { error: `Unknown route ${pathname}` });

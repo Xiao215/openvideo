@@ -1,3 +1,4 @@
+import { validateCustomCanvasSandbox } from "./canvasSandbox";
 import {
   auditAudioMix,
   auditCustomCanvasCode,
@@ -57,7 +58,7 @@ import type {
   TimelineMarker,
   VideoClip,
 } from "./types";
-import { parseSubtitleCues } from "./agent";
+import { parseSubtitleCues, searchProjectMedia } from "./agent";
 import {
   autoFixTimelineLocal,
   buildClipFromInput,
@@ -151,6 +152,52 @@ export async function executeDirectorTool(
           label: "Inspected timeline state",
           summary: `${ctx.timeline.video_clips.length} clips · ${ctx.timeline.overlays.length} overlays · ${overview.total_duration_sec}s`,
           data: { ok: true, timeline: overview },
+        });
+      }
+
+      case "search_project_media": {
+        const res = searchProjectMedia(ctx.project.assets, {
+          query: typeof rawArgs.query === "string" ? rawArgs.query : undefined,
+          kind:
+            rawArgs.kind === "video" ||
+            rawArgs.kind === "photo" ||
+            rawArgs.kind === "audio" ||
+            rawArgs.kind === "data" ||
+            rawArgs.kind === "any"
+              ? rawArgs.kind
+              : undefined,
+          usability:
+            rawArgs.usability === "hero" ||
+            rawArgs.usability === "usable" ||
+            rawArgs.usability === "marginal" ||
+            rawArgs.usability === "reject"
+              ? rawArgs.usability
+              : undefined,
+          editorial_role:
+            typeof rawArgs.editorial_role === "string" ? rawArgs.editorial_role : undefined,
+          shot_scale: typeof rawArgs.shot_scale === "string" ? rawArgs.shot_scale : undefined,
+          audio_class:
+            rawArgs.audio_class === "speech" ||
+            rawArgs.audio_class === "music" ||
+            rawArgs.audio_class === "ambient" ||
+            rawArgs.audio_class === "silent"
+              ? rawArgs.audio_class
+              : undefined,
+          min_stability: coerceFiniteNum(rawArgs.min_stability),
+          limit: coerceFiniteNum(rawArgs.limit),
+        });
+        return finish({
+          ok: true,
+          label: `Searched Media Bin (${res.matches.length}/${res.total_matches})`,
+          summary:
+            res.matches.length > 0
+              ? res.matches.slice(0, 6).map((m) => String(m.id)).join(", ")
+              : "No matching assets",
+          data: {
+            ok: true,
+            total_matches: res.total_matches,
+            matches: res.matches,
+          },
         });
       }
 
@@ -1398,12 +1445,22 @@ export async function executeDirectorTool(
                 : nextUniqueId(ids, "ov"));
             ids.add(id);
 
-            const renderCode =
+            let renderCode =
               opObj.render_code !== undefined
                 ? typeof opObj.render_code === "string" && opObj.render_code.trim().length > 0
                   ? opObj.render_code.slice(0, 20000)
                   : null
                 : existing?.render_code ?? null;
+            if (renderCode) {
+              const sandboxRes = validateCustomCanvasSandbox(renderCode);
+              if (!sandboxRes.ok) {
+                warnings.push(
+                  `Blocked unsafe render_code for overlay '${id}': ${sandboxRes.reason}. Use pure Canvas2D / fx.* helpers or add_or_update_motion_template.`
+                );
+                renderCode = null;
+                continue;
+              }
+            }
             const kind: OverlayKind = renderCode
               ? "custom_canvas"
               : opObj.kind !== undefined

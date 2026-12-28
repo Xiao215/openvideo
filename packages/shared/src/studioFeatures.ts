@@ -596,12 +596,19 @@ export async function detectFocalPointsBatch(
  * Subject-aware Auto-Reframe: adapts clip pan/crop motion, V2 PiP coordinates, and overlay safe zones
  * cleanly when converting between 16:9, 9:16, and 1:1 aspect ratios.
  */
+export interface SubjectTrackPoint {
+  t: number;
+  x: number;
+  y: number;
+}
+
 export function smartAutoReframeTimeline(
   tl: Timeline,
   assets: MediaAsset[],
   targetWidth: number,
   targetHeight: number,
-  focalOverrides?: Record<string, FocalPoint>
+  focalOverrides?: Record<string, FocalPoint>,
+  focalTracks?: Record<string, SubjectTrackPoint[]>
 ): Timeline {
   const isVertical = targetHeight > targetWidth;
   const isSquare = Math.abs(targetWidth - targetHeight) < 40;
@@ -632,13 +639,63 @@ export function smartAutoReframeTimeline(
       };
     }
 
+    // Dynamic multi-point subject tracking when timestamped focal points exist for this asset
+    const rawTrack = focalTracks?.[clip.asset_id];
+    const clipStartSrc = clip.source_in || 0;
+    const clipEndSrc = clipStartSrc + Math.max(0.4, clip.duration) * (clip.speed || 1);
+    const inWindowPts = Array.isArray(rawTrack)
+      ? rawTrack
+          .filter((pt) => pt.t >= clipStartSrc - 0.5 && pt.t <= clipEndSrc + 0.5)
+          .sort((a, b) => a.t - b.t)
+      : [];
+
+    if (inWindowPts.length >= 2) {
+      const kfX = inWindowPts.map((pt) => ({
+        time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
+        value: round2(clamp(pt.x, 0.16, 0.84)),
+        easing: "ease_in_out" as const,
+      }));
+      const kfY = inWindowPts.map((pt) => ({
+        time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
+        value: round2(clamp(pt.y, 0.16, 0.84)),
+        easing: "ease_in_out" as const,
+      }));
+      const firstPt = kfX[0]!;
+      const lastPt = kfX[kfX.length - 1]!;
+      const firstY = kfY[0]!;
+      const lastY = kfY[kfY.length - 1]!;
+      return {
+        ...clip,
+        motion: {
+          ...clip.motion,
+          start_scale: Math.max(1.0, clip.motion.start_scale || 1.0),
+          end_scale: clamp(clip.motion.end_scale || 1.08, 1.04, 1.16),
+          start_x: firstPt.value,
+          end_x: lastPt.value,
+          start_y: firstY.value,
+          end_y: lastY.value,
+        },
+        keyframes: {
+          ...(clip.keyframes ?? {}),
+          x: kfX,
+          y: kfY,
+        },
+      };
+    }
+
     // Center crop pan smoothly around the subject focal point with gentle cinematic drift
-    const driftX = isVertical ? 0.035 : 0.02;
+    const driftX = isVertical ? 0.04 : 0.02;
     const driftY = isVertical ? 0.015 : 0.025;
     const sx = round2(clamp(focal.x - driftX * 0.5, 0.18, 0.82));
     const ex = round2(clamp(focal.x + driftX * 0.5, 0.18, 0.82));
     const sy = round2(clamp(focal.y - driftY * 0.5, 0.18, 0.8));
     const ey = round2(clamp(focal.y + driftY * 0.5, 0.18, 0.8));
+
+    // For longer wide-to-vertical clips (>=4s) with camera motion, add a smooth 3-point tracking curve
+    const addSmoothMidTrack =
+      isVertical &&
+      clip.duration >= 4.0 &&
+      (asset?.signals.orientation === "landscape" || (asset?.width ?? 0) > (asset?.height ?? 0));
 
     return {
       ...clip,
@@ -651,6 +708,18 @@ export function smartAutoReframeTimeline(
         start_y: sy,
         end_y: ey,
       },
+      ...(addSmoothMidTrack
+        ? {
+            keyframes: {
+              ...(clip.keyframes ?? {}),
+              x: [
+                { time_sec: 0, value: sx, easing: "ease_in_out" as const },
+                { time_sec: round2(clip.duration * 0.5), value: round2(clamp(focal.x, 0.18, 0.82)), easing: "ease_in_out" as const },
+                { time_sec: round2(clip.duration), value: ex, easing: "ease_in_out" as const },
+              ],
+            },
+          }
+        : {}),
     };
   });
 

@@ -4,7 +4,8 @@ const DEFAULT_TIMEOUT_MS = 150_000;
 
 export type ChatContentPart =
   | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
+  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } }
+  | { type: "video_url"; video_url: { url: string } };
 
 export interface ToolFunctionSpec {
   name: string;
@@ -427,7 +428,7 @@ export function stripImagesFromMessages(messages: ChatMessage[]): ChatMessage[] 
     for (const part of m.content) {
       if (part.type === "text" && part.text) {
         textParts.push(part.text);
-      } else if (part.type === "image_url") {
+      } else if (part.type === "image_url" || part.type === "video_url") {
         omittedImages += 1;
       }
     }

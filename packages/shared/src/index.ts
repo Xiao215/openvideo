@@ -13,3 +13,4 @@ export * from "./agentTools";
 export * from "./directorLoop";
 export * from "./keyframes";
 export * from "./motionTemplates";
+export * from "./canvasSandbox";

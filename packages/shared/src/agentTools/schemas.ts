@@ -59,6 +59,56 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
         },
       },
     },
+    ...(ctx.project.assets.length > 6
+      ? [
+          {
+            type: "function" as const,
+            function: {
+              name: "search_project_media",
+              description:
+                "Search and filter the project's Media Bin by visual subject, spoken transcript, editorial_role, usability ('hero'/'usable'), shot_scale, audio_class, or minimum camera stability. Essential when working with large bins (25+ clips).",
+              parameters: {
+                type: "object",
+                properties: {
+                  query: {
+                    type: "string",
+                    description: "Keywords to match against visual captions, tags, filenames, keyframe notes, and transcripts.",
+                  },
+                  kind: {
+                    type: "string",
+                    enum: ["any", "video", "photo", "audio", "data"],
+                  },
+                  usability: {
+                    type: "string",
+                    enum: ["hero", "usable", "marginal", "reject"],
+                  },
+                  editorial_role: {
+                    type: "string",
+                    description: "Filter by role (e.g. 'establishing', 'a_roll', 'action', 'detail', 'cutaway', 'screen').",
+                  },
+                  shot_scale: {
+                    type: "string",
+                    description: "Filter by shot scale ('wide', 'medium', 'close_up', 'aerial', 'screen').",
+                  },
+                  audio_class: {
+                    type: "string",
+                    enum: ["speech", "music", "ambient", "silent"],
+                  },
+                  min_stability: {
+                    type: "number",
+                    description: "Minimum camera stability score (0-100), e.g. 55 to skip shaky clips.",
+                  },
+                  limit: {
+                    type: "number",
+                    description: "Max results to return (default 15, max 40).",
+                  },
+                },
+                additionalProperties: false,
+              },
+            },
+          },
+        ]
+      : []),
     {
       type: "function",
       function: {

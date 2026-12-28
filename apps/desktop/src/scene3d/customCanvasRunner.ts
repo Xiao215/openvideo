@@ -1,6 +1,8 @@
 import {
   compileMotionTemplateToCode,
   isMotionTemplateId,
+  SANDBOX_SHADOWED_GLOBALS,
+  validateCustomCanvasSandbox,
   type OverlayClip,
 } from "@video-editor/shared";
 import {
@@ -212,14 +214,10 @@ type CompiledRenderFn = (
   p: number,
   accent: string,
   fx: EditorialMotionToolkit,
-  // Shadow dangerous globals so AI-authored Canvas2D code stays strictly sandboxed & deterministic
-  window: undefined,
-  document: undefined,
-  fetch: undefined,
-  localStorage: undefined,
-  globalThisVal: undefined
+  ...shadowedGlobals: undefined[]
 ) => void;
 
+const SHADOWED_UNDEFINED_ARGS: undefined[] = SANDBOX_SHADOWED_GLOBALS.map(() => undefined);
 const compileCache = new Map<string, CompiledRenderFn | null>();
 
 function compileRenderCode(code: string): CompiledRenderFn | null {
@@ -227,7 +225,9 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
     return compileCache.get(code) ?? null;
   }
   const trimmed = code.trim();
-  if (!trimmed || trimmed.length > 32_000) {
+  const sandbox = validateCustomCanvasSandbox(trimmed);
+  if (!sandbox.ok) {
+    console.warn(`[OpenVideo CustomCanvas] sandbox blocked render_code: ${sandbox.reason}`);
     compileCache.set(code, null);
     return null;
   }
@@ -241,11 +241,7 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
       "p",
       "accent",
       "fx",
-      "window",
-      "document",
-      "fetch",
-      "localStorage",
-      "globalThis",
+      ...SANDBOX_SHADOWED_GLOBALS,
       `"use strict";\n${trimmed}`
     ) as CompiledRenderFn;
     compileCache.set(code, fn);
@@ -1768,7 +1764,8 @@ export function runCustomCanvasOverlay(
 
   ctx.save();
   try {
-    fn(
+    fn.call(
+      undefined,
       ctx,
       w,
       h,
@@ -1777,11 +1774,7 @@ export function runCustomCanvasOverlay(
       p,
       accent,
       fx,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined
+      ...SHADOWED_UNDEFINED_ARGS
     );
     return true;
   } catch (err) {
