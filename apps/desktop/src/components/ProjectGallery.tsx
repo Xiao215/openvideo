@@ -344,17 +344,6 @@ export const ProjectGallery = memo(function ProjectGallery({
                 <FolderOpen size={13} />
                 <span>Import Folder</span>
               </button>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={isBusyAction}
-                onClick={() => void handleCreateProject()}
-                data-testid="gallery-new-project-btn"
-              >
-                {creatingProject ? <Loader2 size={13} className="spin" /> : <Plus size={14} />}
-                <span>{creatingProject ? "Creating…" : "New Project"}</span>
-              </button>
             </div>
           </div>
 

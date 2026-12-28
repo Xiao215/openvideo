@@ -668,7 +668,7 @@ async function run() {
       console.log("✓ Gallery search empty state ('No projects match') & Clear search restore verified");
 
       // Untouched blank project is auto-discarded when returning to Gallery without adding anything
-      await page.locator('[data-testid="gallery-new-project-btn"]').click();
+      await page.locator('[data-testid="gallery-new-project-tile"]').click();
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
       await page.locator('[data-testid="topbar-projects-btn"]').click();
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
@@ -680,7 +680,7 @@ async function run() {
       console.log("✓ Untouched empty project auto-discarded on '< Projects' verified");
 
       // Non-empty throwaway project (with a Title overlay) -> untitled exit confirmation -> persists with rendered poster -> Delete dialog (Cancel then Confirm)
-      await page.locator('[data-testid="gallery-new-project-btn"]').click();
+      await page.locator('[data-testid="gallery-new-project-tile"]').click();
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
       await page.keyboard.press("t");
       await page.waitForTimeout(300);
