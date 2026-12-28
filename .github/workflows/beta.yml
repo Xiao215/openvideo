@@ -187,10 +187,14 @@ jobs:
               echo "APPLE_CERTIFICATE=$_APPLE_CERTIFICATE"
               echo "APPLE_CERTIFICATE_PASSWORD=$_APPLE_CERTIFICATE_PASSWORD"
               echo "APPLE_SIGNING_IDENTITY=$_APPLE_SIGNING_IDENTITY"
-              echo "APPLE_ID=$_APPLE_ID"
-              echo "APPLE_PASSWORD=$_APPLE_PASSWORD"
-              echo "APPLE_TEAM_ID=$_APPLE_TEAM_ID"
             } >> "$GITHUB_ENV"
+            if [ -n "$_APPLE_ID" ] && [ -n "$_APPLE_PASSWORD" ] && [ -n "$_APPLE_TEAM_ID" ]; then
+              {
+                echo "APPLE_ID=$_APPLE_ID"
+                echo "APPLE_PASSWORD=$_APPLE_PASSWORD"
+                echo "APPLE_TEAM_ID=$_APPLE_TEAM_ID"
+              } >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: Build and publish rolling Beta update
