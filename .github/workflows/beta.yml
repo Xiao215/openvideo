@@ -204,3 +204,20 @@ jobs:
             -f tag_name="beta" \
             -f target_commitish="${GITHUB_SHA}" \
             --jq '"Published " + .name + " (" + .html_url + ")"'
+
+          # Rewrite /releases/latest/download/ -> /releases/download/beta/ inside latest.json
+          # (tauri-action writes /latest/ when uploading to a draft releaseId, which 404s for prereleases)
+          mkdir -p /tmp/ov-beta-latest
+          gh release download beta -p "latest.json" -O /tmp/ov-beta-latest/latest.json --clobber
+          node -e '
+            const fs = require("node:fs");
+            const p = "/tmp/ov-beta-latest/latest.json";
+            const data = JSON.parse(fs.readFileSync(p, "utf8"));
+            for (const entry of Object.values(data.platforms || {})) {
+              if (entry && typeof entry.url === "string") {
+                entry.url = entry.url.replace("/releases/latest/download/", "/releases/download/beta/");
+              }
+            }
+            fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+          '
+          gh release upload beta /tmp/ov-beta-latest/latest.json --clobber

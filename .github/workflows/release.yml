@@ -193,3 +193,21 @@ jobs:
             -f tag_name="${RELEASE_TAG}" \
             -f target_commitish="${GITHUB_SHA}" \
             --jq '"Published " + .name + " (" + .html_url + ")"'
+
+          # Rewrite /releases/latest/download/ -> /releases/download/${RELEASE_TAG}/ for immutable asset URLs
+          mkdir -p /tmp/ov-stable-latest
+          if gh release download "${RELEASE_TAG}" -p "latest.json" -O /tmp/ov-stable-latest/latest.json --clobber 2>/dev/null; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "/tmp/ov-stable-latest/latest.json";
+              const tag = process.env.RELEASE_TAG;
+              const data = JSON.parse(fs.readFileSync(p, "utf8"));
+              for (const entry of Object.values(data.platforms || {})) {
+                if (entry && typeof entry.url === "string") {
+                  entry.url = entry.url.replace("/releases/latest/download/", `/releases/download/${tag}/`);
+                }
+              }
+              fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+            '
+            gh release upload "${RELEASE_TAG}" /tmp/ov-stable-latest/latest.json --clobber
+          fi
