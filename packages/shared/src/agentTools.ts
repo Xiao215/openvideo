@@ -388,7 +388,7 @@ export async function executeDirectorTool(
         const rawTs = Array.isArray(rawArgs.timestamps) ? rawArgs.timestamps : [];
         const timestamps = rawTs
           .map((t) => clamp(round2(Number(t) || 0), 0.05, Math.max(0.1, total - 0.05)))
-          .slice(0, 4);
+          .slice(0, 6);
         if (timestamps.length === 0) {
           timestamps.push(round2(total * 0.15), round2(total * 0.5), round2(total * 0.85));
         }

@@ -207,7 +207,34 @@ async function run() {
         playBox.x + playBox.width <= muteBox.x + 1,
         `Transport bar collision! Play ends at ${playBox.x + playBox.width}px but Mute starts at ${muteBox.x}px`
       );
-      console.log(`✓ Studio loaded cleanly with non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
+
+      // Verify Preview Canvas strictly preserves its native pixel aspect ratio (no circle -> ellipse stretching!)
+      // even when the viewport is short & wide (simulating a tall timeline or compact laptop screen).
+      const checkCanvasAspect = async (label) => {
+        const metrics = await page.evaluate(() => {
+          const cv = document.querySelector(".canvas-frame canvas");
+          if (!cv) return null;
+          const rect = cv.getBoundingClientRect();
+          return {
+            w: rect.width,
+            h: rect.height,
+            natW: cv.width,
+            natH: cv.height,
+          };
+        });
+        assert.ok(metrics && metrics.w > 100 && metrics.h > 60, `Expected visible canvas in ${label}`);
+        const renderedRatio = metrics.w / metrics.h;
+        const nativeRatio = metrics.natW / metrics.natH;
+        assert.ok(
+          Math.abs(renderedRatio - nativeRatio) < 0.03,
+          `Canvas aspect distortion in ${label}: rendered ${renderedRatio.toFixed(3)} (${Math.round(metrics.w)}x${Math.round(metrics.h)}) vs native ${nativeRatio.toFixed(3)} (${metrics.natW}x${metrics.natH})`
+        );
+      };
+      await checkCanvasAspect("1440x900");
+      await page.setViewportSize({ width: 1440, height: 600 });
+      await checkCanvasAspect("1440x600 constrained height");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      console.log(`✓ Studio loaded cleanly with 1:1 true canvas aspect ratio, non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
       // Check Export modal: -14 LUFS mastering switch + Export .srt button
       // On a clean CI runner with an empty project, press T to add a title overlay so Export is enabled

@@ -872,14 +872,14 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "inspect_preview_frames",
         description:
-          "Render and visually inspect 1–4 composited frames from the current working timeline at exact timestamps. Call this after creating complex motion graphics or layouts to verify typography legibility, framing, and alignment with your own eyes before finishing.",
+          "Render and visually inspect 1–6 composited frames from the current working timeline at exact timestamps. Call this after creating complex motion graphics or layouts to verify typography legibility, framing, and alignment — or pass a tight 3–4 frame motion burst (e.g. 0.06s apart) across a fast action beat to inspect easing, squash/stretch, and transitions.",
         parameters: {
           type: "object",
           properties: {
             timestamps: {
               type: "array",
               items: { type: "number" },
-              description: "1 to 4 timestamps in seconds (e.g. [1.2, 4.5, 9.0]).",
+              description: "1 to 6 timestamps in seconds (e.g. [1.2, 4.5, 9.0] or a motion burst [0.75, 0.81, 0.87, 0.95]).",
             },
           },
           required: ["timestamps"],

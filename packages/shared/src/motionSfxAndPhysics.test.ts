@@ -6,10 +6,12 @@ import {
 } from "./agentTools";
 import type { MediaAsset, Project, Timeline } from "./types";
 import {
+  createMotionPhysicsPrimitives,
   deterministicHash,
   solveBouncePhysics,
   solveCubicBezier,
   solveSpring,
+  solveStagger,
 } from "../../../apps/desktop/src/scene3d/motionPhysicsToolkit";
 
 function makeBlankProject(): { project: Project; timeline: Timeline } {
@@ -67,13 +69,92 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
       startSec: 0.2,
     });
     expect(onHit.justHit).toBe(true);
+    expect(onHit.y).toBe(0);
+    expect(onHit.yNorm).toBe(0);
     expect(onHit.squashX).toBeGreaterThan(1.1);
     expect(onHit.squashY).toBeLessThan(0.9);
+    expect(onHit.squashX * onHit.squashY).toBeCloseTo(1, 1);
+    expect(onHit.shadowScale).toBeGreaterThan(1);
     expect(onHit.impactCount).toBe(1);
 
     const late = solveBouncePhysics(8.0, { height: H, gravity: g, restitution: 0.65, startSec: 0.2 });
     expect(late.grounded).toBe(true);
     expect(late.y).toBe(0);
+    expect(late.yNorm).toBe(0);
+  });
+
+  it("solveStagger supports directional & center-out waves and spring overshoot", () => {
+    // Center-out: middle index (2 of 5) starts before outer edges (0 and 4)
+    expect(solveStagger(2, 5, 0.05, { from: "center", stepSec: 0.08, duration: 0.3 })).toBeGreaterThan(0);
+    expect(solveStagger(0, 5, 0.05, { from: "center", stepSec: 0.08, duration: 0.3 })).toBe(0);
+    // End-to-start: last index leads first index
+    expect(solveStagger(4, 5, 0.1, { from: "end", stepSec: 0.08, duration: 0.3 })).toBeGreaterThan(
+      solveStagger(0, 5, 0.1, { from: "end", stepSec: 0.08, duration: 0.3 })
+    );
+    // Spring mode settles near 1
+    expect(solveStagger(0, 3, 2.0, { ease: "spring", stiffness: 220, damping: 16 })).toBeCloseTo(1, 2);
+  });
+
+  it("universal Canvas2D motion primitives (withSquash, motionTrail, kineticType, camera) keep ctx balanced", () => {
+    let saves = 0;
+    let restores = 0;
+    let fillTextCalls = 0;
+    const mockCtx = {
+      globalAlpha: 1,
+      fillStyle: "#fff",
+      font: "",
+      textAlign: "center",
+      textBaseline: "middle",
+      save: () => {
+        saves++;
+      },
+      restore: () => {
+        restores++;
+      },
+      translate: () => {},
+      scale: () => {},
+      rotate: () => {},
+      beginPath: () => {},
+      rect: () => {},
+      clip: () => {},
+      measureText: (txt: string) => ({ width: txt.length * 40 }),
+      fillText: () => {
+        fillTextCalls++;
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    const prims = createMotionPhysicsPrimitives({
+      ctx: mockCtx,
+      w: 1920,
+      h: 1080,
+      s: 1,
+      clamp: (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v)),
+      lerp: (a, b, t) => a + (b - a) * t,
+      easeInOut: (x) => x,
+    });
+
+    let trailDraws = 0;
+    prims.camera({ zoom: 1.05, panX: 10, rotateDeg: 1.5, shake: 4, t: 1.2 }, () => {
+      prims.withSquash(960, 700, 1.25, 0.8, () => {
+        prims.motionTrail(
+          1.2,
+          () => {
+            trailDraws++;
+          },
+          { samples: 5, shutterSec: 0.03 }
+        );
+      });
+    });
+    expect(trailDraws).toBe(5);
+
+    prims.kineticType("MOTION 动效", 960, 540, 0.6, {
+      effect: "mask_rise",
+      fontSize: 96,
+      motionBlur: 0.5,
+      maxWidth: 1400,
+    });
+    expect(fillTextCalls).toBeGreaterThan(0);
+    expect(saves).toBe(restores);
   });
 
   it("solveCubicBezier matches exact S-curve endpoints and symmetry", () => {

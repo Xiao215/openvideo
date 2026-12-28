@@ -2478,14 +2478,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         <div
           className={`canvas-frame ${stageDragKind ? "drag-active" : ""}`}
           style={{
-            aspectRatio: isVertical ? "9 / 16" : "16 / 9",
-            height: isVertical ? "100%" : undefined,
+            aspectRatio: `${canvasW} / ${canvasH}`,
+            // Contain strictly inside the stage box (100cqw x 100cqh) while preserving exact pixel aspect ratio
+            // so circles never stretch into ellipses when the timeline is tall or the viewport is wide/short.
             width: isVertical
-              ? undefined
+              ? `min(100cqw, calc(100cqh * ${canvasW} / ${canvasH}))`
               : fullPage
-              ? "min(100%, calc((100vh - 132px) * 16 / 9))"
-              : "min(100%, 820px)",
-            maxHeight: fullPage ? "calc(100vh - 132px)" : undefined,
+              ? `min(100cqw, calc(100cqh * ${canvasW} / ${canvasH}))`
+              : `min(100cqw, calc(100cqh * ${canvasW} / ${canvasH}), 820px)`,
+            height: "auto",
             cursor: pinMode
               ? "crosshair"
               : draggingOverlayId || draggingPipId

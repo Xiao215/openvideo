@@ -7,26 +7,52 @@
 
 const CJK_SANS =
   '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+const EDITORIAL_SERIF =
+  '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
 const MONO_FONT =
   '"SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace';
 
 export interface BouncePhysicsResult {
   /** Height above floor (0 = touching floor, positive = above floor). */
   y: number;
+  /** Normalized height above floor in [0, 1] relative to drop height `height` (resolution-independent!). */
+  yNorm: number;
   /** Vertical velocity (negative = falling, positive = rising). */
   vy: number;
   /** Horizontal squash/stretch multiplier (volume-preserving: squashX * squashY ≈ 1). */
   squashX: number;
   /** Vertical squash/stretch multiplier. */
   squashY: number;
+  /** Ground contact shadow scale/opacity factor in [0.25, 1.15] (widest & darkest right at impact). */
+  shadowScale: number;
   /** Number of floor impacts that have occurred up to time `t`. */
   impactCount: number;
   /** Exact timestamps (in seconds) of each floor impact — pass directly to `synthesize_sfx`! */
   impactTimes: number[];
-  /** True during the brief ~70ms squash contact window right after an impact. */
+  /** True during the brief ~75ms squash contact window right after an impact. */
   justHit: boolean;
   /** True once energy has dissipated and the object rests on the floor. */
   grounded: boolean;
+}
+
+export type StaggerFrom = "start" | "center" | "end" | "edges";
+export type StaggerEase = "spring" | "out" | "inOut" | "back" | "linear";
+export type KineticTypeEffect =
+  | "mask_rise"
+  | "spring_pop"
+  | "elastic_drop"
+  | "wave"
+  | "tracking_snap"
+  | "squash_land";
+
+export interface StaggerOptions {
+  startSec?: number;
+  stepSec?: number;
+  duration?: number;
+  from?: StaggerFrom;
+  ease?: StaggerEase;
+  stiffness?: number;
+  damping?: number;
 }
 
 export type MorphShapeKind = "circle" | "square" | "triangle" | "cross" | "diamond" | "star";
@@ -56,6 +82,63 @@ export interface MotionPhysicsPrimitives {
       maxBounces?: number;
     }
   ) => BouncePhysicsResult;
+  /** Universal pivot/contact-anchored squash & stretch transform helper for any shape, glyph, or card. */
+  withSquash: (
+    anchorX: number,
+    anchorY: number,
+    squashX: number,
+    squashY: number,
+    drawFn: () => void
+  ) => void;
+  /** Universal rhythmic/spatial stagger timing helper for grids, lists, charts, and multi-element choreography. */
+  stagger: (index: number, total: number, t: number, opts?: StaggerOptions) => number;
+  /** Universal shutter-angle directional motion blur / ghost trail helper for any moving element. */
+  motionTrail: (
+    t: number,
+    drawAtTime: (sampleT: number, sampleIdx: number, isMain: boolean) => void,
+    opts?: {
+      samples?: number;
+      shutterSec?: number;
+      maxAlpha?: number;
+      mode?: "trail" | "centered";
+    }
+  ) => void;
+  /** Universal per-character kinetic typography engine (CJK & Latin, kerning-aware, 6 animation modes + motion blur). */
+  kineticType: (
+    text: string,
+    cx: number,
+    cy: number,
+    t: number,
+    opts?: {
+      fontSize?: number;
+      weight?: number;
+      color?: string;
+      palette?: string[];
+      font?: "sans" | "serif" | "mono";
+      align?: CanvasTextAlign;
+      tracking?: number;
+      effect?: KineticTypeEffect;
+      stagger?: number;
+      startSec?: number;
+      duration?: number;
+      stiffness?: number;
+      damping?: number;
+      motionBlur?: number;
+      maxWidth?: number;
+    }
+  ) => void;
+  /** Universal scene camera rig (smooth zoom, pan, roll, and deterministic impact shake). */
+  camera: (
+    opts: {
+      zoom?: number;
+      panX?: number;
+      panY?: number;
+      rotateDeg?: number;
+      shake?: number;
+      t?: number;
+    },
+    drawFn: () => void
+  ) => void;
   /** Exact CSS/After Effects cubic-bezier easing curve solver. */
   cubicBezier: (x: number, x1: number, y1: number, x2: number, y2: number) => number;
   /** Deterministic pseudo-random number in [0, 1) for particle systems & grain (never use Math.random). */
@@ -233,9 +316,11 @@ export function solveBouncePhysics(
   if (localT <= 0) {
     return {
       y: H,
+      yNorm: 1,
       vy: 0,
       squashX: 1,
       squashY: 1,
+      shadowScale: 0.32,
       impactCount: 0,
       impactTimes,
       justHit: false,
@@ -246,14 +331,19 @@ export function solveBouncePhysics(
   // First drop before impact 0
   if (localT < t0) {
     const y = Math.max(0, H - 0.5 * g * localT * localT);
+    const yNorm = y / H;
     const vy = -g * localT;
     const speedRatio = Math.min(1, Math.abs(vy) / Math.max(1, vImpact0));
-    const stretch = 1 + 0.28 * speedRatio * speedRatio;
+    // Smooth acceleration elongation (12-principles volume preservation: squashX * squashY === 1)
+    const stretch = 1 + 0.3 * speedRatio * speedRatio;
+    const squashX = 1 / stretch;
     return {
       y,
+      yNorm,
       vy,
-      squashX: 1 / Math.sqrt(stretch),
+      squashX,
       squashY: stretch,
+      shadowScale: 0.32 + 0.68 * (1 - yNorm),
       impactCount: 0,
       impactTimes,
       justHit: false,
@@ -270,9 +360,11 @@ export function solveBouncePhysics(
     if (hopDur < 0.04) {
       return {
         y: 0,
+        yNorm: 0,
         vy: 0,
         squashX: 1,
         squashY: 1,
+        shadowScale: 1,
         impactCount: count,
         impactTimes,
         justHit: false,
@@ -280,35 +372,44 @@ export function solveBouncePhysics(
       };
     }
     if (elapsed <= hopDur) {
-      const y = Math.max(0, v * elapsed - 0.5 * g * elapsed * elapsed);
+      const yArc = Math.max(0, v * elapsed - 0.5 * g * elapsed * elapsed);
       const vy = v - g * elapsed;
       const energy = Math.min(1, v / Math.max(1, vImpact0));
-      // Brief ~75ms contact squash right after bounce
-      const squashWindow = 0.075;
+      // Contact-pinned squash window (~75ms, scaled gently for tiny late bounces)
+      const squashWindow = Math.min(0.075, hopDur * 0.28);
       if (elapsed < squashWindow) {
-        const sProg = elapsed / squashWindow;
-        const squish = Math.sin(Math.PI * (1 - sProg)) * 0.42 * (0.4 + 0.6 * energy);
+        const sProg = elapsed / Math.max(1e-4, squashWindow);
+        // Pin bottom contact to y=0 during compression (sProg < 0.55), then smoothly release into launch arc
+        const compressCurve = Math.sin(Math.PI * Math.min(1, sProg / 0.85));
+        const squish = compressCurve * 0.44 * (0.35 + 0.65 * energy);
         const squashX = 1 + squish;
-        const squashY = Math.max(0.45, 1 / squashX);
+        const squashY = Math.max(0.5, 1 / squashX);
+        const liftFactor = sProg < 0.55 ? 0 : Math.pow((sProg - 0.55) / 0.45, 2);
+        const yPinned = yArc * liftFactor;
         return {
-          y: y * sProg,
+          y: yPinned,
+          yNorm: yPinned / H,
           vy,
           squashX,
           squashY,
+          shadowScale: 1 + 0.16 * squish,
           impactCount: count,
           impactTimes,
           justHit: true,
           grounded: false,
         };
       }
-      // Mid-air stretch proportional to vertical speed
+      // Mid-air stretch proportional to vertical velocity; settles cleanly to 1:1 at apex (vy === 0)
       const speedRatio = Math.min(1, Math.abs(vy) / Math.max(1, vImpact0));
-      const stretch = 1 + 0.22 * speedRatio;
+      const stretch = 1 + 0.24 * speedRatio * speedRatio;
+      const yNorm = yArc / H;
       return {
-        y,
+        y: yArc,
+        yNorm,
         vy,
-        squashX: 1 / Math.sqrt(stretch),
+        squashX: 1 / stretch,
         squashY: stretch,
+        shadowScale: 0.32 + 0.68 * Math.max(0, 1 - yNorm),
         impactCount: count,
         impactTimes,
         justHit: false,
@@ -322,14 +423,70 @@ export function solveBouncePhysics(
 
   return {
     y: 0,
+    yNorm: 0,
     vy: 0,
     squashX: 1,
     squashY: 1,
+    shadowScale: 1,
     impactCount: count,
     impactTimes,
     justHit: false,
     grounded: true,
   };
+}
+
+/** Deterministic rhythmic & spatial stagger solver for multi-element choreography (grids, lists, typography). */
+export function solveStagger(
+  index: number,
+  total: number,
+  t: number,
+  opts?: StaggerOptions
+): number {
+  const n = Math.max(1, Math.round(total));
+  const i = Math.max(0, Math.min(n - 1, Math.round(index)));
+  const startSec = opts?.startSec ?? 0;
+  const stepSec = Math.max(0, opts?.stepSec ?? 0.05);
+  const duration = Math.max(0.05, opts?.duration ?? 0.45);
+  const from: StaggerFrom = opts?.from ?? "start";
+  const ease: StaggerEase = opts?.ease ?? "out";
+
+  let order = i;
+  if (from === "end") {
+    order = n - 1 - i;
+  } else if (from === "center") {
+    order = Math.abs(i - (n - 1) / 2);
+  } else if (from === "edges") {
+    const mid = (n - 1) / 2;
+    order = Math.max(0, mid - Math.abs(i - mid));
+  }
+
+  const localT = t - (startSec + order * stepSec);
+  if (localT <= 0) return 0;
+
+  if (ease === "spring") {
+    return solveSpring(localT, {
+      stiffness: opts?.stiffness ?? 220,
+      damping: opts?.damping ?? 16,
+      from: 0,
+      to: 1,
+    });
+  }
+
+  const u = Math.max(0, Math.min(1, localT / duration));
+  switch (ease) {
+    case "linear":
+      return u;
+    case "inOut":
+      return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+    case "back": {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
+    }
+    case "out":
+    default:
+      return 1 - Math.pow(1 - u, 3);
+  }
 }
 
 /** Exact cubic-bezier(x1, y1, x2, y2) solver via Newton-Raphson + bisection fallback. */
@@ -846,9 +1003,233 @@ export function createMotionPhysicsPrimitives(deps: {
     ctx.restore();
   };
 
+  const withSquash: MotionPhysicsPrimitives["withSquash"] = (
+    anchorX,
+    anchorY,
+    squashX,
+    squashY,
+    drawFn
+  ) => {
+    const sx = Number.isFinite(squashX) ? clamp(squashX, 0.2, 3.0) : 1;
+    const sy = Number.isFinite(squashY) ? clamp(squashY, 0.2, 3.0) : 1;
+    ctx.save();
+    ctx.translate(anchorX, anchorY);
+    ctx.scale(sx, sy);
+    ctx.translate(-anchorX, -anchorY);
+    try {
+      drawFn();
+    } finally {
+      ctx.restore();
+    }
+  };
+
+  const motionTrail: MotionPhysicsPrimitives["motionTrail"] = (t, drawAtTime, opts) => {
+    const samples = Math.max(2, Math.min(12, Math.round(opts?.samples ?? 6)));
+    const shutterSec = clamp(opts?.shutterSec ?? 0.035, 0.004, 0.25);
+    const maxAlpha = clamp(opts?.maxAlpha ?? 0.32, 0.05, 0.75);
+    const mode = opts?.mode ?? "trail";
+    const baseAlpha = ctx.globalAlpha;
+
+    // Draw trailing/shutter ghost frames first, then crisp main frame on top
+    for (let i = samples - 1; i >= 1; i--) {
+      const frac = i / samples;
+      const offset =
+        mode === "centered" ? (frac - 0.5) * shutterSec : -frac * shutterSec;
+      const weight = (1 - frac) * maxAlpha;
+      ctx.save();
+      ctx.globalAlpha = baseAlpha * weight;
+      try {
+        drawAtTime(t + offset, i, false);
+      } finally {
+        ctx.restore();
+      }
+    }
+    ctx.save();
+    ctx.globalAlpha = baseAlpha;
+    try {
+      drawAtTime(t, 0, true);
+    } finally {
+      ctx.restore();
+    }
+  };
+
+  const kineticType: MotionPhysicsPrimitives["kineticType"] = (text, cx, cy, t, opts) => {
+    const safeText = String(text ?? "");
+    if (!safeText) return;
+    const glyphs = Array.from(safeText);
+    const fontFamily =
+      opts?.font === "serif"
+        ? EDITORIAL_SERIF
+        : opts?.font === "mono"
+        ? MONO_FONT
+        : CJK_SANS;
+    const weight = opts?.weight ?? 900;
+    const color = opts?.color ?? "#f4f4f6";
+    const palette = opts?.palette;
+    const align: CanvasTextAlign = opts?.align ?? "center";
+    const effect: KineticTypeEffect = opts?.effect ?? "mask_rise";
+    const staggerStep = opts?.stagger ?? 0.045;
+    const startSec = opts?.startSec ?? 0;
+    const duration = Math.max(0.08, opts?.duration ?? 0.52);
+    const stiffness = opts?.stiffness ?? 220;
+    const damping = opts?.damping ?? 15;
+    const motionBlur = clamp(opts?.motionBlur ?? 0, 0, 1);
+
+    let fontSize = (opts?.fontSize ?? 116) * s;
+    const baseTracking = (opts?.tracking ?? 0) * s;
+    const maxWidth = (opts?.maxWidth ?? w * 0.88);
+
+    ctx.save();
+    ctx.font = `${weight} ${Math.round(fontSize)}px ${fontFamily}`;
+
+    const measureTotalWidth = (trk: number): { widths: number[]; total: number } => {
+      const widths = glyphs.map((ch) => Math.max(fontSize * 0.25, ctx.measureText(ch).width));
+      const total =
+        widths.reduce((acc, cw) => acc + cw, 0) + Math.max(0, glyphs.length - 1) * trk;
+      return { widths, total };
+    };
+
+    let layout = measureTotalWidth(baseTracking);
+    if (layout.total > maxWidth && layout.total > 0) {
+      const fitScale = maxWidth / layout.total;
+      fontSize *= fitScale;
+      ctx.font = `${weight} ${Math.round(fontSize)}px ${fontFamily}`;
+      layout = measureTotalWidth(baseTracking * fitScale);
+    }
+
+    const trackingSnapProgress =
+      effect === "tracking_snap"
+        ? solveSpring(t - startSec, { stiffness: 170, damping: 18, from: 0, to: 1 })
+        : 1;
+    const activeTracking =
+      effect === "tracking_snap"
+        ? baseTracking + (1 - trackingSnapProgress) * fontSize * 0.42
+        : baseTracking;
+
+    const totalWidth =
+      layout.widths.reduce((acc, cw) => acc + cw, 0) +
+      Math.max(0, glyphs.length - 1) * activeTracking;
+
+    const startX =
+      align === "left" || align === "start"
+        ? cx
+        : align === "right" || align === "end"
+        ? cx - totalWidth
+        : cx - totalWidth / 2;
+
+    const drawPassAtTime = (sampleT: number) => {
+      let cursorX = startX;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      for (let i = 0; i < glyphs.length; i++) {
+        const ch = glyphs[i]!;
+        const gw = layout.widths[i]!;
+        const gx = cursorX + gw / 2;
+        cursorX += gw + activeTracking;
+        if (!ch.trim()) continue;
+
+        const gLocalT = sampleT - (startSec + i * staggerStep);
+        if (gLocalT < 0) continue;
+
+        const fill = palette && palette.length > 0 ? palette[i % palette.length]! : color;
+        ctx.save();
+        ctx.fillStyle = fill;
+
+        if (effect === "mask_rise") {
+          const u = clamp(gLocalT / duration, 0, 1);
+          const eased = solveCubicBezier(u, 0.16, 1, 0.3, 1);
+          const clipH = fontSize * 1.32;
+          ctx.beginPath();
+          ctx.rect(gx - gw * 0.8, cy - clipH / 2, gw * 1.6, clipH);
+          ctx.clip();
+          const dy = (1 - eased) * fontSize * 1.05;
+          ctx.globalAlpha *= clamp(u * 2.5, 0, 1);
+          ctx.fillText(ch, gx, cy + dy);
+        } else if (effect === "spring_pop") {
+          const k = solveSpring(gLocalT, { stiffness, damping, from: 0, to: 1 });
+          const sc = Math.max(0.01, k);
+          ctx.translate(gx, cy);
+          ctx.scale(sc, sc);
+          ctx.rotate((1 - k) * (i % 2 === 0 ? -0.18 : 0.18));
+          ctx.globalAlpha *= clamp(gLocalT / 0.08, 0, 1);
+          ctx.fillText(ch, 0, 0);
+        } else if (effect === "elastic_drop") {
+          const k = solveSpring(gLocalT, { stiffness: stiffness * 0.9, damping: Math.max(10, damping * 0.78), from: 0, to: 1 });
+          const dy = (1 - k) * -fontSize * 0.95;
+          ctx.globalAlpha *= clamp(gLocalT / 0.08, 0, 1);
+          ctx.fillText(ch, gx, cy + dy);
+        } else if (effect === "squash_land") {
+          const b = solveBouncePhysics(gLocalT, {
+            height: fontSize * 1.35,
+            gravity: fontSize * 11,
+            restitution: 0.45,
+            startSec: 0,
+            maxBounces: 3,
+          });
+          const floorY = cy + fontSize * 0.38;
+          ctx.translate(gx, floorY - b.y);
+          ctx.scale(b.squashX, b.squashY);
+          ctx.globalAlpha *= clamp(gLocalT / 0.06, 0, 1);
+          ctx.fillText(ch, 0, -fontSize * 0.38);
+        } else if (effect === "wave") {
+          const enter = clamp(gLocalT / 0.25, 0, 1);
+          const waveY = Math.sin(sampleT * 5.2 - i * 0.55) * fontSize * 0.14 * enter;
+          ctx.globalAlpha *= enter;
+          ctx.fillText(ch, gx, cy + waveY);
+        } else {
+          // tracking_snap
+          const u = clamp((sampleT - startSec) / duration, 0, 1);
+          ctx.globalAlpha *= clamp(u * 2.2, 0, 1);
+          ctx.fillText(ch, gx, cy);
+        }
+        ctx.restore();
+      }
+    };
+
+    if (motionBlur > 0.01) {
+      motionTrail(t, (st) => drawPassAtTime(st), {
+        samples: Math.max(3, Math.round(3 + motionBlur * 5)),
+        shutterSec: 0.014 + motionBlur * 0.032,
+        maxAlpha: 0.16 + motionBlur * 0.22,
+        mode: "trail",
+      });
+    } else {
+      drawPassAtTime(t);
+    }
+    ctx.restore();
+  };
+
+  const camera: MotionPhysicsPrimitives["camera"] = (opts, drawFn) => {
+    const zoom = Number.isFinite(opts.zoom) ? clamp(opts.zoom!, 0.2, 6.0) : 1;
+    const panX = Number.isFinite(opts.panX) ? opts.panX! : 0;
+    const panY = Number.isFinite(opts.panY) ? opts.panY! : 0;
+    const rotateRad = ((opts.rotateDeg ?? 0) * Math.PI) / 180;
+    const shake = clamp(opts.shake ?? 0, 0, 60) * s;
+    const frameBucket = Math.floor((opts.t ?? 0) * 60);
+    const sx = shake > 0 ? (deterministicHash(frameBucket * 13 + 3) - 0.5) * 2 * shake : 0;
+    const sy = shake > 0 ? (deterministicHash(frameBucket * 29 + 11) - 0.5) * 2 * shake : 0;
+
+    ctx.save();
+    ctx.translate(w / 2 + panX + sx, h / 2 + panY + sy);
+    if (rotateRad !== 0) ctx.rotate(rotateRad);
+    if (zoom !== 1) ctx.scale(zoom, zoom);
+    ctx.translate(-w / 2, -h / 2);
+    try {
+      drawFn();
+    } finally {
+      ctx.restore();
+    }
+  };
+
   return {
     spring: solveSpring,
     bouncePhysics: solveBouncePhysics,
+    withSquash,
+    stagger: solveStagger,
+    motionTrail,
+    kineticType,
+    camera,
     cubicBezier: solveCubicBezier,
     hash: deterministicHash,
     morphShape,
