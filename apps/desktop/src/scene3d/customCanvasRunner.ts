@@ -1,8 +1,11 @@
 import {
+  assertSafeSandboxKey,
   compileMotionTemplateToCode,
+  FORBIDDEN_SANDBOX_PROPERTY_NAMES,
+  instrumentCustomCanvasCode,
   isMotionTemplateId,
+  SANDBOX_KEY_GUARD_PARAM,
   SANDBOX_SHADOWED_GLOBALS,
-  validateCustomCanvasSandbox,
   type OverlayClip,
 } from "@video-editor/shared";
 import {
@@ -214,18 +217,73 @@ type CompiledRenderFn = (
   p: number,
   accent: string,
   fx: EditorialMotionToolkit,
+  keyGuard: typeof assertSafeSandboxKey,
   ...shadowedGlobals: undefined[]
 ) => void;
 
 const SHADOWED_UNDEFINED_ARGS: undefined[] = SANDBOX_SHADOWED_GLOBALS.map(() => undefined);
 const compileCache = new Map<string, CompiledRenderFn | null>();
 
+/**
+ * Wrap the live CanvasRenderingContext2D in a locked Proxy so `custom_canvas` code
+ * can call all Canvas2D drawing APIs while NEVER accessing the host `HTMLCanvasElement`,
+ * `ownerDocument`, `defaultView`, DOM nodes, or prototype/constructor chains.
+ */
+function createSandboxedCanvasContext(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number
+): CanvasRenderingContext2D {
+  const safeCanvasMeta = Object.freeze(Object.assign(Object.create(null), { width: w, height: h }));
+  const boundFnCache = new Map<string, (...args: unknown[]) => unknown>();
+
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (typeof prop === "symbol") return undefined;
+      if (prop === "canvas") return safeCanvasMeta;
+      if (FORBIDDEN_SANDBOX_PROPERTY_NAMES.has(prop)) {
+        throw new Error(`Blocked unsafe canvas property '${prop}'`);
+      }
+      const val = (target as unknown as Record<string, unknown>)[prop];
+      if (typeof val === "function") {
+        let bound = boundFnCache.get(prop);
+        if (!bound) {
+          bound = (...args: unknown[]) => {
+            const ret = (val as (...a: unknown[]) => unknown).apply(target, args);
+            if (
+              ret &&
+              typeof ret === "object" &&
+              (typeof Node !== "undefined" && ret instanceof Node)
+            ) {
+              return undefined;
+            }
+            return ret;
+          };
+          boundFnCache.set(prop, bound);
+        }
+        return bound;
+      }
+      return val;
+    },
+    set(target, prop, value) {
+      if (typeof prop === "symbol" || prop === "canvas" || FORBIDDEN_SANDBOX_PROPERTY_NAMES.has(prop)) {
+        return false;
+      }
+      (target as unknown as Record<string, unknown>)[prop] = value;
+      return true;
+    },
+    getPrototypeOf() {
+      return null;
+    },
+  });
+}
+
 function compileRenderCode(code: string): CompiledRenderFn | null {
   if (compileCache.has(code)) {
     return compileCache.get(code) ?? null;
   }
   const trimmed = code.trim();
-  const sandbox = validateCustomCanvasSandbox(trimmed);
+  const sandbox = instrumentCustomCanvasCode(trimmed);
   if (!sandbox.ok) {
     console.warn(`[OpenVideo CustomCanvas] sandbox blocked render_code: ${sandbox.reason}`);
     compileCache.set(code, null);
@@ -241,8 +299,9 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
       "p",
       "accent",
       "fx",
+      SANDBOX_KEY_GUARD_PARAM,
       ...SANDBOX_SHADOWED_GLOBALS,
-      `"use strict";\n${trimmed}`
+      `"use strict";\n${sandbox.code}`
     ) as CompiledRenderFn;
     compileCache.set(code, fn);
     return fn;
@@ -1761,12 +1820,13 @@ export function runCustomCanvasOverlay(
   const p = Math.max(0, Math.min(1, t / dur));
   const accent = ov.accent_color || "#38bdf8";
   const fx = createToolkit(ctx, w, h, accent, assetImages);
+  const safeCtx = createSandboxedCanvasContext(ctx, w, h);
 
   ctx.save();
   try {
     fn.call(
       undefined,
-      ctx,
+      safeCtx,
       w,
       h,
       t,
@@ -1774,6 +1834,7 @@ export function runCustomCanvasOverlay(
       p,
       accent,
       fx,
+      assertSafeSandboxKey,
       ...SHADOWED_UNDEFINED_ARGS
     );
     return true;

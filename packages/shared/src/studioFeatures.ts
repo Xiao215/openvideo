@@ -1832,7 +1832,9 @@ export function exportTimelineToSrt(tl: Timeline, assets: MediaAsset[] = []): st
   for (const ov of subOverlays) {
     const start = Math.max(0, ov.timeline_start);
     const end = Math.max(start + 0.25, start + ov.duration);
-    const lines = [ov.text.trim(), ov.subtext?.trim() || ""].filter(Boolean).join("\n");
+    const rawSub = ov.subtext?.trim() || "";
+    const subLine = rawSub.startsWith("caption:") ? "" : rawSub;
+    const lines = [ov.text.trim(), subLine].filter(Boolean).join("\n");
     cues.push({ start, end, text: lines });
   }
 

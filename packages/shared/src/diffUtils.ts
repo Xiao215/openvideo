@@ -1052,3 +1052,42 @@ export function resolveAudioTrackLanes(
 
   return { a1, a2, extra };
 }
+
+/**
+ * Migrate legacy detached video AudioClips (previously saved on track 1) onto their
+ * resolved A3+ track number so PreviewCanvas, TimelinePanel mute controls, and Rust
+ * `render.rs` always agree on track routing & mute keys.
+ */
+export function normalizeProjectDetachedAudioTracks(project: Project): Project {
+  let changed = false;
+  const nextBranches: Record<string, Timeline> = {};
+  for (const [bName, tl] of Object.entries(project.branches || {})) {
+    if (!tl || !Array.isArray(tl.audio_clips) || tl.audio_clips.length === 0) {
+      nextBranches[bName] = tl;
+      continue;
+    }
+    const lanes = resolveAudioTrackLanes(tl.audio_clips, project.assets || []);
+    const assignedTrackById = new Map<string, number>();
+    for (const lane of lanes.extra) {
+      for (const c of lane.clips) {
+        assignedTrackById.set(c.id, lane.track);
+      }
+    }
+    let tlChanged = false;
+    const nextAudio = tl.audio_clips.map((c) => {
+      const targetTrack = assignedTrackById.get(c.id);
+      if (targetTrack !== undefined && targetTrack !== c.track) {
+        tlChanged = true;
+        return { ...c, track: targetTrack };
+      }
+      return c;
+    });
+    if (tlChanged) {
+      changed = true;
+      nextBranches[bName] = { ...tl, audio_clips: nextAudio };
+    } else {
+      nextBranches[bName] = tl;
+    }
+  }
+  return changed ? { ...project, branches: nextBranches } : project;
+}

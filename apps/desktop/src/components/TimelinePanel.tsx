@@ -793,6 +793,9 @@ export function TimelinePanel({
         setStyleMenuOpen(false);
         setClipMoreOpen(false);
         setCtxMenu(null);
+        if (multiSelectedClipIds.length > 0) {
+          setMultiSelectedClipIds([]);
+        }
         return;
       }
       if (key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -830,11 +833,6 @@ export function TimelinePanel({
         e.preventDefault();
         onDuplicateOverlay(selectedOverlayId);
         return;
-      }
-      if (e.key === "Escape") {
-        if (multiSelectedClipIds.length > 0) {
-          setMultiSelectedClipIds([]);
-        }
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         if (multiSelectedClipIds.length >= 2 && timeline) {

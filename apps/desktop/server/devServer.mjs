@@ -176,9 +176,45 @@ sys.stdout.write(txt)
   return buf.toString("utf8");
 }
 
-function isBlockedSensitivePath(resolvedPath) {
-  const norm = path.resolve(resolvedPath).toLowerCase();
+function resolveRealPathSafe(targetPath) {
+  const abs = path.resolve(String(targetPath || ""));
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    // Walk up until an existing ancestor is found so symlinks in parent dirs are still resolved
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      if (fs.existsSync(cur)) {
+        try {
+          return path.join(fs.realpathSync(cur), ...tail);
+        } catch {
+          return abs;
+        }
+      }
+    }
+  }
+}
+
+function isPathInside(childPath, rootDir, allowSelf = false) {
+  if (!childPath || !rootDir) return false;
+  const realChild = resolveRealPathSafe(childPath);
+  const realRoot = resolveRealPathSafe(rootDir);
+  const rel = path.relative(realRoot, realChild);
+  if (rel === "") return allowSelf;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isBlockedSensitivePath(targetPath) {
+  if (!targetPath || typeof targetPath !== "string") return true;
+  const candidates = [path.resolve(targetPath), resolveRealPathSafe(targetPath)];
   const home = os.homedir().toLowerCase();
+  const realHome = resolveRealPathSafe(os.homedir()).toLowerCase();
+  const homes = home === realHome ? [home] : [home, realHome];
   const blockedPrefixes = [
     "/etc",
     "/private/etc",
@@ -186,13 +222,70 @@ function isBlockedSensitivePath(resolvedPath) {
     "/sbin",
     "/usr/sbin",
     "/var/db",
-    path.join(home, ".ssh"),
-    path.join(home, ".aws"),
-    path.join(home, ".gnupg"),
-    path.join(home, ".kube"),
-    path.join(home, "library", "keychains"),
+    "/private/var/db",
   ];
-  return blockedPrefixes.some((p) => norm === p || norm.startsWith(`${p}${path.sep}`));
+  for (const h of homes) {
+    blockedPrefixes.push(
+      path.join(h, ".ssh"),
+      path.join(h, ".aws"),
+      path.join(h, ".gnupg"),
+      path.join(h, ".kube"),
+      path.join(h, ".docker"),
+      path.join(h, ".config"),
+      path.join(h, ".env"),
+      path.join(h, ".npmrc"),
+      path.join(h, ".netrc"),
+      path.join(h, ".pypirc"),
+      path.join(h, ".git-credentials"),
+      path.join(h, "library", "keychains")
+    );
+  }
+  const blockedBasenames = new Set([
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".env.development",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "known_hosts",
+    "authorized_keys",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+  ]);
+  for (const raw of candidates) {
+    const norm = raw.toLowerCase();
+    const base = path.basename(norm);
+    if (blockedBasenames.has(base)) return true;
+    if (blockedPrefixes.some((p) => norm === p || norm.startsWith(`${p}${path.sep}`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi",
+  ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif",
+  ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus",
+  ".srt", ".vtt", ".fcpxml",
+]);
+
+const ALLOWED_THUMB_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
+
+function isAllowedProjectDir(projectDir, mustExist = false) {
+  const dir = String(projectDir || "").trim();
+  if (!dir || isBlockedSensitivePath(dir)) return false;
+  const resolved = resolveRealPathSafe(dir);
+  if (isBlockedSensitivePath(resolved)) return false;
+  if (mustExist && !fs.existsSync(path.join(resolved, "project.json"))) return false;
+  const inWorkspace =
+    isPathInside(resolved, REPO_ROOT, false) ||
+    isPathInside(resolved, os.tmpdir(), false);
+  const isVprojName = path.basename(resolved).toLowerCase().endsWith(".vproj");
+  const hasProjectJson = fs.existsSync(path.join(resolved, "project.json"));
+  return inWorkspace || isVprojName || hasProjectJson;
 }
 
 function classifyLocalFileKind(ext) {
@@ -347,9 +440,10 @@ function safeJsonStringify(obj, space = 2) {
 }
 
 function sendJson(res, status, data, req) {
+  const actualReq = req || res.req;
   res.writeHead(status, {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+    "Access-Control-Allow-Origin": resolveCorsOrigin(actualReq),
     "Vary": "Origin",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
@@ -370,18 +464,33 @@ function mimeForPath(filePath) {
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
+    ".fcpxml": "application/xml",
+    ".srt": "text/plain; charset=utf-8",
+    ".vtt": "text/vtt; charset=utf-8",
   };
   return map[ext] || "application/octet-stream";
 }
 
 function serveMediaFile(req, res, filePath, download = false) {
-  if (!filePath || !fs.existsSync(filePath)) {
-    res.writeHead(404);
-    res.end("Not found");
+  if (!filePath || isBlockedSensitivePath(filePath) || !fs.existsSync(filePath)) {
+    const blocked = Boolean(filePath) && isBlockedSensitivePath(filePath);
+    res.writeHead(blocked ? 403 : 404);
+    res.end(blocked ? "Forbidden" : "Not found");
     return;
   }
   const realPath = fs.realpathSync(filePath);
+  const ext = path.extname(realPath).toLowerCase();
+  if (isBlockedSensitivePath(realPath) || !ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+    res.writeHead(403);
+    res.end("Forbidden media file type");
+    return;
+  }
   const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
   const mime = mimeForPath(realPath);
   const range = req.headers.range;
   const safeDownloadName = path.basename(realPath).replace(/["\\\r\n]/g, "_");
@@ -511,11 +620,23 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/thumb-base64") {
       const target = url.searchParams.get("path");
-      if (!target || !fs.existsSync(target)) {
-        return sendJson(res, 404, { error: "Thumbnail not found" });
+      if (!target || isBlockedSensitivePath(target)) {
+        return sendJson(res, 403, { error: "Forbidden thumbnail path" }, req);
       }
-      const b64 = fs.readFileSync(target).toString("base64");
-      return sendJson(res, 200, { base64: b64 });
+      if (!fs.existsSync(target)) {
+        return sendJson(res, 404, { error: "Thumbnail not found" }, req);
+      }
+      const realTarget = fs.realpathSync(target);
+      const ext = path.extname(realTarget).toLowerCase();
+      if (
+        isBlockedSensitivePath(realTarget) ||
+        !ALLOWED_THUMB_EXTENSIONS.has(ext) ||
+        !fs.statSync(realTarget).isFile()
+      ) {
+        return sendJson(res, 403, { error: "Forbidden thumbnail file type" }, req);
+      }
+      const b64 = fs.readFileSync(realTarget).toString("base64");
+      return sendJson(res, 200, { base64: b64 }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/index") {
@@ -556,12 +677,15 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/project/load") {
       const body = await readJsonBody(req);
-      const pfile = path.join(body.projectDir, "project.json");
+      if (!isAllowedProjectDir(body.projectDir, true)) {
+        return sendJson(res, 403, { error: "Invalid or forbidden project directory" }, req);
+      }
+      const pfile = path.join(resolveRealPathSafe(body.projectDir), "project.json");
       if (!fs.existsSync(pfile)) {
-        return sendJson(res, 404, { error: "project.json not found" });
+        return sendJson(res, 404, { error: "project.json not found" }, req);
       }
       const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
-      return sendJson(res, 200, project);
+      return sendJson(res, 200, project, req);
     }
 
     if (req.method === "POST" && pathname === "/api/project/create-blank") {
@@ -608,24 +732,32 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const proj = body.project;
       if (!proj?.project_dir) {
-        return sendJson(res, 400, { error: "Missing project.project_dir" });
+        return sendJson(res, 400, { error: "Missing project.project_dir" }, req);
       }
-      fs.mkdirSync(proj.project_dir, { recursive: true });
+      if (!isAllowedProjectDir(proj.project_dir)) {
+        return sendJson(res, 403, { error: "Forbidden project save path" }, req);
+      }
+      const safeDir = resolveRealPathSafe(proj.project_dir);
+      fs.mkdirSync(safeDir, { recursive: true });
       fs.writeFileSync(
-        path.join(proj.project_dir, "project.json"),
+        path.join(safeDir, "project.json"),
         safeJsonStringify(proj, 2)
       );
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true }, req);
     }
 
     if (req.method === "GET" && pathname === "/api/project/state") {
       const projectDir = String(url.searchParams.get("projectDir") || "").trim();
       if (!projectDir) {
-        return sendJson(res, 400, { error: "Missing projectDir" });
+        return sendJson(res, 400, { error: "Missing projectDir" }, req);
       }
-      const chatPath = path.join(projectDir, "chat_history.json");
-      const memoryPath = path.join(projectDir, "OPENVIDEO.md");
-      const sessionMemoryPath = path.join(projectDir, "session_memory.json");
+      if (!isAllowedProjectDir(projectDir)) {
+        return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      }
+      const safeDir = resolveRealPathSafe(projectDir);
+      const chatPath = path.join(safeDir, "chat_history.json");
+      const memoryPath = path.join(safeDir, "OPENVIDEO.md");
+      const sessionMemoryPath = path.join(safeDir, "session_memory.json");
       let messages = [];
       let memory = "";
       let sessionMemory = null;
@@ -657,10 +789,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/project/state") {
       const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "").trim();
-      if (!projectDir) {
-        return sendJson(res, 400, { error: "Missing projectDir" });
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir) {
+        return sendJson(res, 400, { error: "Missing projectDir" }, req);
       }
+      if (!isAllowedProjectDir(rawProjectDir)) {
+        return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
       fs.mkdirSync(projectDir, { recursive: true });
       const chatPath = path.join(projectDir, "chat_history.json");
       const memoryPath = path.join(projectDir, "OPENVIDEO.md");
@@ -981,8 +1117,8 @@ const server = http.createServer(async (req, res) => {
           }
           const audioMasterStage =
             body.audioMasterLoudnorm === false
-              ? "alimiter=limit=0.95"
-              : "loudnorm=I=-14:TP=-1.5:LRA=11";
+              ? "alimiter=limit=0.95,aresample=48000"
+              : "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
           const mixComplex =
             mixLabels.length === 1
               ? `${ffFilterParts[0]};${mixLabels[0]}${audioMasterStage}[aout]`
@@ -996,6 +1132,8 @@ const server = http.createServer(async (req, res) => {
             "[aout]",
             "-c:a",
             "aac",
+            "-ar",
+            "48000",
             "-b:a",
             "192k"
           );
@@ -1206,7 +1344,15 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (await handleAiProxyRoute(req, res, pathname, { readJsonBody, sendJson, resolveCorsOrigin })) {
+    if (
+      await handleAiProxyRoute(req, res, pathname, {
+        readJsonBody,
+        sendJson,
+        resolveCorsOrigin,
+        serverPort: PORT,
+        loadUserSettingsRaw,
+      })
+    ) {
       return;
     }
 
@@ -1782,6 +1928,8 @@ const server = http.createServer(async (req, res) => {
         extractDocumentText,
         parseSrtVttCues,
         isBlockedSensitivePath,
+        isPathInside,
+        isAllowedProjectDir,
         classifyLocalFileKind,
       })
     ) {

@@ -484,28 +484,34 @@ function normalizeTokenUsage(raw: unknown): TokenUsage | undefined {
 }
 
 /**
- * Strip complete or in-progress `<think>...</think>` blocks from streamed content
- * so live UI streaming only emits clean user-facing prose while routing thoughts to `onReasoning`.
+ * Strip complete or in-progress `<think>...</think>` / `<thinking>...</thinking>` blocks
+ * from streamed content so live UI streaming only emits clean user-facing prose while
+ * routing thoughts to `onReasoning`.
  */
 function splitStreamingThinkContent(raw: string): { visible: string; thinkSoFar: string } {
   let visible = "";
   const thinks: string[] = [];
   let cursor = 0;
-  const lower = raw.toLowerCase();
+  const openRe = /<think(?:ing)?>/gi;
   while (cursor < raw.length) {
-    const openIdx = lower.indexOf("<think>", cursor);
-    if (openIdx === -1) {
+    openRe.lastIndex = cursor;
+    const m = openRe.exec(raw);
+    if (!m) {
       visible += raw.slice(cursor);
       break;
     }
+    const openIdx = m.index;
+    const openTag = m[0];
+    const closeTag = openTag.toLowerCase() === "<thinking>" ? "</thinking>" : "</think>";
     visible += raw.slice(cursor, openIdx);
-    const closeIdx = lower.indexOf("</think>", openIdx + 7);
+    const contentStart = openIdx + openTag.length;
+    const closeIdx = raw.toLowerCase().indexOf(closeTag, contentStart);
     if (closeIdx === -1) {
-      thinks.push(raw.slice(openIdx + 7));
+      thinks.push(raw.slice(contentStart));
       break;
     }
-    thinks.push(raw.slice(openIdx + 7, closeIdx));
-    cursor = closeIdx + 8;
+    thinks.push(raw.slice(contentStart, closeIdx));
+    cursor = closeIdx + closeTag.length;
   }
   return {
     visible: visible.replace(/^\s+/, ""),
@@ -600,9 +606,18 @@ async function parseSseChatCompletionStream(
 
     if (typeof delta.content === "string" && delta.content.length > 0) {
       rawContent += delta.content;
+      const { visible, thinkSoFar } = splitStreamingThinkContent(rawContent);
+      if (
+        thinkSoFar &&
+        !providerReasoning &&
+        opts?.onReasoning &&
+        (thinkSoFar.length - lastReasoningLen >= 160 || delta.content.includes("\n"))
+      ) {
+        lastReasoningLen = thinkSoFar.length;
+        opts.onReasoning(thinkSoFar);
+      }
       // Only emit live assistant text when no tool_calls have started streaming
       if (toolAcc.size === 0 && opts?.onTextDelta) {
-        const { visible } = splitStreamingThinkContent(rawContent);
         if (visible !== lastVisibleEmitted) {
           lastVisibleEmitted = visible;
           opts.onTextDelta(visible);
@@ -612,7 +627,14 @@ async function parseSseChatCompletionStream(
 
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
-        const idx = typeof tc.index === "number" ? tc.index : toolAcc.size;
+        const isArgContinuation =
+          !tc.id && (!tc.function?.name || tc.function.name.length === 0) && toolAcc.size > 0;
+        const idx =
+          typeof tc.index === "number"
+            ? tc.index
+            : isArgContinuation
+            ? Math.max(0, toolAcc.size - 1)
+            : toolAcc.size;
         const cur = toolAcc.get(idx) ?? {
           id: `call_${Date.now()}_${idx}`,
           name: "",
@@ -753,8 +775,8 @@ export async function chatCompletionWithTools(
     let payload = buildPayload(true);
     let res = await sendRequest(payload);
 
-    // Some OpenAI-compatible gateways reject `stream_options`; transparently retry with `stream: true` only
-    if (!res.ok && wantStream && res.status === 400) {
+    // Some OpenAI-compatible gateways (incl. FastAPI/vLLM/Pydantic 422) reject `stream_options`; transparently retry with `stream: true` only
+    if (!res.ok && wantStream && (res.status === 400 || res.status === 422)) {
       const errText = await res.text().catch(() => "");
       if (/stream_options|include_usage|unknown.*field|extra.*forbidden/i.test(errText)) {
         payload = buildPayload(false);

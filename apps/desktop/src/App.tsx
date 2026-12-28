@@ -45,6 +45,7 @@ import {
   MOTION_TEMPLATES,
   needsVisualDailiesIndex,
   normalizeBaseUrl,
+  normalizeProjectDetachedAudioTracks,
   pickInspectionTimestamps,
   polishPacingWithDropsAndJLCuts,
   removeFillerWordsFromTimeline,
@@ -370,7 +371,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!appSettings.updates.autoCheck) return;
+    if (!appSettings.updates.autoCheck || !isDesktopApp()) return;
     const controller = updaterRef.current;
     if (!controller) return;
     const runCheck = () => {
@@ -714,7 +715,7 @@ export default function App() {
           h.projects?.[0]?.projectDir ??
           null;
         if (initialDir) {
-          const loaded = await loadProject(initialDir);
+          const loaded = normalizeProjectDetachedAudioTracks(await loadProject(initialDir));
           projectRef.current = loaded;
           setProject(loaded);
         }
@@ -3805,7 +3806,9 @@ export default function App() {
     setSelectedClipId(null);
     setVlmCritique(null);
     void loadProject(dir).then((loaded) => {
-      setProject(loaded);
+      const normalized = normalizeProjectDetachedAudioTracks(loaded);
+      projectRef.current = normalized;
+      setProject(normalized);
       setIsPlaying(false);
       setCurrentTime(0);
     });

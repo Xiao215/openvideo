@@ -15,6 +15,8 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     extractDocumentText,
     parseSrtVttCues,
     isBlockedSensitivePath,
+    isPathInside,
+    isAllowedProjectDir,
     classifyLocalFileKind,
   } = deps;
 
@@ -23,11 +25,11 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     const projectDir = String(body.projectDir || "");
     const assetId = String(body.assetId || "").trim();
     const startLine = Math.max(1, Math.round(Number(body.startLine) || 1));
-    const limit = Math.max(1, Math.min(300, Math.round(Number(body.limit) || 120)));
+    const limit = Math.max(1, Math.min(500, Math.round(Number(body.limit) || 120)));
     const query =
       typeof body.query === "string" && body.query.trim() ? body.query.trim().toLowerCase() : "";
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !assetId || !fs.existsSync(pfile)) {
+    if (!projectDir || !assetId || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile)) {
       sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
       return true;
     }
@@ -42,7 +44,7 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     let fullText = "";
     if (fs.existsSync(extractedPath)) {
       fullText = fs.readFileSync(extractedPath, "utf8");
-    } else if (asset.path && fs.existsSync(asset.path)) {
+    } else if (asset.path && !isBlockedSensitivePath(asset.path) && fs.existsSync(asset.path)) {
       const ext = path.extname(asset.path).replace(/^\./, "").toLowerCase();
       const buf = fs.readFileSync(asset.path);
       fullText = ["pdf", "docx", "doc", "rtf", "odt"].includes(ext)
@@ -144,8 +146,8 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     const projectDir = String(body.projectDir || "");
     const rawPaths = Array.isArray(body.paths) ? body.paths.map(String).slice(0, 20) : [];
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !fs.existsSync(pfile) || rawPaths.length === 0) {
-      sendJson(res, 400, { error: "Missing projectDir or paths" }, req);
+    if (!projectDir || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile) || rawPaths.length === 0) {
+      sendJson(res, 400, { error: "Missing or forbidden projectDir or paths" }, req);
       return true;
     }
     const uploadDir = path.join(projectDir, "uploads");
@@ -300,15 +302,15 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     const projectDir = String(body.projectDir || "");
     const assetId = String(body.assetId || "");
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !assetId || !fs.existsSync(pfile)) {
-      sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
+    if (!projectDir || !assetId || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile)) {
+      sendJson(res, 400, { error: "Missing or forbidden projectDir or assetId" }, req);
       return true;
     }
     const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
     const target = (proj.assets || []).find((a) => a.id === assetId);
     if (target) {
       const cleanFile = (p) => {
-        if (p && typeof p === "string" && p.startsWith(projectDir) && fs.existsSync(p)) {
+        if (p && typeof p === "string" && isPathInside(p, projectDir, false) && fs.existsSync(p)) {
           fs.rmSync(p, { force: true });
         }
       };

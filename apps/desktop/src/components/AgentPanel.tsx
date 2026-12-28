@@ -555,17 +555,21 @@ export const AgentPanel = memo(function AgentPanel({
       setElapsedSec(0);
       return;
     }
-    const start = Date.now();
+    const start = liveThinking?.startedAt ?? Date.now();
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
     const id = setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
     }, 500);
     return () => clearInterval(id);
-  }, [busy, busyLabel]);
+  }, [busy, liveThinking?.startedAt]);
 
   useEffect(() => {
     if (messages.length <= 1 && !busy && !pendingDiff) return;
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, busy, pendingDiff?.id]);
+    chatEndRef.current?.scrollIntoView({
+      behavior: liveThinking?.streamText ? "auto" : "smooth",
+      block: "end",
+    });
+  }, [messages.length, busy, pendingDiff?.id, liveThinking?.streamText]);
 
   const keptCount = assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
   const openDuels = duelCards.filter((d) => !d.resolved);

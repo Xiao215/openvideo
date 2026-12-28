@@ -574,11 +574,30 @@ export function searchProjectMedia(
   matches: Array<Record<string, unknown>>;
 } {
   const takeGroups = detectRepeatedTakeGroups(assets);
-  const queryTokens = (opts.query ?? "")
+  const rawChunks = (opts.query ?? "")
     .toLowerCase()
     .split(/[^a-z0-9\u4e00-\u9fff]+/i)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+    .filter(Boolean);
+  const queryTokenSet = new Set<string>();
+  for (const chunk of rawChunks) {
+    // Separate CJK runs from Latin/numeric runs so mixed queries like "berlin夕阳" tokenize cleanly
+    const parts = chunk.match(/[\u4e00-\u9fff]+|[a-z0-9]+/gi) ?? [];
+    for (const part of parts) {
+      if (/^[\u4e00-\u9fff]+$/.test(part)) {
+        // Keep 1+ char CJK terms ("雪", "猫") AND add overlapping bigrams for unspaced CJK phrases ("夕阳海边冲浪")
+        queryTokenSet.add(part);
+        if (part.length >= 3) {
+          for (let i = 0; i < part.length - 1; i++) {
+            queryTokenSet.add(part.slice(i, i + 2));
+          }
+        }
+      } else if (part.length >= 2) {
+        queryTokenSet.add(part);
+      }
+    }
+  }
+  const queryTokens = Array.from(queryTokenSet);
   const wantKind = opts.kind && opts.kind !== "any" ? opts.kind : null;
   const excludeRejects =
     opts.exclude_rejects !== undefined
@@ -660,7 +679,7 @@ export function searchProjectMedia(
     else if (a.signals.usability === "usable") score += 1.5;
     score += Math.min(3, (a.signals.quality_score || 0) / 35);
     if (typeof a.signals.hook_score === "number") {
-      score += Math.min(2, a.signals.hook_score / 50);
+      score += Math.min(2, a.signals.hook_score / 5);
     }
 
     scored.push({ asset: a, score });

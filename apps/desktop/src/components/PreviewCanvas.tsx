@@ -176,7 +176,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
-  const extraAudioRef = useRef<HTMLAudioElement | null>(null);
+  const extraAudioRefs = useRef<Map<number, HTMLAudioElement>>(new Map());
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const mediaErrorRef = useRef<Map<string, { attempts: number; failed: boolean }>>(new Map());
@@ -189,13 +189,28 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const adjScratchRef = useRef<HTMLCanvasElement | null>(null);
   const overlayHitsRef = useRef<OverlayHitBox[]>([]);
   const pipHitRef = useRef<OverlayHitBox | null>(null);
-  const dragOverlayRef = useRef<{ id: string; x: number; y: number } | null>(null);
-  const dragPipRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const dragOverlayRef = useRef<{
+    id: string;
+    x: number;
+    y: number;
+    startClientX: number;
+    startClientY: number;
+    moved: boolean;
+  } | null>(null);
+  const dragPipRef = useRef<{
+    id: string;
+    x: number;
+    y: number;
+    startClientX: number;
+    startClientY: number;
+    moved: boolean;
+  } | null>(null);
   const resizeTargetRef = useRef<{
     kind: "overlay" | "pip";
     id: string;
     startClientX: number;
     baseValue: number;
+    currentValue: number;
   } | null>(null);
   const [snapGuides, setSnapGuides] = useState<{ x: number | null; y: number | null }>({
     x: null,
@@ -246,8 +261,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const [masterVol, setMasterVol] = useState(0.85);
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
   const [liveOverlayPos, setLiveOverlayPos] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [liveOverlaySize, setLiveOverlaySize] = useState<{ id: string; size: number } | null>(null);
   const [draggingPipId, setDraggingPipId] = useState<string | null>(null);
   const [livePipPos, setLivePipPos] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [livePipScale, setLivePipScale] = useState<{ id: string; scale: number } | null>(null);
   const [hoveredOverlayBox, setHoveredOverlayBox] = useState<OverlayHitBox | null>(null);
   const [hoveredPipBox, setHoveredPipBox] = useState<OverlayHitBox | null>(null);
   const [splitPos, setSplitPos] = useState(0.5);
@@ -268,16 +285,23 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     a1AudioClips[0] ??
     null;
   const voiceAudioAsset = voiceAudio ? assetById(assets, voiceAudio.asset_id) : undefined;
+  const extraLanePlayers = resolvedAudioLanes.extra.map((lane) => {
+    const clip =
+      lane.clips.find(
+        (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
+      ) ??
+      lane.clips[0] ??
+      null;
+    const asset = clip ? assetById(assets, clip.asset_id) : undefined;
+    return {
+      track: lane.track,
+      clip,
+      asset,
+    };
+  });
   const extraAudioClips = resolvedAudioLanes.extra
     .flatMap((lane) => lane.clips)
     .sort((a, b) => a.timeline_start - b.timeline_start);
-  const extraAudio =
-    extraAudioClips.find(
-      (a) => currentTime >= a.timeline_start && currentTime <= a.timeline_start + a.duration
-    ) ??
-    extraAudioClips[0] ??
-    null;
-  const extraAudioAsset = extraAudio ? assetById(assets, extraAudio.asset_id) : undefined;
   const a2AudioClips = resolvedAudioLanes.a2;
   const primaryAudio =
     a2AudioClips.find(
@@ -562,7 +586,6 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const v1Muted = isTrackMuted("V1");
   const a1Muted = isTrackMuted("A1");
   const a2Muted = isTrackMuted("A2");
-  const extraAudioTrackMuted = extraAudio ? isTrackMuted(`A${extraAudio.track}`) : false;
 
   const v1HasLiveSpeech = Boolean(
     !v1Muted &&
@@ -615,12 +638,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       vel.muted = muted || a1Muted;
       vel.volume = a1Muted ? 0 : computeEnvelopeGain(voiceAudio, currentTime, 1.0);
     }
-    const eel = extraAudioRef.current;
-    if (eel && extraAudio && extraAudioAsset) {
-      eel.muted = muted || extraAudioTrackMuted;
-      eel.volume = extraAudioTrackMuted ? 0 : computeEnvelopeGain(extraAudio, currentTime, 1.0);
+    for (const lp of extraLanePlayers) {
+      const eel = extraAudioRefs.current.get(lp.track);
+      if (eel && lp.clip && lp.asset) {
+        const laneMuted = isTrackMuted(`A${lp.track}`);
+        eel.muted = muted || laneMuted;
+        eel.volume = laneMuted ? 0 : computeEnvelopeGain(lp.clip, currentTime, 1.0);
+      }
     }
-  }, [muted, a1Muted, a2Muted, extraAudioTrackMuted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, v1HasLiveSpeech, currentTime, duckMultiplier]);
+  }, [muted, a1Muted, a2Muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, timeline?.track_states, v1HasLiveSpeech, currentTime, duckMultiplier]);
 
   useEffect(() => {
     const syncTrackEl = (
@@ -654,7 +680,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     };
     syncTrackEl(audioRef.current, primaryAudio, primaryAudioAsset);
     syncTrackEl(voiceAudioRef.current, voiceAudio, voiceAudioAsset);
-    syncTrackEl(extraAudioRef.current, extraAudio, extraAudioAsset);
+    for (const lp of extraLanePlayers) {
+      syncTrackEl(extraAudioRefs.current.get(lp.track) ?? null, lp.clip, lp.asset);
+    }
 
     // Pause any non-active cached <video> elements so audio never bleeds across cuts
     const activeVideoSrcs = new Set<string>();
@@ -678,7 +706,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         vid.muted = true;
       }
     }
-  }, [isPlaying, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraAudio, extraAudioAsset, activeClipAsset]);
+  }, [isPlaying, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, activeClipAsset]);
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
@@ -713,18 +741,21 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           void vel.play().catch(() => {});
         }
       }
-      const eel = extraAudioRef.current;
-      if (eel && extraAudio && extraAudioAsset) {
-        const eTarget = Math.max(0, tPlay - extraAudio.timeline_start + extraAudio.source_in);
-        try {
-          eel.currentTime = eTarget;
-        } catch {
-          // ignore
-        }
-        eel.muted = muted || extraAudioTrackMuted;
-        eel.volume = extraAudioTrackMuted ? 0 : computeEnvelopeGain(extraAudio, tPlay, 1.0);
-        if (!extraAudioTrackMuted && tPlay >= extraAudio.timeline_start && tPlay <= extraAudio.timeline_start + extraAudio.duration) {
-          void eel.play().catch(() => {});
+      for (const lp of extraLanePlayers) {
+        const eel = extraAudioRefs.current.get(lp.track);
+        if (eel && lp.clip && lp.asset) {
+          const laneMuted = isTrackMuted(`A${lp.track}`);
+          const eTarget = Math.max(0, tPlay - lp.clip.timeline_start + lp.clip.source_in);
+          try {
+            eel.currentTime = eTarget;
+          } catch {
+            // ignore
+          }
+          eel.muted = muted || laneMuted;
+          eel.volume = laneMuted ? 0 : computeEnvelopeGain(lp.clip, tPlay, 1.0);
+          if (!laneMuted && tPlay >= lp.clip.timeline_start && tPlay <= lp.clip.timeline_start + lp.clip.duration) {
+            void eel.play().catch(() => {});
+          }
         }
       }
       if (!v1Muted && activeClipNow && activeClipAsset?.kind === "video") {
@@ -739,7 +770,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     } else {
       audioRef.current?.pause();
       voiceAudioRef.current?.pause();
-      extraAudioRef.current?.pause();
+      for (const eel of extraAudioRefs.current.values()) {
+        eel.pause();
+      }
       for (const vid of videoCacheRef.current.values()) {
         vid.pause();
       }
@@ -1479,14 +1512,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.fillStyle = "rgba(255,255,255,0.65)";
           ctx.fillRect(0, halfH - 1, cw, 3);
         } else {
-          const effScale = evaluateKeyframeTrack(
+          const baseScale = evaluateKeyframeTrack(
             v2Clip.keyframes?.scale,
             localT,
             v2Clip.motion.end_scale || 1
           );
+          const effScale =
+            livePipScale && livePipScale.id === v2Clip.id ? livePipScale.scale : baseScale;
           const isPip = layout === "pip" || effScale <= 0.65;
           if (isPip) {
-            const s = Math.min(0.55, Math.max(0.18, effScale || 0.34));
+            const s = Math.min(0.55, Math.max(0.22, effScale || 0.34));
             const pipW = Math.round(cw * s);
             const pipH = maskShape === "circle" ? pipW : Math.round(pipW * (v2H / v2W));
             const kfX = evaluateKeyframeTrack(v2Clip.keyframes?.x, localT, v2Clip.motion.end_x);
@@ -1609,10 +1644,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     );
     const nextHits: OverlayHitBox[] = [];
     for (const rawOv of activeOverlays) {
-      const ov =
-        liveOverlayPos && liveOverlayPos.id === rawOv.id
-          ? { ...rawOv, x: liveOverlayPos.x, y: liveOverlayPos.y }
-          : rawOv;
+      let ov = rawOv;
+      if (liveOverlayPos && liveOverlayPos.id === rawOv.id) {
+        ov = { ...ov, x: liveOverlayPos.x, y: liveOverlayPos.y };
+      }
+      if (liveOverlaySize && liveOverlaySize.id === rawOv.id) {
+        ov = { ...ov, font_size: liveOverlaySize.size };
+      }
       const elapsed = currentTime - ov.timeline_start;
       let assetImgMap: Map<string, HTMLImageElement> | undefined;
       if (ov.kind === "custom_canvas" && ov.render_code) {
@@ -1718,7 +1756,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     const canvas = canvasRef.current;
     if (!canvas || !timeline) return;
     renderSceneOnCanvas(canvas, timeline, currentTime, false);
-  }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, livePipPos]);
+  }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePipPos, livePipScale]);
 
   // Expose real-pixel composited strip capture for OpenVideo's Closed-Loop VLM Visual Critic!
   useImperativeHandle(
@@ -1946,7 +1984,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         .reverse()
         .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
       if (hit) {
-        dragOverlayRef.current = { id: hit.id, x: nx, y: ny };
+        const curOv = timeline.overlays.find((o) => o.id === hit.id);
+        dragOverlayRef.current = {
+          id: hit.id,
+          x: curOv?.x ?? (hit.x0 + hit.x1) / 2,
+          y: curOv?.y ?? (hit.y0 + hit.y1) / 2,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          moved: false,
+        };
         setDraggingOverlayId(hit.id);
         window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: hit.id }));
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -1956,7 +2002,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     if (onMovePip && pipHitRef.current) {
       const pb = pipHitRef.current;
       if (nx >= pb.x0 && nx <= pb.x1 && ny >= pb.y0 && ny <= pb.y1) {
-        dragPipRef.current = { id: pb.id, x: nx, y: ny };
+        const curPip = timeline.video_clips.find((c) => c.id === pb.id);
+        dragPipRef.current = {
+          id: pb.id,
+          x: curPip?.motion.end_x ?? (pb.x0 + pb.x1) / 2,
+          y: curPip?.motion.end_y ?? (pb.y0 + pb.y1) / 2,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          moved: false,
+        };
         setDraggingPipId(pb.id);
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
@@ -2019,15 +2073,23 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const dx = e.clientX - rz.startClientX;
       if (rz.kind === "overlay" && onResizeOverlay) {
         const nextSize = Math.round(Math.max(18, Math.min(110, rz.baseValue + dx * 0.28)));
-        onResizeOverlay(rz.id, nextSize);
+        rz.currentValue = nextSize;
+        setLiveOverlaySize({ id: rz.id, size: nextSize });
       } else if (rz.kind === "pip" && onResizePip) {
-        const nextScale = Math.round(Math.max(0.18, Math.min(0.85, rz.baseValue + dx / Math.max(160, rect.width))) * 100) / 100;
-        onResizePip(rz.id, nextScale);
+        const nextScale =
+          Math.round(Math.max(0.22, Math.min(0.55, rz.baseValue + dx / Math.max(160, rect.width))) * 100) /
+          100;
+        rz.currentValue = nextScale;
+        setLivePipScale({ id: rz.id, scale: nextScale });
       }
       return;
     }
     const drag = dragOverlayRef.current;
     if (drag && onMoveOverlay) {
+      if (!drag.moved && Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) <= 4) {
+        return;
+      }
+      drag.moved = true;
       const rawX = (e.clientX - rect.left) / rect.width;
       const rawY = (e.clientY - rect.top) / rect.height;
       const sx = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.1, 0.9);
@@ -2042,6 +2104,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
     const pipDrag = dragPipRef.current;
     if (pipDrag && onMovePip) {
+      if (!pipDrag.moved && Math.hypot(e.clientX - pipDrag.startClientX, e.clientY - pipDrag.startClientY) <= 4) {
+        return;
+      }
+      pipDrag.moved = true;
       const rawX = (e.clientX - rect.left) / rect.width;
       const rawY = (e.clientY - rect.top) / rect.height;
       const sx = e.altKey ? { snapped: Math.round(Math.min(0.86, Math.max(0.14, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.14, 0.86);
@@ -2073,21 +2139,37 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
   const handleCanvasPointerUp = () => {
     draggingSplitRef.current = false;
-    resizeTargetRef.current = null;
     setSnapGuides({ x: null, y: null });
+    if (resizeTargetRef.current) {
+      const finalResize = resizeTargetRef.current;
+      resizeTargetRef.current = null;
+      setLiveOverlaySize(null);
+      setLivePipScale(null);
+      if (finalResize.currentValue !== finalResize.baseValue) {
+        if (finalResize.kind === "overlay" && onResizeOverlay) {
+          onResizeOverlay(finalResize.id, finalResize.currentValue);
+        } else if (finalResize.kind === "pip" && onResizePip) {
+          onResizePip(finalResize.id, finalResize.currentValue);
+        }
+      }
+    }
     if (dragOverlayRef.current) {
       const finalDrag = dragOverlayRef.current;
       dragOverlayRef.current = null;
       setDraggingOverlayId(null);
       setLiveOverlayPos(null);
-      if (onMoveOverlay) onMoveOverlay(finalDrag.id, finalDrag.x, finalDrag.y);
+      if (finalDrag.moved && onMoveOverlay) {
+        onMoveOverlay(finalDrag.id, finalDrag.x, finalDrag.y);
+      }
     }
     if (dragPipRef.current) {
       const finalPip = dragPipRef.current;
       dragPipRef.current = null;
       setDraggingPipId(null);
       setLivePipPos(null);
-      if (onMovePip) onMovePip(finalPip.id, finalPip.x, finalPip.y);
+      if (finalPip.moved && onMovePip) {
+        onMovePip(finalPip.id, finalPip.x, finalPip.y);
+      }
     }
   };
 
@@ -2139,12 +2221,18 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           preload="auto"
         />
       )}
-      {extraAudioAsset && (
-        <audio
-          ref={extraAudioRef}
-          src={mediaUrl(extraAudioAsset.path)}
-          preload="auto"
-        />
+      {extraLanePlayers.map((lp) =>
+        lp.asset ? (
+          <audio
+            key={`extra-audio-lane-${lp.track}`}
+            ref={(el) => {
+              if (el) extraAudioRefs.current.set(lp.track, el);
+              else extraAudioRefs.current.delete(lp.track);
+            }}
+            src={mediaUrl(lp.asset.path)}
+            preload="auto"
+          />
+        ) : null
       )}
 
       <div
@@ -2232,6 +2320,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           onPointerDown={handleCanvasPointerDown}
           onPointerMove={handleCanvasPointerMove}
           onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
           onDoubleClick={handleCanvasDoubleClick}
           onPointerLeave={() => {
             if (!dragOverlayRef.current) setHoveredOverlayBox(null);
@@ -2300,13 +2389,20 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       const baseVal = isPipGuide
-                        ? timeline?.video_clips.find((c) => c.id === box.id)?.motion.start_scale ?? 0.34
+                        ? Math.max(
+                            0.22,
+                            Math.min(
+                              0.55,
+                              timeline?.video_clips.find((c) => c.id === box.id)?.motion.end_scale ?? 0.34
+                            )
+                          )
                         : timeline?.overlays.find((o) => o.id === box.id)?.font_size ?? 44;
                       resizeTargetRef.current = {
                         kind: isPipGuide ? "pip" : "overlay",
                         id: box.id,
                         startClientX: e.clientX,
                         baseValue: baseVal,
+                        currentValue: baseVal,
                       };
                       e.currentTarget.parentElement?.parentElement?.setPointerCapture?.(e.pointerId);
                     }}
@@ -2474,40 +2570,51 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             />
             {(() => {
               let level = 0;
+              const lookupAssetWaveform = (asset: MediaAsset) =>
+                getCachedWaveform(mediaUrl(asset.path)) ??
+                getCachedWaveform(mediaUrl(asset.proxy_path || asset.path));
+
               const sampleAudioClipPeak = (
-                clip: AudioClip | undefined,
+                clip: AudioClip | null | undefined,
                 asset: MediaAsset | undefined,
-                trackMuted: boolean
+                trackMuted: boolean,
+                duckFactor = 1.0
               ) => {
                 if (!clip || !asset || trackMuted) return;
                 const rel = currentTime - clip.timeline_start;
                 if (rel < 0 || rel > clip.duration) return;
-                const wf = getCachedWaveform(mediaUrl(asset.proxy_path || asset.path));
+                const wf = lookupAssetWaveform(asset);
                 if (!wf || wf.peaks.length === 0) return;
                 const idx = Math.min(
                   wf.peaks.length - 1,
                   Math.max(0, Math.floor((clip.source_in + rel) * wf.bucketsPerSec))
                 );
-                const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
+                const rawLinear = Math.min(1, Math.max(0, wf.peaks[idx]!));
                 let env = 1;
                 if (clip.fade_in > 0 && rel < clip.fade_in) env *= rel / clip.fade_in;
                 const rem = clip.duration - rel;
                 if (clip.fade_out > 0 && rem < clip.fade_out) env *= Math.max(0, rem / clip.fade_out);
-                level = Math.max(level, norm * clip.volume * env);
+                const baseGain = evaluateKeyframeTrack(clip.volume_keyframes, rel, clip.volume);
+                level = Math.max(level, rawLinear * baseGain * duckFactor * env);
               };
 
               if (!muted && timeline && isPlaying) {
-                sampleAudioClipPeak(primaryAudio, primaryAudioAsset, isTrackMuted("A2"));
-                sampleAudioClipPeak(voiceAudio, voiceAudioAsset, isTrackMuted("A1"));
-                sampleAudioClipPeak(extraAudio, extraAudioAsset, extraAudioTrackMuted);
+                const speechActive = v1HasLiveSpeech || computeVoiceActive(currentTime);
+                const bgmDuck =
+                  speechActive && primaryAudio?.duck_under_speech ? duckMultiplier : 1.0;
+                sampleAudioClipPeak(primaryAudio, primaryAudioAsset, isTrackMuted("A2"), bgmDuck);
+                sampleAudioClipPeak(voiceAudio, voiceAudioAsset, isTrackMuted("A1"), 1.0);
+                for (const lp of extraLanePlayers) {
+                  sampleAudioClipPeak(lp.clip, lp.asset, isTrackMuted(`A${lp.track}`), 1.0);
+                }
 
                 const activeClip = !isTrackMuted("V1")
                   ? findActiveClipAt(timeline, currentTime, 1)
                   : null;
-                if (activeClip && activeClip.volume > 0.05) {
+                if (activeClip && activeClip.volume > 0.05 && !activeClip.freeze_frame) {
                   const a = assetById(assets, activeClip.asset_id);
                   if (a?.kind === "video" && a.has_audio) {
-                    const wf = getCachedWaveform(mediaUrl(a.proxy_path || a.path));
+                    const wf = lookupAssetWaveform(a);
                     if (wf && wf.peaks.length > 0) {
                       const srcT =
                         activeClip.source_in +
@@ -2516,8 +2623,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                         wf.peaks.length - 1,
                         Math.max(0, Math.floor(srcT * wf.bucketsPerSec))
                       );
-                      const norm = wf.maxPeak > 0.01 ? wf.peaks[idx]! / wf.maxPeak : wf.peaks[idx]!;
-                      level = Math.max(level, norm * activeClip.volume);
+                      const rawLinear = Math.min(1, Math.max(0, wf.peaks[idx]!));
+                      level = Math.max(level, rawLinear * activeClip.volume);
                     }
                   }
                 }

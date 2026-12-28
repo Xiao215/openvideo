@@ -459,6 +459,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       const stepFrames: Array<{ label: string; timestamp_sec: number; data_url: string }> = [];
 
       for (const tc of resp.toolCalls) {
+        if (options?.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
         const parsedArgs = parseToolArgs(tc.function.arguments);
         const dispatchName = normalizeDirectorToolName(
           tc.function.name,
@@ -643,6 +646,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       let shouldStop = false;
 
       for (const tc of calls) {
+        if (options?.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
         const parsedArgs = parseToolArgs(tc.function.arguments);
         const dispatchName = normalizeDirectorToolName(
           tc.function.name,
@@ -763,7 +769,10 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     "get_timeline_overview",
     "inspect_preview_frames",
     "inspect_asset_details",
+    "inspect_asset_frames",
     "inspect_item_details",
+    "read_data_asset",
+    "browse_local_folder",
     "search_project_media",
     "index_project_media",
     "run_timeline_linter",

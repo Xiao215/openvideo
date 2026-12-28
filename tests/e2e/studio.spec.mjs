@@ -25,14 +25,49 @@ function findBrowserExecutable() {
 }
 
 async function run() {
-  // 1. Verify modular API endpoints directly
+  // 1. Verify modular API endpoints, Tauri CORS headers, and security guards directly
   for (const ep of ["/api/health", "/api/settings", "/api/connectors"]) {
-    const res = await fetch(`${API_BASE}${ep}`);
+    const res = await fetch(`${API_BASE}${ep}`, {
+      headers: { Origin: "tauri://localhost" },
+    });
     assert.equal(res.status, 200, `Expected 200 from ${ep}, got ${res.status}`);
+    assert.equal(
+      res.headers.get("access-control-allow-origin"),
+      "tauri://localhost",
+      `Expected Tauri CORS origin echoed on ${ep}`
+    );
     const data = await res.json();
     assert.equal(typeof data, "object", `Expected JSON object from ${ep}`);
   }
-  console.log("✓ API health, settings, and connectors routes returned 200 JSON");
+  const mediaBlocked = await fetch(`${API_BASE}/api/media?path=/etc/passwd`);
+  assert.equal(mediaBlocked.status, 403, `Expected 403 for /api/media?path=/etc/passwd, got ${mediaBlocked.status}`);
+  const thumbBlocked = await fetch(`${API_BASE}/api/thumb-base64?path=/etc/passwd`);
+  assert.equal(thumbBlocked.status, 403, `Expected 403 for /api/thumb-base64?path=/etc/passwd, got ${thumbBlocked.status}`);
+  const ssrfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "http://169.254.169.254/latest/meta-data/", method: "GET" }),
+  });
+  assert.equal(ssrfBlocked.status, 403, `Expected 403 for metadata SSRF, got ${ssrfBlocked.status}`);
+  const selfSsrfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: `${API_BASE}/api/health`, method: "GET" }),
+  });
+  assert.equal(selfSsrfBlocked.status, 403, `Expected 403 for loopback devServer SSRF, got ${selfSsrfBlocked.status}`);
+  const ipv6MetaBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "http://[::ffff:169.254.169.254]/v1/models", method: "GET" }),
+  });
+  assert.equal(ipv6MetaBlocked.status, 403, `Expected 403 for IPv4-mapped IPv6 metadata SSRF, got ${ipv6MetaBlocked.status}`);
+  const ipv6SelfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "http://[::ffff:127.0.0.1]:4242/v1/models", method: "GET" }),
+  });
+  assert.equal(ipv6SelfBlocked.status, 403, `Expected 403 for IPv4-mapped IPv6 loopback SSRF, got ${ipv6SelfBlocked.status}`);
+  console.log("✓ API routes, Tauri CORS, path-traversal 403, and IPv4/IPv6 SSRF 403 guards verified");
 
   // 2. Launch headless Chromium and test live Studio UI
   const executablePath = findBrowserExecutable();
@@ -104,9 +139,10 @@ async function run() {
       await batchBar.waitFor({ state: "visible", timeout: 5_000 });
       const barText = await batchBar.textContent();
       assert.ok(barText?.includes("2 clips selected"), `Unexpected batch bar text: ${barText}`);
-      await batchBar.getByRole("button", { name: "Clear" }).click();
+      // Verify Escape key clears multi-clip selection cleanly
+      await page.keyboard.press("Escape");
       await batchBar.waitFor({ state: "hidden", timeout: 5_000 });
-      console.log(`✓ Timeline Shift+Click multi-clip selection verified (${clipCount} V1 clips)`);
+      console.log(`✓ Timeline Shift+Click multi-clip selection + Escape clear verified (${clipCount} V1 clips)`);
     } else {
       console.log(`ℹ Skipped Shift+Click multi-select check (project has ${clipCount} V1 clip)`);
     }

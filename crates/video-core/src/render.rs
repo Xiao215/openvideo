@@ -60,10 +60,10 @@ pub fn parse_loudnorm_stats(stderr: &str) -> Option<LoudnormMeasuredStats> {
     })
 }
 
-/// Build the linear second-pass EBU R128 filter string (zero dynamic gain pumping).
+/// Build the linear second-pass EBU R128 filter string (zero dynamic gain pumping, locked 48 kHz output).
 pub fn build_two_pass_loudnorm_filter(stats: &LoudnormMeasuredStats) -> String {
     format!(
-        "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true",
+        "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true,aresample=48000",
         stats.input_i, stats.input_tp, stats.input_lra, stats.input_thresh, stats.target_offset
     )
 }
@@ -104,6 +104,8 @@ fn apply_two_pass_loudnorm_mastering(mp4_path: &Path) -> Result<()> {
             &af,
             "-c:a",
             "aac",
+            "-ar",
+            "48000",
             "-b:a",
             "192k",
             "-movflags",
@@ -181,22 +183,62 @@ pub fn render_timeline_to_mp4(
     // Stage 1: Render each V1 segment in parallel with deterministic content-hash caching.
     // When transitions are present, add an exact `extra_tail` handle equal to the next clip's
     // xfade overlap so every cut lands on its exact `timeline_start` with 0.00s overlay/audio drift!
-    let has_v1_transitions = v1
+    // Stage 1: Build gap-aware stitch sequence FIRST so every clip AND black gap receives the EXACT
+    // xfade extra_tail needed by the following clip (zero cumulative drift across gapped transitions!).
+    let mut owned_stitch_clips: Vec<VideoClip> = Vec::with_capacity(v1.len() + 4);
+    let mut v1_cursor = 0.0_f64;
+    for (idx, clip) in v1.iter().enumerate() {
+        let desired_start = clip.timeline_start.max(0.0);
+        let gap = desired_start - v1_cursor;
+        if gap > 0.05 {
+            let gap_dur = (gap * 1000.0).round() / 1000.0;
+            let mut gap_clip = VideoClip::default();
+            gap_clip.id = format!("__gap_{idx}");
+            gap_clip.track = 1;
+            gap_clip.timeline_start = v1_cursor;
+            gap_clip.duration = gap_dur;
+            gap_clip.transition_in = TransitionKind::Cut;
+            gap_clip.transition_sec = 0.0;
+            owned_stitch_clips.push(gap_clip);
+            v1_cursor += gap_dur;
+        }
+        let mut c_clone = (*clip).clone();
+        if gap > 0.05 {
+            // Do not crossfade across a black gap
+            c_clone.transition_in = TransitionKind::Cut;
+            c_clone.transition_sec = 0.0;
+        }
+        owned_stitch_clips.push(c_clone);
+        v1_cursor += clip.duration.max(0.4);
+    }
+
+    let has_v1_transitions = owned_stitch_clips
         .iter()
         .skip(1)
         .any(|c| c.transition_in != TransitionKind::Cut && c.transition_sec > 0.05);
-    let seg_paths: Vec<Result<PathBuf>> = v1
+
+    let seg_paths: Vec<Result<PathBuf>> = owned_stitch_clips
         .par_iter()
         .enumerate()
         .map(|(idx, clip)| {
-            let asset = asset_map
-                .get(clip.asset_id.as_str())
-                .ok_or_else(|| anyhow!("Missing asset '{}'", clip.asset_id))?;
-            let extra_tail = if has_v1_transitions && idx + 1 < v1.len() {
-                transition_overlap_sec(v1[idx + 1])
+            let extra_tail = if has_v1_transitions && idx + 1 < owned_stitch_clips.len() {
+                transition_overlap_sec(&owned_stitch_clips[idx + 1]).max(0.04)
             } else {
                 0.0
             };
+            if clip.id.starts_with("__gap_") {
+                let total_gap_dur = ((clip.duration + extra_tail) * 1000.0).round() / 1000.0;
+                let gap_path = opts
+                    .work_dir
+                    .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", total_gap_dur * 1000.0));
+                if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
+                    render_black_gap_segment(w, h, fps, total_gap_dur, &gap_path)?;
+                }
+                return Ok(gap_path);
+            }
+            let asset = asset_map
+                .get(clip.asset_id.as_str())
+                .ok_or_else(|| anyhow!("Missing asset '{}'", clip.asset_id))?;
             let sig = segment_cache_key(clip, asset, w, h, fps, extra_tail);
             let seg_path = opts.work_dir.join(format!("seg_{idx:03}_{sig:016x}.mp4"));
             let cached = fs::metadata(&seg_path)
@@ -209,47 +251,9 @@ pub fn render_timeline_to_mp4(
         })
         .collect();
 
-    let mut segments: Vec<PathBuf> = Vec::with_capacity(seg_paths.len());
+    let mut stitch_paths: Vec<PathBuf> = Vec::with_capacity(seg_paths.len());
     for r in seg_paths {
-        segments.push(r?);
-    }
-
-    // Preserve any intentional V1 timeline gaps (> 0.05s) by inserting exact black filler segments
-    // so A1 VO, A2 BGM, V2 PiP, and overlays NEVER drift out of sync on gapped timelines!
-    let mut owned_stitch_clips: Vec<VideoClip> = Vec::with_capacity(v1.len() + 4);
-    let mut stitch_paths: Vec<PathBuf> = Vec::with_capacity(segments.len() + 4);
-    let mut v1_cursor = 0.0_f64;
-    for (idx, clip) in v1.iter().enumerate() {
-        let desired_start = clip.timeline_start.max(0.0);
-        let gap = desired_start - v1_cursor;
-        if gap > 0.05 {
-            let gap_dur = (gap * 1000.0).round() / 1000.0;
-            let gap_path = opts
-                .work_dir
-                .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", gap_dur * 1000.0));
-            if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
-                render_black_gap_segment(w, h, fps, gap_dur, &gap_path)?;
-            }
-            let mut gap_clip = VideoClip::default();
-            gap_clip.id = format!("__gap_{idx}");
-            gap_clip.track = 1;
-            gap_clip.timeline_start = v1_cursor;
-            gap_clip.duration = gap_dur;
-            gap_clip.transition_in = TransitionKind::Cut;
-            gap_clip.transition_sec = 0.0;
-            owned_stitch_clips.push(gap_clip);
-            stitch_paths.push(gap_path);
-            v1_cursor += gap_dur;
-        }
-        let mut c_clone = (*clip).clone();
-        if gap > 0.05 {
-            // Do not crossfade across a black gap
-            c_clone.transition_in = TransitionKind::Cut;
-            c_clone.transition_sec = 0.0;
-        }
-        owned_stitch_clips.push(c_clone);
-        stitch_paths.push(segments[idx].clone());
-        v1_cursor += clip.duration.max(0.4);
+        stitch_paths.push(r?);
     }
     let stitch_clip_refs: Vec<&VideoClip> = owned_stitch_clips.iter().collect();
 
@@ -398,27 +402,31 @@ pub fn render_timeline_to_mp4(
         next_input_idx += 1;
     }
 
-    // Collect speech/dialogue audio from V1 video clips with volume > 0 (supporting true J-cut audio pre-lap!)
+    // Collect speech/dialogue audio from unmuted V1 and V2+ video clips with volume > 0 (supporting true J-cut audio pre-lap!)
     let v1_muted = timeline
         .track_states
         .get("V1")
         .map(|s| s.muted)
         .unwrap_or(false);
     let mut dialogue_inputs: Vec<(usize, &VideoClip, f64)> = Vec::new();
+    let mut dialogue_candidates: Vec<&VideoClip> = Vec::new();
     if !v1_muted {
-        for clip in &v1 {
-            if clip.volume > 0.02 {
-                if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
-                    if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
-                        let speed = clip.speed.clamp(0.25, 4.0);
-                        let j_lead = effective_j_cut_lead(clip, speed);
-                        let seek_in = (clip.source_in - j_lead * speed).max(0.0);
-                        cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
-                            .arg(&asset.path);
-                        dialogue_inputs.push((next_input_idx, *clip, j_lead));
-                        next_input_idx += 1;
-                    }
-                }
+        dialogue_candidates.extend(v1.iter().copied());
+    }
+    dialogue_candidates.extend(upper_clips.iter().copied());
+    for clip in dialogue_candidates {
+        if clip.is_adjustment_layer || clip.freeze_frame || clip.volume <= 0.02 {
+            continue;
+        }
+        if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
+            if asset.kind == MediaKind::Video && asset.has_audio && Path::new(&asset.path).exists() {
+                let speed = clip.speed.clamp(0.25, 4.0);
+                let j_lead = effective_j_cut_lead(clip, speed);
+                let seek_in = (clip.source_in - j_lead * speed).max(0.0);
+                cmd.args(["-ss", &format!("{seek_in:.3}"), "-i"])
+                    .arg(&asset.path);
+                dialogue_inputs.push((next_input_idx, clip, j_lead));
+                next_input_idx += 1;
             }
         }
     }
@@ -828,7 +836,7 @@ pub fn render_timeline_to_mp4(
     }
     cmd.args(["-map", video_map]);
     if let Some(amap) = audio_map {
-        cmd.args(["-map", amap, "-c:a", "aac", "-b:a", "192k"]);
+        cmd.args(["-map", amap, "-c:a", "aac", "-ar", "48000", "-b:a", "192k"]);
     } else {
         cmd.args(["-an"]);
     }
@@ -1854,35 +1862,64 @@ fn collect_speech_duck_windows(
     asset_map: &HashMap<&str, &MediaAsset>,
 ) -> Vec<(f64, f64)> {
     let mut raw: Vec<(f64, f64)> = Vec::new();
+    let a1_muted = timeline
+        .track_states
+        .get("A1")
+        .map(|s| s.muted)
+        .unwrap_or(false);
+    let v1_muted = timeline
+        .track_states
+        .get("V1")
+        .map(|s| s.muted)
+        .unwrap_or(false);
 
-    // 1. A1 Voiceover / detached dialogue tracks
-    for au in &timeline.audio_clips {
-        if au.track != 1 || au.volume <= 0.02 {
-            continue;
-        }
-        let a_start = au.timeline_start.max(0.0);
-        let a_end = a_start + au.duration.max(0.1);
-        if let Some(asset) = asset_map.get(au.asset_id.as_str()) {
-            if !asset.signals.speech_segments.is_empty() {
-                for seg in &asset.signals.speech_segments {
-                    if seg.end <= au.source_in || seg.start >= au.source_in + au.duration {
-                        continue;
-                    }
-                    let s = a_start + (seg.start - au.source_in).max(0.0);
-                    let e = a_start + (seg.end - au.source_in).min(au.duration);
-                    if e > s + 0.05 {
-                        raw.push((s, e));
-                    }
-                }
+    // 1. A1 Voiceover / detached dialogue tracks (only when A1 is not muted)
+    if !a1_muted {
+        for au in &timeline.audio_clips {
+            if au.track != 1 || au.volume <= 0.02 {
                 continue;
             }
+            let a_start = au.timeline_start.max(0.0);
+            let a_end = a_start + au.duration.max(0.1);
+            if let Some(asset) = asset_map.get(au.asset_id.as_str()) {
+                if !asset.signals.speech_segments.is_empty() {
+                    for seg in &asset.signals.speech_segments {
+                        if seg.end <= au.source_in || seg.start >= au.source_in + au.duration {
+                            continue;
+                        }
+                        let s = a_start + (seg.start - au.source_in).max(0.0);
+                        let e = a_start + (seg.end - au.source_in).min(au.duration);
+                        if e > s + 0.05 {
+                            raw.push((s, e));
+                        }
+                    }
+                    continue;
+                }
+            }
+            raw.push((a_start, a_end));
         }
-        raw.push((a_start, a_end));
     }
 
-    // 2. V1 clips with embedded audio
-    for clip in v1 {
-        if clip.volume <= 0.02 || clip.freeze_frame {
+    // 2. Unmuted V1 & V2+ video clips with embedded audio
+    let mut active_video_dialogue: Vec<&VideoClip> = Vec::new();
+    if !v1_muted {
+        active_video_dialogue.extend(v1.iter().copied());
+    }
+    for clip in &timeline.video_clips {
+        if clip.track >= 2 {
+            let track_muted = timeline
+                .track_states
+                .get(&format!("V{}", clip.track))
+                .map(|s| s.muted)
+                .unwrap_or(false);
+            if !track_muted {
+                active_video_dialogue.push(clip);
+            }
+        }
+    }
+
+    for clip in active_video_dialogue {
+        if clip.is_adjustment_layer || clip.volume <= 0.02 || clip.freeze_frame {
             continue;
         }
         let Some(asset) = asset_map.get(clip.asset_id.as_str()) else {
@@ -2264,5 +2301,45 @@ mod tests {
         let xml = fs::read_to_string(&xml_path).unwrap();
         assert!(xml.contains("<fcpxml version=\"1.9\">"));
         assert!(xml.contains("p01.heic"));
+    }
+
+    #[test]
+    fn loudnorm_filter_resamples_to_48khz_and_ducking_respects_track_mutes() {
+        let stats = LoudnormMeasuredStats {
+            input_i: -18.5,
+            input_tp: -2.0,
+            input_lra: 7.4,
+            input_thresh: -29.0,
+            target_offset: 0.35,
+        };
+        let af = build_two_pass_loudnorm_filter(&stats);
+        assert!(af.contains("linear=true"));
+        assert!(af.ends_with(",aresample=48000"));
+
+        let mut tl = Timeline::new("mute-test", 1920, 1080, 30);
+        tl.audio_clips.push(crate::schema::AudioClip {
+            id: "a1".into(),
+            asset_id: "vo".into(),
+            track: 1,
+            timeline_start: 1.0,
+            source_in: 0.0,
+            duration: 4.0,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+        let assets: HashMap<&str, &MediaAsset> = HashMap::new();
+        assert_eq!(collect_speech_duck_windows(&tl, &[], &assets).len(), 1);
+
+        tl.track_states.insert(
+            "A1".into(),
+            crate::schema::TrackState {
+                muted: true,
+                locked: false,
+            },
+        );
+        assert!(collect_speech_duck_windows(&tl, &[], &assets).is_empty());
     }
 }

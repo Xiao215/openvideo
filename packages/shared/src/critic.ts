@@ -1,4 +1,8 @@
-import { validateCustomCanvasSandbox } from "./canvasSandbox";
+import {
+  instrumentCustomCanvasCode,
+  SANDBOX_KEY_GUARD_PARAM,
+  SANDBOX_SHADOWED_GLOBALS,
+} from "./canvasSandbox";
 import { chatCompletionJson, type ChatContentPart } from "./openaiClient";
 import { assetById, timelineDuration } from "./diffUtils";
 import type {
@@ -575,23 +579,40 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
     const code = ov.render_code;
     const midT = Math.round((ov.timeline_start + ov.duration * 0.5) * 100) / 100;
 
-    // 0a. Static sandbox security guard — blocks DOM/network/Tauri/prototype escapes
-    const sandboxCheck = validateCustomCanvasSandbox(code);
+    // 0a. Static AST sandbox security & syntax guard — blocks DOM/network/Tauri/prototype escapes
+    const sandboxCheck = instrumentCustomCanvasCode(code);
     if (!sandboxCheck.ok) {
+      const isSyntaxErr = /^Syntax error/i.test(sandboxCheck.reason);
       issues.push({
         severity: "critical",
         timestamp_sec: midT,
         axis: "graphics_craft",
-        observation: `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") failed sandbox validation (${sandboxCheck.reason}) and will not execute.`,
-        fix_directive: `Rewrite ${ov.id} using pure Canvas2D drawing / fx.* helpers with no host globals or dynamic code evaluation, or use add_or_update_motion_template.`,
+        observation: isSyntaxErr
+          ? `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") has invalid JavaScript syntax (${sandboxCheck.reason}) and renders completely blank.`
+          : `Overlay ${ov.id} ("${ov.text || "custom_canvas"}") failed sandbox validation (${sandboxCheck.reason}) and will not execute.`,
+        fix_directive: isSyntaxErr
+          ? `Fix the syntax error in ${ov.id}'s render_code or replace it with a built-in MOGRT via add_or_update_motion_template.`
+          : `Rewrite ${ov.id} using valid pure Canvas2D drawing / fx.* helpers with no host globals or dynamic code evaluation, or use add_or_update_motion_template.`,
       });
       continue;
     }
 
-    // 0b. Deterministic JS syntax verification — catches broken/truncated custom_canvas code that would render blank!
+    // 0b. Deterministic strict-mode runtime signature check — exact parity with customCanvasRunner.ts!
     try {
       // eslint-disable-next-line @typescript-eslint/no-implied-eval
-      new Function("ctx", "w", "h", "t", "dur", "fx", "progress", code);
+      new Function(
+        "ctx",
+        "w",
+        "h",
+        "t",
+        "dur",
+        "p",
+        "accent",
+        "fx",
+        SANDBOX_KEY_GUARD_PARAM,
+        ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${sandboxCheck.code}`
+      );
     } catch (syntaxErr) {
       const errMsg = syntaxErr instanceof Error ? syntaxErr.message : String(syntaxErr);
       issues.push({
@@ -1177,7 +1198,7 @@ Return ONLY raw valid JSON (no markdown fences):
       { maxTokens: 3200, signal }
     );
   } catch (firstErr) {
-    if (signal?.aborted) throw firstErr;
+    if (signal?.aborted || !reviewVideoDataUrl) throw firstErr;
     // Graceful fallback: if video_url was attached and rejected, retry with contact sheet only
     raw = await chatCompletionJson<RawCritique>(
       criticCfg,
@@ -1289,7 +1310,7 @@ Return ONLY raw valid JSON (no markdown fences):
     subscores,
     summary:
       hasCriticalStatic
-        ? `${staticIssues[0]!.observation}`
+        ? `${sortedStatic[0]!.observation}`
         : typeof raw.summary === "string" && raw.summary.trim()
         ? raw.summary.trim()
         : `Visual Craft Score: ${adjustedOverall}/100.`,
