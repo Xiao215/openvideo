@@ -250,22 +250,60 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       sendJson(res, 403, { error: "Forbidden project path" }, req);
       return true;
     }
-    const safeDir = resolveRealPathSafe(rawDir);
+    const normalizedRawDir = path.resolve(rawDir);
+    try {
+      const dirStat = fs.lstatSync(normalizedRawDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        sendJson(res, 403, { error: "Only managed .vproj projects can be discarded" }, req);
+        return true;
+      }
+    } catch {
+      sendJson(res, 403, { error: "Only managed .vproj projects can be discarded" }, req);
+      return true;
+    }
+    const safeDir = resolveRealPathSafe(normalizedRawDir);
+    const managedRoot = resolveRealPathSafe(path.join(REPO_ROOT, "eval", "output"));
+    if (
+      path.dirname(safeDir) !== managedRoot ||
+      !path.basename(safeDir).endsWith(".vproj")
+    ) {
+      sendJson(res, 403, { error: "Only managed .vproj projects can be discarded" }, req);
+      return true;
+    }
+    const pfile = path.join(safeDir, "project.json");
+    try {
+      const pjStat = fs.lstatSync(pfile);
+      if (pjStat.isSymbolicLink() || !pjStat.isFile()) {
+        sendJson(res, 403, { error: "Only managed .vproj projects can be discarded" }, req);
+        return true;
+      }
+    } catch {
+      sendJson(res, 403, { error: "Only managed .vproj projects can be discarded" }, req);
+      return true;
+    }
     const discarded = await withProjectLock(safeDir, async () => {
-      const pfile = path.join(safeDir, "project.json");
-      if (!fs.existsSync(pfile)) return false;
       try {
+        const pjStat = fs.lstatSync(pfile);
+        if (pjStat.isSymbolicLink() || !pjStat.isFile()) return false;
         const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
-        const name = String(parsed?.name || "").trim();
-        if (name && name !== "Untitled Cut") return false;
-        if (Array.isArray(parsed?.assets) && parsed.assets.length > 0) return false;
-        if (parsed?.story_plan) return false;
-        if (parsed?.pending_diff && Array.isArray(parsed.pending_diff.hunks) && parsed.pending_diff.hunks.length > 0) {
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          typeof parsed.version !== "number" ||
+          !parsed.branches ||
+          typeof parsed.branches !== "object" ||
+          Array.isArray(parsed.branches)
+        ) {
           return false;
         }
-        const branches = parsed?.branches && typeof parsed.branches === "object"
-          ? Object.values(parsed.branches)
-          : [];
+        const name = String(parsed.name || "").trim();
+        if (name && name !== "Untitled Cut") return false;
+        if (Array.isArray(parsed.assets) && parsed.assets.length > 0) return false;
+        if (parsed.story_plan) return false;
+        if (parsed.pending_diff && Array.isArray(parsed.pending_diff.hunks) && parsed.pending_diff.hunks.length > 0) {
+          return false;
+        }
+        const branches = Object.values(parsed.branches);
         for (const tl of branches) {
           if (!tl || typeof tl !== "object") continue;
           if (Array.isArray(tl.video_clips) && tl.video_clips.length > 0) return false;

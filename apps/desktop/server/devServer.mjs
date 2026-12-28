@@ -999,7 +999,10 @@ function listAvailableProjects() {
         const reviewFramesDir = path.join(pdir, "review_frames");
         let reviewDirMtimeMs = 0;
         try {
-          reviewDirMtimeMs = fs.statSync(reviewFramesDir).mtimeMs;
+          const rst = fs.lstatSync(reviewFramesDir);
+          if (!rst.isSymbolicLink() && rst.isDirectory()) {
+            reviewDirMtimeMs = rst.mtimeMs;
+          }
         } catch {
           reviewDirMtimeMs = 0;
         }
@@ -1063,19 +1066,28 @@ function listAvailableProjects() {
         // frame from review_frames/ if present (preferring frame _1 over _0 fade-in).
         if (!thumbPath && overlays.length > 0 && reviewDirMtimeMs > 0) {
           try {
-            const frames = fs
-              .readdirSync(reviewFramesDir)
-              .filter((f) => /\.(?:jpe?g|png)$/i.test(f))
-              .map((f) => {
-                const full = path.join(reviewFramesDir, f);
-                const fst = fs.statSync(full);
-                return fst.isFile() && fst.size > 0 ? { name: f, full, mtimeMs: fst.mtimeMs } : null;
-              })
-              .filter(Boolean)
-              .sort((a, b) => b.mtimeMs - a.mtimeMs);
-            if (frames.length > 0) {
-              const midFrame = frames.find((f) => /_[12]\.(?:jpe?g|png)$/i.test(f.name));
-              thumbPath = (midFrame || frames[0]).full;
+            const rst = fs.lstatSync(reviewFramesDir);
+            if (!rst.isSymbolicLink() && rst.isDirectory()) {
+              const frames = fs
+                .readdirSync(reviewFramesDir)
+                .filter((f) => /\.(?:jpe?g|png)$/i.test(f))
+                .map((f) => {
+                  try {
+                    const full = path.join(reviewFramesDir, f);
+                    const fst = fs.lstatSync(full);
+                    return !fst.isSymbolicLink() && fst.isFile() && fst.size > 0
+                      ? { name: f, full, mtimeMs: fst.mtimeMs }
+                      : null;
+                  } catch {
+                    return null;
+                  }
+                })
+                .filter(Boolean)
+                .sort((a, b) => b.mtimeMs - a.mtimeMs);
+              if (frames.length > 0) {
+                const midFrame = frames.find((f) => /_[12]\.(?:jpe?g|png)$/i.test(f.name));
+                thumbPath = (midFrame || frames[0]).full;
+              }
             }
           } catch {
             // ignore review_frames read errors

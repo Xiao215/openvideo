@@ -2407,60 +2407,225 @@ describe("Security & Reliability Backend Suite", () => {
     }
   });
 
-  it("POST /api/project/discard-if-empty removes untouched empty drafts and preserves non-empty projects", async () => {
-    const emptyProjDir = path.join(tmpRoot, `empty_draft_${Date.now()}.vproj`);
-    fs.mkdirSync(path.join(emptyProjDir, "uploads"), { recursive: true });
-    writeJsonAtomic(path.join(emptyProjDir, "project.json"), {
-      version: 1,
-      id: "proj_empty",
-      name: "Untitled Cut",
-      root_dir: path.join(emptyProjDir, "uploads"),
-      project_dir: emptyProjDir,
-      assets: [],
-      branches: {
-        main: {
-          id: "tl-main",
-          name: "main",
-          width: 1920,
-          height: 1080,
-          fps: 30,
-          video_clips: [],
-          audio_clips: [],
-          overlays: [],
-          markers: [],
+  it("POST /api/project/discard-if-empty removes untouched managed empty drafts and rejects unsafe targets", async () => {
+    const postDiscard = (projectDir: string) =>
+      rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/project/discard-if-empty",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
         },
-      },
-      active_branch: "main",
-      story_plan: null,
-      pending_diff: null,
-    });
-    const discardEmpty = await rawHttpRequest({
-      port,
-      method: "POST",
-      reqPath: "/api/project/discard-if-empty",
-      headers: {
-        Host: `127.0.0.1:${port}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ projectDir: emptyProjDir }),
-    });
-    expect(discardEmpty.status).toBe(200);
-    expect(JSON.parse(discardEmpty.body.toString("utf8")).discarded).toBe(true);
-    expect(fs.existsSync(emptyProjDir)).toBe(false);
+        body: JSON.stringify({ projectDir }),
+      });
 
-    // Non-empty project (custom name "Security Test") must NEVER be discarded
-    const keepNamed = await rawHttpRequest({
-      port,
-      method: "POST",
-      reqPath: "/api/project/discard-if-empty",
-      headers: {
-        Host: `127.0.0.1:${port}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ projectDir: sampleProjectDir }),
-    });
-    expect(keepNamed.status).toBe(200);
-    expect(JSON.parse(keepNamed.body.toString("utf8")).discarded).toBe(false);
-    expect(fs.existsSync(sampleProjectDir)).toBe(true);
+    const createManaged = async (name: string) => {
+      const res = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/project/create-blank",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name }),
+      });
+      expect(res.status).toBe(200);
+      return JSON.parse(res.body.toString("utf8")).project_dir as string;
+    };
+
+    const cleanupPaths: string[] = [];
+    try {
+      // 1. Legitimate untouched empty draft under managed eval/output IS discarded
+      const managedEmptyDir = await createManaged("Untitled Cut");
+      cleanupPaths.push(managedEmptyDir);
+      const managedRoot = path.dirname(managedEmptyDir);
+
+      const discardEmpty = await postDiscard(managedEmptyDir);
+      expect(discardEmpty.status).toBe(200);
+      expect(JSON.parse(discardEmpty.body.toString("utf8")).discarded).toBe(true);
+      expect(fs.existsSync(managedEmptyDir)).toBe(false);
+
+      // 2. Non-empty managed project (custom name) must NEVER be discarded
+      const managedNamedDir = await createManaged("Security Test Named");
+      cleanupPaths.push(managedNamedDir);
+      const keepNamed = await postDiscard(managedNamedDir);
+      expect(keepNamed.status).toBe(200);
+      expect(JSON.parse(keepNamed.body.toString("utf8")).discarded).toBe(false);
+      expect(fs.existsSync(managedNamedDir)).toBe(true);
+
+      // 3. Unmanaged / outside-root .vproj directory must be rejected (403) and NEVER deleted
+      const outsideEmptyDir = path.join(tmpRoot, `outside_empty_${Date.now()}.vproj`);
+      fs.mkdirSync(path.join(outsideEmptyDir, "uploads"), { recursive: true });
+      writeJsonAtomic(path.join(outsideEmptyDir, "project.json"), {
+        version: 1,
+        id: "proj_outside_empty",
+        name: "Untitled Cut",
+        root_dir: path.join(outsideEmptyDir, "uploads"),
+        project_dir: outsideEmptyDir,
+        assets: [],
+        branches: {
+          main: {
+            id: "tl-main",
+            name: "main",
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            video_clips: [],
+            audio_clips: [],
+            overlays: [],
+            markers: [],
+          },
+        },
+        active_branch: "main",
+        story_plan: null,
+        pending_diff: null,
+      });
+      const outsideRes = await postDiscard(outsideEmptyDir);
+      expect(outsideRes.status).toBe(403);
+      expect(fs.existsSync(outsideEmptyDir)).toBe(true);
+
+      // 4. Non-.vproj directory inside managedRoot must be rejected (403) and NEVER deleted
+      const nonVprojDir = path.join(managedRoot, `not_vproj_${Date.now()}`);
+      cleanupPaths.push(nonVprojDir);
+      fs.mkdirSync(nonVprojDir, { recursive: true });
+      writeJsonAtomic(path.join(nonVprojDir, "project.json"), {
+        version: 1,
+        id: "proj_non_vproj",
+        name: "Untitled Cut",
+        root_dir: nonVprojDir,
+        project_dir: nonVprojDir,
+        assets: [],
+        branches: { main: { id: "tl-main", name: "main", video_clips: [], audio_clips: [], overlays: [], markers: [] } },
+        active_branch: "main",
+      });
+      const nonVprojRes = await postDiscard(nonVprojDir);
+      expect(nonVprojRes.status).toBe(403);
+      expect(fs.existsSync(nonVprojDir)).toBe(true);
+
+      // 5. Symlinked .vproj directory inside managedRoot (with or without trailing slash) must be rejected (403)
+      const symProjectDir = path.join(managedRoot, `sym_empty_${Date.now()}.vproj`);
+      cleanupPaths.push(symProjectDir);
+      fs.symlinkSync(outsideEmptyDir, symProjectDir);
+      const symRes = await postDiscard(symProjectDir);
+      expect(symRes.status).toBe(403);
+      const symTrailingSlashRes = await postDiscard(`${symProjectDir}/`);
+      expect(symTrailingSlashRes.status).toBe(403);
+      expect(fs.existsSync(outsideEmptyDir)).toBe(true);
+      expect(fs.lstatSync(symProjectDir).isSymbolicLink()).toBe(true);
+
+      // 6. Managed .vproj with symlinked project.json must be rejected (403) and NEVER deleted
+      const symPjDir = path.join(managedRoot, `sym_pj_${Date.now()}.vproj`);
+      cleanupPaths.push(symPjDir);
+      fs.mkdirSync(symPjDir, { recursive: true });
+      fs.symlinkSync(path.join(outsideEmptyDir, "project.json"), path.join(symPjDir, "project.json"));
+      const symPjRes = await postDiscard(symPjDir);
+      expect(symPjRes.status).toBe(403);
+      expect(fs.existsSync(symPjDir)).toBe(true);
+
+      // 7. Managed .vproj with arbitrary `{}` project.json must NEVER be treated as an empty draft
+      const arbitraryJsonDir = path.join(managedRoot, `arbitrary_json_${Date.now()}.vproj`);
+      cleanupPaths.push(arbitraryJsonDir);
+      fs.mkdirSync(arbitraryJsonDir, { recursive: true });
+      fs.writeFileSync(path.join(arbitraryJsonDir, "project.json"), "{}", "utf8");
+      const arbitraryRes = await postDiscard(arbitraryJsonDir);
+      expect(arbitraryRes.status).toBe(200);
+      expect(JSON.parse(arbitraryRes.body.toString("utf8")).discarded).toBe(false);
+      expect(fs.existsSync(arbitraryJsonDir)).toBe(true);
+    } finally {
+      for (const p of cleanupPaths) {
+        try {
+          if (fs.lstatSync(p).isSymbolicLink()) fs.unlinkSync(p);
+          else fs.rmSync(p, { recursive: true, force: true });
+        } catch {
+          // already removed
+        }
+      }
+    }
+  });
+
+  it("listAvailableProjects ignores symlinked review_frames/ and symlinked/dangling frame entries without aborting valid frames", async () => {
+    const outsideFramesDir = path.join(tmpRoot, `outside_review_frames_${Date.now()}`);
+    fs.mkdirSync(outsideFramesDir, { recursive: true });
+    const outsideFrame = path.join(outsideFramesDir, "rv_outside_1.jpg");
+    fs.writeFileSync(outsideFrame, "outside-frame-bytes", "utf8");
+
+    const createdDirs: string[] = [];
+    const createMotionProj = async (name: string) => {
+      const res = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/project/create-blank",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name }),
+      });
+      expect(res.status).toBe(200);
+      const proj = JSON.parse(res.body.toString("utf8"));
+      createdDirs.push(proj.project_dir);
+      proj.branches.main.overlays.push({
+        id: "ov01",
+        kind: "title",
+        text: "Motion Card",
+        timeline_start: 0,
+        duration: 5,
+      });
+      writeJsonAtomic(path.join(proj.project_dir, "project.json"), proj);
+      return proj.project_dir as string;
+    };
+
+    try {
+      // 1. Symlinked review_frames/ directory must be ignored
+      const symReviewDirProj = await createMotionProj("Sym Review Dir");
+      fs.symlinkSync(outsideFramesDir, path.join(symReviewDirProj, "review_frames"));
+
+      // 2. Real review_frames/ with symlinked frame + dangling symlink + valid regular frame
+      const mixedReviewProj = await createMotionProj("Mixed Review Frames");
+      const mixedReviewDir = path.join(mixedReviewProj, "review_frames");
+      fs.mkdirSync(mixedReviewDir, { recursive: true });
+      fs.symlinkSync(outsideFrame, path.join(mixedReviewDir, "rv_sym_1.jpg"));
+      fs.symlinkSync(path.join(outsideFramesDir, "nonexistent.jpg"), path.join(mixedReviewDir, "rv_dangling_2.jpg"));
+      const validFramePath = path.join(mixedReviewDir, "rv_valid_0.jpg");
+      fs.writeFileSync(validFramePath, "valid-frame-bytes", "utf8");
+
+      // 3. Real review_frames/ containing only symlinked + dangling entries
+      const onlySymReviewProj = await createMotionProj("Only Sym Review Frames");
+      const onlySymReviewDir = path.join(onlySymReviewProj, "review_frames");
+      fs.mkdirSync(onlySymReviewDir, { recursive: true });
+      fs.symlinkSync(outsideFrame, path.join(onlySymReviewDir, "rv_sym_1.jpg"));
+      fs.symlinkSync(path.join(outsideFramesDir, "missing.jpg"), path.join(onlySymReviewDir, "rv_dangling_2.jpg"));
+
+      const healthRes = await rawHttpRequest({
+        port,
+        method: "GET",
+        reqPath: "/api/health",
+        headers: { Host: `127.0.0.1:${port}` },
+      });
+      expect(healthRes.status).toBe(200);
+      const projects = JSON.parse(healthRes.body.toString("utf8")).projects as Array<{
+        projectDir: string;
+        thumbPath: string | null;
+      }>;
+
+      const symDirEntry = projects.find((p) => p.projectDir === symReviewDirProj);
+      const mixedEntry = projects.find((p) => p.projectDir === mixedReviewProj);
+      const onlySymEntry = projects.find((p) => p.projectDir === onlySymReviewProj);
+
+      expect(symDirEntry).toBeTruthy();
+      expect(symDirEntry?.thumbPath).toBeNull();
+
+      expect(mixedEntry).toBeTruthy();
+      expect(mixedEntry?.thumbPath).toBe(validFramePath);
+
+      expect(onlySymEntry).toBeTruthy();
+      expect(onlySymEntry?.thumbPath).toBeNull();
+    } finally {
+      for (const dir of createdDirs) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });

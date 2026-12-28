@@ -336,7 +336,11 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
             // frame from review_frames/ if present (preferring frame _1/_2 over _0 fade-in).
             if thumb_path.is_none() && overlay_count > 0 {
                 let review_dir = pdir.join("review_frames");
-                if let Ok(rd) = fs::read_dir(&review_dir) {
+                let review_entries = fs::symlink_metadata(&review_dir)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .and_then(|_| fs::read_dir(&review_dir).ok());
+                if let Some(rd) = review_entries {
                     let mut frames: Vec<(String, PathBuf, u128)> = rd
                         .flatten()
                         .filter_map(|ent| {
@@ -349,8 +353,11 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                             {
                                 return None;
                             }
-                            let meta = fs::metadata(&path).ok()?;
-                            if !meta.is_file() || meta.len() == 0 {
+                            let meta = fs::symlink_metadata(&path).ok()?;
+                            if meta.file_type().is_symlink()
+                                || !meta.is_file()
+                                || meta.len() == 0
+                            {
                                 return None;
                             }
                             let mtime = meta
@@ -2267,9 +2274,42 @@ async fn save_project_poster(project_dir: String, data_url: String) -> Result<St
         .map_err(|e| format!("Save project poster task failed: {e}"))?
 }
 
-fn discard_empty_project_blocking(project_dir: String) -> Result<bool, String> {
-    let safe_dir = validate_safe_project_dir(&project_dir, true)?;
-    let Ok(proj) = load_project(&safe_dir) else {
+fn discard_empty_project_blocking(root: PathBuf, project_dir: String) -> Result<bool, String> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Missing project directory".to_string());
+    }
+    if has_path_traversal(trimmed) {
+        return Err("Path traversal ('..') is not allowed in project directory".to_string());
+    }
+    let raw_path: PathBuf = Path::new(trimmed).components().collect();
+    let dir_meta = fs::symlink_metadata(&raw_path)
+        .map_err(|e| format!("Invalid project directory: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("Only managed .vproj projects can be discarded".to_string());
+    }
+    let canon_root = fs::canonicalize(&root)
+        .map_err(|e| format!("Invalid projects root: {e}"))?;
+    let target = fs::canonicalize(&raw_path)
+        .map_err(|e| format!("Invalid project directory: {e}"))?;
+    if is_blocked_sensitive_path(&target) {
+        return Err("Access to sensitive directory is blocked".to_string());
+    }
+    let is_vproj = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".vproj"))
+        .unwrap_or(false);
+    if target.parent() != Some(canon_root.as_path()) || !is_vproj {
+        return Err("Only managed .vproj projects can be discarded".to_string());
+    }
+    let pfile = target.join("project.json");
+    let pfile_meta = fs::symlink_metadata(&pfile)
+        .map_err(|_| "Only managed .vproj projects can be discarded".to_string())?;
+    if pfile_meta.file_type().is_symlink() || !pfile_meta.is_file() {
+        return Err("Only managed .vproj projects can be discarded".to_string());
+    }
+    let Ok(proj) = load_project(&target) else {
         return Ok(false);
     };
     let name = proj.name.trim();
@@ -2296,26 +2336,27 @@ fn discard_empty_project_blocking(project_dir: String) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    let chat_path = safe_dir.join("chat_history.json");
+    let chat_path = target.join("chat_history.json");
     if let Some(chat) = read_json_optional(&chat_path) {
         if chat.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
             return Ok(false);
         }
     }
-    let mem_path = safe_dir.join("OPENVIDEO.md");
+    let mem_path = target.join("OPENVIDEO.md");
     if let Ok(mem) = fs::read_to_string(&mem_path) {
         if !mem.trim().is_empty() {
             return Ok(false);
         }
     }
-    fs::remove_dir_all(&safe_dir)
-        .map_err(|e| format!("Failed removing empty project {}: {e}", safe_dir.display()))?;
+    fs::remove_dir_all(&target)
+        .map_err(|e| format!("Failed removing empty project {}: {e}", target.display()))?;
     Ok(true)
 }
 
 #[tauri::command]
-async fn discard_empty_project(project_dir: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || discard_empty_project_blocking(project_dir))
+async fn discard_empty_project(app: tauri::AppHandle, project_dir: String) -> Result<bool, String> {
+    let root = projects_root_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || discard_empty_project_blocking(root, project_dir))
         .await
         .map_err(|e| format!("Discard empty project task failed: {e}"))?
 }
@@ -6299,7 +6340,11 @@ mod tests {
         assert_eq!(after[0].overlay_count, 1);
 
         // Non-empty project must NOT be discarded by discard_empty_project_blocking
-        assert!(!discard_empty_project_blocking(pdir.to_string_lossy().to_string()).unwrap());
+        assert!(!discard_empty_project_blocking(
+            base.clone(),
+            pdir.to_string_lossy().to_string(),
+        )
+        .unwrap());
         assert!(pdir.exists());
 
         // Untouched blank "Untitled Cut" project MUST be discarded
@@ -6311,8 +6356,218 @@ mod tests {
             empty_dir.to_string_lossy().to_string(),
         );
         save_project(&blank_proj).unwrap();
-        assert!(discard_empty_project_blocking(empty_dir.to_string_lossy().to_string()).unwrap());
+        assert!(discard_empty_project_blocking(
+            base.clone(),
+            empty_dir.to_string_lossy().to_string(),
+        )
+        .unwrap());
         assert!(!empty_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discard_empty_project_enforces_managed_vproj_boundary() {
+        let test_root =
+            std::env::temp_dir().join(format!("ov_discard_sec_test_{}", now_millis()));
+        let managed_root = test_root.join("managed");
+        let outside_root = test_root.join("outside");
+        fs::create_dir_all(&managed_root).unwrap();
+        fs::create_dir_all(&outside_root).unwrap();
+
+        let make_blank_project = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            let proj = Project::new(
+                "Untitled Cut".to_string(),
+                dir.to_string_lossy().to_string(),
+                dir.to_string_lossy().to_string(),
+            );
+            save_project(&proj).unwrap();
+        };
+
+        // 1. Outside-root .vproj directory must be rejected and preserved
+        let outside_vproj = outside_root.join("outside_empty.vproj");
+        make_blank_project(&outside_vproj);
+        assert!(discard_empty_project_blocking(
+            managed_root.clone(),
+            outside_vproj.to_string_lossy().to_string(),
+        )
+        .is_err());
+        assert!(outside_vproj.exists());
+
+        // 2. Non-.vproj directory inside managed root must be rejected and preserved
+        let non_vproj = managed_root.join("not_a_vproj");
+        make_blank_project(&non_vproj);
+        assert!(discard_empty_project_blocking(
+            managed_root.clone(),
+            non_vproj.to_string_lossy().to_string(),
+        )
+        .is_err());
+        assert!(non_vproj.exists());
+
+        // 3. Nested .vproj inside managed root must be rejected and preserved
+        let nested_vproj = managed_root.join("nested").join("deep_empty.vproj");
+        make_blank_project(&nested_vproj);
+        assert!(discard_empty_project_blocking(
+            managed_root.clone(),
+            nested_vproj.to_string_lossy().to_string(),
+        )
+        .is_err());
+        assert!(nested_vproj.exists());
+
+        // 4. Managed .vproj with arbitrary `{}` project.json must NOT be deleted
+        let arbitrary_json_dir = managed_root.join("arbitrary_json.vproj");
+        fs::create_dir_all(&arbitrary_json_dir).unwrap();
+        fs::write(arbitrary_json_dir.join("project.json"), "{}").unwrap();
+        assert!(!discard_empty_project_blocking(
+            managed_root.clone(),
+            arbitrary_json_dir.to_string_lossy().to_string(),
+        )
+        .unwrap());
+        assert!(arbitrary_json_dir.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 5. Symlinked .vproj directory inside managed root (pointing outside or inside) must be rejected
+            let sym_to_outside = managed_root.join("sym_outside.vproj");
+            symlink(&outside_vproj, &sym_to_outside).unwrap();
+            assert!(discard_empty_project_blocking(
+                managed_root.clone(),
+                sym_to_outside.to_string_lossy().to_string(),
+            )
+            .is_err());
+            assert!(discard_empty_project_blocking(
+                managed_root.clone(),
+                format!("{}/", sym_to_outside.to_string_lossy()),
+            )
+            .is_err());
+            assert!(outside_vproj.exists());
+            assert!(fs::symlink_metadata(&sym_to_outside).is_ok());
+
+            let real_inside = managed_root.join("real_inside.vproj");
+            make_blank_project(&real_inside);
+            let sym_to_inside = managed_root.join("sym_inside.vproj");
+            symlink(&real_inside, &sym_to_inside).unwrap();
+            assert!(discard_empty_project_blocking(
+                managed_root.clone(),
+                sym_to_inside.to_string_lossy().to_string(),
+            )
+            .is_err());
+            assert!(real_inside.exists());
+
+            // 6. Managed .vproj with symlinked project.json must be rejected
+            let sym_pj_dir = managed_root.join("sym_pj.vproj");
+            fs::create_dir_all(&sym_pj_dir).unwrap();
+            symlink(outside_vproj.join("project.json"), sym_pj_dir.join("project.json")).unwrap();
+            assert!(discard_empty_project_blocking(
+                managed_root.clone(),
+                sym_pj_dir.to_string_lossy().to_string(),
+            )
+            .is_err());
+            assert!(sym_pj_dir.exists());
+        }
+
+        // 7. Legitimate empty managed .vproj is discarded
+        let legit_empty = managed_root.join("legit_empty.vproj");
+        make_blank_project(&legit_empty);
+        assert!(discard_empty_project_blocking(
+            managed_root.clone(),
+            legit_empty.to_string_lossy().to_string(),
+        )
+        .unwrap());
+        assert!(!legit_empty.exists());
+
+        let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_projects_in_ignores_symlinked_and_dangling_review_frames() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("ov_review_sym_test_{}", now_millis()));
+        let outside_dir = base.join("outside_frames");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_frame = outside_dir.join("rv_outside_1.jpg");
+        fs::write(&outside_frame, b"outside-frame-bytes").unwrap();
+
+        let make_motion_project = |dir_name: &str, title: &str| -> PathBuf {
+            let pdir = base.join(dir_name);
+            fs::create_dir_all(&pdir).unwrap();
+            let mut proj = Project::new(
+                title.to_string(),
+                pdir.to_string_lossy().to_string(),
+                pdir.to_string_lossy().to_string(),
+            );
+            if let Some(tl) = proj.branches.get_mut("main") {
+                let ov: video_core::schema::OverlayClip = serde_json::from_value(serde_json::json!({
+                    "id": "ov01",
+                    "kind": "title",
+                    "text": "Motion Title",
+                    "timeline_start": 0.0,
+                    "duration": 5.0
+                }))
+                .unwrap();
+                tl.overlays.push(ov);
+            }
+            save_project(&proj).unwrap();
+            pdir
+        };
+
+        // 1. Project whose review_frames/ is itself a symlink
+        let sym_dir_proj = make_motion_project("sym_review_dir.vproj", "Sym Review Dir");
+        symlink(&outside_dir, sym_dir_proj.join("review_frames")).unwrap();
+
+        // 2. Project whose review_frames/ mixes symlinked, dangling-symlinked, and valid regular frames
+        let mixed_proj = make_motion_project("mixed_review.vproj", "Mixed Review");
+        let mixed_review_dir = mixed_proj.join("review_frames");
+        fs::create_dir_all(&mixed_review_dir).unwrap();
+        symlink(&outside_frame, mixed_review_dir.join("rv_sym_1.jpg")).unwrap();
+        symlink(
+            outside_dir.join("does_not_exist.jpg"),
+            mixed_review_dir.join("rv_dangling_2.jpg"),
+        )
+        .unwrap();
+        let valid_frame = mixed_review_dir.join("rv_valid_0.jpg");
+        fs::write(&valid_frame, b"valid-frame-bytes").unwrap();
+
+        // 3. Project whose review_frames/ contains only symlinked/dangling frames
+        let only_sym_proj = make_motion_project("only_sym_review.vproj", "Only Sym Review");
+        let only_sym_dir = only_sym_proj.join("review_frames");
+        fs::create_dir_all(&only_sym_dir).unwrap();
+        symlink(&outside_frame, only_sym_dir.join("rv_sym_1.jpg")).unwrap();
+        symlink(
+            outside_dir.join("missing.jpg"),
+            only_sym_dir.join("rv_dangling_2.jpg"),
+        )
+        .unwrap();
+
+        let listed = list_projects_in(&base);
+        let find_by_name = |name: &str| {
+            listed
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing project {name}"))
+        };
+
+        assert!(
+            find_by_name("Sym Review Dir").thumb_path.is_none(),
+            "symlinked review_frames dir must be ignored"
+        );
+        assert_eq!(
+            find_by_name("Mixed Review")
+                .thumb_path
+                .as_deref()
+                .and_then(|p| fs::canonicalize(p).ok()),
+            fs::canonicalize(&valid_frame).ok(),
+            "valid frame must still be picked despite symlinked and dangling entries"
+        );
+        assert!(
+            find_by_name("Only Sym Review").thumb_path.is_none(),
+            "symlinked and dangling review_frames entries must never be returned"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
