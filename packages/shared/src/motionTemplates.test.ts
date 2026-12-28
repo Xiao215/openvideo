@@ -200,4 +200,50 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     expect(mat.overlays.length).toBe(2);
     expect(mat.overlays.some((o) => o.template_id === "svg_draw_on")).toBe(true);
   });
+
+  it("normalizes common AI prop aliases and never leaks English defaults or 'undefined'", () => {
+    const pf = compileMotionTemplateToCode("process_flow", {
+      title: "动效设计流程",
+      steps: [{ label: "分镜" }, { name: "动画" }, "输出"],
+    });
+    expect(pf).toContain('"title":"分镜"');
+    expect(pf).toContain('"title":"动画"');
+    expect(pf).toContain('"title":"输出"');
+    expect(pf).not.toContain("undefined");
+
+    const bg = compileMotionTemplateToCode("bento_grid", {
+      cards: [
+        { label: "关键帧", value: "60fps" },
+        { name: "缓动曲线", stat: "Bezier", desc: "平滑运动" },
+      ],
+    });
+    expect(bg).toContain('"title":"关键帧"');
+    expect(bg).toContain('"metric":"60fps"');
+    expect(bg).toContain('"title":"缓动曲线"');
+    expect(bg).toContain('"subtitle":"平滑运动"');
+    expect(bg).not.toContain("undefined");
+
+    const cb = compileMotionTemplateToCode("comparison_bars", {
+      title: "动效让信息更易读",
+      items: [{ title: "静态图表", value: 42, unit: "%" }],
+    });
+    expect(cb).toContain('"label":"静态图表"');
+    expect(cb).not.toContain("Year-over-year growth");
+
+    const kt = compileMotionTemplateToCode("kinetic_title", {
+      title: "MOTION DESIGN",
+      subtitle: "节奏 · 缓动 · 质感",
+    });
+    expect(kt).toContain("MOTION DESIGN");
+    expect(kt).toContain("节奏 · 缓动 · 质感");
+    expect(kt).not.toContain("BUILT FOR CREATORS");
+    expect(kt).not.toContain("ZERO COMPROMISE");
+
+    const cc = compileMotionTemplateToCode("chapter_card", {
+      num: "01",
+      title: "节奏与缓动",
+    });
+    expect(cc).toContain("节奏与缓动");
+    expect(cc).not.toContain("ACT ONE");
+  });
 });

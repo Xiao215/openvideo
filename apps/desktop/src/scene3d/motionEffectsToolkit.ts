@@ -978,39 +978,47 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       let cursorY = cy + pad;
       const textMaxW = Math.max(80 * s, cellW - pad * 2);
 
-      if (card.badge) {
+      const cardAny = card as unknown as Record<string, unknown>;
+      const cardBadge = String(card.badge ?? cardAny.tag ?? cardAny.eyebrow ?? "").trim();
+      const cardMetric = String(card.metric ?? cardAny.value ?? cardAny.stat ?? "").trim();
+      const cardTitle = String(card.title ?? cardAny.label ?? cardAny.name ?? cardAny.heading ?? "").trim();
+      const cardSubtitle = String(card.subtitle ?? cardAny.subtext ?? cardAny.desc ?? cardAny.description ?? "").trim();
+
+      if (cardBadge) {
         ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
-        const bw = Math.min(textMaxW, ctx.measureText(card.badge).width + 24 * s);
+        const bw = Math.min(textMaxW, ctx.measureText(cardBadge).width + 24 * s);
         drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 32 * s, 14 * s);
         ctx.fillStyle = `${cardAccent}26`;
         ctx.fill();
         ctx.fillStyle = cardAccent;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(card.badge, cx + pad + 12 * s, cursorY + 16 * s, bw - 20 * s);
+        ctx.fillText(cardBadge, cx + pad + 12 * s, cursorY + 16 * s, bw - 20 * s);
         cursorY += 50 * s;
       }
 
-      if (card.metric) {
+      if (cardMetric) {
         ctx.font = `800 ${Math.round(54 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = card.highlight ? cardAccent : isLight ? "#0f172a" : "#ffffff";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
-        ctx.fillText(card.metric, cx + pad, cursorY, textMaxW);
+        ctx.fillText(cardMetric, cx + pad, cursorY, textMaxW);
         cursorY += 74 * s;
       }
 
-      ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
-      ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(card.title, cx + pad, cursorY, textMaxW);
-      cursorY += 46 * s;
+      if (cardTitle) {
+        ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(cardTitle, cx + pad, cursorY, textMaxW);
+        cursorY += 46 * s;
+      }
 
-      if (card.subtitle) {
+      if (cardSubtitle) {
         ctx.font = `500 ${Math.round(24 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isLight ? "#475569" : "#cbd5e1";
-        ctx.fillText(card.subtitle, cx + pad, cursorY, textMaxW);
+        ctx.fillText(cardSubtitle, cx + pad, cursorY, textMaxW);
       }
       ctx.restore();
     });
@@ -1024,7 +1032,15 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
 
     ctx.save();
     let curY = y;
-    lines.forEach((line, idx) => {
+    lines.forEach((rawLine, idx) => {
+      const line =
+        typeof rawLine === "string"
+          ? { text: rawLine }
+          : (rawLine as typeof lines[number] | null | undefined) ?? { text: "" };
+      const lineText = String(
+        line.text ?? (line as unknown as Record<string, unknown>).title ?? (line as unknown as Record<string, unknown>).label ?? ""
+      );
+      if (!lineText) return;
       const delay = line.delay ?? idx * 0.18;
       const lp = easeOut(stage(t, delay, 0.55));
       const size = Math.round((line.size ?? (idx === 0 ? 64 : 36)) * s);
@@ -1044,11 +1060,11 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         const ty = curY + (1 - lp) * (boxH * 0.95);
 
         // Optional highlighter pen sweep behind a keyword
-        if (line.highlightWord && line.text.includes(line.highlightWord)) {
+        if (line.highlightWord && lineText.includes(line.highlightWord)) {
           const hp = easeOut(stage(t, delay + 0.28, 0.42));
           if (hp > 0.01) {
-            const fullW = ctx.measureText(line.text).width;
-            const beforeStr = line.text.slice(0, line.text.indexOf(line.highlightWord));
+            const fullW = ctx.measureText(lineText).width;
+            const beforeStr = lineText.slice(0, lineText.indexOf(line.highlightWord));
             const beforeW = ctx.measureText(beforeStr).width;
             const wordW = ctx.measureText(line.highlightWord).width;
             const startX =
@@ -1070,7 +1086,7 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         ctx.shadowColor = "rgba(0,0,0,0.45)";
         ctx.shadowBlur = 16 * s;
         ctx.fillStyle = line.color || "#ffffff";
-        ctx.fillText(line.text, x, ty);
+        ctx.fillText(lineText, x, ty);
         ctx.restore();
       }
       curY += boxH + gap;

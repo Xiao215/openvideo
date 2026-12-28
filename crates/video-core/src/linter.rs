@@ -9,11 +9,11 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
         assets.iter().map(|a| (a.id.as_str(), a)).collect();
     let mut issues: Vec<LintIssue> = Vec::new();
 
-    if timeline.video_clips.is_empty() {
+    if timeline.video_clips.is_empty() && timeline.overlays.is_empty() {
         issues.push(LintIssue {
             code: "EMPTY_TIMELINE".to_string(),
             severity: LintSeverity::Error,
-            message: "Timeline has no video or photo clips.".to_string(),
+            message: "Timeline has no video clips or overlays.".to_string(),
             time: Some(0.0),
             clip_id: None,
             auto_fixable: false,

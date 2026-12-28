@@ -662,7 +662,8 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             accent_color: { type: "string" },
             props: {
               type: "object",
-              description: "Template properties (e.g. {num, title, eyebrow, accentColor} for chapter_card; {title, items:[{label,value,unit,highlight}]} for comparison_bars; {title, lat, lon, zoom, mapStyle, points} for map_route; {label, sublabel, strokeColor, paths} for svg_draw_on).",
+              description:
+                "Exact template properties by template_id: chapter_card={num, title, eyebrow, subtitle?, accentColor?, backdropDim?, showRadar?}; diagonal_split={leftTitle, leftEyebrow?, leftSubtitle?, leftAssetId?, rightTitle, rightEyebrow?, rightSubtitle?, rightAssetId?, centerBadge?, angleDeg?}; comparison_bars={title, subtitle?, source?, backdropDim?, items:[{label, value, unit?, sublabel?, highlight?}]}; process_flow={title, subtitle?, backdropDim?, steps:[{num?, title, subtitle?, connector?, highlight?}]}; map_route={title, lat, lon, zoom, mapStyle, accentColor?, theme?, points:[{x, y, label}]}; bento_grid={cols?, theme?, cards:[{badge?, metric?, title, subtitle?, accent?, highlight?}]}; browser_window={title, url, assetId?, badge?, theme?, accentColor?}; terminal_card={title, lines:string[], accentColor?, charsPerSec?}; photo_stack={showTape?, cards:[{assetId, title?, caption?, angleDeg?}]}; kinetic_title={headline, subline?, highlightWord?, accentColor?, align?}; svg_draw_on={label, sublabel?, strokeColor?, strokeWidth?, fillResolve?, backdropDim?, paths:string[]}.",
             },
             ops: {
               type: "array",

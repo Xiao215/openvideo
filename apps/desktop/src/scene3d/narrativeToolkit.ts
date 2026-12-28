@@ -797,17 +797,20 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
         ctx.fillStyle = isDark ? "#f8fafc" : ac;
         ctx.fillText(badgeText, centerX, pillY + 1 * s, pillW - 14 * s);
       }
+      const nodeAny = node as unknown as Record<string, unknown>;
+      const nodeTitle = String(node.title ?? nodeAny.label ?? nodeAny.name ?? "").trim();
+      const nodeSubtitle = String(node.subtitle ?? nodeAny.desc ?? "").trim();
       const titleFontPx = Math.round((n >= 5 ? 34 : 40) * s);
       ctx.font = `800 ${titleFontPx}px ${CJK_SANS}`;
       ctx.fillStyle = isDark ? "#ffffff" : "#1c1917";
       const titleY = node.badge
-        ? by + boxH * (node.subtitle ? 0.56 : 0.67)
-        : by + boxH * (node.subtitle ? 0.42 : 0.52);
-      ctx.fillText(node.title, centerX, titleY, nodeMaxW);
-      if (node.subtitle) {
+        ? by + boxH * (nodeSubtitle ? 0.56 : 0.67)
+        : by + boxH * (nodeSubtitle ? 0.42 : 0.52);
+      if (nodeTitle) ctx.fillText(nodeTitle, centerX, titleY, nodeMaxW);
+      if (nodeSubtitle) {
         ctx.font = `500 ${Math.round(22 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isDark ? "#cbd5e1" : "#57534e";
-        ctx.fillText(node.subtitle, centerX, by + boxH * 0.81, nodeMaxW);
+        ctx.fillText(nodeSubtitle, centerX, by + boxH * 0.81, nodeMaxW);
       }
       ctx.restore();
 
@@ -1063,10 +1066,11 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillText(`${shownVal}${it.unit || ""}`, bx + barW / 2, by - 10 * s);
 
       // Label below baseline
+      const itemLabel = String(it.label ?? (it as unknown as Record<string, unknown>).title ?? (it as unknown as Record<string, unknown>).name ?? "");
       ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isPaper ? "#3b2f24" : "#cbd5e1";
       ctx.textBaseline = "top";
-      ctx.fillText(it.label, bx + barW / 2, baseY + 14 * s);
+      if (itemLabel) ctx.fillText(itemLabel, bx + barW / 2, baseY + 14 * s);
       ctx.restore();
     });
     ctx.restore();
@@ -1877,14 +1881,16 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.restore();
 
       // Clean label below baseline
+      const barLabel = String(it.label ?? (it as unknown as Record<string, unknown>).title ?? (it as unknown as Record<string, unknown>).name ?? "");
+      const barSub = String(it.sublabel ?? (it as unknown as Record<string, unknown>).subtitle ?? "");
       ctx.textBaseline = "top";
       ctx.font = `600 ${Math.round(24 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = it.highlight ? "#f4f6fa" : "rgba(196, 206, 224, 0.82)";
-      ctx.fillText(it.label, bx + barW / 2, baseY + 18 * s, slotW * 0.9);
-      if (it.sublabel) {
+      if (barLabel) ctx.fillText(barLabel, bx + barW / 2, baseY + 18 * s, slotW * 0.9);
+      if (barSub) {
         ctx.font = `400 ${Math.round(16 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = "rgba(164, 176, 198, 0.72)";
-        ctx.fillText(it.sublabel, bx + barW / 2, baseY + 48 * s, slotW * 0.9);
+        ctx.fillText(barSub, bx + barW / 2, baseY + 48 * s, slotW * 0.9);
       }
       ctx.restore();
     });
@@ -1994,10 +2000,14 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
-      const numLabel = step.num ?? `0${idx + 1}`;
+      const stepAny = step as unknown as Record<string, unknown>;
+      const stepTitle = String(step.title ?? stepAny.label ?? stepAny.name ?? stepAny.text ?? "").trim();
+      const stepSub = String(step.subtitle ?? stepAny.subtext ?? stepAny.desc ?? stepAny.description ?? "").trim();
+
+      const numLabel = String(step.num ?? stepAny.number ?? `0${idx + 1}`);
       const pillFontPx = Math.round(24 * s * cScale);
       ctx.font = `800 ${pillFontPx}px ${MONO_FONT}`;
-      const pillY = yy + cardH * (step.subtitle ? 0.23 : 0.28);
+      const pillY = yy + cardH * (stepSub ? 0.23 : 0.28);
       const pillTextW = ctx.measureText(numLabel).width;
       const pillH = Math.round(40 * s * cScale);
       const pillW = Math.max(pillH, pillTextW + 24 * s * cScale);
@@ -2010,14 +2020,16 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillStyle = "#f8fafc";
       ctx.fillText(numLabel, centerX, pillY + 1 * s);
 
-      ctx.font = `700 ${Math.round((n >= 5 ? 34 : 42) * s * cScale)}px ${EDITORIAL_SERIF}`;
-      ctx.fillStyle = "#f6f8fc";
-      ctx.fillText(step.title, centerX, yy + cardH * (step.subtitle ? 0.56 : 0.65), cardW - padX * 2);
+      if (stepTitle) {
+        ctx.font = `700 ${Math.round((n >= 5 ? 34 : 42) * s * cScale)}px ${EDITORIAL_SERIF}`;
+        ctx.fillStyle = "#f6f8fc";
+        ctx.fillText(stepTitle, centerX, yy + cardH * (stepSub ? 0.56 : 0.65), cardW - padX * 2);
+      }
 
-      if (step.subtitle) {
+      if (stepSub) {
         ctx.font = `400 ${Math.round(21 * s * cScale)}px ${CJK_SANS}`;
         ctx.fillStyle = "rgba(202, 214, 234, 0.84)";
-        ctx.fillText(step.subtitle, centerX, yy + cardH * 0.78, cardW - padX * 2);
+        ctx.fillText(stepSub, centerX, yy + cardH * 0.78, cardW - padX * 2);
       }
       ctx.restore();
 

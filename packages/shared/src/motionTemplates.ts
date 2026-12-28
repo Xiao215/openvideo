@@ -310,6 +310,25 @@ export function isMotionTemplateId(v: unknown): v is MotionTemplateId {
   return typeof v === "string" && v in MOTION_TEMPLATES;
 }
 
+function pickStr(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  }
+  return "";
+}
+
+function pickOptStr(raw: Record<string, unknown>, keys: string[], fallback?: string): string {
+  for (const k of keys) {
+    if (k in raw) {
+      const v = raw[k];
+      if (v === null || v === undefined) return "";
+      return String(v).trim();
+    }
+  }
+  return fallback ?? "";
+}
+
 /**
  * Compile a typed MOGRT Motion Template + props into guaranteed-safe, shadow-hygienic
  * deterministic Canvas2D `fx.*` code for 100% WYSIWYG parity between PreviewCanvas and MP4 export!
@@ -319,35 +338,43 @@ export function compileMotionTemplateToCode(
   rawProps?: Record<string, unknown> | null
 ): string {
   const def = MOTION_TEMPLATES[templateId];
-  const props = { ...def.defaultProps, ...(rawProps ?? {}) };
+  const raw = rawProps && typeof rawProps === "object" ? rawProps : {};
+  const hasCustom = Object.keys(raw).length > 0;
+  const props = { ...def.defaultProps, ...raw };
 
   switch (templateId) {
     case "chapter_card": {
-      const num = JSON.stringify(String(props.num ?? "01"));
-      const title = JSON.stringify(String(props.title ?? "CHAPTER"));
-      const eyebrow = JSON.stringify(String(props.eyebrow ?? ""));
+      const num = JSON.stringify(pickStr(raw.num, raw.number, raw.index, props.num) || "01");
+      const title = JSON.stringify(pickStr(raw.title, raw.headline, raw.text, props.title) || "CHAPTER");
+      // Avoid leaking English default "ACT ONE" when caller supplied a custom title without an eyebrow
+      const eyebrowStr = pickOptStr(
+        raw,
+        ["eyebrow", "kicker", "label"],
+        hasCustom ? "" : String(def.defaultProps.eyebrow ?? "")
+      );
+      const subtitleStr = pickOptStr(raw, ["subtitle", "subtext", "desc"], "");
       const opts = JSON.stringify({
         backdropDim: Number(props.backdropDim ?? 0.72),
         accentColor: String(props.accentColor ?? "#d4af68"),
         showRadar: props.showRadar !== false,
         showBaseline: true,
-        subtitle: String(props.subtitle ?? "") || undefined,
+        subtitle: subtitleStr || undefined,
       });
-      return `fx.chapterCard(${num}, ${title}, ${eyebrow}, t, dur, ${opts});`;
+      return `fx.chapterCard(${num}, ${title}, ${JSON.stringify(eyebrowStr)}, t, dur, ${opts});`;
     }
 
     case "diagonal_split": {
       const left = JSON.stringify({
-        title: String(props.leftTitle ?? "BEFORE"),
-        eyebrow: String(props.leftEyebrow ?? ""),
-        subtitle: String(props.leftSubtitle ?? "") || undefined,
-        assetId: String(props.leftAssetId ?? "") || undefined,
+        title: pickStr(raw.leftTitle, props.leftTitle) || "BEFORE",
+        eyebrow: pickOptStr(raw, ["leftEyebrow"], hasCustom ? "" : String(def.defaultProps.leftEyebrow ?? "")),
+        subtitle: pickOptStr(raw, ["leftSubtitle"], "") || undefined,
+        assetId: pickOptStr(raw, ["leftAssetId"], "") || undefined,
       });
       const right = JSON.stringify({
-        title: String(props.rightTitle ?? "AFTER"),
-        eyebrow: String(props.rightEyebrow ?? ""),
-        subtitle: String(props.rightSubtitle ?? "") || undefined,
-        assetId: String(props.rightAssetId ?? "") || undefined,
+        title: pickStr(raw.rightTitle, props.rightTitle) || "AFTER",
+        eyebrow: pickOptStr(raw, ["rightEyebrow"], hasCustom ? "" : String(def.defaultProps.rightEyebrow ?? "")),
+        subtitle: pickOptStr(raw, ["rightSubtitle"], "") || undefined,
+        assetId: pickOptStr(raw, ["rightAssetId"], "") || undefined,
       });
       const opts = JSON.stringify({
         angleDeg: Number(props.angleDeg ?? 14),
@@ -358,25 +385,67 @@ export function compileMotionTemplateToCode(
     }
 
     case "comparison_bars": {
-      const items = JSON.stringify(Array.isArray(props.items) ? props.items : def.defaultProps.items);
+      const rawItems = Array.isArray(raw.items)
+        ? raw.items
+        : Array.isArray(props.items)
+        ? props.items
+        : (def.defaultProps.items as unknown[]);
+      const normalizedItems = rawItems.map((entry, idx) => {
+        const it = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+        const val = Number(it.value ?? it.metric ?? it.score ?? 0);
+        return {
+          ...it,
+          label: pickStr(it.label, it.title, it.name, `Item ${idx + 1}`),
+          value: Number.isFinite(val) ? val : 0,
+          unit: pickStr(it.unit, it.suffix) || undefined,
+          sublabel: pickStr(it.sublabel, it.subtitle, it.desc) || undefined,
+        };
+      });
+      // Avoid leaking English default "Year-over-year growth" when caller passes custom title/items without subtitle
+      const subtitleStr = pickOptStr(
+        raw,
+        ["subtitle", "subtext"],
+        hasCustom ? "" : String(def.defaultProps.subtitle ?? "")
+      );
+      const sourceStr = pickOptStr(raw, ["source"], "");
       const opts = JSON.stringify({
-        title: String(props.title ?? ""),
-        subtitle: String(props.subtitle ?? "") || undefined,
-        source: String(props.source ?? "") || undefined,
+        title: pickStr(raw.title, raw.headline, props.title),
+        subtitle: subtitleStr || undefined,
+        source: sourceStr || undefined,
         backdropDim: Number(props.backdropDim ?? 0.74),
       });
-      return `fx.comparisonBars(${items}, w*0.07, h*0.09, w*0.86, h*0.82, p, ${opts});`;
+      return `fx.comparisonBars(${JSON.stringify(normalizedItems)}, w*0.07, h*0.09, w*0.86, h*0.82, p, ${opts});`;
     }
 
     case "process_flow": {
-      const steps = JSON.stringify(Array.isArray(props.steps) ? props.steps : def.defaultProps.steps);
+      const rawSteps = Array.isArray(raw.steps)
+        ? raw.steps
+        : Array.isArray(raw.nodes)
+        ? raw.nodes
+        : Array.isArray(raw.items)
+        ? raw.items
+        : (def.defaultProps.steps as unknown[]);
+      const normalizedSteps = rawSteps.map((entry, idx) => {
+        if (typeof entry === "string") {
+          return { num: `0${idx + 1}`, title: entry };
+        }
+        const st = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+        return {
+          ...st,
+          num: pickStr(st.num, st.number, st.step) || `0${idx + 1}`,
+          title: pickStr(st.title, st.label, st.name, st.text, `Step ${idx + 1}`),
+          subtitle: pickStr(st.subtitle, st.subtext, st.desc, st.description) || undefined,
+          connector: pickStr(st.connector, st.arrow) || undefined,
+        };
+      });
+      const subtitleStr = pickOptStr(raw, ["subtitle", "subtext"], "");
       const opts = JSON.stringify({
-        title: String(props.title ?? ""),
-        subtitle: String(props.subtitle ?? "") || undefined,
+        title: pickStr(raw.title, raw.headline, props.title),
+        subtitle: subtitleStr || undefined,
         backdropDim: Number(props.backdropDim ?? 0.74),
         showDots: true,
       });
-      return `fx.processFlow(${steps}, p, ${opts});`;
+      return `fx.processFlow(${JSON.stringify(normalizedSteps)}, p, ${opts});`;
     }
 
     case "map_route": {
@@ -390,67 +459,123 @@ export function compileMotionTemplateToCode(
       // Emit explicit `geo: { lat: ..., lon: ..., zoom: ..., style: "..." }` so extractGeoMapRequests matches cleanly!
       const theme = JSON.stringify(String(props.theme ?? "dark"));
       const accentColor = JSON.stringify(String(props.accentColor ?? "#38bdf8"));
-      const title = JSON.stringify(String(props.title ?? "ROUTE"));
+      const title = JSON.stringify(pickStr(raw.title, props.title) || "ROUTE");
       return `fx.mapRoute(${pts}, w*0.08, h*0.10, w*0.84, h*0.80, p, { theme: ${theme}, accentColor: ${accentColor}, title: ${title}, geo: { lat: ${geo.lat}, lon: ${geo.lon}, zoom: ${geo.zoom}, style: ${JSON.stringify(geo.style)} } });`;
     }
 
     case "bento_grid": {
-      const cards = JSON.stringify(Array.isArray(props.cards) ? props.cards : def.defaultProps.cards);
+      const rawCards = Array.isArray(raw.cards)
+        ? raw.cards
+        : Array.isArray(raw.items)
+        ? raw.items
+        : (def.defaultProps.cards as unknown[]);
+      const normalizedCards = rawCards.map((entry, idx) => {
+        if (typeof entry === "string") {
+          return { title: entry };
+        }
+        const c = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+        return {
+          ...c,
+          badge: pickStr(c.badge, c.tag, c.eyebrow) || undefined,
+          metric: pickStr(c.metric, c.value, c.stat, c.number) || undefined,
+          title: pickStr(c.title, c.label, c.name, c.heading, `Card ${idx + 1}`),
+          subtitle: pickStr(c.subtitle, c.subtext, c.desc, c.description) || undefined,
+          accent: pickStr(c.accent, c.accentColor, c.color) || undefined,
+        };
+      });
+      const defaultCols = normalizedCards.length <= 3 ? Math.max(1, normalizedCards.length) : normalizedCards.length === 4 ? 2 : 3;
       const opts = JSON.stringify({
-        cols: Number(props.cols ?? 3),
+        cols: Number(raw.cols ?? (hasCustom ? defaultCols : props.cols ?? 3)),
         theme: props.theme === "light" ? "light" : "dark",
       });
-      return `fx.bentoGrid(w*0.07, h*0.12, w*0.86, h*0.76, ${cards}, p, ${opts});`;
+      return `fx.bentoGrid(w*0.07, h*0.12, w*0.86, h*0.76, ${JSON.stringify(normalizedCards)}, p, ${opts});`;
     }
 
     case "browser_window": {
       const opts = JSON.stringify({
-        url: String(props.url ?? "https://openvideo.studio"),
-        title: String(props.title ?? "OpenVideo"),
-        assetId: String(props.assetId ?? "") || undefined,
+        url: pickStr(raw.url, props.url) || "https://openvideo.studio",
+        title: pickStr(raw.title, props.title) || "OpenVideo",
+        assetId: pickStr(raw.assetId, props.assetId) || undefined,
         theme: props.theme === "light" ? "light" : "dark",
         accentColor: String(props.accentColor ?? "#6ea8fe"),
-        badge: String(props.badge ?? "") || undefined,
+        badge: pickOptStr(raw, ["badge"], hasCustom ? "" : String(def.defaultProps.badge ?? "")) || undefined,
       });
       return `fx.browserWindow(w*0.10, h*0.10, w*0.80, h*0.80, Object.assign(${opts}, { progress: p }));`;
     }
 
     case "terminal_card": {
-      const lines = JSON.stringify(Array.isArray(props.lines) ? props.lines : def.defaultProps.lines);
+      const rawLines = raw.lines ?? raw.commands ?? raw.code;
+      const linesArr = Array.isArray(rawLines)
+        ? rawLines.map((l) => String(l ?? ""))
+        : typeof rawLines === "string"
+        ? rawLines.split("\n").filter(Boolean)
+        : (def.defaultProps.lines as string[]);
       const opts = JSON.stringify({
-        title: String(props.title ?? "terminal"),
+        title: pickStr(raw.title, props.title) || "terminal",
         charsPerSec: Number(props.charsPerSec ?? 28),
         accentColor: String(props.accentColor ?? "#34d399"),
       });
-      return `fx.terminalCard(w*0.14, h*0.16, w*0.72, h*0.66, ${lines}, t, Object.assign(${opts}, { progress: p }));`;
+      return `fx.terminalCard(w*0.14, h*0.16, w*0.72, h*0.66, ${JSON.stringify(linesArr)}, t, Object.assign(${opts}, { progress: p }));`;
     }
 
     case "photo_stack": {
-      const cards = JSON.stringify(Array.isArray(props.cards) ? props.cards : def.defaultProps.cards);
+      const rawCards = Array.isArray(raw.cards)
+        ? raw.cards
+        : Array.isArray(raw.items)
+        ? raw.items
+        : (def.defaultProps.cards as unknown[]);
+      const normalizedCards = rawCards.map((entry) => {
+        const c = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+        return {
+          ...c,
+          assetId: pickStr(c.assetId, c.asset_id),
+          title: pickStr(c.title, c.label) || undefined,
+          caption: pickStr(c.caption, c.subtitle) || undefined,
+        };
+      });
       const opts = JSON.stringify({
         cardW: 340,
         cardH: 410,
         spread: 1.0,
         showTape: props.showTape !== false,
       });
-      return `fx.photoStack(${cards}, w*0.5, h*0.5, p, ${opts});`;
+      return `fx.photoStack(${JSON.stringify(normalizedCards)}, w*0.5, h*0.5, p, ${opts});`;
     }
 
     case "kinetic_title": {
+      const rawLines = Array.isArray(raw.lines)
+        ? raw.lines
+            .map((l) => (typeof l === "string" ? l.trim() : pickStr((l as Record<string, unknown>)?.text, (l as Record<string, unknown>)?.title)))
+            .filter(Boolean)
+        : [];
+      const headlineStr =
+        pickStr(raw.headline, raw.title, raw.text, rawLines[0]) ||
+        (hasCustom ? "" : String(def.defaultProps.headline ?? "HEADLINE")) ||
+        "HEADLINE";
+      const sublineStr = pickOptStr(
+        raw,
+        ["subline", "subtitle", "subtext"],
+        rawLines[1] ?? (hasCustom ? "" : String(def.defaultProps.subline ?? ""))
+      );
+      const highlightStr = pickOptStr(
+        raw,
+        ["highlightWord", "highlight"],
+        hasCustom ? "" : String(def.defaultProps.highlightWord ?? "")
+      );
       const lines = [
         {
-          text: String(props.headline ?? "HEADLINE"),
+          text: headlineStr,
           delay: 0.05,
           size: 78,
           weight: 800,
           color: "#ffffff",
-          highlightWord: String(props.highlightWord ?? "") || undefined,
+          highlightWord: highlightStr || undefined,
           highlightColor: String(props.accentColor ?? "#6ea8fe"),
         },
-        ...(String(props.subline ?? "").trim()
+        ...(sublineStr.trim()
           ? [
               {
-                text: String(props.subline).trim(),
+                text: sublineStr.trim(),
                 delay: 0.24,
                 size: 46,
                 weight: 600,
@@ -472,9 +597,19 @@ export function compileMotionTemplateToCode(
 
     case "svg_draw_on": {
       const paths = JSON.stringify(Array.isArray(props.paths) ? props.paths : def.defaultProps.paths);
+      const labelStr = pickOptStr(
+        raw,
+        ["label", "title", "headline"],
+        hasCustom ? "" : String(def.defaultProps.label ?? "")
+      );
+      const sublabelStr = pickOptStr(
+        raw,
+        ["sublabel", "subtitle", "subtext"],
+        hasCustom ? "" : String(def.defaultProps.sublabel ?? "")
+      );
       const opts = JSON.stringify({
-        label: String(props.label ?? ""),
-        sublabel: String(props.sublabel ?? ""),
+        label: labelStr,
+        sublabel: sublabelStr,
         strokeColor: String(props.strokeColor ?? "#6ea8fe"),
         strokeWidth: Number(props.strokeWidth ?? 4),
         fillResolve: props.fillResolve !== false,

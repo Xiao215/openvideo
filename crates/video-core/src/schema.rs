@@ -758,8 +758,9 @@ impl Timeline {
             .iter()
             .map(|o| o.timeline_start + o.duration)
             .fold(0.0_f64, f64::max);
-        if v_end > 0.0 {
-            v_end.max(o_end)
+        let visual_end = v_end.max(o_end);
+        if visual_end > 0.0 {
+            visual_end
         } else {
             self.audio_clips
                 .iter()
