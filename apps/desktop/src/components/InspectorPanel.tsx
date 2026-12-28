@@ -606,6 +606,11 @@ export const InspectorPanel = memo(function InspectorPanel({
   // ── 2. Video Clip Inspector ─────────────────────────────────────────────────
   if (selectedClip) {
     const clipAsset = assetMap.get(selectedClip.asset_id);
+    const clipColor = selectedClip.color ?? {
+      brightness: 0,
+      contrast: 1,
+      saturation: 1,
+    };
     const speedVal =
       selectedClip.speed_ramp?.preset && selectedClip.speed_ramp.preset !== "none"
         ? `ramp:${selectedClip.speed_ramp.preset}`
@@ -805,12 +810,12 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <label className="inspector-label">Film LUT</label>
                 <StudioSelect
                   ariaLabel="Film LUT"
-                  value={selectedClip.color.lut_preset || "none"}
+                  value={clipColor.lut_preset || "none"}
                   options={Object.values(LUT_PRESETS).map((l) => ({ value: l.id, label: l.label }))}
                   onChange={(v) =>
                     onUpdateClip({
                       ...selectedClip,
-                      color: { ...selectedClip.color, lut_preset: v as LutPreset },
+                      color: { ...clipColor, lut_preset: v as LutPreset },
                     })
                   }
                 />
@@ -823,7 +828,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                   ["Temperature", "temperature", -1, 1, 0.05, 0],
                 ] as const
               ).map(([lbl, field, minV, maxV, stepV, defV]) => {
-                const val = Number(selectedClip.color[field] ?? defV);
+                const val = Number(clipColor[field] ?? defV);
                 return (
                   <div className="inspector-field" key={field}>
                     <div className="inspector-row-between">
@@ -840,7 +845,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                       onChange={(e) =>
                         onUpdateClip({
                           ...selectedClip,
-                          color: { ...selectedClip.color, [field]: Number(e.target.value) },
+                          color: { ...clipColor, [field]: Number(e.target.value) },
                         })
                       }
                     />

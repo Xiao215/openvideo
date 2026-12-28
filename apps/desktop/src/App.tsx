@@ -5275,72 +5275,78 @@ export default function App() {
   const hasInspectorSelection = Boolean(inspectedOverlay || inspectedClip || inspectedAudio);
 
   const inspectorEl = (
-    <InspectorPanel
-      selectedOverlay={inspectedOverlay}
-      selectedClip={inspectedClip}
-      selectedAudio={inspectedAudio}
-      assets={projectAssets}
-      onUpdateOverlay={(ov) =>
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
-        }))
-      }
-      onDeleteOverlay={(overlayId) => {
-        setSelectedOverlayId(null);
-        selectedOverlayIdRef.current = null;
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.filter((o) => o.id !== overlayId),
-        }));
-      }}
-      onDuplicateOverlay={(overlayId) => {
-        void handleDuplicateOverlay(overlayId);
-      }}
-      onUpdateClip={(clip) =>
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          video_clips: tl.video_clips.map((c) => (c.id === clip.id ? clip : c)),
-        }))
-      }
-      onDeleteClip={(clipId) => {
-        setSelectedClipId(null);
-        void updateActiveTimeline((tl) =>
-          deleteClipsFromTimeline(tl, [clipId], rippleEnabled)
-        );
-      }}
-      onDetachAudio={(clipId) => {
-        void updateActiveTimeline((tl) => {
-          const detached = detachAudioFromClip(tl, clipId, projectAssets);
-          return detached ? detached.timeline : tl;
-        });
-      }}
-      onUpdateAudio={(au) =>
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          audio_clips: tl.audio_clips.map((a) => (a.id === au.id ? au : a)),
-        }))
-      }
-      onDeleteAudio={(audioId) => {
-        setSelectedAudioId(null);
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
-        }));
-      }}
-      onAskAgent={(promptText) => {
-        setWideRightTab("agent");
-        setMediumRightTab("agent");
-        if (layoutMode === "compact") selectCompactTab("agent");
-        setComposerDraft({ id: Date.now(), text: promptText });
-      }}
-      onClearSelection={() => {
-        setSelectedOverlayId(null);
-        selectedOverlayIdRef.current = null;
-        setSelectedClipId(null);
-        setSelectedAudioId(null);
-      }}
-    />
+    <ErrorBoundary
+      compact
+      title="Inspector Error"
+      description="The Inspector encountered a render error. Your project is safe."
+    >
+      <InspectorPanel
+        selectedOverlay={inspectedOverlay}
+        selectedClip={inspectedClip}
+        selectedAudio={inspectedAudio}
+        assets={projectAssets}
+        onUpdateOverlay={(ov) =>
+          void updateActiveTimeline((tl) => ({
+            ...tl,
+            overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
+          }))
+        }
+        onDeleteOverlay={(overlayId) => {
+          setSelectedOverlayId(null);
+          selectedOverlayIdRef.current = null;
+          void updateActiveTimeline((tl) => ({
+            ...tl,
+            overlays: tl.overlays.filter((o) => o.id !== overlayId),
+          }));
+        }}
+        onDuplicateOverlay={(overlayId) => {
+          void handleDuplicateOverlay(overlayId);
+        }}
+        onUpdateClip={(clip) =>
+          void updateActiveTimeline((tl) => ({
+            ...tl,
+            video_clips: tl.video_clips.map((c) => (c.id === clip.id ? clip : c)),
+          }))
+        }
+        onDeleteClip={(clipId) => {
+          setSelectedClipId(null);
+          void updateActiveTimeline((tl) =>
+            deleteClipsFromTimeline(tl, [clipId], rippleEnabled)
+          );
+        }}
+        onDetachAudio={(clipId) => {
+          void updateActiveTimeline((tl) => {
+            const detached = detachAudioFromClip(tl, clipId, projectAssets);
+            return detached ? detached.timeline : tl;
+          });
+        }}
+        onUpdateAudio={(au) =>
+          void updateActiveTimeline((tl) => ({
+            ...tl,
+            audio_clips: tl.audio_clips.map((a) => (a.id === au.id ? au : a)),
+          }))
+        }
+        onDeleteAudio={(audioId) => {
+          setSelectedAudioId(null);
+          void updateActiveTimeline((tl) => ({
+            ...tl,
+            audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
+          }));
+        }}
+        onAskAgent={(promptText) => {
+          setWideRightTab("agent");
+          setMediumRightTab("agent");
+          if (layoutMode === "compact") selectCompactTab("agent");
+          setComposerDraft({ id: Date.now(), text: promptText });
+        }}
+        onClearSelection={() => {
+          setSelectedOverlayId(null);
+          selectedOverlayIdRef.current = null;
+          setSelectedClipId(null);
+          setSelectedAudioId(null);
+        }}
+      />
+    </ErrorBoundary>
   );
 
   const mediaBinEl = (
@@ -6681,7 +6687,7 @@ export default function App() {
                 onClick={() => selectCompactTab(t)}
               >
                 {t === "agent"
-                  ? "Video Agent"
+                  ? "Agent"
                   : t === "media"
                   ? `Media (${project?.assets.length ?? 0})`
                   : t === "inspector"
@@ -6755,7 +6761,7 @@ export default function App() {
                   onClick={() => selectMediumRightTab("agent")}
                   data-testid="right-tab-agent"
                 >
-                  Video Agent
+                  Agent
                 </button>
                 <button
                   className={`pill-btn ${mediumRightTab === "media" ? "active" : ""}`}
