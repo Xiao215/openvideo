@@ -13,6 +13,9 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static GAP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_DUCK_MULTIPLIER: f64 = 0.28;
 
@@ -399,9 +402,10 @@ pub fn render_timeline_to_mp4(
                 };
                 if clip.id.starts_with("__gap_") {
                     let total_gap_dur = ((clip.duration + extra_tail) * 1000.0).round() / 1000.0;
-                    let gap_path = opts
-                        .work_dir
-                        .join(format!("gap_{w}x{h}_{fps}_{:.0}ms.mp4", total_gap_dur * 1000.0));
+                    let gap_path = opts.work_dir.join(format!(
+                        "gap_v2_{idx:03}_{w}x{h}_{fps}_{:.0}ms.mp4",
+                        total_gap_dur * 1000.0
+                    ));
                     if !fs::metadata(&gap_path).map(|m| m.len() > 1024).unwrap_or(false) {
                         render_black_gap_segment(w, h, fps, total_gap_dur, &gap_path)?;
                     }
@@ -2115,6 +2119,13 @@ fn render_black_gap_segment(
     dur: f64,
     out_path: &Path,
 ) -> Result<()> {
+    let stem = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gap");
+    let seq = GAP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = out_path.with_file_name(format!("{stem}.tmp.{}.{seq}.mp4", std::process::id()));
+
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-y",
@@ -2127,17 +2138,41 @@ fn render_black_gap_segment(
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        "veryfast",
+        "-crf",
+        "18",
+        "-r",
+        &fps.to_string(),
         "-pix_fmt",
         "yuv420p",
+        "-video_track_timescale",
+        "15360",
     ])
-    .arg(out_path);
-    let out = cmd.output().context("Failed to spawn ffmpeg for V1 black gap segment")?;
+    .arg(&tmp_path);
+
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("Failed to spawn ffmpeg for V1 black gap segment");
+        }
+    };
     if !out.status.success() {
+        let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
             "FFmpeg black gap segment failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to rename temporary black gap segment {} to {}",
+                tmp_path.display(),
+                out_path.display()
+            )
+        });
     }
     Ok(())
 }
@@ -4010,5 +4045,122 @@ LUT_3D_SIZE 2
         )
         .unwrap();
         assert!(fs::metadata(&out_mp4).unwrap().len() > 512);
+    }
+
+    #[test]
+    fn cut_only_v1_equal_duration_gaps_concat_copy_without_race_or_stream_mismatch() {
+        let dir = tempdir().unwrap();
+        let photo_png = dir.path().join("frame.png");
+        image::RgbImage::from_pixel(640, 360, image::Rgb([40, 140, 210]))
+            .save(&photo_png)
+            .unwrap();
+        let asset = MediaAsset {
+            id: "p01".into(),
+            path: photo_png.to_string_lossy().to_string(),
+            filename: "frame.png".into(),
+            kind: MediaKind::Photo,
+            width: 640,
+            height: 360,
+            duration_sec: 3.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: photo_png.to_string_lossy().to_string(),
+            thumb_path: photo_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        // Cut-only timeline (hits `ffmpeg -f concat -c copy`) with 2 equal-duration 0.6s gaps,
+        // including a leading black gap at t = 0.0:
+        // [0.0..0.6 gap0] [0.6..1.4 clip1] [1.4..2.0 gap2] [2.0..2.8 clip2] -> total 2.8s.
+        let mut tl = Timeline::new("cut-only-equal-gaps", 640, 360, 24);
+        let mut c1 = mk_clip("c1", 0.8, TransitionKind::Cut, 0.0);
+        c1.timeline_start = 0.6;
+        let mut c2 = mk_clip("c2", 0.8, TransitionKind::Cut, 0.0);
+        c2.timeline_start = 2.0;
+        tl.video_clips = vec![c1, c2];
+
+        let work_dir = dir.path().join("work_equal_gaps");
+        let out_mp4 = dir.path().join("cut_only_equal_gaps.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            &[asset],
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: work_dir.clone(),
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            fs::metadata(&out_mp4).unwrap().len() > 2048,
+            "expected non-empty rendered MP4"
+        );
+
+        // Verify distinct index-versioned gap cache files exist and no temp files leaked
+        let gap0 = work_dir.join("gap_v2_000_640x360_24_600ms.mp4");
+        let gap2 = work_dir.join("gap_v2_002_640x360_24_600ms.mp4");
+        assert!(gap0.exists(), "expected leading gap file {}", gap0.display());
+        assert!(gap2.exists(), "expected second gap file {}", gap2.display());
+
+        let mut clip_seg: Option<PathBuf> = None;
+        for entry in fs::read_dir(&work_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(
+                !name.contains(".tmp."),
+                "leftover temporary gap file found: {name}"
+            );
+            if name.starts_with("seg_001_") && name.ends_with(".mp4") {
+                clip_seg = Some(path);
+            }
+        }
+        let clip_seg = clip_seg.expect("expected rendered clip segment seg_001_*.mp4");
+
+        // Verify via ffprobe that gap & clip streams have identical H.264 profile, fps, and 1/15360 time_base
+        let probe_stream = |path: &Path| -> Option<String> {
+            let out = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,profile,pix_fmt,r_frame_rate,time_base",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        if let (Some(gap_sig), Some(seg_sig)) = (probe_stream(&gap0), probe_stream(&clip_seg)) {
+            assert_eq!(
+                gap_sig, seg_sig,
+                "black gap stream params ({gap_sig}) must match clip segment params ({seg_sig}) for concat -c copy"
+            );
+            assert!(
+                gap_sig.contains("1/15360"),
+                "expected 1/15360 timescale in gap stream, got: {gap_sig}"
+            );
+        }
+
+        let (pw, ph, probed_dur, _, _, _) = crate::media::probe_media(&out_mp4).unwrap();
+        assert_eq!((pw, ph), (640, 360));
+        assert!(
+            (probed_dur - 2.8).abs() < 0.25,
+            "expected ~2.8s output (0.6 gap + 0.8 clip + 0.6 gap + 0.8 clip), got {probed_dur:.3}s"
+        );
     }
 }

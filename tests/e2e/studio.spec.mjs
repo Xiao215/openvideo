@@ -479,10 +479,6 @@ async function run() {
       await page.locator('[data-testid="export-loudnorm-toggle"]').waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
         await page.getByRole("button", { name: "Close modal" }).click();
       });
-      // If we opened a pre-existing user project, undo the test title so the project stays untouched
-      if (!createdInitialBlankProject && (await undoBtn.isEnabled())) {
-        await undoBtn.click();
-      }
       console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch & Export .srt button verified");
 
       // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit + 2-Step Reset Defaults Guard
@@ -569,6 +565,10 @@ async function run() {
       assert.ok((await shuttleBadge.textContent())?.includes("2×"), "Expected 2× shuttle badge on double L");
       await page.keyboard.press("k");
       await shuttleBadge.waitFor({ state: "hidden", timeout: 5_000 });
+      // If we opened a pre-existing user project, undo the test title so the project stays untouched
+      if (!createdInitialBlankProject && (await undoBtn.isEnabled())) {
+        await undoBtn.click();
+      }
 
       // Check Cmd/Ctrl+K focuses the Video Agent chat composer, then blur cleanly
       const cmdKShortcut = process.platform === "darwin" ? "Meta+k" : "Control+k";
