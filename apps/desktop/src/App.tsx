@@ -5,7 +5,6 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyVisualDailiesToAsset,
   assembleTimelineFromPlan,
-  auditAudioMix,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
@@ -39,7 +38,6 @@ import {
   generateWordCaptions,
   getActiveConversationHistory,
   inspectSourcedAssetQuality,
-  isMajorVisualEdit,
   listOpenAiModels,
   logVideoDailiesContactSheet,
   materializeDiff,
@@ -68,7 +66,6 @@ import {
   splitClipAtTime,
   subscribeObservedModel,
   swapClipAlternative,
-  syncTimelineAndSubtitlesToVoiceover,
   tightenSpeechTimeline,
   timelineDuration,
   type AgentMessage,
@@ -101,7 +98,6 @@ import {
   type TransitionKind,
   type UpdateChannel,
   type VideoClip,
-  type VisualReviewPassSummary,
   type VisualReviewReport,
   type VlmCritiqueResult,
 } from "@video-editor/shared";
@@ -387,20 +383,6 @@ export default function App() {
   const projectRef = useRef<Project | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
   const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
-  const autoReview = effectiveSettings.director.autoReview !== "off";
-  const setAutoReview = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
-    setAppSettings((prev) => {
-      const curOn = prev.director.autoReview !== "off";
-      const nextOn = typeof updater === "function" ? updater(curOn) : updater;
-      const next: AppSettings = {
-        ...prev,
-        director: { ...prev.director, autoReview: nextOn ? "major_only" : "off" },
-      };
-      syncSettingsToLocalStorage(next);
-      void saveStudioSettings({ user: next }).catch(() => {});
-      return next;
-    });
-  }, []);
 
   const [showOpenModal, setShowOpenModal] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
@@ -3110,40 +3092,10 @@ export default function App() {
             }
             const effectiveBaseTl =
               workingProj.branches[workingProj.active_branch] ?? curBaseTl!;
-            const lockedVoClip: AudioClip | null = res.lockedVo?.clip ?? null;
-            const lockedVoCues = res.lockedVo?.cues ?? [];
-            const lockedVoTotalSec = res.lockedVo?.totalSec ?? 0;
             let finalProj: Project = { ...workingProj, pending_diff: finalRes.diff };
             setDiffPreviewMode("after");
             await persistProject(finalProj);
 
-            let finalReview: VisualReviewReport | undefined;
-            const passHistory: VisualReviewPassSummary[] = [];
-
-            // CLOSED-LOOP VISUAL SELF-CRITIQUE & AUTO-REFINEMENT (Render -> Watch -> Score -> Refine)
-            const reviewMode = effectiveSettingsRef.current.director.autoReview;
-            const reviewThreshold = effectiveSettingsRef.current.director.autoReviewThreshold;
-            // When the user explicitly sent a manual "Fix these visual review issues:" turn, verify the result
-            // once (report_only) instead of chaining another multi-pass auto-fix loop on top of their fix turn.
-            const isManualVisualRefine = /^Fix these visual review issues:/i.test(prompt.trim());
-            const effectiveReviewMode =
-              isManualVisualRefine &&
-              (reviewMode === "auto_fix" || reviewMode === "major_only")
-                ? "report_only"
-                : reviewMode;
-            const mergeUsage = (
-              a?: typeof finalRes.usage,
-              b?: typeof finalRes.usage
-            ): typeof finalRes.usage => {
-              if (!a) return b;
-              if (!b) return a;
-              return {
-                prompt_tokens: a.prompt_tokens + b.prompt_tokens,
-                completion_tokens: a.completion_tokens + b.completion_tokens,
-                total_tokens: a.total_tokens + b.total_tokens,
-              };
-            };
-            let cumulativeUsage = finalRes.usage;
             const isVisualClipChange = (h: DiffHunk): boolean => {
               if (!h.before_clip || !h.after_clip) return true;
               const { volume: _bVol, ...bVis } = h.before_clip;
@@ -3184,227 +3136,6 @@ export default function App() {
               if (h.kind === "modify_style") return isVisualStyleChange(h);
               return false;
             });
-            const afterTl1 =
-              finalRes.diff.hunks.length > 0
-                ? materializeDiff(effectiveBaseTl, finalRes.diff, true)
-                : effectiveBaseTl;
-            const hasAudioMixAlert =
-              finalRes.diff.hunks.length > 0 &&
-              !hasVisualDiffChange &&
-              auditAudioMix(afterTl1, finalProj.assets).length > 0;
-            const wantsAutoReview =
-              effectiveReviewMode === "auto_fix" ||
-              effectiveReviewMode === "report_only" ||
-              (effectiveReviewMode === "major_only" &&
-                (isMajorVisualEdit(effectiveBaseTl, finalRes.diff) || hasAudioMixAlert));
-            const allowAutoRefinePasses =
-              effectiveReviewMode === "auto_fix" || effectiveReviewMode === "major_only";
-            if (
-              aiConnected &&
-              wantsAutoReview &&
-              finalRes.diff.hunks.length > 0 &&
-              (hasVisualDiffChange || hasAudioMixAlert) &&
-              previewCanvasRef.current &&
-              !controller.signal.aborted
-            ) {
-              try {
-                stepThinking("Rendering & reviewing preview frames...", `${finalRes.diff.hunks.length} edits`);
-                const moments1 = pickInspectionTimestamps(afterTl1, finalProj, finalRes.diff);
-                const cap1 = await previewCanvasRef.current.captureCompositedStrip(afterTl1, moments1);
-                if (cap1.frames.length > 0 && !controller.signal.aborted) {
-                  stepThinking("Visual Critic scoring framing, typography & craft...");
-                  const rev1 = await critiqueRenderedFrames(
-                    aiConfig,
-                    finalProj,
-                    afterTl1,
-                    cap1.frames,
-                    prompt,
-                    1,
-                    controller.signal,
-                    cap1.contactSheetDataUrl,
-                    sessionMemBlock
-                  );
-                  finalReview = rev1;
-                  passHistory.push({
-                    pass: 1,
-                    overall_score: rev1.overall_score,
-                    verdict: rev1.verdict,
-                    top_fix: rev1.issues[0]?.observation,
-                  });
-
-                  // Multi-Pass Autonomous Reviewer Loop with Automatic Regression Rollback!
-                  let bestRes = finalRes;
-                  let bestProj = finalProj;
-                  let bestReview = rev1;
-                  let bestScore = rev1.overall_score;
-                  let latestRev = rev1;
-                  let latestSheet = cap1.contactSheetDataUrl;
-
-                  for (let refPass = 2; refPass <= 3; refPass++) {
-                    if (
-                      !allowAutoRefinePasses ||
-                      bestScore >= reviewThreshold ||
-                      (latestRev.verdict !== "refine" && bestScore >= reviewThreshold) ||
-                      latestRev.issues.length === 0 ||
-                      controller.signal.aborted
-                    ) {
-                      break;
-                    }
-                    setBusyLabel(
-                      `Pass ${refPass} Refine: Fixing visual issues (best so far: ${bestScore}/100)...`
-                    );
-                    const refinePrompt = buildRefinementInstruction(prompt, latestRev);
-                    const frameAtts: ChatAttachment[] = [
-                      {
-                        id: `vr-p${refPass - 1}-sheet`,
-                        name: `pass${refPass - 1}_rendered_contact_sheet.jpg`,
-                        mimeType: "image/jpeg",
-                        kind: "image",
-                        sizeBytes: Math.round((latestSheet.length * 3) / 4),
-                        dataUrl: latestSheet,
-                      },
-                    ];
-                    try {
-                      const refined = await runDirectorAgentLoop(
-                        aiConfig,
-                        bestProj,
-                        refinePrompt,
-                        { start: 0, end: total },
-                        turnPrimaryPin,
-                        {
-                          skillId: skill,
-                          styleRules: [
-                            effectiveSettingsRef.current.effectiveStyleRules,
-                            sessionMemBlock,
-                          ]
-                            .filter(Boolean)
-                            .join("\n\n"),
-                          history: recentHistory,
-                          signal: controller.signal,
-                          autonomy,
-                          forceExecute: true,
-                          fullTimeline: true,
-                          attachments: frameAtts,
-                          maxSteps: 5,
-                          onToolStep: (label, detail, status) => stepThinking(label, detail, status),
-                          hosts: buildHostsForTurn(bestProj),
-                        }
-                      );
-                      cumulativeUsage = mergeUsage(cumulativeUsage, refined.usage);
-                      if (refined.mode !== "edit" || refined.diff.hunks.length === 0) break;
-                      // Keep synthesized A1 voiceover & measured subtitle cues locked across visual refinement passes!
-                      let syncedRefined = refined;
-                      if (lockedVoClip && lockedVoCues.length > 0) {
-                        const nonVoAudio = refined.proposed.audio_clips.filter((a) => a.track !== 1);
-                        const relockedTl = syncTimelineAndSubtitlesToVoiceover(
-                          { ...refined.proposed, audio_clips: [lockedVoClip, ...nonVoAudio] },
-                          lockedVoCues,
-                          lockedVoTotalSec
-                        );
-                        syncedRefined = {
-                          ...refined,
-                          proposed: relockedTl,
-                          diff: computeTimelineDiff(
-                            `diff-ref-${refPass}-${Date.now()}`,
-                            prompt,
-                            effectiveBaseTl,
-                            relockedTl
-                          ),
-                        };
-                      }
-                      const mergedAssetMap = new Map(workingProj.assets.map((a) => [a.id, a]));
-                      for (const a of syncedRefined.project.assets) {
-                        mergedAssetMap.set(a.id, a);
-                      }
-                      const candidateProj: Project = {
-                        ...workingProj,
-                        assets: Array.from(mergedAssetMap.values()),
-                        pending_diff: syncedRefined.diff,
-                      };
-                      await persistProject(candidateProj, false);
-
-                      setBusyLabel(`Pass ${refPass} Reviewer: Inspecting refined render...`);
-                      const afterTlNext = materializeDiff(effectiveBaseTl, syncedRefined.diff, true);
-                      const momentsNext = pickInspectionTimestamps(
-                        afterTlNext,
-                        candidateProj,
-                        syncedRefined.diff
-                      );
-                      const capNext = await previewCanvasRef.current.captureCompositedStrip(
-                        afterTlNext,
-                        momentsNext
-                      );
-                      if (capNext.frames.length === 0 || controller.signal.aborted) break;
-                      const revNext = await critiqueRenderedFrames(
-                        aiConfig,
-                        candidateProj,
-                        afterTlNext,
-                        capNext.frames,
-                        prompt,
-                        refPass,
-                        controller.signal,
-                        capNext.contactSheetDataUrl,
-                        sessionMemBlock
-                      );
-                      const improved = revNext.overall_score > bestScore;
-                      passHistory.push({
-                        pass: refPass,
-                        overall_score: revNext.overall_score,
-                        verdict: revNext.verdict,
-                        top_fix: revNext.issues[0]?.observation,
-                        reverted: !improved,
-                      });
-
-                      if (!improved) {
-                        // Automatic Reviewer Rollback: revert when Pass 2/3 regresses or yields +0 gain
-                        // (also preserves Pass 1's written reply instead of overwriting it on a tie).
-                        finalRes = bestRes;
-                        finalProj = bestProj;
-                        finalReview = bestReview;
-                        await persistProject(bestProj, false);
-                        break;
-                      }
-
-                      // Promote strictly improved candidate as new best cut, preserving a written reply
-                      // if the refinement pass only produced a generic fallback string.
-                      const preservedReply =
-                        syncedRefined.replyIsFallback && !bestRes.replyIsFallback && bestRes.reply
-                          ? bestRes.reply
-                          : syncedRefined.reply;
-                      bestRes = {
-                        ...syncedRefined,
-                        reply: preservedReply,
-                        replyIsFallback:
-                          syncedRefined.replyIsFallback && !bestRes.replyIsFallback
-                            ? false
-                            : syncedRefined.replyIsFallback,
-                      };
-                      bestProj = candidateProj;
-                      bestReview = revNext;
-                      bestScore = revNext.overall_score;
-                      finalRes = bestRes;
-                      finalProj = bestProj;
-                      finalReview = bestReview;
-                      latestRev = revNext;
-                      latestSheet = capNext.contactSheetDataUrl;
-
-                      if (bestScore >= Math.max(84, reviewThreshold)) break;
-                    // Skip slow Pass 3 when Pass 2 already reached solid craft (>=68) or barely moved (<5 pts)
-                    if (refPass === 2 && (bestScore >= 68 || bestScore - rev1.overall_score < 5)) break;
-                    } catch (passErr) {
-                      console.warn(`[Visual Self-Review] Pass ${refPass} skipped (keeping best ${bestScore}/100):`, passErr);
-                      finalRes = bestRes;
-                      finalProj = bestProj;
-                      finalReview = bestReview;
-                      await persistProject(bestProj, false);
-                      break;
-                    }
-                  }
-                }
-              } catch (reviewErr) {
-                console.warn("[Visual Self-Review] skipped:", reviewErr);
-              }
-            }
 
             const approvalPolicy = effectiveSettingsRef.current.director.editApproval;
             let autoAppliedEdits = false;
@@ -3429,32 +3160,13 @@ export default function App() {
                 ? `Switched to new branch "${finalRes.branchForked}".`
                 : `Completed ${finalRes.toolLog.length} tool step${finalRes.toolLog.length === 1 ? "" : "s"}.`,
             ];
-            if (passHistory.length >= 2) {
-              const revertedPass = passHistory.find((p) => p.reverted);
-              const scoreChain = passHistory
-                .map((p) => `Pass ${p.pass} (${p.overall_score}/100${p.reverted ? ", reverted" : ""})`)
-                .join(" → ");
-              steps.unshift(
-                revertedPass
-                  ? `Reviewer Agent compared passes: ${scoreChain} — kept stronger cut.`
-                  : `Reviewer Agent verified & polished render: ${scoreChain}.`
-              );
-            } else if (finalReview) {
-              steps.unshift(
-                `Reviewer Agent watched ${finalReview.sampled_frames.length} rendered frames — Visual Craft Score: ${finalReview.overall_score}/100.`
-              );
-            }
             pushMsg("assistant", finalRes.reply, steps, {
               thinking: finalizeThinking(
-                finalReview
-                  ? `${finalReview.overall_score}/100`
-                  : finalRes.toolLog.length > 0
+                finalRes.toolLog.length > 0
                   ? `${finalRes.toolLog.length} tools · ${finalRes.diff.hunks.length} edits`
                   : `${finalRes.diff.hunks.length} edits`,
-                cumulativeUsage
+                finalRes.usage
               ),
-              visual_review: finalReview,
-              review_history: passHistory.length > 0 ? passHistory : undefined,
               review_prompt: prompt,
               edited_visual: hasVisualDiffChange || undefined,
               highlights: finalRes.highlights,
@@ -3504,7 +3216,6 @@ export default function App() {
       styleRules,
       autonomy,
       activePin,
-      autoReview,
       connectors,
       persistProject,
       pushMsg,
@@ -4504,7 +4215,6 @@ export default function App() {
     if (handleRedo()) flashToast("Redid edit (⌘⇧Z)");
   }, [handleRedo, flashToast]);
   const stableOpenShortcuts = useCallback(() => setShowShortcutsModal(true), []);
-  const stableToggleAutoReview = useCallback(() => setAutoReview((v) => !v), []);
   const stableOpenConnectors = useCallback((tab: "gdrive" | "gmail" | "mcp") => setConnectorsModalTab(tab), []);
   const stableSeekToTime = useCallback((t: number) => {
     setIsPlaying(false);
@@ -5716,9 +5426,6 @@ export default function App() {
       onCritiqueCut={stableCritiqueCut}
       onRefineFromReview={stableRefineFromReview}
       onSeekToTime={stableSeekToTime}
-      autoReview={autoReview}
-      autoReviewMode={effectiveSettings.director.autoReview}
-      onToggleAutoReview={stableToggleAutoReview}
       autonomy={autonomy}
       onAutonomyChange={setAutonomy}
       critique={vlmCritique}

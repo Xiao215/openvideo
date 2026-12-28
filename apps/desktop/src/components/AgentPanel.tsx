@@ -50,7 +50,6 @@ import {
   type AgentMessage,
   type AgentThinkingStep,
   type AgentThinkingTrace,
-  type AutoReviewMode,
   type AutonomyMode,
   type CaptionStyle,
   type ChatAttachment,
@@ -156,9 +155,6 @@ interface AgentPanelProps {
   onCritiqueCut: () => Promise<void>;
   onRefineFromReview?: (report: VisualReviewReport, origPrompt?: string) => void;
   onSeekToTime?: (t: number) => void;
-  autoReview: boolean;
-  autoReviewMode?: AutoReviewMode;
-  onToggleAutoReview: () => void;
   autonomy: AutonomyMode;
   onAutonomyChange: (mode: AutonomyMode) => void;
   critique: VlmCritiqueResult | null;
@@ -360,9 +356,6 @@ export const AgentPanel = memo(function AgentPanel({
   onVisualIndex,
   onCritiqueCut,
   onSeekToTime,
-  autoReview,
-  autoReviewMode,
-  onToggleAutoReview,
   autonomy,
   onAutonomyChange,
   critique,
@@ -3151,10 +3144,9 @@ export const AgentPanel = memo(function AgentPanel({
                   setActiveTrigger(null);
                   setStyleMenuOpen((o) => !o);
                 }}
-                title="Choose an optional editing craft format, set personal Style Rules, or toggle Auto Visual Review"
+                title="Choose an optional editing craft format or set personal Style Rules"
                 data-testid="director-style-btn"
               >
-                <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
                 <span>
                   {skill === "custom"
                     ? "Auto"
@@ -3232,34 +3224,6 @@ export const AgentPanel = memo(function AgentPanel({
                       data-testid="style-rules-input"
                     />
                   </div>
-                  <div className="add-context-divider" />
-                  <button
-                    type="button"
-                    className="director-style-item"
-                    onClick={onToggleAutoReview}
-                    data-testid="auto-review-toggle"
-                  >
-                    <div className="director-style-row">
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span className={`auto-review-dot ${autoReview ? "on" : ""}`} />
-                        <span className="director-style-name">Auto Visual Review</span>
-                      </span>
-                      <span className={`add-context-status ${autoReview ? "connected" : ""}`}>
-                        {autoReviewMode === "major_only"
-                          ? "Major"
-                          : autoReviewMode === "auto_fix"
-                          ? "Always"
-                          : autoReviewMode === "report_only"
-                          ? "Report"
-                          : autoReview
-                          ? "On"
-                          : "Off"}
-                      </span>
-                    </div>
-                    <div className="director-style-desc">
-                      Off by default — use /review anytime, or toggle on for automatic checks
-                    </div>
-                  </button>
                   {onOpenSettings && (
                     <>
                       <div className="add-context-divider" />

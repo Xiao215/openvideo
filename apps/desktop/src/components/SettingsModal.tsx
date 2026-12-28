@@ -40,7 +40,6 @@ import {
   settingsToOpenAiConfig,
   type AppSettings,
   type AudioDuckingStrength,
-  type AutoReviewMode,
   type AutonomyMode,
   type CanvasPresetId,
   type CaptionStyle,
@@ -1626,71 +1625,6 @@ export function SettingsModal({
                       ))}
                     </div>
                   </div>
-
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-label">Auto Visual Review</div>
-                      <div className="settings-row-hint">
-                        Off by default — use <code>/review</code> anytime (suggested in the chat bar after visual edits), or opt in here.
-                      </div>
-                    </div>
-                    <div className="settings-seg">
-                      {(
-                        [
-                          ["off", "Off"],
-                          ["major_only", "Major Edits"],
-                          ["report_only", "Report Only"],
-                          ["auto_fix", "Always"],
-                        ] as Array<[AutoReviewMode, string]>
-                      ).map(([val, lbl]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={draft.director.autoReview === val ? "active" : ""}
-                          onClick={() =>
-                            setDraft((d) => ({
-                              ...d,
-                              director: { ...d.director, autoReview: val },
-                            }))
-                          }
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {(draft.director.autoReview === "major_only" ||
-                    draft.director.autoReview === "auto_fix") && (
-                    <div className="settings-row ui-reveal-in">
-                      <div className="settings-row-info">
-                        <div className="settings-row-label" style={{ fontVariantNumeric: "tabular-nums" }}>
-                          Auto-Refine Quality Threshold ({draft.director.autoReviewThreshold}/100)
-                        </div>
-                        <div className="settings-row-hint">
-                          Trigger automatic polish passes when Visual Critic scores below this target.
-                        </div>
-                      </div>
-                      <input
-                        type="range"
-                        aria-label="Auto-Refine Quality Threshold"
-                        min={55}
-                        max={92}
-                        step={1}
-                        value={draft.director.autoReviewThreshold}
-                        onChange={(e) =>
-                          setDraft((d) => ({
-                            ...d,
-                            director: {
-                              ...d.director,
-                              autoReviewThreshold: Number(e.target.value),
-                            },
-                          }))
-                        }
-                        style={{ width: 150, accentColor: "var(--accent)" }}
-                      />
-                    </div>
-                  )}
 
                   <div className="settings-row">
                     <div className="settings-row-info">
