@@ -527,7 +527,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                   render_code: {
                     type: "string",
                     description:
-                      "Pure deterministic Canvas2D JS body receiving (ctx,w,h,t,dur,p,accent,fx). Use concise fx.* helpers over real footage, or author full bespoke choreographed motion-design scenes with fx.spring, fx.bouncePhysics, fx.cubicBezier, fx.morphShape, fx.steppedWipe, fx.circleReveal, fx.appMockup, fx.keycap, fx.cursor, fx.drawParticleText, and fx.hash for product promos & kinetic studies.",
+                      "Pure deterministic Canvas2D JS body receiving (ctx,w,h,t,dur,p,accent,fx). Use concise fx.* helpers or author original choreographed motion-design scenes with physics, typography, geometry, data, or UI primitives tailored to the user's brief.",
                   },
                 },
                 required: ["op"],
@@ -927,13 +927,13 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       function: {
         name: "synthesize_sfx",
         description:
-          "Synthesize a crisp 48kHz stereo procedural Motion-SFX / Foley audio stem locked to exact animation timestamps and place it on Track A3 (SFX). Use this whenever creating bouncing physics animations, shape morphs, stepped wipes, rhythmic kinetic typography, UI cursor clicks, keyboard shortcuts, or particle vortex swells so sound effects physically match every visual impact to the millisecond!",
+          "Synthesize a crisp 48kHz stereo procedural SFX / Foley audio stem locked to exact timeline timestamps and place it on Track A3 (SFX) so sound punctuation matches your visual beats, transitions, or interactions.",
         parameters: {
           type: "object",
           properties: {
             name: {
               type: "string",
-              description: "Short stem name (e.g. 'motion_study_sfx' or 'app_promo_foley').",
+              description: "Short stem name describing the SFX layer.",
             },
             duration_sec: {
               type: "number",

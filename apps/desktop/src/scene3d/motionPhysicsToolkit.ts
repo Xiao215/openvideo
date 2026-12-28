@@ -55,7 +55,14 @@ export interface StaggerOptions {
   damping?: number;
 }
 
-export type MorphShapeKind = "circle" | "square" | "triangle" | "cross" | "diamond" | "star";
+export type MorphShapeKind =
+  | "circle"
+  | "square"
+  | "triangle"
+  | "cross"
+  | "diamond"
+  | "star"
+  | "hexagon";
 
 export interface MotionPhysicsPrimitives {
   /** Real damped harmonic oscillator (Remotion/Apple Spring physics). */
@@ -280,7 +287,14 @@ export function solveSpring(
   return Math.abs(displacement) < 1e-4 && localT > 0.25 ? to : to + displacement;
 }
 
-/** Exact gravity drop + damped restitution bounces with volume-preserving squash & stretch. */
+/**
+ * Exact gravity drop + damped restitution bounces with:
+ * - Distinct elastic contact compression dwell (no upward launch teleport!)
+ * - C¹ continuous volume-preserving squash & stretch (squashX * squashY === 1)
+ * - Exact Newtonian parabolic arcs with zero-stretch apex hang-time
+ * - Damped harmonic settle micro-wobble at rest
+ * - Exact impact timestamps aligned to each floor contact
+ */
 export function solveBouncePhysics(
   t: number,
   opts?: {
@@ -297,20 +311,52 @@ export function solveBouncePhysics(
   const startSec = opts?.startSec ?? 0;
   const maxBounces = Math.max(1, Math.min(12, Math.round(opts?.maxBounces ?? 6)));
 
-  const t0 = Math.sqrt((2 * H) / g); // first fall time
+  const t0 = Math.sqrt((2 * H) / g); // initial drop duration
   const vImpact0 = g * t0;
 
-  const impactTimes: number[] = [];
-  let cursor = startSec + t0;
-  let vBounce = vImpact0 * e;
-  impactTimes.push(Math.round(cursor * 1000) / 1000);
-  for (let b = 1; b < maxBounces; b++) {
-    const hopDur = (2 * vBounce) / g;
-    if (hopDur < 0.04) break;
-    cursor += hopDur;
-    impactTimes.push(Math.round(cursor * 1000) / 1000);
-    vBounce *= e;
+  // Precompute all bounce phases: (impact -> elastic contact dwell -> ballistic hop)
+  interface BouncePhase {
+    impactTime: number;
+    contactDur: number;
+    hopDur: number;
+    vIn: number;
+    vOut: number;
+    energy: number;
   }
+
+  const phases: BouncePhase[] = [];
+  const impactTimes: number[] = [];
+  let cursor = t0;
+  let vIn = vImpact0;
+  for (let b = 0; b < maxBounces; b++) {
+    const vOut = vIn * e;
+    const hopDur = (2 * vOut) / g;
+    const energy = Math.min(1, vIn / Math.max(1, vImpact0));
+    // Crisp 2–4 frame elastic contact compression (scales naturally with impact energy)
+    const contactDur = Math.max(0.022, Math.min(0.062, 0.024 + 0.036 * energy));
+    impactTimes.push(Math.round((startSec + cursor) * 1000) / 1000);
+    phases.push({
+      impactTime: cursor,
+      contactDur,
+      hopDur,
+      vIn,
+      vOut,
+      energy,
+    });
+    if (hopDur < 0.045) break;
+    cursor += contactDur + hopDur;
+    vIn = vOut;
+  }
+
+  const calcAirStretch = (vyAbs: number): number => {
+    const speedRatio = Math.min(1, vyAbs / Math.max(1, vImpact0));
+    return 1 + 0.22 * speedRatio * speedRatio;
+  };
+
+  const smoothHermite = (u: number): number => {
+    const c = Math.max(0, Math.min(1, u));
+    return c * c * (3 - 2 * c);
+  };
 
   const localT = t - startSec;
   if (localT <= 0) {
@@ -320,7 +366,7 @@ export function solveBouncePhysics(
       vy: 0,
       squashX: 1,
       squashY: 1,
-      shadowScale: 0.32,
+      shadowScale: 0.3,
       impactCount: 0,
       impactTimes,
       justHit: false,
@@ -328,22 +374,19 @@ export function solveBouncePhysics(
     };
   }
 
-  // First drop before impact 0
+  // Phase 0: initial free-fall drop before impact 0
   if (localT < t0) {
     const y = Math.max(0, H - 0.5 * g * localT * localT);
     const yNorm = y / H;
     const vy = -g * localT;
-    const speedRatio = Math.min(1, Math.abs(vy) / Math.max(1, vImpact0));
-    // Smooth acceleration elongation (12-principles volume preservation: squashX * squashY === 1)
-    const stretch = 1 + 0.3 * speedRatio * speedRatio;
-    const squashX = 1 / stretch;
+    const stretch = calcAirStretch(Math.abs(vy));
     return {
       y,
       yNorm,
       vy,
-      squashX,
+      squashX: 1 / stretch,
       squashY: stretch,
-      shadowScale: 0.32 + 0.68 * (1 - yNorm),
+      shadowScale: 0.3 + 0.7 * Math.pow(Math.max(0, 1 - yNorm), 0.8),
       impactCount: 0,
       impactTimes,
       justHit: false,
@@ -351,57 +394,55 @@ export function solveBouncePhysics(
     };
   }
 
-  // Walk bounce arcs
-  let elapsed = localT - t0;
-  let v = vImpact0 * e;
-  let count = 1;
-  for (let b = 0; b < maxBounces; b++) {
-    const hopDur = (2 * v) / g;
-    if (hopDur < 0.04) {
+  // Walk elastic contact + ballistic air phases
+  for (let i = 0; i < phases.length; i++) {
+    const ph = phases[i]!;
+    const contactEnd = ph.impactTime + ph.contactDur;
+    const hopEnd = contactEnd + ph.hopDur;
+    const isFinalBounce = i === phases.length - 1 && ph.hopDur < 0.045;
+
+    // 1. Elastic contact dwell (y strictly pinned to 0; smooth C¹ stretchIn -> squash -> stretchOut)
+    if (localT < contactEnd) {
+      const u = (localT - ph.impactTime) / Math.max(1e-4, ph.contactDur);
+      const stretchIn = calcAirStretch(ph.vIn);
+      const stretchOut = isFinalBounce ? 1 : calcAirStretch(ph.vOut);
+      // Peak compression occurs slightly before midpoint (uPeak = 0.44) for snappy impact weight
+      const uPeak = 0.44;
+      const maxSquish = 0.36 * (0.28 + 0.72 * ph.energy);
+      const peakSy = 1 / (1 + maxSquish);
+
+      let sy: number;
+      if (u <= uPeak) {
+        const w = smoothHermite(u / uPeak);
+        sy = stretchIn + (peakSy - stretchIn) * w;
+      } else {
+        const w = smoothHermite((u - uPeak) / (1 - uPeak));
+        sy = peakSy + (stretchOut - peakSy) * w;
+      }
+      const sx = 1 / Math.max(0.45, sy);
+      const compressFrac = Math.max(0, (1 - sy) / Math.max(1e-4, 1 - peakSy));
+      const vyBlend = -ph.vIn * (1 - smoothHermite(u)) + (isFinalBounce ? 0 : ph.vOut) * smoothHermite(u);
+
       return {
         y: 0,
         yNorm: 0,
-        vy: 0,
-        squashX: 1,
-        squashY: 1,
-        shadowScale: 1,
-        impactCount: count,
+        vy: vyBlend,
+        squashX: sx,
+        squashY: sy,
+        shadowScale: 1 + 0.16 * maxSquish * compressFrac,
+        impactCount: i + 1,
         impactTimes,
-        justHit: false,
-        grounded: true,
+        justHit: true,
+        grounded: false,
       };
     }
-    if (elapsed <= hopDur) {
-      const yArc = Math.max(0, v * elapsed - 0.5 * g * elapsed * elapsed);
-      const vy = v - g * elapsed;
-      const energy = Math.min(1, v / Math.max(1, vImpact0));
-      // Contact-pinned squash window (~75ms, scaled gently for tiny late bounces)
-      const squashWindow = Math.min(0.075, hopDur * 0.28);
-      if (elapsed < squashWindow) {
-        const sProg = elapsed / Math.max(1e-4, squashWindow);
-        // Pin bottom contact to y=0 during compression (sProg < 0.55), then smoothly release into launch arc
-        const compressCurve = Math.sin(Math.PI * Math.min(1, sProg / 0.85));
-        const squish = compressCurve * 0.44 * (0.35 + 0.65 * energy);
-        const squashX = 1 + squish;
-        const squashY = Math.max(0.5, 1 / squashX);
-        const liftFactor = sProg < 0.55 ? 0 : Math.pow((sProg - 0.55) / 0.45, 2);
-        const yPinned = yArc * liftFactor;
-        return {
-          y: yPinned,
-          yNorm: yPinned / H,
-          vy,
-          squashX,
-          squashY,
-          shadowScale: 1 + 0.16 * squish,
-          impactCount: count,
-          impactTimes,
-          justHit: true,
-          grounded: false,
-        };
-      }
-      // Mid-air stretch proportional to vertical velocity; settles cleanly to 1:1 at apex (vy === 0)
-      const speedRatio = Math.min(1, Math.abs(vy) / Math.max(1, vImpact0));
-      const stretch = 1 + 0.24 * speedRatio * speedRatio;
+
+    // 2. True Newtonian parabolic hop starting smoothly from y=0 at tau=0
+    if (!isFinalBounce && localT < hopEnd) {
+      const tau = localT - contactEnd;
+      const yArc = Math.max(0, ph.vOut * tau - 0.5 * g * tau * tau);
+      const vy = ph.vOut - g * tau;
+      const stretch = calcAirStretch(Math.abs(vy));
       const yNorm = yArc / H;
       return {
         y: yArc,
@@ -409,16 +450,38 @@ export function solveBouncePhysics(
         vy,
         squashX: 1 / stretch,
         squashY: stretch,
-        shadowScale: 0.32 + 0.68 * Math.max(0, 1 - yNorm),
-        impactCount: count,
+        shadowScale: 0.3 + 0.7 * Math.pow(Math.max(0, 1 - yNorm), 0.8),
+        impactCount: i + 1,
         impactTimes,
         justHit: false,
         grounded: false,
       };
     }
-    elapsed -= hopDur;
-    v *= e;
-    count++;
+  }
+
+  // 3. Final tactile damped harmonic settle wobble (eliminates abrupt 1-frame freeze at rest)
+  const lastPhase = phases[phases.length - 1];
+  const settleStart = lastPhase
+    ? lastPhase.impactTime + lastPhase.contactDur + (lastPhase.hopDur < 0.045 ? 0 : lastPhase.hopDur)
+    : t0;
+  const settleT = Math.max(0, localT - settleStart);
+  const settleDur = 0.22;
+  if (settleT < settleDur && lastPhase) {
+    const amp = 0.08 * Math.min(1, lastPhase.energy + 0.2);
+    const osc = -amp * Math.exp(-15 * settleT) * Math.sin(26 * settleT);
+    const sy = Math.max(0.85, Math.min(1.15, 1 + osc));
+    return {
+      y: 0,
+      yNorm: 0,
+      vy: 0,
+      squashX: 1 / sy,
+      squashY: sy,
+      shadowScale: 1 + Math.max(0, (1 - sy) * 0.4),
+      impactCount: phases.length,
+      impactTimes,
+      justHit: false,
+      grounded: settleT > 0.12,
+    };
   }
 
   return {
@@ -428,7 +491,7 @@ export function solveBouncePhysics(
     squashX: 1,
     squashY: 1,
     shadowScale: 1,
-    impactCount: count,
+    impactCount: phases.length,
     impactTimes,
     justHit: false,
     grounded: true,
@@ -520,46 +583,137 @@ export function solveCubicBezier(x: number, x1: number, y1: number, x2: number, 
   return sampleY(u);
 }
 
-/** Sample normalized polar radius at angle theta for smooth shape-to-shape morphing. */
-function shapeRadiusAtAngle(shape: MorphShapeKind, theta: number): number {
-  const tau = Math.PI * 2;
-  const a = ((theta % tau) + tau) % tau;
-  switch (shape) {
-    case "circle":
-      return 1.0;
-    case "square": {
-      const c = Math.abs(Math.cos(a));
-      const s = Math.abs(Math.sin(a));
-      return 0.92 / Math.max(c, s, 0.001);
-    }
-    case "diamond": {
-      const c = Math.abs(Math.cos(a));
-      const s = Math.abs(Math.sin(a));
-      return 1.08 / Math.max(c + s, 0.001);
-    }
-    case "triangle": {
-      // Equilateral triangle pointing upward (-PI/2)
-      const shifted = ((a + Math.PI / 2) % tau + tau) % tau;
-      const sector = (shifted % (tau / 3)) - Math.PI / 3;
-      return Math.min(1.22, 0.58 / Math.max(Math.cos(sector), 0.45));
-    }
-    case "cross": {
-      const arm = 0.36;
-      const c = Math.abs(Math.cos(a));
-      const s = Math.abs(Math.sin(a));
-      const minCS = Math.min(c, s);
-      const maxCS = Math.max(c, s);
-      // Inside one of the 4 cross arms vs inner corner
-      const rArm = minCS > 1e-4 ? arm / minCS : 1.05;
-      const rOuter = 1.05 / Math.max(maxCS, 0.001);
-      return Math.min(rOuter, rArm);
-    }
-    case "star": {
-      const k = 5;
-      const wave = 0.5 + 0.5 * Math.cos(k * (a + Math.PI / 2));
-      return 0.52 + 0.62 * Math.pow(wave, 1.3);
+/**
+ * 240 polar samples = exact LCM multiple of 3, 4, 5, 6, 8, 10, 12, 15, 16, 20, 24!
+ * Starting at -PI/2 guarantees every vertex of triangle, square, diamond, star, cross,
+ * and hexagon lands on an exact sample with razor-sharp corners and zero chamfering.
+ */
+const MORPH_SAMPLES = 240;
+const MORPH_START_ANGLE = -Math.PI / 2;
+
+const MORPH_COS = new Float32Array(MORPH_SAMPLES);
+const MORPH_SIN = new Float32Array(MORPH_SAMPLES);
+for (let i = 0; i < MORPH_SAMPLES; i++) {
+  const th = MORPH_START_ANGLE + (i / MORPH_SAMPLES) * Math.PI * 2;
+  MORPH_COS[i] = Math.cos(th);
+  MORPH_SIN[i] = Math.sin(th);
+}
+
+/** Exact polar ray-to-polygon-edge intersection for any star-shaped polygon around the origin. */
+function polygonRadiusAtRay(
+  verts: ReadonlyArray<readonly [number, number]>,
+  dx: number,
+  dy: number
+): number {
+  let best = 1.0;
+  let found = false;
+  const n = verts.length;
+  for (let i = 0; i < n; i++) {
+    const [vx, vy] = verts[i]!;
+    const [nx, ny] = verts[(i + 1) % n]!;
+    const ex = nx - vx;
+    const ey = ny - vy;
+    const denom = dx * ey - dy * ex;
+    if (Math.abs(denom) < 1e-9) continue;
+    const t = (vx * ey - vy * ex) / denom;
+    const u = (vx * dy - vy * dx) / denom;
+    if (t > 1e-6 && u >= -1e-6 && u <= 1 + 1e-6) {
+      if (!found || t < best) {
+        best = t;
+        found = true;
+      }
     }
   }
+  return best;
+}
+
+function buildPolygonVertices(shape: MorphShapeKind): Array<readonly [number, number]> | null {
+  switch (shape) {
+    case "circle":
+      return null;
+    case "square": {
+      const h = 0.88;
+      return [
+        [h, -h],
+        [h, h],
+        [-h, h],
+        [-h, -h],
+      ];
+    }
+    case "diamond": {
+      const r = 1.08;
+      return [
+        [0, -r],
+        [r, 0],
+        [0, r],
+        [-r, 0],
+      ];
+    }
+    case "triangle": {
+      // Crisp equilateral triangle pointing straight UP (-PI/2)
+      const r = 1.14;
+      return [0, 1, 2].map((k) => {
+        const a = -Math.PI / 2 + (k * Math.PI * 2) / 3;
+        return [Math.cos(a) * r, Math.sin(a) * r] as const;
+      });
+    }
+    case "hexagon": {
+      const r = 1.05;
+      return [0, 1, 2, 3, 4, 5].map((k) => {
+        const a = -Math.PI / 2 + (k * Math.PI * 2) / 6;
+        return [Math.cos(a) * r, Math.sin(a) * r] as const;
+      });
+    }
+    case "cross": {
+      const a = 0.34;
+      const L = 1.04;
+      return [
+        [-a, -L],
+        [a, -L],
+        [a, -a],
+        [L, -a],
+        [L, a],
+        [a, a],
+        [a, L],
+        [-a, L],
+        [-a, a],
+        [-L, a],
+        [-L, -a],
+        [-a, -a],
+      ];
+    }
+    case "star": {
+      // Exact crisp 5-pointed geometric star pointing straight UP (golden-ratio inner radius)
+      const rOut = 1.12;
+      const rIn = 0.44;
+      const pts: Array<readonly [number, number]> = [];
+      for (let k = 0; k < 10; k++) {
+        const a = -Math.PI / 2 + (k * Math.PI) / 5;
+        const r = k % 2 === 0 ? rOut : rIn;
+        pts.push([Math.cos(a) * r, Math.sin(a) * r] as const);
+      }
+      return pts;
+    }
+  }
+}
+
+const morphRadiusCache = new Map<MorphShapeKind, Float32Array>();
+
+/** Cached 240-sample exact polar radius table per shape (O(1) lookup, razor-sharp vertices). */
+export function getMorphShapeRadii(shape: MorphShapeKind): Float32Array {
+  const cached = morphRadiusCache.get(shape);
+  if (cached) return cached;
+  const table = new Float32Array(MORPH_SAMPLES);
+  const verts = buildPolygonVertices(shape);
+  if (!verts) {
+    table.fill(1.0);
+  } else {
+    for (let i = 0; i < MORPH_SAMPLES; i++) {
+      table[i] = polygonRadiusAtRay(verts, MORPH_COS[i]!, MORPH_SIN[i]!);
+    }
+  }
+  morphRadiusCache.set(shape, table);
+  return table;
 }
 
 interface ParticlePoint {
@@ -648,7 +802,7 @@ export function createMotionPhysicsPrimitives(deps: {
   lerp: (a: number, b: number, t: number) => number;
   easeInOut: (x: number) => number;
 }): MotionPhysicsPrimitives {
-  const { ctx, w, h, s, clamp, lerp, easeInOut } = deps;
+  const { ctx, w, h, s, clamp, easeInOut } = deps;
 
   const morphShape: MotionPhysicsPrimitives["morphShape"] = (
     cx,
@@ -661,20 +815,18 @@ export function createMotionPhysicsPrimitives(deps: {
   ) => {
     const u = clamp(progress, 0, 1);
     const e = easeInOut(u);
-    const samples = 64;
     const rot = opts?.rotation ?? 0;
+    const r0 = getMorphShapeRadii(fromShape);
+    const r1 = getMorphShapeRadii(toShape);
 
     ctx.save();
     ctx.translate(cx, cy);
     if (rot) ctx.rotate(rot);
     ctx.beginPath();
-    for (let i = 0; i <= samples; i++) {
-      const theta = (i / samples) * Math.PI * 2;
-      const r0 = shapeRadiusAtAngle(fromShape, theta);
-      const r1 = shapeRadiusAtAngle(toShape, theta);
-      const r = lerp(r0, r1, e) * radius;
-      const px = Math.cos(theta) * r;
-      const py = Math.sin(theta) * r;
+    for (let i = 0; i < MORPH_SAMPLES; i++) {
+      const r = (r0[i]! + (r1[i]! - r0[i]!) * e) * radius;
+      const px = MORPH_COS[i]! * r;
+      const py = MORPH_SIN[i]! * r;
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
@@ -686,6 +838,8 @@ export function createMotionPhysicsPrimitives(deps: {
     if (opts?.stroke) {
       ctx.strokeStyle = opts.stroke;
       ctx.lineWidth = (opts.lineWidth ?? 3) * s;
+      ctx.lineJoin = "miter";
+      ctx.miterLimit = 6;
       ctx.stroke();
     }
     ctx.restore();

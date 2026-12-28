@@ -8,6 +8,7 @@ import type { MediaAsset, Project, Timeline } from "./types";
 import {
   createMotionPhysicsPrimitives,
   deterministicHash,
+  getMorphShapeRadii,
   solveBouncePhysics,
   solveCubicBezier,
   solveSpring,
@@ -81,6 +82,53 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
     expect(late.grounded).toBe(true);
     expect(late.y).toBe(0);
     expect(late.yNorm).toBe(0);
+  });
+
+  it("solveBouncePhysics is C1-continuous across contact entry/exit with zero teleport and exact volume preservation", () => {
+    const opts = { height: 360, gravity: 1800, restitution: 0.66, startSec: 0.15, maxBounces: 5 };
+    const dt = 0.002;
+    let prev = solveBouncePhysics(0, opts);
+    let maxDy = 0;
+    let maxDsy = 0;
+    for (let t = dt; t <= 3.2; t += dt) {
+      const cur = solveBouncePhysics(t, opts);
+      // Strict volume preservation at every single millisecond
+      expect(cur.squashX * cur.squashY).toBeCloseTo(1.0, 5);
+      maxDy = Math.max(maxDy, Math.abs(cur.y - prev.y));
+      maxDsy = Math.max(maxDsy, Math.abs(cur.squashY - prev.squashY));
+      prev = cur;
+    }
+    // Max vertical velocity is sqrt(2*1800*360) ≈ 1138 px/s -> 2.28 px per 2ms step (no teleport!)
+    expect(maxDy).toBeLessThan(3.0);
+    // Smooth squash/stretch derivative across contact entry & launch (no 1-frame snap!)
+    expect(maxDsy).toBeLessThan(0.08);
+    // Every reported impact time lands inside the contact window
+    for (const hitT of prev.impactTimes) {
+      const atHit = solveBouncePhysics(hitT + 0.004, opts);
+      expect(atHit.justHit).toBe(true);
+      expect(atHit.y).toBe(0);
+    }
+  });
+
+  it("getMorphShapeRadii produces exact razor-sharp equilateral triangles and geometric 5-point stars", () => {
+    const tri = getMorphShapeRadii("triangle");
+    expect(tri.length).toBe(240);
+    // Exact 3 tips at indices 0, 80, 160 (zero chamfering)
+    expect(tri[0]).toBeCloseTo(1.14, 4);
+    expect(tri[80]).toBeCloseTo(1.14, 4);
+    expect(tri[160]).toBeCloseTo(1.14, 4);
+    // Exact straight-edge midpoint at index 40: r * cos(60deg) = 0.57
+    expect(tri[40]).toBeCloseTo(0.57, 4);
+
+    const star = getMorphShapeRadii("star");
+    expect(star.length).toBe(240);
+    // Exact 5 sharp outer tips & 5 crisp inner valleys
+    for (let k = 0; k < 5; k++) {
+      expect(star[k * 48]).toBeCloseTo(1.12, 4);
+      expect(star[k * 48 + 24]).toBeCloseTo(0.44, 4);
+    }
+    // Straight edge check between outer tip (0) and inner valley (24) — midpoint must NOT bulge like a cosine blob
+    expect(star[12]!).toBeLessThan(0.68);
   });
 
   it("solveStagger supports directional & center-out waves and spring overshoot", () => {
