@@ -572,13 +572,51 @@ export function removeFillerWordsFromTimeline(
 function buildWordCaptionCanvasCode(
   phraseWords: Array<{ word: string; relStart: number; relEnd: number }>,
   style: CaptionStyle,
-  isVertical: boolean
+  isVertical: boolean,
+  yNormOverride?: number
 ): string {
   const wordsJson = JSON.stringify(phraseWords);
-  const yNorm = isVertical ? 0.76 : 0.87;
+  const yNorm = round2(yNormOverride ?? (isVertical ? 0.76 : 0.87));
   // Thin declarative call into the versioned fx.wordCaption() toolkit primitive —
   // never freezes raw hand-rolled box/stroke Canvas2D boilerplate into project.json!
   return `fx.wordCaption(${wordsJson}, t, dur, { style: ${JSON.stringify(style)}, yNorm: ${yNorm} });`;
+}
+
+/**
+ * Pick a collision-free vertical band (`yNorm`) for a word caption at `[start, end]`,
+ * automatically avoiding active lower-thirds, bottom subtitles, or lower-band graphic overlays.
+ */
+export function computeSafeCaptionYNorm(
+  start: number,
+  end: number,
+  otherOverlays: OverlayClip[],
+  isVertical: boolean
+): number {
+  const defaultY = isVertical ? 0.76 : 0.87;
+  const active = otherOverlays.filter(
+    (o) =>
+      o.timeline_start < end - 0.05 &&
+      o.timeline_start + o.duration > start + 0.05 &&
+      !o.id.startsWith("cap_") &&
+      !(o.subtext || "").startsWith("caption:")
+  );
+  if (active.length === 0) return defaultY;
+
+  const occupiesBottom = active.some((o) => {
+    if (o.kind === "lower_third" || o.kind === "subtitle") return true;
+    const oy = typeof o.y === "number" && Number.isFinite(o.y) ? o.y : 0.5;
+    if (oy >= (isVertical ? 0.68 : 0.76)) return true;
+    return false;
+  });
+  if (!occupiesBottom) return defaultY;
+
+  // Check whether the nudged upper-lower band is also occupied (e.g. stacked graphic)
+  const nudgedY = isVertical ? 0.62 : 0.72;
+  const occupiesMidLower = active.some((o) => {
+    const oy = typeof o.y === "number" && Number.isFinite(o.y) ? o.y : 0.5;
+    return oy >= nudgedY - 0.08 && oy <= nudgedY + 0.08;
+  });
+  return occupiesMidLower ? 0.14 : nudgedY;
 }
 
 /**
@@ -622,6 +660,11 @@ export function generateWordCaptions(
   }
   if (buf.length > 0) groups.push(buf);
 
+  // Remove any previously auto-generated captions (`cap_` id prefix or `caption:` subtext)
+  const keptOverlays = tl.overlays.filter(
+    (o) => !o.id.startsWith("cap_") && !(o.subtext || "").startsWith("caption:")
+  );
+
   const captionOverlays: OverlayClip[] = groups.map((grp, idx) => {
     const start = grp[0]!.timeline_start;
     const rawEnd = grp[grp.length - 1]!.timeline_end;
@@ -640,6 +683,7 @@ export function generateWordCaptions(
       return { word: w.word, relStart, relEnd };
     });
     const fullText = grp.map((w) => w.word).join(" ");
+    const safeYNorm = computeSafeCaptionYNorm(start, start + dur, keptOverlays, isVertical);
 
     return {
       id: `cap_${String(idx + 1).padStart(2, "0")}`,
@@ -649,20 +693,15 @@ export function generateWordCaptions(
       text: fullText,
       subtext: `caption:${style}`,
       x: 0.5,
-      y: isVertical ? 0.74 : 0.85,
+      y: safeYNorm,
       font_size: isVertical ? 48 : 38,
       color: "#FFFFFF",
       bg_color: "rgba(10,12,18,0.72)",
       accent_color: style === "pop" ? "#f5b642" : "#6c8cff",
       animation: "pop",
-      render_code: buildWordCaptionCanvasCode(phraseWords, style, isVertical),
+      render_code: buildWordCaptionCanvasCode(phraseWords, style, isVertical, safeYNorm),
     };
   });
-
-  // Remove any previously auto-generated captions (`cap_` id prefix or `caption:` subtext)
-  const keptOverlays = tl.overlays.filter(
-    (o) => !o.id.startsWith("cap_") && !(o.subtext || "").startsWith("caption:")
-  );
 
   return {
     timeline: {
@@ -947,6 +986,36 @@ export function smartAutoReframeTimeline(
  * Matches exposure (brightness), contrast, and saturation across all V1/V2 clips
  * to a hero reference clip (or the median high-quality clip) using measured per-asset photometry.
  */
+/**
+ * Extract normalized white-balance warmth (-1 cool .. +1 warm) and tint (-1 green .. +1 magenta)
+ * from measured signals, falling back seamlessly to `dominant_hex` for legacy projects.
+ */
+export function extractAssetWhiteBalance(asset: MediaAsset): { warmth: number; tint: number } {
+  const sig = asset.signals;
+  if (
+    typeof sig.color_warmth === "number" &&
+    Number.isFinite(sig.color_warmth) &&
+    typeof sig.color_tint === "number" &&
+    Number.isFinite(sig.color_tint)
+  ) {
+    return {
+      warmth: clamp(sig.color_warmth, -1, 1),
+      tint: clamp(sig.color_tint, -1, 1),
+    };
+  }
+  const hex = String(sig.dominant_hex || "").trim();
+  const m = hex.match(/^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  if (!m) return { warmth: 0, tint: 0 };
+  const r = parseInt(m[1]!, 16) / 255;
+  const g = parseInt(m[2]!, 16) / 255;
+  const b = parseInt(m[3]!, 16) / 255;
+  const lum = Math.max(0.18, (r + g + b) / 3);
+  return {
+    warmth: clamp((r - b) / lum, -1, 1),
+    tint: clamp(((r + b) * 0.5 - g) / lum, -1, 1),
+  };
+}
+
 export function autoColorMatchTimeline(
   tl: Timeline,
   assets: MediaAsset[],
@@ -982,6 +1051,7 @@ export function autoColorMatchTimeline(
   const targetB = clamp(finiteOr(refAsset.signals.brightness, 0.48), 0.25, 0.72);
   const targetC = clamp(finiteOr(refAsset.signals.contrast, 0.45), 0.22, 0.75);
   const targetS = clamp(finiteOr(refAsset.signals.saturation, 0.42), 0.18, 0.75);
+  const targetWB = extractAssetWhiteBalance(refAsset);
 
   let matchedCount = 0;
   const nextClips = tl.video_clips.map((clip) => {
@@ -996,6 +1066,7 @@ export function autoColorMatchTimeline(
     const srcB = finiteOr(asset.signals.brightness, 0.48);
     const srcC = finiteOr(asset.signals.contrast, 0.45);
     const srcS = finiteOr(asset.signals.saturation, 0.42);
+    const srcWB = extractAssetWhiteBalance(asset);
     const bDelta = clamp((targetB - srcB) * 0.55, -0.16, 0.16);
     const cRatio = clamp(
       1 + ((targetC - srcC) / Math.max(0.25, targetC)) * 0.35,
@@ -1007,17 +1078,24 @@ export function autoColorMatchTimeline(
       0.82,
       1.24
     );
+    // White-balance alignment: gently bridge warm tungsten vs cool daylight shifts without destroying mood
+    const tempDelta = clamp((targetWB.warmth - srcWB.warmth) * 0.45, -0.35, 0.35);
+    const tintDelta = clamp((targetWB.tint - srcWB.tint) * 0.38, -0.25, 0.25);
 
     const nextColor = {
       ...clip.color,
       brightness: round2(bDelta),
       contrast: round2(cRatio),
       saturation: round2(sRatio),
+      temperature: Math.abs(tempDelta) > 0.03 ? round2(tempDelta) : (clip.color?.temperature ?? 0),
+      tint: Math.abs(tintDelta) > 0.03 ? round2(tintDelta) : (clip.color?.tint ?? 0),
     };
     if (
       Math.abs(nextColor.brightness - (clip.color?.brightness ?? 0)) > 0.015 ||
       Math.abs(nextColor.contrast - (clip.color?.contrast ?? 1)) > 0.02 ||
-      Math.abs(nextColor.saturation - (clip.color?.saturation ?? 1)) > 0.02
+      Math.abs(nextColor.saturation - (clip.color?.saturation ?? 1)) > 0.02 ||
+      Math.abs((nextColor.temperature ?? 0) - (clip.color?.temperature ?? 0)) > 0.03 ||
+      Math.abs((nextColor.tint ?? 0) - (clip.color?.tint ?? 0)) > 0.03
     ) {
       matchedCount += 1;
     }

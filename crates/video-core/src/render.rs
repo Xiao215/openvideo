@@ -39,6 +39,10 @@ impl Default for RenderOptions {
     }
 }
 
+/// Broadcast-grade voice polish chain: rumble highpass, adaptive FFT noise floor reduction,
+/// subtle vocal body/presence EQ, air roll-off, and smooth speech compression.
+const VOICE_ENHANCE_FILTER: &str = "highpass=f=80,afftdn=nf=-25:tn=1,equalizer=f=220:t=q:w=1.2:g=1.4,equalizer=f=3200:t=q:w=1.4:g=2.0,lowpass=f=13500,acompressor=threshold=-20dB:ratio=3:attack=5:release=60";
+
 pub(crate) fn effective_duck_multiplier(raw: f64) -> f64 {
     if raw.is_finite() && raw > 0.0 {
         raw.clamp(0.05, 1.0)
@@ -103,8 +107,14 @@ pub(crate) fn compute_pip_dimensions(
 pub(crate) fn build_motion_progress_expr(easing: EasingKind, u_expr: &str) -> String {
     match easing {
         EasingKind::Linear => format!("({u_expr})"),
+        EasingKind::EaseIn => format!("(({u_expr})*({u_expr})*({u_expr}))"),
         EasingKind::EaseOut => format!("(1-(1-({u_expr}))*(1-({u_expr})))"),
         EasingKind::EaseInOut => format!("(0.5-0.5*cos(PI*({u_expr})))"),
+        EasingKind::ExpoOut => format!("if(gte({u_expr},0.999),1,(1-pow(2,-10*({u_expr}))))"),
+        EasingKind::BackOut => format!(
+            "(1+2.70158*pow(({u_expr})-1,3)+1.70158*pow(({u_expr})-1,2))"
+        ),
+        EasingKind::Hold => format!("if(gte({u_expr},1),1,0)"),
     }
 }
 
@@ -868,7 +878,8 @@ pub fn render_timeline_to_mp4(
                 c
             };
             if timeline.voice_enhance {
-                chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
+                chain.push(',');
+                chain.push_str(VOICE_ENHANCE_FILTER);
             }
             chain.push_str(&format!(
                 ",atrim=0:{dur:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume={:.3},afade=t=in:st=0:d={fade:.3},afade=t=out:st={fade_out_st:.3}:d={fade:.3}",
@@ -916,7 +927,8 @@ pub fn render_timeline_to_mp4(
                 "[{in_idx}:a]atrim=0:{dur:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,{vol_filter}"
             );
             if au.track == 1 && timeline.voice_enhance {
-                chain.push_str(",highpass=f=85,lowpass=f=13000,acompressor=threshold=-20dB:ratio=3:attack=5:release=60");
+                chain.push(',');
+                chain.push_str(VOICE_ENHANCE_FILTER);
             }
             if fade_in > 0.01 {
                 chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.3}"));
@@ -1240,6 +1252,16 @@ pub(crate) fn build_video_segment_filter(
     if clip.stabilize && !clip.freeze_frame {
         pre_parts.push("deshake=rx=16:ry=16:edge=mirror".to_string());
     }
+    let has_slowmo = speed < 0.85
+        || clip
+            .speed_ramp
+            .as_ref()
+            .map(|r| r.points.iter().any(|p| p.value < 0.85))
+            .unwrap_or(false);
+    if clip.smooth_slowmo && !clip.freeze_frame && has_slowmo {
+        // Fast artifact-free frame-blended optical smoothing eliminates 30fps slow-mo stutter
+        pre_parts.push(format!("minterpolate=fps={fps}:mi_mode=blend"));
+    }
     if let Some((x0_frac, w_frac)) = baked_crop {
         pre_parts.push(format!("crop=iw*{w_frac:.4}:ih:iw*{x0_frac:.4}:0"));
     }
@@ -1551,16 +1573,28 @@ pub fn compute_stitched_duration(clips: &[&VideoClip]) -> f64 {
 fn transition_overlap_sec(clip: &VideoClip) -> f64 {
     match clip.transition_in {
         TransitionKind::Cut => 0.04,
+        TransitionKind::WhipPan => {
+            let max_overlap = (clip.duration.max(0.1) * 0.25).clamp(0.04, 0.35);
+            let desired = if clip.transition_sec > 0.01 {
+                clip.transition_sec
+            } else {
+                0.24
+            };
+            desired.clamp(0.04_f64.min(max_overlap), max_overlap)
+        }
         TransitionKind::Crossfade
         | TransitionKind::DipBlack
         | TransitionKind::SlideLeft
+        | TransitionKind::SlideRight
         | TransitionKind::SlideUp
+        | TransitionKind::SlideDown
         | TransitionKind::WipeRight
         | TransitionKind::ZoomIn
         | TransitionKind::FlashWhite
         | TransitionKind::CircleOpen
         | TransitionKind::Radial
-        | TransitionKind::Pixelize => {
+        | TransitionKind::Pixelize
+        | TransitionKind::BlurDissolve => {
             let max_overlap = (clip.duration.max(0.1) * 0.35).clamp(0.04, 0.8);
             clip.transition_sec
                 .clamp(0.04_f64.min(max_overlap), max_overlap)
@@ -1584,13 +1618,17 @@ fn xfade_name(kind: TransitionKind) -> &'static str {
         TransitionKind::Cut | TransitionKind::Crossfade => "fade",
         TransitionKind::DipBlack => "fadeblack",
         TransitionKind::SlideLeft => "slideleft",
+        TransitionKind::SlideRight => "slideright",
         TransitionKind::SlideUp => "slideup",
+        TransitionKind::SlideDown => "slidedown",
         TransitionKind::WipeRight => "wiperight",
         TransitionKind::ZoomIn => "zoomin",
         TransitionKind::FlashWhite => "fadewhite",
         TransitionKind::CircleOpen => "circleopen",
         TransitionKind::Radial => "radial",
         TransitionKind::Pixelize => "pixelize",
+        TransitionKind::BlurDissolve => "hblur",
+        TransitionKind::WhipPan => "smoothleft",
     }
 }
 
@@ -1665,8 +1703,28 @@ fn eval_keyframes_num(points: &[KeyframePoint], t: f64, fallback: f64) -> f64 {
             let u = ((t - a.time_sec) / span).clamp(0.0, 1.0);
             let p = match b.easing {
                 EasingKind::Linear => u,
+                EasingKind::EaseIn => u * u * u,
                 EasingKind::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
                 EasingKind::EaseInOut => 0.5 - 0.5 * (std::f64::consts::PI * u).cos(),
+                EasingKind::ExpoOut => {
+                    if u >= 0.999 {
+                        1.0
+                    } else {
+                        1.0 - 2.0_f64.powf(-10.0 * u)
+                    }
+                }
+                EasingKind::BackOut => {
+                    let c1 = 1.70158;
+                    let c3 = c1 + 1.0;
+                    1.0 + c3 * (u - 1.0).powi(3) + c1 * (u - 1.0).powi(2)
+                }
+                EasingKind::Hold => {
+                    if u >= 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
             };
             return a.value + (b.value - a.value) * p;
         }
@@ -1783,11 +1841,7 @@ fn build_keyframe_expr_with_var(
         let b = &sorted[idx + 1];
         let span = (b.time_sec - a.time_sec).max(0.001);
         let u = format!("clip(({time_var}-{:.3})/{span:.3},0,1)", a.time_sec);
-        let p = match b.easing {
-            EasingKind::Linear => u,
-            EasingKind::EaseOut => format!("(1-(1-{u})*(1-{u}))"),
-            EasingKind::EaseInOut => format!("(0.5-0.5*cos(PI*{u}))"),
-        };
+        let p = build_motion_progress_expr(b.easing, &u);
         let dv = b.value - a.value;
         let seg_val = if dv.abs() < 1e-5 {
             format!("{:.4}", a.value)
@@ -3216,5 +3270,57 @@ mod tests {
         // base 1.0 * 0.28 => drop 0.720; base 1.0 * 0.15 => drop 0.850
         assert!(vf_default.starts_with("volume='1.000-0.720*"), "{vf_default}");
         assert!(vf_custom.starts_with("volume='1.000-0.850*"), "{vf_custom}");
+    }
+
+    #[test]
+    fn pro_easing_curves_transitions_and_smooth_slowmo_filters_generate_valid_ffmpeg_exprs() {
+        // P1: all 7 easing curves
+        assert!(build_motion_progress_expr(EasingKind::EaseIn, "u").contains("(u)*(u)*(u)"));
+        assert!(build_motion_progress_expr(EasingKind::ExpoOut, "u").contains("pow(2,-10*(u))"));
+        assert!(build_motion_progress_expr(EasingKind::BackOut, "u").contains("2.70158"));
+        assert_eq!(build_motion_progress_expr(EasingKind::Hold, "u"), "if(gte(u,1),1,0)");
+
+        // P2: voice enhance chain includes adaptive FFT denoise & presence EQ
+        assert!(VOICE_ENHANCE_FILTER.contains("afftdn="));
+        assert!(VOICE_ENHANCE_FILTER.contains("equalizer="));
+
+        // P4: symmetric & editorial transitions
+        assert_eq!(xfade_name(TransitionKind::SlideRight), "slideright");
+        assert_eq!(xfade_name(TransitionKind::SlideDown), "slidedown");
+        assert_eq!(xfade_name(TransitionKind::BlurDissolve), "hblur");
+        assert_eq!(xfade_name(TransitionKind::WhipPan), "smoothleft");
+
+        // P4: opt-in smooth slow-mo frame blending
+        let mut clip = VideoClip::default();
+        clip.id = "c_slow".to_string();
+        clip.asset_id = "v01".to_string();
+        clip.duration = 4.0;
+        clip.speed = 0.5;
+        clip.smooth_slowmo = true;
+        let asset = MediaAsset {
+            id: "v01".to_string(),
+            path: "/tmp/v01.mp4".to_string(),
+            filename: "v01.mp4".to_string(),
+            kind: MediaKind::Video,
+            width: 1920,
+            height: 1080,
+            duration_sec: 10.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: String::new(),
+            thumb_path: String::new(),
+            keyframes: Vec::new(),
+            signals: AssetSignals::default(),
+            captured_at: None,
+            attribution: None,
+            data_preview: None,
+            scene_config: None,
+        };
+        let seg_on = build_video_segment_filter(&clip, &asset, 1920, 1080, 30, 4.0, 120, None, "");
+        assert!(seg_on.as_str().contains("minterpolate=fps=30:mi_mode=blend"));
+
+        clip.smooth_slowmo = false;
+        let seg_off = build_video_segment_filter(&clip, &asset, 1920, 1080, 30, 4.0, 120, None, "");
+        assert!(!seg_off.as_str().contains("minterpolate="));
     }
 }

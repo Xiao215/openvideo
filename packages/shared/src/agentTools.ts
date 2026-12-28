@@ -1157,6 +1157,7 @@ export async function executeDirectorTool(
           sfx = await ctx.hosts.synthesizeSfx({
             name: typeof rawArgs.name === "string" ? rawArgs.name : "motion_sfx",
             duration_sec: typeof rawArgs.duration_sec === "number" ? rawArgs.duration_sec : undefined,
+            room_reverb: typeof rawArgs.room_reverb === "number" ? rawArgs.room_reverb : undefined,
             cues,
           });
         } catch (err) {
@@ -2143,7 +2144,16 @@ export async function executeDirectorTool(
         }
 
         const nextClips = [...ctx.timeline.video_clips];
-        nextClips[idx] = { ...cur, speed_ramp: nextRamp, speed: nextRamp ? 1 : cur.speed };
+        const nextSmoothSlowmo =
+          rawArgs.smooth_slowmo !== undefined
+            ? Boolean(rawArgs.smooth_slowmo)
+            : cur.smooth_slowmo ?? (nextRamp?.preset === "hero_slowmo");
+        nextClips[idx] = {
+          ...cur,
+          speed_ramp: nextRamp,
+          speed: nextRamp ? 1 : cur.speed,
+          smooth_slowmo: nextSmoothSlowmo,
+        };
         ctx.timeline = { ...ctx.timeline, video_clips: nextClips };
         const sampleMid = nextRamp
           ? round2(evaluateKeyframeTrack(nextRamp.points, cur.duration * 0.5, 1))

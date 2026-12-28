@@ -2471,6 +2471,7 @@ const server = http.createServer(async (req, res) => {
         projectDir,
         name: body.name,
         durationSec: body.durationSec,
+        roomReverb: body.roomReverb,
         cues: body.cues,
       });
       const { asset, proj } = await withProjectLock(projectDir, async () => {
@@ -2564,6 +2565,8 @@ const server = http.createServer(async (req, res) => {
         scriptText: body.scriptText,
         openaiBaseUrl: body.openaiBaseUrl,
         openaiApiKey: body.openaiApiKey,
+        geminiApiKey: body.geminiApiKey,
+        model: body.model,
       });
       const updated = await withProjectLock(projectDir, async () => {
         const freshProj = JSON.parse(fs.readFileSync(pfile, "utf8"));

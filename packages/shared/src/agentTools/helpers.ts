@@ -42,18 +42,37 @@ export function isTrackLocked(tl: Timeline, kind: "V" | "A", trackNum: number): 
   return Boolean(tl.track_states?.[`${kind}${trackNum}`]?.locked);
 }
 
+export function sanitizeEasing(e: unknown, fallback: EasingKind = "ease_in_out"): EasingKind {
+  if (
+    e === "linear" ||
+    e === "ease_in_out" ||
+    e === "ease_out" ||
+    e === "ease_in" ||
+    e === "expo_out" ||
+    e === "back_out" ||
+    e === "hold"
+  ) {
+    return e;
+  }
+  return fallback;
+}
+
 export function sanitizeTransition(t: unknown): TransitionKind {
   if (
     t === "crossfade" ||
     t === "dip_black" ||
     t === "slide_left" ||
+    t === "slide_right" ||
     t === "slide_up" ||
+    t === "slide_down" ||
     t === "wipe_right" ||
     t === "zoom_in" ||
     t === "flash_white" ||
     t === "circle_open" ||
     t === "radial" ||
-    t === "pixelize"
+    t === "pixelize" ||
+    t === "blur_dissolve" ||
+    t === "whip_pan"
   ) {
     return t;
   }
@@ -163,8 +182,7 @@ export function sanitizeKeyframeList(
     const t = Number(o.time_sec ?? o.t ?? 0);
     const v = Number(o.value ?? o.v);
     if (!Number.isFinite(t) || !Number.isFinite(v)) continue;
-    const easing: EasingKind =
-      o.easing === "linear" || o.easing === "ease_out" ? o.easing : "ease_in_out";
+    const easing: EasingKind = sanitizeEasing(o.easing, "ease_in_out");
     pts.push({
       time_sec: Math.max(0, round2(t)),
       value: clamp(Math.round(v * 1000) / 1000, minVal, maxVal),
@@ -200,10 +218,7 @@ export function resolveMotionInput(raw: unknown, fallback?: MotionSpec, isV2 = f
       start_y: clamp(Number(m.start_y ?? base.start_y), 0.1, 0.9),
       end_x: clamp(Number(m.end_x ?? base.end_x), 0.1, 0.9),
       end_y: clamp(Number(m.end_y ?? base.end_y), 0.1, 0.9),
-      easing:
-        m.easing === "linear" || m.easing === "ease_out" || m.easing === "ease_in_out"
-          ? m.easing
-          : base.easing,
+      easing: sanitizeEasing(m.easing, base.easing),
     };
   }
   return (
@@ -255,6 +270,7 @@ export function buildCompactTimelineOverview(tl: Timeline, assets: MediaAsset[])
     if (c.color?.lut_preset && c.color.lut_preset !== "none") out.lut_preset = c.color.lut_preset;
     if (c.speed_ramp) out.speed_ramp = c.speed_ramp.preset || "custom";
     if (c.stabilize) out.stabilize = true;
+    if (c.smooth_slowmo) out.smooth_slowmo = true;
     if (c.keyframes) {
       const kfKeys = Object.entries(c.keyframes)
         .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
@@ -857,5 +873,7 @@ export function buildClipFromInput(
     speed_ramp: existing?.speed_ramp ?? null,
     stabilize:
       raw.stabilize !== undefined ? Boolean(raw.stabilize) : existing?.stabilize ?? false,
+    smooth_slowmo:
+      raw.smooth_slowmo !== undefined ? Boolean(raw.smooth_slowmo) : existing?.smooth_slowmo ?? false,
   };
 }

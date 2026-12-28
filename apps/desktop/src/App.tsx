@@ -2681,6 +2681,7 @@ export default function App() {
                     assetId: target.id,
                     openaiBaseUrl: aiConfig.baseUrl,
                     openaiApiKey: aiConfig.apiKey,
+                    model: aiConfig.model,
                   });
                   if (tr.project) {
                     curProj = tr.project;
@@ -2774,6 +2775,7 @@ export default function App() {
                 projectDir: projForHost.project_dir,
                 name: sfxReq.name,
                 durationSec: sfxReq.duration_sec,
+                roomReverb: sfxReq.room_reverb,
                 cues: sfxReq.cues as Parameters<typeof synthesizeSfx>[0]["cues"],
               });
               if (!sfxOut.ok || !sfxOut.asset) return null;
@@ -4798,6 +4800,7 @@ export default function App() {
         scriptText,
         openaiBaseUrl: aiConfig.baseUrl,
         openaiApiKey: aiConfig.apiKey,
+        model: aiConfig.model,
       });
       if (out.project) {
         let nextProj = out.project;

@@ -43,6 +43,7 @@ export interface DirectorHostHooks {
   synthesizeSfx?: (req: {
     name?: string;
     duration_sec?: number;
+    room_reverb?: number;
     cues: Array<{
       time_sec: number;
       kind: string;

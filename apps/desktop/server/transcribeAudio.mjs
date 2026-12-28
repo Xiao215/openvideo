@@ -154,7 +154,109 @@ export function hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey } = {}) {
   const key = String(openaiApiKey || "").trim();
   if (!base || !key) return false;
   if (/127\.0\.0\.1:8787|localhost:8787/i.test(base)) return false;
+  // Google's OpenAI-compat endpoint does not serve /audio/transcriptions; route it to Gemini native audio instead
+  if (/generativelanguage\.googleapis\.com/i.test(base)) return false;
   return true;
+}
+
+export function resolveGeminiTranscribeConfig({ geminiApiKey, openaiBaseUrl, openaiApiKey, model } = {}) {
+  const explicitKey = String(geminiApiKey || "").trim();
+  const base = String(openaiBaseUrl || "").trim();
+  const fallbackKey = /generativelanguage\.googleapis\.com/i.test(base) ? String(openaiApiKey || "").trim() : "";
+  const apiKey = explicitKey || fallbackKey;
+  if (!apiKey) return null;
+  const rawModel = String(model || "").trim();
+  const geminiModel = /^gemini-/i.test(rawModel) ? rawModel : "gemini-2.5-flash";
+  return { apiKey, model: geminiModel };
+}
+
+export function parseGeminiTranscriptJson(rawText, speechSegments, durationSec) {
+  const cleaned = String(rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    const fullText = String(parsed?.text || "").trim();
+    const rawSegs = Array.isArray(parsed?.segments) ? parsed.segments : [];
+    const words = [];
+    for (const seg of rawSegs) {
+      const segText = String(seg?.text || "").trim();
+      const s = Number(seg?.start);
+      const e = Number(seg?.end);
+      if (!segText || !Number.isFinite(s) || !Number.isFinite(e) || e <= s + 0.04) continue;
+      words.push(...alignWordsToWindows(segText, [{ start: Math.max(0, s), end: e }], e - s));
+    }
+    const mergedText = fullText || rawSegs.map((s) => String(s?.text || "").trim()).filter(Boolean).join(" ").trim();
+    if (!mergedText) return null;
+    return {
+      text: mergedText,
+      words: words.length > 0 ? words : alignWordsToWindows(mergedText, speechSegments, durationSec || 5),
+    };
+  } catch {
+    // Plain-text fallback if model replied without JSON wrapper
+    const plain = cleaned.replace(/^["']|["']$/g, "").trim();
+    if (!plain) return null;
+    return {
+      text: plain,
+      words: alignWordsToWindows(plain, speechSegments, durationSec || 5),
+    };
+  }
+}
+
+async function tryGeminiAudioTranscribe(audioMp3Path, speechSegments, durationSec, cfg) {
+  if (!cfg?.apiKey) return null;
+  try {
+    const stat = fs.statSync(audioMp3Path);
+    // Keep inline audio payload safely bounded (~8MB)
+    if (!stat.size || stat.size > 8 * 1024 * 1024) return null;
+    const base64Audio = fs.readFileSync(audioMp3Path).toString("base64");
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`;
+    const body = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/mpeg",
+                data: base64Audio,
+              },
+            },
+            {
+              text: 'Transcribe the spoken audio verbatim in its original language (preserving filler words like um/uh/嗯/呃 if spoken). Return ONLY strict JSON with no markdown: {"text":"full verbatim transcript","segments":[{"start":0.0,"end":2.4,"text":"phrase spoken in this time range"}]}.',
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.0,
+        responseMimeType: "application/json",
+      },
+    };
+    const res = await safeFetch(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      { allowLocalhost: false, timeoutMs: 45_000, maxBytes: 4 * 1024 * 1024 }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const parts = json?.candidates?.[0]?.content?.parts;
+    const rawText = Array.isArray(parts)
+      ? parts.map((p) => (typeof p?.text === "string" ? p.text : "")).join("\n").trim()
+      : "";
+    const parsed = parseGeminiTranscriptJson(rawText, speechSegments, durationSec);
+    if (!parsed || !parsed.text) return null;
+    return { text: parsed.text, words: parsed.words, engine: `gemini-audio (${cfg.model})` };
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeWhisperWords(rawWords) {
@@ -221,6 +323,8 @@ export async function transcribeMediaAsset({
   scriptText,
   openaiBaseUrl,
   openaiApiKey,
+  geminiApiKey,
+  model,
 }) {
   const speechSegments =
     Array.isArray(existingSpeechSegments) && existingSpeechSegments.length > 0
@@ -239,8 +343,11 @@ export async function transcribeMediaAsset({
     };
   }
 
-  // Skip temp dir creation & FFmpeg transcode when no usable Whisper endpoint is configured
-  if (!hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey })) {
+  const canWhisper = hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey });
+  const geminiCfg = resolveGeminiTranscribeConfig({ geminiApiKey, openaiBaseUrl, openaiApiKey, model });
+
+  // Skip temp dir creation & FFmpeg transcode when no usable STT provider is configured
+  if (!canWhisper && !geminiCfg) {
     return {
       ok: true,
       needsScript: true,
@@ -251,7 +358,7 @@ export async function transcribeMediaAsset({
     };
   }
 
-  // Extract compact 16kHz mono MP3 for Whisper API if configured
+  // Extract compact 16kHz mono MP3 for Whisper or Gemini multimodal audio transcription
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-stt-"));
   const mp3Path = path.join(tmpDir, "speech.mp3");
   try {
@@ -260,19 +367,33 @@ export async function transcribeMediaAsset({
       ["-y", "-loglevel", "error", "-i", mediaPath, "-vn", "-ar", "16000", "-ac", "1", "-b:a", "48k", mp3Path],
       { timeout: 30000 }
     );
-    const whisperRes = await tryOpenAiWhisper(mp3Path, { openaiBaseUrl, openaiApiKey });
-    if (whisperRes && whisperRes.text) {
-      const words =
-        whisperRes.words.length > 0
-          ? whisperRes.words
-          : alignWordsToWindows(whisperRes.text, speechSegments, durationSec || 5);
-      return {
-        ok: true,
-        engine: whisperRes.engine,
-        text: whisperRes.text,
-        words,
-        speechSegments,
-      };
+    if (canWhisper) {
+      const whisperRes = await tryOpenAiWhisper(mp3Path, { openaiBaseUrl, openaiApiKey });
+      if (whisperRes && whisperRes.text) {
+        const words =
+          whisperRes.words.length > 0
+            ? whisperRes.words
+            : alignWordsToWindows(whisperRes.text, speechSegments, durationSec || 5);
+        return {
+          ok: true,
+          engine: whisperRes.engine,
+          text: whisperRes.text,
+          words,
+          speechSegments,
+        };
+      }
+    }
+    if (geminiCfg) {
+      const geminiRes = await tryGeminiAudioTranscribe(mp3Path, speechSegments, durationSec, geminiCfg);
+      if (geminiRes && geminiRes.text) {
+        return {
+          ok: true,
+          engine: geminiRes.engine,
+          text: geminiRes.text,
+          words: geminiRes.words,
+          speechSegments,
+        };
+      }
     }
   } catch {
     // Fall through cleanly

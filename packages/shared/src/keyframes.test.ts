@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import { executeDirectorTool, type DirectorToolContext } from "./agentTools";
 import { computeTimelineDiff, findActiveOverlayClipsAt, materializeDiff } from "./diffUtils";
 import {
+  applyEasing,
   colorGradeToCssFilter,
+  colorGradeToTintOverlay,
   evaluateKeyframeTrack,
   removeKeyframeNear,
   upsertKeyframePoint,
 } from "./keyframes";
-import type { Project, Timeline } from "./types";
+import { autoColorMatchTimeline, computeSafeCaptionYNorm } from "./studioFeatures";
+import type { OverlayClip, Project, Timeline } from "./types";
 
 function makeBaseProject(): Project {
   const tl: Timeline = {
@@ -230,5 +233,55 @@ describe("Phase 2 — Keyframes, LUTs, Compositing & Multi-Track", () => {
     expect(materialized.video_clips.find((c) => c.id === "c01")?.keyframes?.scale?.length).toBe(3);
     expect(materialized.video_clips.some((c) => c.is_adjustment_layer && c.track === 3)).toBe(true);
     expect(materialized.audio_clips[0]!.volume_keyframes?.length).toBe(2);
+  });
+
+  it("evaluates pro easing curves (ease_in, expo_out, back_out, hold) accurately", () => {
+    expect(applyEasing(0.5, "ease_in")).toBeCloseTo(0.125, 4);
+    expect(applyEasing(0.25, "expo_out")).toBeGreaterThan(0.8);
+    expect(applyEasing(1.0, "expo_out")).toBe(1);
+    expect(applyEasing(0.65, "back_out")).toBeGreaterThan(1.02);
+    expect(applyEasing(1.0, "back_out")).toBeCloseTo(1.0, 4);
+    expect(applyEasing(0.95, "hold")).toBe(0);
+    expect(applyEasing(1.0, "hold")).toBe(1);
+  });
+
+  it("computes soft-light white-balance tint overlay & matches white balance in autoColorMatchTimeline", () => {
+    const warmWash = colorGradeToTintOverlay({ temperature: 0.5 }, "none");
+    const coolWash = colorGradeToTintOverlay({ temperature: -0.5 }, "none");
+    expect(warmWash).toMatch(/^rgba\(/);
+    expect(coolWash).toMatch(/^rgba\(/);
+    expect(warmWash).not.toBe(coolWash);
+
+    const proj = makeBaseProject();
+    proj.assets[0]!.signals.dominant_hex = "#d8a274";
+    proj.assets[1]!.signals.dominant_hex = "#6a98c8";
+    const tl = proj.branches.main!;
+    tl.video_clips.push({
+      ...tl.video_clips[0]!,
+      id: "c02",
+      asset_id: "v02",
+      timeline_start: 8,
+    });
+    const matched = autoColorMatchTimeline(tl, proj.assets, "c01");
+    expect(matched.matchedCount).toBe(1);
+    const c02 = matched.timeline.video_clips.find((c) => c.id === "c02")!;
+    expect(c02.color.temperature ?? 0).toBeGreaterThan(0.1);
+  });
+
+  it("nudges caption safe-zone yNorm automatically when a lower-third occupies the bottom band", () => {
+    const lowerThird: OverlayClip = {
+      id: "ov_lt",
+      kind: "lower_third",
+      timeline_start: 1.0,
+      duration: 4.0,
+      text: "Speaker Name",
+      x: 0.1,
+      y: 0.85,
+      font_size: 32,
+      color: "#fff",
+      bg_color: "rgba(0,0,0,0.7)",
+    };
+    expect(computeSafeCaptionYNorm(6.0, 8.0, [lowerThird], false)).toBeCloseTo(0.87, 2);
+    expect(computeSafeCaptionYNorm(1.5, 3.0, [lowerThird], false)).toBeCloseTo(0.72, 2);
   });
 });

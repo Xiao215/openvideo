@@ -16,6 +16,7 @@ import {
 import {
   assetById,
   colorGradeToCssFilter,
+  colorGradeToTintOverlay,
   evaluateKeyframeTrack,
   evaluateSpeedRampSourceOffset,
   findActiveClipAt,
@@ -1517,6 +1518,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.globalCompositeOperation = "source-over";
           ctx.globalAlpha = 1;
         }
+        // White-balance / LUT soft-light color wash (matches FFmpeg colorbalance=rm:gm:bm)
+        const tintWash = colorGradeToTintOverlay(targetClip.color, targetClip.color?.lut_preset);
+        if (tintWash) {
+          ctx.save();
+          ctx.globalCompositeOperation = "soft-light";
+          ctx.filter = "none";
+          ctx.fillStyle = tintWash;
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.restore();
+        }
         // Per-clip Warm 35mm Anamorphic Light Leak Sweep
         if (targetClip.light_leak) {
           const sweepX = cw * (0.15 + 0.7 * Math.min(1, localT / Math.max(1.2, targetClip.duration)));
@@ -1587,6 +1598,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.translate((1 - tp) * cw, 0);
           drawClipVisual(clip, currentTime, true);
           ctx.restore();
+        } else if (clip.transition_in === "slide_right") {
+          ctx.save();
+          ctx.translate(tp * cw, 0);
+          drawClipVisual(prevClip, prevEndTime, false);
+          ctx.restore();
+          ctx.save();
+          ctx.translate(-(1 - tp) * cw, 0);
+          drawClipVisual(clip, currentTime, true);
+          ctx.restore();
         } else if (clip.transition_in === "slide_up") {
           ctx.save();
           ctx.translate(0, -tp * ch);
@@ -1594,6 +1614,38 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.restore();
           ctx.save();
           ctx.translate(0, (1 - tp) * ch);
+          drawClipVisual(clip, currentTime, true);
+          ctx.restore();
+        } else if (clip.transition_in === "slide_down") {
+          ctx.save();
+          ctx.translate(0, tp * ch);
+          drawClipVisual(prevClip, prevEndTime, false);
+          ctx.restore();
+          ctx.save();
+          ctx.translate(0, -(1 - tp) * ch);
+          drawClipVisual(clip, currentTime, true);
+          ctx.restore();
+        } else if (clip.transition_in === "whip_pan") {
+          // Snappy motion-blurred directional whip pan matching FFmpeg smoothleft
+          const whipT = rawTp < 0.5 ? 4 * rawTp * rawTp * rawTp : 1 - Math.pow(-2 * rawTp + 2, 3) / 2;
+          const blurPx = Math.round(Math.sin(Math.PI * rawTp) * 14);
+          ctx.save();
+          if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+          ctx.translate(-whipT * cw, 0);
+          drawClipVisual(prevClip, prevEndTime, false);
+          ctx.restore();
+          ctx.save();
+          if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+          ctx.translate((1 - whipT) * cw, 0);
+          drawClipVisual(clip, currentTime, true);
+          ctx.restore();
+        } else if (clip.transition_in === "blur_dissolve") {
+          // Smooth optical blur dissolve matching FFmpeg xfade=transition=hblur
+          const blurPx = Math.round(Math.sin(Math.PI * rawTp) * 10);
+          ctx.save();
+          if (blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
+          drawClipVisual(prevClip, prevEndTime, false);
+          ctx.globalAlpha = tp;
           drawClipVisual(clip, currentTime, true);
           ctx.restore();
         } else if (clip.transition_in === "wipe_right") {

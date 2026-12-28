@@ -78,6 +78,10 @@ pub struct AssetSignals {
     pub culled: bool,
     pub cull_reason: Option<String>,
     pub dominant_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_warmth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_tint: Option<f64>,
     #[serde(default)]
     pub beats: Vec<f64>,
     #[serde(default)]
@@ -143,6 +147,8 @@ impl Default for AssetSignals {
             culled: false,
             cull_reason: None,
             dominant_hex: "#20242c".to_string(),
+            color_warmth: None,
+            color_tint: None,
             beats: Vec::new(),
             bpm: None,
             energy_curve: Vec::new(),
@@ -217,6 +223,10 @@ pub enum EasingKind {
     Linear,
     EaseInOut,
     EaseOut,
+    EaseIn,
+    ExpoOut,
+    BackOut,
+    Hold,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,13 +266,17 @@ pub enum TransitionKind {
     Crossfade,
     DipBlack,
     SlideLeft,
+    SlideRight,
     SlideUp,
+    SlideDown,
     WipeRight,
     ZoomIn,
     FlashWhite,
     CircleOpen,
     Radial,
     Pixelize,
+    BlurDissolve,
+    WhipPan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -523,6 +537,8 @@ pub struct VideoClip {
     pub speed_ramp: Option<SpeedRampSpec>,
     #[serde(default)]
     pub stabilize: bool,
+    #[serde(default)]
+    pub smooth_slowmo: bool,
 }
 
 impl Default for VideoClip {
@@ -562,6 +578,7 @@ impl Default for VideoClip {
             is_adjustment_layer: false,
             speed_ramp: None,
             stabilize: false,
+            smooth_slowmo: false,
         }
     }
 }

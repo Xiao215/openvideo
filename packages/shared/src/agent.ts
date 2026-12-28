@@ -1743,7 +1743,12 @@ function resolveMotionSpec(rawMotion: unknown, index: number, isV2 = false): Mot
       end_x: clamp(Number(m.end_x) || 0.5, 0.15, 0.85),
       end_y: clamp(Number(m.end_y) || 0.5, 0.15, 0.85),
       easing:
-        m.easing === "linear" || m.easing === "ease_out"
+        m.easing === "linear" ||
+        m.easing === "ease_out" ||
+        m.easing === "ease_in" ||
+        m.easing === "expo_out" ||
+        m.easing === "back_out" ||
+        m.easing === "hold"
           ? m.easing
           : "ease_in_out",
     };
@@ -2089,13 +2094,17 @@ function sanitizeTransition(t: unknown): TransitionKind {
     t === "crossfade" ||
     t === "dip_black" ||
     t === "slide_left" ||
+    t === "slide_right" ||
     t === "slide_up" ||
+    t === "slide_down" ||
     t === "wipe_right" ||
     t === "zoom_in" ||
     t === "flash_white" ||
     t === "circle_open" ||
     t === "radial" ||
-    t === "pixelize"
+    t === "pixelize" ||
+    t === "blur_dissolve" ||
+    t === "whip_pan"
   ) {
     return t;
   }

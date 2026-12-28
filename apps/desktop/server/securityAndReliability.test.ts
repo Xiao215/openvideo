@@ -24,6 +24,8 @@ import {
   alignWordsToWindows,
   hasUsableWhisperEndpoint,
   normalizeWhisperWords,
+  parseGeminiTranscriptJson,
+  resolveGeminiTranscribeConfig,
   transcribeMediaAsset,
 } from "./transcribeAudio.mjs";
 import { synthesizeTravelScoreWav } from "./synthScore.mjs";
@@ -1552,5 +1554,54 @@ describe("Security & Reliability Backend Suite", () => {
       body: Buffer.from("simple-csrf-attempt"),
     });
     expect(simpleReqRes.status).toBe(415);
+  });
+
+  it("routes Gemini endpoints cleanly to Gemini multimodal transcription & parses timestamped segments", () => {
+    expect(
+      hasUsableWhisperEndpoint({
+        openaiBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        openaiApiKey: "AIza-test-key",
+      })
+    ).toBe(false);
+
+    const cfg = resolveGeminiTranscribeConfig({
+      openaiBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      openaiApiKey: "AIza-test-key",
+      model: "gemini-2.5-pro",
+    });
+    expect(cfg).toEqual({ apiKey: "AIza-test-key", model: "gemini-2.5-pro" });
+
+    const parsed = parseGeminiTranscriptJson(
+      '```json\n{"text":"Hello um world","segments":[{"start":0.2,"end":1.6,"text":"Hello um world"}]}\n```',
+      [{ start: 0.2, end: 1.6 }],
+      2.0
+    );
+    expect(parsed?.text).toBe("Hello um world");
+    expect(parsed?.words.length).toBe(3);
+    expect(parsed?.words[1]?.filler).toBe(true);
+  });
+
+  it("synthesizes shutter, page_turn, room_tone SFX cues with stereo room glue cleanly", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-sfx-p2-"));
+    try {
+      const out = synthesizeSfxTrack({
+        projectDir: tmpDir,
+        name: "foley_test",
+        roomReverb: 0.2,
+        cues: [
+          { time_sec: 0.0, kind: "room_tone", duration_sec: 2.0, gain: 0.8 },
+          { time_sec: 0.3, kind: "shutter", pan: -0.4 },
+          { time_sec: 0.8, kind: "page_turn", pan: 0.4 },
+        ],
+      });
+      expect(fs.existsSync(out.path)).toBe(true);
+      expect(out.cue_count).toBe(3);
+      expect(out.duration_sec).toBeGreaterThanOrEqual(2.4);
+      const wav = fs.readFileSync(out.path);
+      expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+      expect(wav.length).toBeGreaterThan(44 + 48000 * 4);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,47 @@
 import type { ToolDefinition } from "../openaiClient";
 import type { DirectorToolContext } from "./types";
 
+const EASING_ENUM = [
+  "linear",
+  "ease_in_out",
+  "ease_out",
+  "ease_in",
+  "expo_out",
+  "back_out",
+  "hold",
+] as const;
+
+const TRANSITION_ENUM = [
+  "cut",
+  "crossfade",
+  "dip_black",
+  "slide_left",
+  "slide_right",
+  "slide_up",
+  "slide_down",
+  "wipe_right",
+  "zoom_in",
+  "flash_white",
+  "circle_open",
+  "radial",
+  "pixelize",
+  "blur_dissolve",
+  "whip_pan",
+] as const;
+
+const KEYFRAME_ARRAY_SCHEMA = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      time_sec: { type: "number" },
+      value: { type: "number" },
+      easing: { type: "string", enum: [...EASING_ENUM] },
+    },
+    required: ["time_sec", "value"],
+  },
+} as const;
+
 export function mcpSafeToolName(connectorId: string, toolName: string): string {
   const c = connectorId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 20);
   const t = toolName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 36);
@@ -398,17 +439,21 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                           start_y: { type: "number" },
                           end_x: { type: "number" },
                           end_y: { type: "number" },
-                          easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
+                          easing: { type: "string", enum: [...EASING_ENUM] },
                         },
                       },
                     ],
                   },
                   transition_in: {
                     type: "string",
-                    enum: ["cut", "crossfade", "dip_black", "slide_left", "slide_up", "wipe_right", "zoom_in", "flash_white", "circle_open", "radial", "pixelize"],
+                    enum: [...TRANSITION_ENUM],
                   },
                   transition_sec: { type: "number" },
                   speed: { type: "number", description: "Playback speed 0.25..4.0." },
+                  smooth_slowmo: {
+                    type: "boolean",
+                    description: "Enable smooth frame-blended slow motion when speed < 0.85 or using slow speed_ramp.",
+                  },
                   volume: { type: "number", description: "Clip audio volume 0..1.5." },
                   j_cut_sec: { type: "number", description: "J-cut dialogue lead-in seconds (0..1.0)." },
                   opacity: { type: "number", description: "Layer opacity 0..1 (default 1.0)." },
@@ -593,90 +638,13 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
           properties: {
             clip_id: { type: "string", description: "Target video clip ID (mutually exclusive with audio_id)." },
             audio_id: { type: "string", description: "Target audio clip ID for volume_keyframes automation." },
-            scale: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            x: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            y: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            rotation_deg: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            opacity: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            blur: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
-            volume_keyframes: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
-                },
-                required: ["time_sec", "value"],
-              },
-            },
+            scale: KEYFRAME_ARRAY_SCHEMA,
+            x: KEYFRAME_ARRAY_SCHEMA,
+            y: KEYFRAME_ARRAY_SCHEMA,
+            rotation_deg: KEYFRAME_ARRAY_SCHEMA,
+            opacity: KEYFRAME_ARRAY_SCHEMA,
+            blur: KEYFRAME_ARRAY_SCHEMA,
+            volume_keyframes: KEYFRAME_ARRAY_SCHEMA,
             clear: { type: "boolean", description: "If true, clear all keyframes on the target clip." },
           },
           additionalProperties: false,
@@ -764,10 +732,14 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                       properties: {
                         time_sec: { type: "number" },
                         value: { type: "number" },
-                        easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
+                        easing: { type: "string", enum: [...EASING_ENUM] },
                       },
                       required: ["time_sec", "value"],
                     },
+                  },
+                  smooth_slowmo: {
+                    type: "boolean",
+                    description: "Enable frame-blended slow-motion smoothing for smooth slow-mo playback.",
                   },
                 },
                 required: ["clip_id"],
@@ -1012,9 +984,12 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                       "chime",
                       "resolve",
                       "glitch",
+                      "shutter",
+                      "page_turn",
+                      "room_tone",
                     ],
                     description:
-                      "Acoustic voice: bounce/boing (elastic impact), thump/sub_hit (deep sub impact), pop/morph (soft resonant pop), tick/click (crisp percussive click), key_tap/ui_click (tactile tap/click), whoosh/wipe (air sweep), riser/swell (ascending tension swell), chime/resolve (harmonic resolve chord), glitch (digital micro-burst).",
+                      "Acoustic voice: bounce/boing (elastic impact), thump/sub_hit (deep sub impact), pop/morph (soft resonant pop), tick/click (crisp percussive click), key_tap/ui_click (tactile tap/click), whoosh/wipe (air sweep), riser/swell (ascending tension swell), chime/resolve (harmonic resolve chord), glitch (digital micro-burst), shutter (mechanical camera click), page_turn (textured paper/card sweep), room_tone (ultra-soft studio ambience bed).",
                   },
                   pitch: { type: "number", description: "Pitch multiplier 0.5..2.0 (default 1.0; increase slightly on successive smaller bounces)." },
                   gain: { type: "number", description: "Cue loudness 0.1..1.2 (default 0.85; decrease on damped bounces)." },
@@ -1024,6 +999,10 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 required: ["time_sec", "kind"],
               },
               description: "Ordered list of frame-accurate SFX cues matching visual impacts and transitions.",
+            },
+            room_reverb: {
+              type: "number",
+              description: "Optional stereo room-glue reverb wet mix 0..0.55 (default 0.14; set 0 for bone-dry clicks).",
             },
           },
           required: ["cues"],

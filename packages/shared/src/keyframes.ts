@@ -18,9 +18,26 @@ function round3(v: number): number {
 
 export function applyEasing(t: number, easing: EasingKind = "ease_in_out"): number {
   const x = clamp(t, 0, 1);
-  if (easing === "linear") return x;
-  if (easing === "ease_out") return 1 - Math.pow(1 - x, 2);
-  return 0.5 - 0.5 * Math.cos(Math.PI * x);
+  switch (easing) {
+    case "linear":
+      return x;
+    case "ease_in":
+      return x * x * x;
+    case "ease_out":
+      return 1 - Math.pow(1 - x, 2);
+    case "expo_out":
+      return x >= 0.999 ? 1 : 1 - Math.pow(2, -10 * x);
+    case "back_out": {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+    }
+    case "hold":
+      return x >= 1 ? 1 : 0;
+    case "ease_in_out":
+    default:
+      return 0.5 - 0.5 * Math.cos(Math.PI * x);
+  }
 }
 
 /**
@@ -158,24 +175,39 @@ export function colorGradeToCssFilter(
   if (lut?.cssFilter) parts.push(lut.cssFilter);
 
   const g = grade ?? {};
-  const bright = 1 + (g.brightness ?? 0) + (g.exposure ?? 0) * 0.45 + (g.shadows ?? 0) * 0.14;
-  const contrast = (g.contrast ?? 1) + (g.highlights ?? 0) * 0.12;
+  // Mirrors Rust render.rs build_color_grade_filter coefficients for preview<->export parity
+  const bright = 1 + (g.brightness ?? 0) + (g.exposure ?? 0) * 0.28 + (g.shadows ?? 0) * 0.08;
+  const contrast = (g.contrast ?? 1) + (g.highlights ?? 0) * 0.10;
   const sat = g.saturation ?? 1;
-  const temp = g.temperature ?? 0;
-  const tint = g.tint ?? 0;
 
   if (Math.abs(bright - 1) > 0.015) parts.push(`brightness(${clamp(bright, 0.35, 2.0).toFixed(2)})`);
   if (Math.abs(contrast - 1) > 0.015) parts.push(`contrast(${clamp(contrast, 0.45, 2.0).toFixed(2)})`);
   if (Math.abs(sat - 1) > 0.015) parts.push(`saturate(${clamp(sat, 0, 2.2).toFixed(2)})`);
-  if (temp > 0.04) {
-    parts.push(`sepia(${clamp(temp * 0.42, 0, 0.48).toFixed(2)})`);
-  } else if (temp < -0.04) {
-    parts.push(`hue-rotate(${clamp(temp * 22, -26, 0).toFixed(1)}deg)`);
-  }
-  if (Math.abs(tint) > 0.04) {
-    parts.push(`hue-rotate(${clamp(tint * 18, -22, 22).toFixed(1)}deg)`);
-  }
   return parts.join(" ");
+}
+
+/**
+ * Computes a physically-aligned RGBA color-balance tint wash for Canvas2D `soft-light` compositing,
+ * matching FFmpeg's `colorbalance=rm:gm:bm` for temperature/tint + LUT tint without CSS hue-rotate distortion.
+ */
+export function colorGradeToTintOverlay(
+  grade?: Partial<ColorGrade> | null,
+  lutPreset?: LutPreset
+): string | null {
+  const g = grade ?? {};
+  const temp = clamp(g.temperature ?? 0, -1, 1);
+  const tint = clamp(g.tint ?? 0, -1, 1);
+  const hasTempTint = Math.abs(temp) > 0.02 || Math.abs(tint) > 0.02;
+  if (hasTempTint) {
+    // Positive temperature -> warm amber; negative -> cool blue. Positive tint -> magenta; negative -> green.
+    const r = Math.round(clamp(128 + temp * 127 + tint * 54, 0, 255));
+    const gr = Math.round(clamp(128 + temp * 24 - tint * 118, 0, 255));
+    const b = Math.round(clamp(128 - temp * 127 + tint * 54, 0, 255));
+    const strength = clamp(Math.max(Math.abs(temp), Math.abs(tint)) * 0.34, 0.02, 0.36);
+    return `rgba(${r}, ${gr}, ${b}, ${strength.toFixed(3)})`;
+  }
+  const lut = lutPreset && lutPreset !== "none" ? LUT_PRESETS[lutPreset] : undefined;
+  return lut?.tintOverlay ?? null;
 }
 
 export function hasNonDefaultColorGrade(grade?: Partial<ColorGrade> | null): boolean {

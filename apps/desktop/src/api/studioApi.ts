@@ -710,7 +710,10 @@ export interface ProceduralSfxCue {
     | "swell"
     | "chime"
     | "resolve"
-    | "glitch";
+    | "glitch"
+    | "shutter"
+    | "page_turn"
+    | "room_tone";
   pitch?: number;
   gain?: number;
   duration_sec?: number;
@@ -721,6 +724,7 @@ export async function synthesizeSfx(params: {
   projectDir: string;
   name?: string;
   durationSec?: number;
+  roomReverb?: number;
   cues: ProceduralSfxCue[];
 }): Promise<{
   ok: boolean;
@@ -768,6 +772,8 @@ export async function transcribeAsset(params: {
   scriptText?: string;
   openaiBaseUrl?: string;
   openaiApiKey?: string;
+  geminiApiKey?: string;
+  model?: string;
 }): Promise<{
   ok: boolean;
   needsScript?: boolean;

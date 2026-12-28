@@ -91,23 +91,30 @@ function renderCueMono(cue, seedIdx) {
   const rng = makeRng(1337 + seedIdx * 7919 + Math.round(safeTimeSec * 1000));
 
   const defaultDur =
-    kind === "riser" || kind === "swell"
+    kind === "room_tone"
+      ? 3.0
+      : kind === "riser" || kind === "swell"
       ? 1.4
       : kind === "chime" || kind === "resolve"
       ? 1.15
       : kind === "whoosh" || kind === "wipe"
       ? 0.38
+      : kind === "page_turn"
+      ? 0.28
       : kind === "thump" || kind === "sub_hit"
       ? 0.42
       : kind === "bounce" || kind === "boing"
       ? 0.28
+      : kind === "shutter"
+      ? 0.14
       : kind === "pop" || kind === "morph"
       ? 0.16
       : kind === "glitch"
       ? 0.14
       : 0.075; // tick / click / key_tap / ui_click
 
-  const dur = clamp(finiteOr(cue.duration_sec, defaultDur), 0.03, 4.0);
+  const maxCueDur = kind === "room_tone" ? 30.0 : 4.0;
+  const dur = clamp(finiteOr(cue.duration_sec, defaultDur), 0.03, maxCueDur);
   const n = Math.max(1, Math.round(dur * SAMPLE_RATE));
   const out = new Float32Array(n);
 
@@ -232,6 +239,51 @@ function renderCueMono(cue, seedIdx) {
       }
       out[i] = sum * attack * decay * gain;
     }
+  } else if (kind === "shutter") {
+    // Mechanical DSLR/film camera shutter double-click (curtain open + close ~38ms later)
+    const click2T = Math.min(dur * 0.45, 0.038);
+    let p1 = 0;
+    let p2 = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / SAMPLE_RATE;
+      p1 += (2 * Math.PI * 1650 * pitch) / SAMPLE_RATE;
+      p2 += (2 * Math.PI * 2280 * pitch) / SAMPLE_RATE;
+      const e1 = Math.min(1, t / 0.0008) * Math.exp(-t * 145);
+      const t2 = Math.max(0, t - click2T);
+      const e2 = t >= click2T ? Math.min(1, t2 / 0.0008) * Math.exp(-t2 * 165) * 0.78 : 0;
+      const noise = (rng() * 2 - 1) * (e1 * 0.65 + e2 * 0.55);
+      const metal = Math.sin(p1) * e1 * 0.32 + Math.sin(p2) * e2 * 0.28;
+      out[i] = (noise + metal) * gain;
+    }
+    onePoleHP(out, 380);
+  } else if (kind === "page_turn") {
+    // Organic textured paper / card flip rustle with dual-peak friction envelope
+    const noise = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const u = i / n;
+      const env = Math.sin(Math.PI * u) * (0.65 + 0.35 * Math.sin(Math.PI * 3 * u));
+      noise[i] = (rng() * 2 - 1) * env;
+    }
+    onePoleLP(noise, 3400 * pitch);
+    onePoleHP(noise, 480 * pitch);
+    for (let i = 0; i < n; i++) {
+      out[i] = noise[i] * 0.92 * gain;
+    }
+  } else if (kind === "room_tone") {
+    // Ultra-subtle warm studio room ambience bed (-34 dBFS nominal) so graphic cuts never sit in sterile silence
+    const noise = new Float32Array(n);
+    const fadeSec = Math.min(0.45, dur * 0.25);
+    for (let i = 0; i < n; i++) {
+      const t = i / SAMPLE_RATE;
+      const fadeIn = Math.min(1, t / Math.max(0.02, fadeSec));
+      const fadeOut = Math.min(1, (dur - t) / Math.max(0.02, fadeSec));
+      noise[i] = (rng() * 2 - 1) * fadeIn * fadeOut;
+    }
+    onePoleLP(noise, 420 * pitch);
+    onePoleHP(noise, 55);
+    for (let i = 0; i < n; i++) {
+      out[i] = noise[i] * 0.032 * gain;
+    }
   } else if (kind === "glitch") {
     // Crisp quantized digital micro-burst
     const stepSamples = Math.max(12, Math.round((SAMPLE_RATE / 900) / pitch));
@@ -293,27 +345,69 @@ function encodeWavStereo16(left, right) {
 }
 
 /**
+ * Lightweight stereo early-reflection room glue (4 prime-length damped comb taps).
+ * Keeps dry transients razor-sharp while placing cues in a cohesive studio space.
+ */
+function applyStereoRoomGlue(left, right, wetAmount) {
+  const wet = clamp(Number(wetAmount) || 0, 0, 0.55);
+  if (wet <= 0.005) return;
+  const delaysL = [677, 1117, 1699, 2381];
+  const delaysR = [733, 1213, 1789, 2503];
+  const gains = [0.42, 0.34, 0.26, 0.19];
+  const damp = 0.38;
+  const len = left.length;
+  const wetL = new Float32Array(len);
+  const wetR = new Float32Array(len);
+
+  for (let c = 0; c < delaysL.length; c++) {
+    const dL = delaysL[c];
+    const dR = delaysR[c];
+    const g = gains[c];
+    let lpL = 0;
+    let lpR = 0;
+    for (let i = 0; i < len; i++) {
+      const srcL = i >= dL ? left[i - dL] + wetL[i - dL] * 0.32 : 0;
+      const srcR = i >= dR ? right[i - dR] + wetR[i - dR] * 0.32 : 0;
+      lpL += (srcL - lpL) * (1 - damp);
+      lpR += (srcR - lpR) * (1 - damp);
+      wetL[i] += (lpL * 0.8 + lpR * 0.2) * g;
+      wetR[i] += (lpR * 0.8 + lpL * 0.2) * g;
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    left[i] += wetL[i] * wet;
+    right[i] += wetR[i] * wet;
+  }
+}
+
+/**
  * Synthesize a timestamped procedural SFX stem WAV into `<projectDir>/audio/`.
  *
- * @param {{ projectDir: string, name?: string, durationSec?: number, cues: Array<{ time_sec: number, kind: string, pitch?: number, gain?: number, duration_sec?: number, pan?: number }> }} opts
+ * @param {{ projectDir: string, name?: string, durationSec?: number, roomReverb?: number, cues: Array<{ time_sec: number, kind: string, pitch?: number, gain?: number, duration_sec?: number, pan?: number }> }} opts
  */
-export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
+export function synthesizeSfxTrack({ projectDir, name, durationSec, roomReverb = 0.14, cues }) {
   if (!Array.isArray(cues) || cues.length === 0) {
     throw new Error("synthesizeSfxTrack requires at least one cue");
   }
+  const reverbWet = clamp(finiteOr(roomReverb, 0.14), 0, 0.55);
   const normalizedCues = cues
     .slice(0, 128)
-    .map((c) => ({
-      time_sec: clamp(finiteOr(c?.time_sec, 0), 0, MAX_DURATION_SEC),
-      kind: String(c?.kind || "pop").toLowerCase().trim(),
-      pitch: clamp(finiteOr(c?.pitch, 1.0), 0.35, 3.0),
-      gain: clamp(finiteOr(c?.gain, 0.85), 0.05, 1.5),
-      duration_sec:
-        c?.duration_sec !== undefined && c?.duration_sec !== null
-          ? clamp(finiteOr(c.duration_sec, 0.2), 0.03, 4.0)
-          : undefined,
-      pan: clamp(finiteOr(c?.pan, 0), -1, 1),
-    }))
+    .map((c) => {
+      const kind = String(c?.kind || "pop").toLowerCase().trim();
+      const maxDur = kind === "room_tone" ? 30.0 : 4.0;
+      return {
+        time_sec: clamp(finiteOr(c?.time_sec, 0), 0, MAX_DURATION_SEC),
+        kind,
+        pitch: clamp(finiteOr(c?.pitch, 1.0), 0.35, 3.0),
+        gain: clamp(finiteOr(c?.gain, 0.85), 0.05, 1.5),
+        duration_sec:
+          c?.duration_sec !== undefined && c?.duration_sec !== null
+            ? clamp(finiteOr(c.duration_sec, 0.2), 0.03, maxDur)
+            : undefined,
+        pan: clamp(finiteOr(c?.pan, 0), -1, 1),
+      };
+    })
     .sort((a, b) => a.time_sec - b.time_sec);
 
   const renderedCues = normalizedCues.map((cue, idx) => ({
@@ -322,10 +416,11 @@ export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
   }));
 
   const rawDur = Number(durationSec);
+  const tailPad = reverbWet > 0.02 ? 0.45 : 0.15;
   let maxEndSec =
     Number.isFinite(rawDur) && rawDur > 0 ? clamp(rawDur, MIN_DURATION_SEC, MAX_DURATION_SEC) : MIN_DURATION_SEC;
   for (const { cue, mono } of renderedCues) {
-    const end = cue.time_sec + mono.length / SAMPLE_RATE + 0.15;
+    const end = cue.time_sec + mono.length / SAMPLE_RATE + tailPad;
     if (Number.isFinite(end) && end > maxEndSec) maxEndSec = end;
   }
   maxEndSec = clamp(Math.ceil(maxEndSec * 10) / 10, MIN_DURATION_SEC, MAX_DURATION_SEC);
@@ -348,6 +443,8 @@ export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
       right[dst] += sample * gR;
     }
   }
+
+  applyStereoRoomGlue(left, right, reverbWet);
 
   const audioDir = path.join(projectDir, "audio");
   fs.mkdirSync(audioDir, { recursive: true });

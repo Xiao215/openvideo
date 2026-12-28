@@ -1,18 +1,29 @@
 export type MediaKind = "video" | "photo" | "audio" | "data" | "scene_3d";
 export type Orientation = "landscape" | "portrait" | "square";
-export type EasingKind = "linear" | "ease_in_out" | "ease_out";
+export type EasingKind =
+  | "linear"
+  | "ease_in_out"
+  | "ease_out"
+  | "ease_in"
+  | "expo_out"
+  | "back_out"
+  | "hold";
 export type TransitionKind =
   | "cut"
   | "crossfade"
   | "dip_black"
   | "slide_left"
+  | "slide_right"
   | "slide_up"
+  | "slide_down"
   | "wipe_right"
   | "zoom_in"
   | "flash_white"
   | "circle_open"
   | "radial"
-  | "pixelize";
+  | "pixelize"
+  | "blur_dissolve"
+  | "whip_pan";
 export type ClipLayout =
   | "full"
   | "pip"
@@ -185,6 +196,10 @@ export interface AssetSignals {
   culled: boolean;
   cull_reason?: string | null;
   dominant_hex: string;
+  /** Measured white-balance warmth (-1 cool blue .. +1 warm amber) */
+  color_warmth?: number | null;
+  /** Measured green-magenta tint (-1 green .. +1 magenta) */
+  color_tint?: number | null;
   beats: number[];
   bpm?: number | null;
   energy_curve: number[];
@@ -370,6 +385,8 @@ export interface VideoClip {
   speed_ramp?: SpeedRampSpec | null;
   /** Phase 3 1-click handheld video stabilization */
   stabilize?: boolean;
+  /** Opt-in frame-blended slow-motion smoothing for clips slowed below 0.85x */
+  smooth_slowmo?: boolean;
 }
 
 export interface AudioClip {

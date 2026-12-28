@@ -187,6 +187,15 @@ fn is_visual_asset_already_analyzed(asset: &MediaAsset) -> bool {
     true
 }
 
+/// Compute normalized white-balance warmth (-1 cool blue .. +1 warm amber)
+/// and green-magenta tint (-1 green .. +1 magenta) from mean RGB in [0, 1].
+pub(crate) fn compute_rgb_white_balance(rgb: [f64; 3]) -> (f64, f64) {
+    let lum = ((rgb[0] + rgb[1] + rgb[2]) / 3.0).max(0.18);
+    let warmth = ((rgb[0] - rgb[2]) / lum).clamp(-1.0, 1.0);
+    let tint = ((((rgb[0] + rgb[2]) * 0.5) - rgb[1]) / lum).clamp(-1.0, 1.0);
+    (round3(warmth), round3(tint))
+}
+
 /// Analyze visual quality, near-duplicate scene clusters, and audio beat/energy signals.
 pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
     // 1. Parallel per-asset visual & audio signal extraction (memoized for previously analyzed assets)
@@ -395,12 +404,15 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
                 (avg_b * 255.0).round() as u8
             );
 
+            let (warmth, tint) = compute_rgb_white_balance([avg_r, avg_g, avg_b]);
             asset.signals.sharpness = round2(best_m.sharpness);
             asset.signals.brightness = round3(best_m.brightness);
             asset.signals.contrast = round3(best_m.contrast);
             asset.signals.saturation = round3(best_m.saturation);
             asset.signals.quality_score = round2(agg_quality);
             asset.signals.dominant_hex = dominant_hex;
+            asset.signals.color_warmth = Some(warmth);
+            asset.signals.color_tint = Some(tint);
             asset.signals.visual_dhash = Some(format!("{:016x}", best_m.dhash));
 
             // Objective camera stability score (0..100) from frame-to-frame motion delta & intermittent motion-blur dips
@@ -456,12 +468,15 @@ fn analyze_visual_asset(asset: &mut MediaAsset) -> Option<VisualFeature> {
         (m.rgb_mean[2] * 255.0).round() as u8
     );
 
+    let (warmth, tint) = compute_rgb_white_balance(m.rgb_mean);
     asset.signals.sharpness = round2(m.sharpness);
     asset.signals.brightness = round3(m.brightness);
     asset.signals.contrast = round3(m.contrast);
     asset.signals.saturation = round3(m.saturation);
     asset.signals.quality_score = round2(m.quality);
     asset.signals.dominant_hex = dominant_hex;
+    asset.signals.color_warmth = Some(warmth);
+    asset.signals.color_tint = Some(tint);
     asset.signals.visual_dhash = Some(format!("{:016x}", m.dhash));
 
     if !asset.signals.visual_indexed && m.severely_bad {
