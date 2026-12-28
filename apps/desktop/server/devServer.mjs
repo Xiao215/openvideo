@@ -351,13 +351,16 @@ sys.stdout.write(txt)
     };
     const MAX_PDF_STREAM_INFLATE_BYTES = 4 * 1024 * 1024;
     const MAX_PDF_CUMULATIVE_INFLATE_BYTES = 16 * 1024 * 1024;
+    const MAX_PDF_STREAMS = 128;
     let cumulativeInflatedBytes = 0;
+    let streamCount = 0;
     let pos = 0;
     const streamToken = Buffer.from("stream");
     const endStreamToken = Buffer.from("endstream");
     while (
       pos < buf.length &&
       extractedRuns.length < 2500 &&
+      streamCount < MAX_PDF_STREAMS &&
       cumulativeInflatedBytes < MAX_PDF_CUMULATIVE_INFLATE_BYTES
     ) {
       const sIdx = buf.indexOf(streamToken, pos);
@@ -367,6 +370,7 @@ sys.stdout.write(txt)
       else if (buf[dataStart] === 0x0a) dataStart += 1;
       const eIdx = buf.indexOf(endStreamToken, dataStart);
       if (eIdx < 0) break;
+      streamCount += 1;
       const slice = buf.subarray(dataStart, eIdx);
       const streamCap = Math.min(
         MAX_PDF_STREAM_INFLATE_BYTES,
@@ -380,8 +384,12 @@ sys.stdout.write(txt)
         if (inflated.includes("BT") || inflated.includes("Tj") || inflated.includes("TJ")) {
           extractTjText(inflated);
         }
-      } catch {
+      } catch (err) {
         // non-deflate, image stream, or exceeded zip-bomb output cap
+        if (err?.code === "ERR_BUFFER_TOO_LARGE") {
+          cumulativeInflatedBytes += streamCap;
+          if (cumulativeInflatedBytes >= MAX_PDF_CUMULATIVE_INFLATE_BYTES) break;
+        }
       }
       pos = eIdx + endStreamToken.length;
     }

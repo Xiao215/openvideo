@@ -738,6 +738,7 @@ export async function synthesizeSfx(params: {
       projectDir: params.projectDir,
       name: params.name ?? null,
       durationSec: params.durationSec ?? null,
+      roomReverb: params.roomReverb ?? null,
       cues: params.cues,
     });
   }

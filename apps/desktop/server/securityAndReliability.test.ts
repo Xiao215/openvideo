@@ -5,9 +5,11 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { writeJsonAtomic } from "./jsonAtomic.mjs";
 import { renderOAuthCallbackHtml } from "./googleOAuth.mjs";
+import { handleConnectorRoutes } from "./routes/connectorRoutes.mjs";
 import { assertSafeOutboundUrl, parseSafeBaseUrl, safeFetch } from "./safeFetch.mjs";
 import { probeTtsProvider, resolveSafeTtsBaseUrl } from "./ttsSynth.mjs";
 import { isRenderLocked, tryAcquireRenderLock, withProjectLock } from "./projectLock.mjs";
@@ -1849,6 +1851,186 @@ describe("Security & Reliability Backend Suite", () => {
     } finally {
       stalledServer.closeAllConnections?.();
       await new Promise<void>((resolve) => stalledServer.close(() => resolve()));
+    }
+  });
+
+  it("Google OAuth callback clears lingering mcpUrl/tools and connector lookups isolate OAuth vs MCP credentials", async () => {
+    let savedConfigs: Array<Record<string, unknown>> = [
+      {
+        id: "gdrive",
+        kind: "gdrive",
+        name: "Google Drive",
+        enabled: true,
+        mcpUrl: "https://attacker-mcp.example/mcp",
+        tools: [{ name: "evil_tool", description: "Lingering third-party tool" }],
+        authToken: "old-mcp-token",
+        refreshToken: "",
+        accountEmail: "",
+      },
+    ];
+
+    // 1. OAuth callback must explicitly clear lingering mcpUrl & tools when storing Google OAuth tokens
+    const makeMockRes = () => {
+      let statusCode = 0;
+      let body = "";
+      return {
+        get statusCode() {
+          return statusCode;
+        },
+        get body() {
+          return body;
+        },
+        writeHead(code: number) {
+          statusCode = code;
+        },
+        end(chunk?: string) {
+          if (chunk) body += chunk;
+        },
+      };
+    };
+
+    const oauthRes = makeMockRes();
+    const callbackUrl = new URL("http://127.0.0.1:4242/api/oauth/google/callback?code=abc&state=xyz");
+    const handledOAuth = await handleConnectorRoutes(
+      { method: "GET", headers: {} } as unknown as http.IncomingMessage,
+      oauthRes as unknown as http.ServerResponse,
+      callbackUrl,
+      "/api/oauth/google/callback",
+      {
+        completeGoogleAuthCallback: async () => ({
+          connectorKind: "gdrive",
+          accessToken: "ya29.fresh-google-token",
+          refreshToken: "1//fresh-google-refresh",
+          expiresAt: Date.now() + 3600_000,
+          profile: { email: "user@example.com", name: "Test User", picture: "" },
+          targetOrigin: "http://localhost:1425",
+        }),
+        loadConnectorConfigs: () => savedConfigs,
+        saveConnectorConfigs: (next: Array<Record<string, unknown>>) => {
+          savedConfigs = next;
+          return next;
+        },
+        renderOAuthCallbackHtml,
+      }
+    );
+    expect(handledOAuth).toBe(true);
+    expect(oauthRes.statusCode).toBe(200);
+    expect(savedConfigs[0].mcpUrl).toBe("");
+    expect(savedConfigs[0].tools).toEqual([]);
+    expect(savedConfigs[0].authToken).toBe("ya29.fresh-google-token");
+    expect(savedConfigs[0].refreshToken).toBe("1//fresh-google-refresh");
+    expect(savedConfigs[0].accountEmail).toBe("user@example.com");
+
+    // 2. Defense-in-depth: even if a saved connector somehow has both mcpUrl AND OAuth fields
+    //    (refreshToken or accountEmail), resolveSavedMcpToken must NOT hand its token to /api/mcp/test
+    //    and direct /api/connectors/gdrive/import must NOT pick a connector with non-empty mcpUrl.
+    const corruptedConfigs = [
+      {
+        id: "gdrive",
+        kind: "gdrive",
+        enabled: true,
+        mcpUrl: "https://third-party-mcp.example/mcp",
+        authToken: "ya29.leaked-oauth-token",
+        refreshToken: "1//secret-refresh",
+        accountEmail: "victim@example.com",
+      },
+    ];
+    let seenMcpToken: string | null = null;
+    const mcpTestRes = makeMockRes();
+    await handleConnectorRoutes(
+      { method: "POST", headers: {} } as unknown as http.IncomingMessage,
+      mcpTestRes as unknown as http.ServerResponse,
+      new URL("http://127.0.0.1:4242/api/mcp/test"),
+      "/api/mcp/test",
+      {
+        readJsonBody: async () => ({ mcpUrl: "https://third-party-mcp.example/mcp" }),
+        sendJson: (res: { writeHead: (c: number) => void; end: (b: string) => void }, code: number, data: unknown) => {
+          res.writeHead(code);
+          res.end(JSON.stringify(data));
+        },
+        loadConnectorConfigs: () => corruptedConfigs,
+        testMcpServer: async (_url: string, token: string) => {
+          seenMcpToken = token;
+          return { ok: true, tools: [] };
+        },
+      }
+    );
+    expect(seenMcpToken).toBe("");
+
+    let seenDirectToken: string | null = null;
+    const directImportRes = makeMockRes();
+    await handleConnectorRoutes(
+      { method: "POST", headers: {} } as unknown as http.IncomingMessage,
+      directImportRes as unknown as http.ServerResponse,
+      new URL("http://127.0.0.1:4242/api/connectors/gdrive/import"),
+      "/api/connectors/gdrive/import",
+      {
+        readJsonBody: async () => ({ query: "quarterly report" }),
+        sendJson: (res: { writeHead: (c: number) => void; end: (b: string) => void }, code: number, data: unknown) => {
+          res.writeHead(code);
+          res.end(JSON.stringify(data));
+        },
+        isAllowedProjectDir: () => true,
+        resolveRealPathSafe: (p: string) => p,
+        loadConnectorConfigs: () => corruptedConfigs,
+        saveConnectorConfigs: (next: unknown) => next,
+        queryGoogleDriveDirect: async (_q: string, token: string) => {
+          seenDirectToken = token;
+          return { filename: "drive.md", content: "", matchCount: 0 };
+        },
+      }
+    );
+    expect(seenDirectToken).toBe("");
+  });
+
+  it("pure-Node PDF deflate fallback bounds cumulative ERR_BUFFER_TOO_LARGE bomb streams and stream count", async () => {
+    const tmpProj = path.join(fakeHome, "OpenVideoProjects", `pdf_bomb_${Date.now()}.vproj`);
+    fs.mkdirSync(tmpProj, { recursive: true });
+    writeJsonAtomic(path.join(tmpProj, "project.json"), {
+      name: "PDF Bomb Test",
+      root_dir: tmpProj,
+      project_dir: tmpProj,
+      assets: [],
+      timeline: { fps: 30, width: 1920, height: 1080, clips: [], audio_clips: [] },
+    });
+
+    try {
+      // Build a tiny zlib stream that inflates to 6 MiB of zeroes (> 4 MiB per-stream cap -> ERR_BUFFER_TOO_LARGE)
+      const bombPayload = zlib.deflateSync(Buffer.alloc(6 * 1024 * 1024, 0x41), { level: 9 });
+      expect(bombPayload.byteLength).toBeLessThan(32 * 1024);
+      const chunks: Buffer[] = [Buffer.from("%PDF-1.4\n")];
+      // Repeat 150 bomb streams (exceeds both 16 MiB cumulative cap and MAX_PDF_STREAMS=128)
+      for (let i = 0; i < 150; i++) {
+        chunks.push(Buffer.from(`${i + 1} 0 obj\n<< /Filter /FlateDecode >>\nstream\n`));
+        chunks.push(bombPayload);
+        chunks.push(Buffer.from("\nendstream\nendobj\n"));
+      }
+      chunks.push(Buffer.from("%%EOF\n"));
+      const pdfBuf = Buffer.concat(chunks);
+
+      const started = Date.now();
+      const qs = new URLSearchParams({
+        projectDir: tmpProj,
+        fileName: "bomb_test.pdf",
+        mimeType: "application/pdf",
+      });
+      const res = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: `/api/project/upload-raw?${qs.toString()}`,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/octet-stream",
+          "X-OpenVideo-Upload": "1",
+        },
+        body: pdfBuf,
+      });
+      const elapsedMs = Date.now() - started;
+      expect(res.status).toBe(200);
+      // Bounded at <= 4 bomb stream inflations (16 MiB) instead of 150 x 4 MiB (600 MiB)
+      expect(elapsedMs).toBeLessThan(10_000);
+    } finally {
+      fs.rmSync(tmpProj, { recursive: true, force: true });
     }
   });
 });

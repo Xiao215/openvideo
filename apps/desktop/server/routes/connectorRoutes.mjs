@@ -21,7 +21,11 @@ function resolveSavedMcpToken(mcpUrl, providedToken, loadConnectorConfigs) {
   const target = String(mcpUrl || "").trim();
   if (!target) return "";
   const hit = loadConnectorConfigs().find(
-    (c) => String(c?.mcpUrl || "").trim() === target && String(c?.authToken || "").trim()
+    (c) =>
+      String(c?.mcpUrl || "").trim() === target &&
+      String(c?.authToken || "").trim() &&
+      !String(c?.refreshToken || "").trim() &&
+      !String(c?.accountEmail || "").trim()
   );
   return hit ? String(hit.authToken).trim() : "";
 }
@@ -111,6 +115,8 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
               ...c,
               enabled: true,
               status: "connected",
+              mcpUrl: "",
+              tools: [],
               authToken: done.accessToken,
               refreshToken: done.refreshToken || c.refreshToken || "",
               expiresAt: done.expiresAt,
@@ -254,7 +260,9 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       };
     } else {
       const savedConns = loadConnectorConfigs();
-      const savedConn = savedConns.find((c) => c.kind === (isGmail ? "gmail" : "gdrive"));
+      const savedConn = savedConns.find(
+        (c) => c.kind === (isGmail ? "gmail" : "gdrive") && !String(c?.mcpUrl || "").trim()
+      );
       if (!authToken && savedConn?.authToken) {
         authToken = savedConn.authToken;
         if (

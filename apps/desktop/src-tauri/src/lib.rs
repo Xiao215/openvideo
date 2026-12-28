@@ -2,8 +2,8 @@ use base64::Engine;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 #[cfg(desktop)]
@@ -536,16 +536,20 @@ fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> 
         .wrapping_add((seed_idx as u32).wrapping_mul(7919))
         .wrapping_add((safe_time * 1000.0) as u32);
     let default_dur = match kind.as_str() {
+        "room_tone" => 3.0,
         "riser" | "swell" => 1.4,
         "chime" | "resolve" => 1.15,
         "whoosh" | "wipe" => 0.38,
+        "page_turn" => 0.28,
         "thump" | "sub_hit" => 0.42,
         "bounce" | "boing" => 0.28,
+        "shutter" => 0.14,
         "pop" | "morph" => 0.16,
         "glitch" => 0.14,
         _ => 0.075,
     };
-    let dur = finite_or(cue.duration_sec, default_dur).clamp(0.03, 4.0);
+    let max_cue_dur = if kind == "room_tone" { 30.0 } else { 4.0 };
+    let dur = finite_or(cue.duration_sec, default_dur).clamp(0.03, max_cue_dur);
     let n = ((dur * sr).round() as usize).max(1);
     let mut out = vec![0.0f32; n];
     let tau = 2.0 * std::f64::consts::PI;
@@ -678,6 +682,58 @@ fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> 
                 *slot = (sum * attack * decay * gain) as f32;
             }
         }
+        "shutter" => {
+            // Mechanical DSLR/film camera shutter double-click (curtain open + close ~38ms later)
+            let click2_t = (dur * 0.45).min(0.038);
+            let (mut p1, mut p2) = (0.0f64, 0.0f64);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                p1 += tau * 1650.0 * pitch / sr;
+                p2 += tau * 2280.0 * pitch / sr;
+                let e1 = (t / 0.0008).min(1.0) * (-t * 145.0).exp();
+                let t2 = (t - click2_t).max(0.0);
+                let e2 = if t >= click2_t {
+                    (t2 / 0.0008).min(1.0) * (-t2 * 165.0).exp() * 0.78
+                } else {
+                    0.0
+                };
+                let noise = (sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * (e1 * 0.65 + e2 * 0.55);
+                let metal = p1.sin() * e1 * 0.32 + p2.sin() * e2 * 0.28;
+                *slot = ((noise + metal) * gain) as f32;
+            }
+            sfx_one_pole_hp(&mut out, 380.0, sr);
+        }
+        "page_turn" => {
+            // Organic textured paper / card flip rustle with dual-peak friction envelope
+            let mut noise = vec![0.0f32; n];
+            for (i, slot) in noise.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                let env = (std::f64::consts::PI * u).sin()
+                    * (0.65 + 0.35 * (std::f64::consts::PI * 3.0 * u).sin());
+                *slot = ((sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * env) as f32;
+            }
+            sfx_one_pole_lp(&mut noise, 3400.0 * pitch, sr);
+            sfx_one_pole_hp(&mut noise, 480.0 * pitch, sr);
+            for (slot, sample) in out.iter_mut().zip(noise.iter()) {
+                *slot = (*sample as f64 * 0.92 * gain) as f32;
+            }
+        }
+        "room_tone" => {
+            // Ultra-subtle warm studio room ambience bed (-34 dBFS nominal) so graphic cuts never sit in sterile silence
+            let mut noise = vec![0.0f32; n];
+            let fade_sec = (dur * 0.25).clamp(0.02, 0.45);
+            for (i, slot) in noise.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let fade_in = (t / fade_sec).min(1.0);
+                let fade_out = ((dur - t) / fade_sec).min(1.0);
+                *slot = ((sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * fade_in * fade_out) as f32;
+            }
+            sfx_one_pole_lp(&mut noise, 420.0 * pitch, sr);
+            sfx_one_pole_hp(&mut noise, 55.0, sr);
+            for (slot, sample) in out.iter_mut().zip(noise.iter()) {
+                *slot = (*sample as f64 * 0.032 * gain) as f32;
+            }
+        }
         "glitch" => {
             let step = ((sr / 900.0) / pitch).round().max(12.0) as usize;
             let mut held = 0.0f64;
@@ -704,10 +760,62 @@ fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> 
     out
 }
 
+/// Lightweight stereo early-reflection room glue (4 prime-length damped comb taps)
+/// matching `applyStereoRoomGlue` in `apps/desktop/server/sfxSynth.mjs`.
+fn apply_stereo_room_glue(left: &mut [f32], right: &mut [f32], wet_amount: f64) {
+    let wet = if wet_amount.is_finite() {
+        wet_amount.clamp(0.0, 0.55) as f32
+    } else {
+        0.0
+    };
+    if wet <= 0.005 {
+        return;
+    }
+    const DELAYS_L: [usize; 4] = [677, 1117, 1699, 2381];
+    const DELAYS_R: [usize; 4] = [733, 1213, 1789, 2503];
+    const GAINS: [f32; 4] = [0.42, 0.34, 0.26, 0.19];
+    const DAMP: f32 = 0.38;
+    let len = left.len().min(right.len());
+    let mut wet_l = vec![0.0f32; len];
+    let mut wet_r = vec![0.0f32; len];
+
+    for ((&d_l, &d_r), &g) in DELAYS_L.iter().zip(DELAYS_R.iter()).zip(GAINS.iter()) {
+        let mut lp_l = 0.0f32;
+        let mut lp_r = 0.0f32;
+        for i in 0..len {
+            let src_l = if i >= d_l {
+                left[i - d_l] + wet_l[i - d_l] * 0.32
+            } else {
+                0.0
+            };
+            let src_r = if i >= d_r {
+                right[i - d_r] + wet_r[i - d_r] * 0.32
+            } else {
+                0.0
+            };
+            lp_l += (src_l - lp_l) * (1.0 - DAMP);
+            lp_r += (src_r - lp_r) * (1.0 - DAMP);
+            wet_l[i] += (lp_l * 0.8 + lp_r * 0.2) * g;
+            wet_r[i] += (lp_r * 0.8 + lp_l * 0.2) * g;
+        }
+    }
+
+    for (((l, r), wl), wr) in left
+        .iter_mut()
+        .zip(right.iter_mut())
+        .zip(wet_l.iter())
+        .zip(wet_r.iter())
+    {
+        *l += *wl * wet;
+        *r += *wr * wet;
+    }
+}
+
 fn synthesize_sfx_blocking(
     project_dir: String,
     name: Option<String>,
     duration_sec: Option<f64>,
+    room_reverb: Option<f64>,
     cues: Vec<SfxCueInput>,
 ) -> Result<SynthesizeSfxResponse, String> {
     if cues.is_empty() {
@@ -716,6 +824,7 @@ fn synthesize_sfx_blocking(
     let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let sr = 48_000.0f64;
+    let reverb_wet = finite_or(room_reverb, 0.14).clamp(0.0, 0.55);
     let mut sorted = cues;
     sorted.truncate(128);
     for c in &mut sorted {
@@ -733,9 +842,10 @@ fn synthesize_sfx_blocking(
         .map(|(i, c)| (c, render_sfx_cue_mono(c, i, sr)))
         .collect();
 
+    let tail_pad = if reverb_wet > 0.02 { 0.45 } else { 0.15 };
     let mut max_end = finite_or(duration_sec, 0.0).clamp(0.0, 300.0).max(0.5);
     for (c, mono) in &rendered {
-        let end = clamp_sfx_time(c.time_sec) + mono.len() as f64 / sr + 0.15;
+        let end = clamp_sfx_time(c.time_sec) + mono.len() as f64 / sr + tail_pad;
         if end.is_finite() && end > max_end {
             max_end = end;
         }
@@ -765,6 +875,8 @@ fn synthesize_sfx_blocking(
             right[dst] += *sample * g_r;
         }
     }
+
+    apply_stereo_room_glue(&mut left, &mut right, reverb_wet);
 
     let audio_dir = pdir.join("audio");
     fs::create_dir_all(&audio_dir).map_err(|e| e.to_string())?;
@@ -876,10 +988,11 @@ async fn synthesize_sfx(
     project_dir: String,
     name: Option<String>,
     duration_sec: Option<f64>,
+    room_reverb: Option<f64>,
     cues: Vec<SfxCueInput>,
 ) -> Result<SynthesizeSfxResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        synthesize_sfx_blocking(project_dir, name, duration_sec, cues)
+        synthesize_sfx_blocking(project_dir, name, duration_sec, room_reverb, cues)
     })
     .await
     .map_err(|e| format!("SFX synthesis task failed: {e}"))?
@@ -1043,6 +1156,7 @@ fn write_project(project: Project) -> Result<(), String> {
 }
 
 const MAX_BASE64_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const ALLOWED_BASE64_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 #[tauri::command]
 fn read_file_base64(path: String) -> Result<String, String> {
@@ -1058,6 +1172,16 @@ fn read_file_base64(path: String) -> Result<String, String> {
         .map_err(|e| format!("Failed to resolve {trimmed}: {e}"))?;
     if is_blocked_sensitive_path(&canonical) {
         return Err("Access to sensitive file is blocked".to_string());
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_BASE64_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Unsupported file extension '.{ext}' for base64 read (only jpg, jpeg, png, webp, gif are allowed)"
+        ));
     }
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("Failed to stat {}: {e}", canonical.display()))?;
@@ -2312,6 +2436,306 @@ fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
     Ok(parsed)
 }
 
+const MAX_YT_DLP_REDIRECTS: usize = 5;
+const MAX_HTTP_PROBE_HEADER_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone)]
+struct HttpProbeHead {
+    status: u16,
+    location: Option<String>,
+}
+
+fn parse_http_response_head(raw: &[u8]) -> Option<HttpProbeHead> {
+    let text = String::from_utf8_lossy(raw);
+    let mut best: Option<HttpProbeHead> = None;
+    let mut current_status: Option<u16> = None;
+    let mut current_location: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(status) = current_status.take() {
+                let loc = current_location.take();
+                if !(100..200).contains(&status) {
+                    best = Some(HttpProbeHead {
+                        status,
+                        location: loc,
+                    });
+                }
+            }
+            continue;
+        }
+        if current_status.is_none() {
+            let mut parts = line.split_whitespace();
+            let proto = parts.next().unwrap_or("");
+            let code_str = parts.next().unwrap_or("");
+            if proto.starts_with("HTTP/") {
+                if let Ok(code) = code_str.parse::<u16>() {
+                    current_status = Some(code);
+                    current_location = None;
+                }
+            }
+            continue;
+        }
+        if current_location.is_none() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("location") {
+                    let val = v.trim();
+                    if !val.is_empty() && !val.chars().any(|c| c.is_control()) {
+                        current_location = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(status) = current_status {
+        if !(100..200).contains(&status) {
+            best = Some(HttpProbeHead {
+                status,
+                location: current_location,
+            });
+        }
+    }
+    best
+}
+
+fn probe_http_tcp(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "Missing host".to_string())?;
+    let host_no_brackets = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
+        SocketAddr::new(ip, port)
+    } else {
+        (host_no_brackets, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS lookup failed: {e}"))?
+            .next()
+            .ok_or_else(|| "No socket address resolved".to_string())?
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("TCP connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let req_target = if path_and_query.is_empty() {
+        "/"
+    } else {
+        path_and_query.as_str()
+    };
+    let host_header = match parsed.port() {
+        Some(p) => format!("{raw_host}:{p}"),
+        None => raw_host.to_string(),
+    };
+
+    let range_hdr = if method == "GET" {
+        "Range: bytes=0-0\r\n"
+    } else {
+        ""
+    };
+    let request = format!(
+        "{method} {req_target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: OpenVideo/1.0\r\n{range_hdr}Connection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("HTTP write failed: {e}"))?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let deadline = Instant::now() + timeout;
+    while buf.len() < MAX_HTTP_PROBE_HEADER_BYTES {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_HTTP_PROBE_HEADER_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(err) => return Err(format!("HTTP read failed: {err}")),
+        }
+    }
+
+    parse_http_response_head(&buf).ok_or_else(|| "Malformed HTTP response".to_string())
+}
+
+fn probe_https_curl(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "Missing host".to_string())?;
+    let host_no_brackets = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let timeout_secs = timeout.as_secs().max(1).to_string();
+    let mut args: Vec<String> = vec![
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--proto".to_string(),
+        "=http,https".to_string(),
+        "--proto-redir".to_string(),
+        "=http,https".to_string(),
+        "--connect-timeout".to_string(),
+        timeout_secs.clone(),
+        "--max-time".to_string(),
+        timeout_secs,
+        "--output".to_string(),
+        null_dev.to_string(),
+        "--dump-header".to_string(),
+        "-".to_string(),
+    ];
+
+    if host_no_brackets.parse::<IpAddr>().is_err() {
+        if let Ok(mut addrs) = (host_no_brackets, port).to_socket_addrs() {
+            if let Some(first) = addrs.next() {
+                if !is_blocked_outbound_ip(first.ip()) {
+                    let ip_str = match first.ip() {
+                        IpAddr::V4(v4) => v4.to_string(),
+                        IpAddr::V6(v6) => format!("[{v6}]"),
+                    };
+                    args.push("--resolve".to_string());
+                    args.push(format!("{host_no_brackets}:{port}:{ip_str}"));
+                }
+            }
+        }
+    }
+
+    if method == "HEAD" {
+        args.push("--head".to_string());
+    } else {
+        args.push("--header".to_string());
+        args.push("Range: bytes=0-0".to_string());
+        args.push("--max-filesize".to_string());
+        args.push("65536".to_string());
+    }
+    args.push("--".to_string());
+    args.push(parsed.as_str().to_string());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_command_with_timeout(
+        "curl",
+        &arg_refs,
+        timeout + Duration::from_secs(2),
+        64 * 1024,
+    )
+    .map_err(|e| match e {
+        TimedCmdError::Timeout(secs) => format!("HTTPS probe timed out after {secs}s"),
+        TimedCmdError::NotFound => "curl not found for HTTPS probe".to_string(),
+        TimedCmdError::Io(msg) => format!("HTTPS probe failed: {msg}"),
+    })?;
+
+    if let Some(head) = parse_http_response_head(&output.stdout) {
+        return Ok(head);
+    }
+    Err(format!(
+        "HTTPS probe returned no HTTP headers (status {:?})",
+        output.status.code()
+    ))
+}
+
+fn probe_single_hop(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+    match parsed.scheme() {
+        "http" => probe_http_tcp(parsed, method, timeout),
+        "https" => probe_https_curl(parsed, method, timeout),
+        other => Err(format!("Unsupported scheme for probe: {other}")),
+    }
+}
+
+fn pre_resolve_yt_dlp_url_with_validator<F>(
+    raw_url: &str,
+    mut validate_hop: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str, usize) -> Result<tauri::Url, String>,
+{
+    let initial = validate_hop(raw_url, 0)?;
+    let mut current = initial;
+    let mut hops: usize = 0;
+    let mut use_get_range = false;
+
+    loop {
+        let method = if use_get_range { "GET" } else { "HEAD" };
+        let head = match probe_single_hop(&current, method, Duration::from_secs(8)) {
+            Ok(h) => h,
+            Err(_) if !use_get_range => {
+                use_get_range = true;
+                continue;
+            }
+            Err(_) => break,
+        };
+
+        if !use_get_range && matches!(head.status, 405 | 501) {
+            use_get_range = true;
+            continue;
+        }
+
+        if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = head
+                .location
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                break;
+            };
+            hops += 1;
+            if hops > MAX_YT_DLP_REDIRECTS {
+                return Err(format!(
+                    "Too many redirects (exceeded limit of {MAX_YT_DLP_REDIRECTS})"
+                ));
+            }
+            let next_url = current
+                .join(loc)
+                .map_err(|_| format!("Invalid redirect Location URL ({loc})"))?;
+            current = validate_hop(next_url.as_str(), hops)?;
+            continue;
+        }
+
+        break;
+    }
+
+    let final_checked = validate_hop(current.as_str(), hops)?;
+    Ok(final_checked.to_string())
+}
+
+fn pre_resolve_yt_dlp_url_rust(raw_url: &str) -> Result<String, String> {
+    pre_resolve_yt_dlp_url_with_validator(raw_url, |u, _hop| validate_safe_outbound_url_rust(u))
+}
+
 fn fetch_audio_from_url_with_timeout(
     url: &str,
     out_dir: &Path,
@@ -2873,10 +3297,10 @@ async fn build_asset_contact_sheet(
 
 fn add_audio_url_blocking(project_dir: String, url: String) -> Result<MediaAsset, String> {
     let pdir = validate_safe_project_dir(&project_dir, true)?;
-    let parsed = validate_safe_outbound_url_rust(&url)?;
+    let resolved_url = pre_resolve_yt_dlp_url_rust(&url)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let downloaded = fetch_audio_from_url_with_timeout(
-        parsed.as_str(),
+        &resolved_url,
         &pdir.join("audio"),
         Duration::from_secs(60),
     )?;
@@ -3308,7 +3732,7 @@ fn remove_project_asset(
 
 fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
     let raw_url = url.trim().to_string();
-    let parsed_url = match validate_safe_outbound_url_rust(&raw_url) {
+    let resolved_url = match pre_resolve_yt_dlp_url_rust(&raw_url) {
         Ok(u) => u,
         Err(err) => {
             return ReferenceVideoAnalysis {
@@ -3328,7 +3752,7 @@ fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
 
     let output = run_command_with_timeout(
         "yt-dlp",
-        &["--dump-json", "--no-download", "--no-playlist", "--", parsed_url.as_str()],
+        &["--dump-json", "--no-download", "--no-playlist", "--", resolved_url.as_str()],
         Duration::from_secs(60),
         10 * 1024 * 1024,
     );
@@ -4284,13 +4708,33 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("openvideo_b64_test_{}", now_millis()));
         fs::create_dir_all(&tmp).unwrap();
-        let small = tmp.join("hello.txt");
-        fs::write(&small, b"hello").unwrap();
-        let encoded = read_file_base64(small.to_string_lossy().to_string()).unwrap();
+
+        // Allowed image extensions (case-insensitive) succeed
+        let png_file = tmp.join("thumb.png");
+        fs::write(&png_file, b"hello").unwrap();
+        let encoded = read_file_base64(png_file.to_string_lossy().to_string()).unwrap();
         assert_eq!(encoded, "aGVsbG8=");
 
-        // Sparse/oversized file > 25 MB must be rejected
-        let big = tmp.join("too_big.bin");
+        let upper_jpg = tmp.join("FRAME.JPG");
+        fs::write(&upper_jpg, b"jpgdata").unwrap();
+        assert_eq!(
+            read_file_base64(upper_jpg.to_string_lossy().to_string()).unwrap(),
+            base64::engine::general_purpose::STANDARD.encode(b"jpgdata")
+        );
+
+        // Non-image files (.txt, .json) must be rejected
+        let txt_file = tmp.join("secret.txt");
+        fs::write(&txt_file, b"plain text").unwrap();
+        let txt_err = read_file_base64(txt_file.to_string_lossy().to_string()).unwrap_err();
+        assert!(txt_err.to_lowercase().contains("unsupported"));
+
+        let json_file = tmp.join("config.json");
+        fs::write(&json_file, b"{\"key\":\"secret\"}").unwrap();
+        let json_err = read_file_base64(json_file.to_string_lossy().to_string()).unwrap_err();
+        assert!(json_err.to_lowercase().contains("unsupported"));
+
+        // Sparse/oversized image file > 25 MB must be rejected
+        let big = tmp.join("too_big.png");
         let f = fs::File::create(&big).unwrap();
         f.set_len(MAX_BASE64_FILE_BYTES + 1).unwrap();
         let size_err = read_file_base64(big.to_string_lossy().to_string()).unwrap_err();
@@ -4804,6 +5248,7 @@ mod tests {
             pdir.to_string_lossy().to_string(),
             Some("extreme_test".to_string()),
             Some(f64::INFINITY),
+            Some(f64::NAN),
             vec![
                 SfxCueInput {
                     time_sec: 1e30,
@@ -4828,6 +5273,289 @@ mod tests {
         assert!(res.ok);
         assert!(res.duration_sec.is_finite() && res.duration_sec <= 300.0);
         assert!(Path::new(&res.asset.path).is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pre_resolve_yt_dlp_url_blocks_redirect_ssrf_and_enforces_hop_cap() {
+        use std::net::TcpListener;
+
+        // 1. Direct hop-0 SSRF is rejected immediately
+        assert!(pre_resolve_yt_dlp_url_rust("http://127.0.0.1:4242/api/health").is_err());
+        assert!(pre_resolve_yt_dlp_url_rust("http://169.254.169.254/latest/meta-data/").is_err());
+
+        // 2. Local test server redirecting to cloud metadata IP (169.254.169.254)
+        let ssrf_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ssrf_port = ssrf_listener.local_addr().unwrap().port();
+        let ssrf_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = ssrf_listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let resp = if req.contains("GET /method-fallback ") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:4242/api/health\r\nConnection: close\r\n\r\n"
+                } else if req.contains("HEAD /method-fallback ") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let allow_only_hop0 = |u: &str, hop: usize| -> Result<tauri::Url, String> {
+            if hop == 0 {
+                tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())
+            } else {
+                validate_safe_outbound_url_rust(u)
+            }
+        };
+
+        let meta_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{ssrf_port}/start"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            meta_err.contains("Blocked") || meta_err.contains("169.254.169.254"),
+            "Expected metadata redirect SSRF error, got: {meta_err}"
+        );
+
+        // 3. HEAD 405 fallback -> GET Range: bytes=0-0 -> 302 to 127.0.0.1 must also be blocked
+        let loopback_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{ssrf_port}/method-fallback"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            loopback_err.contains("Blocked") || loopback_err.contains("127.0.0.1"),
+            "Expected loopback redirect SSRF error via GET fallback, got: {loopback_err}"
+        );
+        let _ = ssrf_thread.join();
+
+        // 4. Relative redirect resolution + 5-hop cap enforcement
+        let hop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop_port = hop_listener.local_addr().unwrap().port();
+        let hop_thread = std::thread::spawn(move || {
+            for _ in 0..9 {
+                let Ok((mut sock, _)) = hop_listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/rel0" => "HTTP/1.1 302 Found\r\nLocation: /rel1\r\nConnection: close\r\n\r\n".to_string(),
+                    "/rel1" => "HTTP/1.1 302 Found\r\nLocation: /final.mp3\r\nConnection: close\r\n\r\n".to_string(),
+                    "/final.mp3" => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    p if p.starts_with("/loop/") => {
+                        let idx: usize = p.trim_start_matches("/loop/").parse().unwrap_or(0);
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: /loop/{}\r\nConnection: close\r\n\r\n",
+                            idx + 1
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let allow_test_port = |u: &str, _hop: usize| -> Result<tauri::Url, String> {
+            let parsed = tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())?;
+            if parsed.host_str() == Some("127.0.0.1") && parsed.port() == Some(hop_port) {
+                Ok(parsed)
+            } else {
+                validate_safe_outbound_url_rust(u)
+            }
+        };
+
+        let resolved = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{hop_port}/rel0"),
+            allow_test_port,
+        )
+        .expect("2-hop relative redirect should resolve cleanly");
+        assert_eq!(resolved, format!("http://127.0.0.1:{hop_port}/final.mp3"));
+
+        let cap_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{hop_port}/loop/0"),
+            allow_test_port,
+        )
+        .unwrap_err();
+        assert!(
+            cap_err.to_lowercase().contains("too many redirects"),
+            "Expected hop cap error, got: {cap_err}"
+        );
+        let _ = hop_thread.join();
+    }
+
+    #[test]
+    fn synthesize_sfx_supports_shutter_page_turn_room_tone_and_room_reverb() {
+        let sr = 48_000.0f64;
+
+        // 1. Unit-level cue synthesis checks
+        let shutter = render_sfx_cue_mono(
+            &SfxCueInput {
+                time_sec: 0.0,
+                kind: "shutter".to_string(),
+                pitch: Some(1.0),
+                gain: Some(0.9),
+                duration_sec: None,
+                pan: Some(0.0),
+            },
+            0,
+            sr,
+        );
+        assert_eq!(shutter.len(), (0.14 * sr).round() as usize);
+        assert!(shutter.iter().any(|s| s.abs() > 0.05), "shutter must produce audible signal");
+
+        let page_turn = render_sfx_cue_mono(
+            &SfxCueInput {
+                time_sec: 0.0,
+                kind: "page_turn".to_string(),
+                pitch: Some(1.0),
+                gain: Some(0.9),
+                duration_sec: None,
+                pan: Some(0.0),
+            },
+            1,
+            sr,
+        );
+        assert_eq!(page_turn.len(), (0.28 * sr).round() as usize);
+        assert!(page_turn.iter().any(|s| s.abs() > 0.02), "page_turn must produce audible signal");
+
+        // room_tone allows durations > 4s up to 30s; other kinds stay capped at 4s
+        let room_tone_10s = render_sfx_cue_mono(
+            &SfxCueInput {
+                time_sec: 0.0,
+                kind: "room_tone".to_string(),
+                pitch: Some(1.0),
+                gain: Some(1.0),
+                duration_sec: Some(10.0),
+                pan: Some(0.0),
+            },
+            2,
+            sr,
+        );
+        assert_eq!(room_tone_10s.len(), (10.0 * sr).round() as usize);
+        assert!(room_tone_10s.iter().any(|s| s.abs() > 0.0005), "room_tone must produce subtle ambience");
+
+        let room_tone_clamped = render_sfx_cue_mono(
+            &SfxCueInput {
+                time_sec: 0.0,
+                kind: "room_tone".to_string(),
+                pitch: Some(1.0),
+                gain: Some(1.0),
+                duration_sec: Some(45.0),
+                pan: Some(0.0),
+            },
+            3,
+            sr,
+        );
+        assert_eq!(room_tone_clamped.len(), (30.0 * sr).round() as usize);
+
+        let pop_clamped = render_sfx_cue_mono(
+            &SfxCueInput {
+                time_sec: 0.0,
+                kind: "pop".to_string(),
+                pitch: Some(1.0),
+                gain: Some(1.0),
+                duration_sec: Some(10.0),
+                pan: Some(0.0),
+            },
+            4,
+            sr,
+        );
+        assert_eq!(pop_clamped.len(), (4.0 * sr).round() as usize);
+
+        // 2. End-to-end synthesize_sfx_blocking with room_reverb dry vs wet and long room_tone
+        let base = std::env::temp_dir().join(format!("openvideo_c7_sfx_{}", now_millis()));
+        let pdir = base.join("sfx.vproj");
+        fs::create_dir_all(&pdir).unwrap();
+        let proj = Project::new(
+            "SFX".to_string(),
+            pdir.to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        save_project(&proj).unwrap();
+
+        let cue = SfxCueInput {
+            time_sec: 0.0,
+            kind: "shutter".to_string(),
+            pitch: Some(1.0),
+            gain: Some(1.0),
+            duration_sec: Some(0.14),
+            pan: Some(-0.5),
+        };
+        let dry = synthesize_sfx_blocking(
+            pdir.to_string_lossy().to_string(),
+            Some("dry_shutter".to_string()),
+            Some(1.0),
+            Some(0.0),
+            vec![cue.clone()],
+        )
+        .unwrap();
+        let wet = synthesize_sfx_blocking(
+            pdir.to_string_lossy().to_string(),
+            Some("wet_shutter".to_string()),
+            Some(1.0),
+            Some(0.35),
+            vec![cue],
+        )
+        .unwrap();
+
+        let dry_bytes = fs::read(&dry.asset.path).unwrap();
+        let wet_bytes = fs::read(&wet.asset.path).unwrap();
+        assert_eq!(dry_bytes.len(), wet_bytes.len());
+        assert_ne!(dry_bytes, wet_bytes, "room_reverb must alter rendered WAV waveform");
+
+        // Verify reverb adds non-zero early-reflection tail energy strictly after the 0.14s shutter finishes (0.145s..0.22s)
+        let start_frame = (0.145 * sr) as usize;
+        let end_frame = (0.22 * sr) as usize;
+        let read_tail_energy = |wav: &[u8]| -> i64 {
+            let pcm = &wav[44..];
+            let mut sum = 0i64;
+            for f in start_frame..end_frame {
+                let off = f * 4;
+                let l = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as i64;
+                let r = i16::from_le_bytes([pcm[off + 2], pcm[off + 3]]) as i64;
+                sum += l.abs() + r.abs();
+            }
+            sum
+        };
+        assert_eq!(read_tail_energy(&dry_bytes), 0);
+        assert!(
+            read_tail_energy(&wet_bytes) > 0,
+            "wet room_reverb must produce early-reflection tail energy"
+        );
+
+        // Verify room_tone > 4s produces full duration WAV
+        let bed = synthesize_sfx_blocking(
+            pdir.to_string_lossy().to_string(),
+            Some("studio_bed".to_string()),
+            None,
+            Some(0.14),
+            vec![SfxCueInput {
+                time_sec: 0.0,
+                kind: "room_tone".to_string(),
+                pitch: Some(1.0),
+                gain: Some(1.0),
+                duration_sec: Some(6.0),
+                pan: Some(0.0),
+            }],
+        )
+        .unwrap();
+        assert!(bed.ok);
+        assert!(bed.duration_sec >= 6.4, "Expected >= 6.4s with reverb tail, got {}", bed.duration_sec);
+
         let _ = fs::remove_dir_all(&base);
     }
 }
