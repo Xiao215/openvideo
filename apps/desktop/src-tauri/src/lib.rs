@@ -364,13 +364,12 @@ fn rename_project(project_dir: String, name: String) -> Result<Project, String> 
     Ok(proj)
 }
 
-#[tauri::command]
-fn duplicate_project(
-    app: tauri::AppHandle,
+fn duplicate_project_blocking(
+    root: PathBuf,
     project_dir: String,
     name: Option<String>,
 ) -> Result<Project, String> {
-    let src_dir = PathBuf::from(&project_dir);
+    let src_dir = validate_safe_project_dir(&project_dir)?;
     let mut proj = load_project(&src_dir).map_err(|e| e.to_string())?;
     let copy_name = name
         .map(|s| s.trim().to_string())
@@ -383,19 +382,25 @@ fn duplicate_project(
         .collect::<String>()
         .trim_matches('_')
         .to_string();
-    let safe_slug = if slug.is_empty() { "project_copy".to_string() } else { slug };
+    let safe_slug = if slug.is_empty() {
+        "project_copy".to_string()
+    } else {
+        slug
+    };
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let root = projects_root_dir(&app);
     let dst_dir = root.join(format!("{safe_slug}_{ts}.vproj"));
     copy_dir_recursive(&src_dir, &dst_dir)?;
 
     let src_prefix = src_dir.to_string_lossy().to_string();
     let dst_prefix = dst_dir.to_string_lossy().to_string();
     let rewrite = |val: &str| -> String {
-        if val == src_prefix || val.starts_with(&format!("{src_prefix}/")) || val.starts_with(&format!("{src_prefix}\\")) {
+        if val == src_prefix
+            || val.starts_with(&format!("{src_prefix}/"))
+            || val.starts_with(&format!("{src_prefix}\\"))
+        {
             format!("{dst_prefix}{}", &val[src_prefix.len()..])
         } else {
             val.to_string()
@@ -420,6 +425,20 @@ fn duplicate_project(
     }
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(proj)
+}
+
+#[tauri::command]
+async fn duplicate_project(
+    app: tauri::AppHandle,
+    project_dir: String,
+    name: Option<String>,
+) -> Result<Project, String> {
+    let root = projects_root_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        duplicate_project_blocking(root, project_dir, name)
+    })
+    .await
+    .map_err(|e| format!("Duplicate project task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -845,19 +864,23 @@ async fn synthesize_sfx(
 }
 
 #[tauri::command]
-fn get_health(app: tauri::AppHandle) -> HealthResponse {
+async fn get_health(app: tauri::AppHandle) -> Result<HealthResponse, String> {
     let root = projects_root_dir(&app);
-    let projects = list_projects_in(&root);
-    let ffmpeg_available =
-        command_available("ffmpeg", "-version") && command_available("ffprobe", "-version");
-    let yt_dlp_available = command_available("yt-dlp", "--version");
-    HealthResponse {
-        ok: true,
-        default_project_dir: None,
-        projects,
-        ffmpeg_available,
-        yt_dlp_available,
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let projects = list_projects_in(&root);
+        let ffmpeg_available =
+            command_available("ffmpeg", "-version") && command_available("ffprobe", "-version");
+        let yt_dlp_available = command_available("yt-dlp", "--version");
+        HealthResponse {
+            ok: true,
+            default_project_dir: None,
+            projects,
+            ffmpeg_available,
+            yt_dlp_available,
+        }
+    })
+    .await
+    .map_err(|e| format!("Health check task failed: {e}"))
 }
 
 #[tauri::command]
@@ -866,6 +889,7 @@ fn create_blank_project(
     name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    fps: Option<u32>,
 ) -> Result<Project, String> {
     let raw_name = name
         .unwrap_or_else(|| "Untitled Cut".to_string())
@@ -906,11 +930,13 @@ fn create_blank_project(
         if let Some(h) = height.filter(|&v| v > 0) {
             tl.height = h;
         }
+        tl.fps = fps.map(|v| v.clamp(24, 60)).unwrap_or(30);
     }
     save_project(&project).map_err(|e| e.to_string())?;
     Ok(project)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn index_folder(
     app: tauri::AppHandle,
@@ -919,10 +945,28 @@ async fn index_folder(
     name: Option<String>,
     min_name: Option<String>,
     max_files: Option<usize>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
 ) -> Result<Project, String> {
-    let root_path = PathBuf::from(&root_dir);
+    let trimmed_root = root_dir.trim();
+    if trimmed_root.is_empty() {
+        return Err("Missing media folder path".to_string());
+    }
+    if has_path_traversal(trimmed_root) {
+        return Err("Path traversal ('..') is not allowed in media folder path".to_string());
+    }
+    let expanded_root = expand_home_path(trimmed_root);
+    if is_blocked_sensitive_path(&expanded_root) {
+        return Err("Access to sensitive directory is blocked".to_string());
+    }
+    let root_path = resolve_real_path_safe(&expanded_root);
+    if is_blocked_sensitive_path(&root_path) {
+        return Err("Access to sensitive directory is blocked".to_string());
+    }
+
     let out_dir = match project_dir.filter(|s| !s.trim().is_empty()) {
-        Some(p) => PathBuf::from(p),
+        Some(p) => validate_safe_project_dir(&p)?,
         None => {
             let folder_name = root_path
                 .file_name()
@@ -937,8 +981,28 @@ async fn index_folder(
         include_audio: true,
     };
     tauri::async_runtime::spawn_blocking(move || {
-        index_project_folder(root_path.as_path(), out_dir.as_path(), name, &opts)
-            .map_err(|e| e.to_string())
+        let mut project =
+            index_project_folder(root_path.as_path(), out_dir.as_path(), name, &opts)
+                .map_err(|e| e.to_string())?;
+        let mut modified = false;
+        if let Some(tl) = project.active_timeline_mut() {
+            if let Some(w) = width.filter(|&v| v >= 320) {
+                tl.width = w;
+                modified = true;
+            }
+            if let Some(h) = height.filter(|&v| v >= 320) {
+                tl.height = h;
+                modified = true;
+            }
+            if let Some(f) = fps {
+                tl.fps = f.clamp(24, 60);
+                modified = true;
+            }
+        }
+        if modified {
+            save_project(&project).map_err(|e| e.to_string())?;
+        }
+        Ok(project)
     })
     .await
     .map_err(|e| format!("Index folder task failed: {e}"))?
@@ -997,6 +1061,17 @@ struct ContactSheetResponse {
     height: u32,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleCue {
+    index: usize,
+    start: f64,
+    end: f64,
+    start_sec: f64,
+    end_sec: f64,
+    text: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DataAssetReadResponse {
@@ -1007,6 +1082,64 @@ struct DataAssetReadResponse {
     end_line: usize,
     content: String,
     matched_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cues: Option<Vec<SubtitleCue>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioSettingsResponse {
+    user: Option<serde_json::Value>,
+    project: Option<serde_json::Value>,
+    settings_path: String,
+    project_settings_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveStudioSettingsResponse {
+    ok: bool,
+    user: Option<serde_json::Value>,
+    project: Option<serde_json::Value>,
+    settings_path: String,
+    project_settings_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderCacheStatsResponse {
+    total_bytes: u64,
+    file_count: usize,
+    directories: usize,
+    folders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearRenderCacheResponse {
+    ok: bool,
+    freed_bytes: u64,
+    removed_files: usize,
+    removed_count: usize,
+    stats: RenderCacheStatsResponse,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectWorkspaceStateResponse {
+    messages: serde_json::Value,
+    memory: String,
+    session_memory: Option<serde_json::Value>,
+    memory_path: String,
+    chat_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveProjectWorkspaceStateResponse {
+    ok: bool,
+    memory_path: String,
+    chat_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1036,6 +1169,746 @@ fn resolve_home_dir() -> Option<String> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = resolve_home_dir() {
+            return PathBuf::from(home);
+        }
+        return PathBuf::from(trimmed);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = resolve_home_dir() {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn has_path_traversal(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn resolve_real_path_safe(p: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    while let Some(parent) = cur.parent() {
+        if parent == cur {
+            break;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = parent.to_path_buf();
+        if cur.exists() {
+            if let Ok(mut base) = fs::canonicalize(&cur) {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return base;
+            }
+            break;
+        }
+    }
+    p.to_path_buf()
+}
+
+fn validate_safe_project_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing project directory".to_string());
+    }
+    if has_path_traversal(trimmed) {
+        return Err("Path traversal ('..') is not allowed in project directory".to_string());
+    }
+    let expanded = expand_home_path(trimmed);
+    if is_blocked_sensitive_path(&expanded) {
+        return Err("Access to sensitive directory is blocked".to_string());
+    }
+    let resolved = resolve_real_path_safe(&expanded);
+    if is_blocked_sensitive_path(&resolved) {
+        return Err("Access to sensitive directory is blocked".to_string());
+    }
+    Ok(resolved)
+}
+
+fn validate_safe_output_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing output path".to_string());
+    }
+    if has_path_traversal(trimmed) {
+        return Err("Path traversal ('..') is not allowed in output path".to_string());
+    }
+    let expanded = expand_home_path(trimmed);
+    if is_blocked_sensitive_path(&expanded) {
+        return Err("Access to sensitive output path is blocked".to_string());
+    }
+    let resolved = resolve_real_path_safe(&expanded);
+    if is_blocked_sensitive_path(&resolved) {
+        return Err("Access to sensitive output path is blocked".to_string());
+    }
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed creating output directory {}: {e}", parent.display())
+            })?;
+        }
+    }
+    Ok(resolved)
+}
+
+fn write_bytes_atomic(
+    path: &Path,
+    bytes: &[u8],
+    file_mode: Option<u32>,
+    dir_mode: Option<u32>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("Invalid target path: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating directory {}: {e}", parent.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dmode) = dir_mode {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(dmode));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file_mode, dir_mode);
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Some(fmode) = file_mode {
+                opts.mode(fmode);
+            }
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed writing temp file {}: {e}", tmp_path.display()))?;
+        f.flush()
+            .map_err(|e| format!("Failed flushing temp file {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing temp file {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(fmode) = file_mode {
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(fmode));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed renaming temp file to {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_json_atomic(
+    path: &Path,
+    value: &serde_json::Value,
+    file_mode: Option<u32>,
+    dir_mode: Option<u32>,
+) -> Result<(), String> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed serializing JSON: {e}"))?;
+    text.push('\n');
+    write_bytes_atomic(path, text.as_bytes(), file_mode, dir_mode)
+}
+
+fn read_json_optional(path: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn user_settings_file_path() -> Result<PathBuf, String> {
+    let home = resolve_home_dir().ok_or_else(|| "Home directory unavailable".to_string())?;
+    Ok(PathBuf::from(home).join(".cutgraph").join("settings.json"))
+}
+
+fn get_studio_settings_in(
+    user_settings_path: &Path,
+    project_dir: Option<String>,
+) -> Result<StudioSettingsResponse, String> {
+    let clean_proj_dir = match project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_safe_project_dir(raw)?),
+        None => None,
+    };
+    let user = read_json_optional(user_settings_path);
+    let (project, project_settings_path) = match clean_proj_dir {
+        Some(pdir) => {
+            let pfile = pdir.join("settings.json");
+            let val = read_json_optional(&pfile);
+            (val, pfile.to_string_lossy().to_string())
+        }
+        None => (None, String::new()),
+    };
+    Ok(StudioSettingsResponse {
+        user,
+        project,
+        settings_path: user_settings_path.to_string_lossy().to_string(),
+        project_settings_path,
+    })
+}
+
+fn save_studio_settings_in(
+    user_settings_path: &Path,
+    user: Option<serde_json::Value>,
+    project_dir: Option<String>,
+    project: Option<serde_json::Value>,
+) -> Result<SaveStudioSettingsResponse, String> {
+    let clean_proj_dir = match project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_safe_project_dir(raw)?),
+        None => None,
+    };
+    if let Some(ref user_val) = user {
+        write_json_atomic(user_settings_path, user_val, Some(0o600), Some(0o700))?;
+    }
+    if let (Some(pdir), Some(proj_val)) = (clean_proj_dir.as_ref(), project.as_ref()) {
+        let pfile = pdir.join("settings.json");
+        write_json_atomic(&pfile, proj_val, None, None)?;
+    }
+    let loaded = get_studio_settings_in(
+        user_settings_path,
+        clean_proj_dir.map(|p| p.to_string_lossy().to_string()),
+    )?;
+    Ok(SaveStudioSettingsResponse {
+        ok: true,
+        user: loaded.user,
+        project: loaded.project,
+        settings_path: loaded.settings_path,
+        project_settings_path: loaded.project_settings_path,
+    })
+}
+
+#[tauri::command]
+async fn get_studio_settings(
+    project_dir: Option<String>,
+) -> Result<StudioSettingsResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let user_path = user_settings_file_path()?;
+        get_studio_settings_in(&user_path, project_dir)
+    })
+    .await
+    .map_err(|e| format!("Load studio settings task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn save_studio_settings(
+    user: Option<serde_json::Value>,
+    project_dir: Option<String>,
+    project: Option<serde_json::Value>,
+) -> Result<SaveStudioSettingsResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let user_path = user_settings_file_path()?;
+        save_studio_settings_in(&user_path, user, project_dir, project)
+    })
+    .await
+    .map_err(|e| format!("Save studio settings task failed: {e}"))?
+}
+
+const RENDER_CACHE_SUBDIRS: [&str; 4] = ["render_cache", "work", "cache", "tmp"];
+
+fn collect_cache_target_dirs(
+    projects_root: &Path,
+    project_dir: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut vproj_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(projects_root) {
+        for entry in entries.flatten() {
+            let pdir = entry.path();
+            let is_vproj = pdir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(".vproj"))
+                .unwrap_or(false);
+            if is_vproj && pdir.is_dir() {
+                let canon = resolve_real_path_safe(&pdir);
+                if seen.insert(canon.clone()) {
+                    vproj_dirs.push(canon);
+                }
+            }
+        }
+    }
+
+    if let Some(raw_dir) = project_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let validated = validate_safe_project_dir(raw_dir)?;
+        if validated.is_dir() && seen.insert(validated.clone()) {
+            vproj_dirs.push(validated);
+        }
+    }
+
+    let mut targets = Vec::new();
+    for dir in vproj_dirs {
+        for sub in RENDER_CACHE_SUBDIRS {
+            let target = dir.join(sub);
+            if target.is_dir() {
+                targets.push(target);
+            }
+        }
+    }
+    targets.sort();
+    Ok(targets)
+}
+
+fn measure_dir_recursive(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let full = entry.path();
+        if ft.is_dir() {
+            let (sub_bytes, sub_files) = measure_dir_recursive(&full);
+            bytes = bytes.saturating_add(sub_bytes);
+            files = files.saturating_add(sub_files);
+        } else if ft.is_file() {
+            if let Ok(meta) = fs::metadata(&full) {
+                bytes = bytes.saturating_add(meta.len());
+                files = files.saturating_add(1);
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn get_render_cache_stats_in(
+    projects_root: &Path,
+    project_dir: Option<&str>,
+) -> Result<RenderCacheStatsResponse, String> {
+    let targets = collect_cache_target_dirs(projects_root, project_dir)?;
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut folders = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let (b, f) = measure_dir_recursive(target);
+        total_bytes = total_bytes.saturating_add(b);
+        file_count = file_count.saturating_add(f);
+        folders.push(target.to_string_lossy().to_string());
+    }
+    Ok(RenderCacheStatsResponse {
+        total_bytes,
+        file_count,
+        directories: folders.len(),
+        folders,
+    })
+}
+
+fn clear_render_cache_in(
+    projects_root: &Path,
+    project_dir: Option<&str>,
+) -> Result<ClearRenderCacheResponse, String> {
+    let targets = collect_cache_target_dirs(projects_root, project_dir)?;
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+    for target in &targets {
+        let (b, f) = measure_dir_recursive(target);
+        freed_bytes = freed_bytes.saturating_add(b);
+        removed_files = removed_files.saturating_add(f);
+        let _ = fs::remove_dir_all(target);
+    }
+    let stats = get_render_cache_stats_in(projects_root, project_dir)?;
+    Ok(ClearRenderCacheResponse {
+        ok: true,
+        freed_bytes,
+        removed_files,
+        removed_count: removed_files,
+        stats,
+    })
+}
+
+#[tauri::command]
+async fn get_render_cache_stats(
+    app: tauri::AppHandle,
+    project_dir: Option<String>,
+) -> Result<RenderCacheStatsResponse, String> {
+    let root = projects_root_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        get_render_cache_stats_in(&root, project_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Render cache stats task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_render_cache(
+    app: tauri::AppHandle,
+    project_dir: Option<String>,
+) -> Result<ClearRenderCacheResponse, String> {
+    let root = projects_root_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_render_cache_in(&root, project_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Clear render cache task failed: {e}"))?
+}
+
+const MAX_REVIEW_FRAMES_PER_REQUEST: usize = 12;
+const MAX_REVIEW_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INLINE_DATA_URI_CHARS: usize = 2048;
+
+fn parse_inline_image_data_uri(raw_url: &str) -> Option<(&'static str, &str)> {
+    let rest = if raw_url.len() >= 11 && raw_url[..11].eq_ignore_ascii_case("data:image/") {
+        &raw_url[11..]
+    } else {
+        return None;
+    };
+    let semi = rest.find(';')?;
+    let subtype = &rest[..semi];
+    let ext = if subtype.eq_ignore_ascii_case("png") {
+        "png"
+    } else if subtype.eq_ignore_ascii_case("webp") {
+        "webp"
+    } else if subtype.eq_ignore_ascii_case("jpeg") || subtype.eq_ignore_ascii_case("jpg") {
+        "jpg"
+    } else {
+        return None;
+    };
+    let after_semi = &rest[semi + 1..];
+    if after_semi.len() >= 7 && after_semi[..7].eq_ignore_ascii_case("base64,") {
+        Some((ext, &after_semi[7..]))
+    } else {
+        None
+    }
+}
+
+fn collect_referenced_review_frames(messages: &[serde_json::Value]) -> HashSet<PathBuf> {
+    let mut referenced = HashSet::new();
+    let mut add_ref = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("data:") || lower.starts_with("http:") || lower.starts_with("https:") {
+            return;
+        }
+        let p = PathBuf::from(trimmed);
+        referenced.insert(p.clone());
+        referenced.insert(resolve_real_path_safe(&p));
+    };
+    for msg in messages {
+        if let Some(frames) = msg
+            .get("visual_review")
+            .and_then(|v| v.get("sampled_frames"))
+            .and_then(|v| v.as_array())
+        {
+            for f in frames {
+                if let Some(u) = f.get("data_url").and_then(|v| v.as_str()) {
+                    add_ref(u);
+                }
+            }
+        }
+        if let Some(hist) = msg.get("review_history").and_then(|v| v.as_array()) {
+            for rep in hist {
+                if let Some(frames) = rep.get("sampled_frames").and_then(|v| v.as_array()) {
+                    for f in frames {
+                        if let Some(u) = f.get("data_url").and_then(|v| v.as_str()) {
+                            add_ref(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    referenced
+}
+
+fn prune_orphaned_review_frames(project_dir: &Path, messages: &[serde_json::Value]) {
+    let review_dir = project_dir.join("review_frames");
+    let Ok(entries) = fs::read_dir(&review_dir) else {
+        return;
+    };
+    let referenced = collect_referenced_review_frames(messages);
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let full = entry.path();
+        let real = resolve_real_path_safe(&full);
+        if !referenced.contains(&full) && !referenced.contains(&real) {
+            let _ = fs::remove_file(&full);
+        }
+    }
+}
+
+fn sanitize_workspace_messages(
+    project_dir: &Path,
+    raw_messages: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let start_idx = raw_messages.len().saturating_sub(100);
+    let review_dir = project_dir.join("review_frames");
+    let mut decoded_frames_in_request = 0usize;
+
+    raw_messages
+        .into_iter()
+        .skip(start_idx)
+        .map(|mut msg| {
+            let Some(obj) = msg.as_object_mut() else {
+                return msg;
+            };
+            if let Some(attachments) = obj.get_mut("attachments").and_then(|v| v.as_array_mut()) {
+                for att in attachments.iter_mut() {
+                    if let Some(att_obj) = att.as_object_mut() {
+                        let too_large = att_obj
+                            .get("dataUrl")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.len() > MAX_INLINE_DATA_URI_CHARS)
+                            .unwrap_or(false);
+                        if too_large {
+                            att_obj.remove("dataUrl");
+                        }
+                    }
+                }
+            }
+
+            let raw_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| now_millis().to_string());
+            let safe_msg_id: String = raw_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(48)
+                .collect();
+
+            if let Some(vr_obj) = obj.get_mut("visual_review").and_then(|v| v.as_object_mut()) {
+                if let Some(frames) = vr_obj
+                    .get_mut("sampled_frames")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    frames.truncate(MAX_REVIEW_FRAMES_PER_REQUEST);
+                    for (idx, frame) in frames.iter_mut().enumerate() {
+                        let Some(fobj) = frame.as_object_mut() else {
+                            continue;
+                        };
+                        let raw_url = fobj
+                            .get("data_url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some((ext, b64_payload)) = parse_inline_image_data_uri(&raw_url) {
+                            let estimated_bytes = b64_payload.len().div_ceil(4).saturating_mul(3);
+                            if decoded_frames_in_request < MAX_REVIEW_FRAMES_PER_REQUEST
+                                && estimated_bytes <= MAX_REVIEW_FRAME_BYTES + 4
+                            {
+                                if let Ok(buf) =
+                                    base64::engine::general_purpose::STANDARD.decode(b64_payload)
+                                {
+                                    if !buf.is_empty() && buf.len() <= MAX_REVIEW_FRAME_BYTES {
+                                        let out_file = review_dir
+                                            .join(format!("rv_{safe_msg_id}_{idx}.{ext}"));
+                                        if write_bytes_atomic(&out_file, &buf, None, None).is_ok() {
+                                            decoded_frames_in_request += 1;
+                                            fobj.insert(
+                                                "data_url".to_string(),
+                                                serde_json::Value::String(
+                                                    out_file.to_string_lossy().to_string(),
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            fobj.insert(
+                                "data_url".to_string(),
+                                serde_json::Value::String(String::new()),
+                            );
+                        } else if raw_url.len() > MAX_INLINE_DATA_URI_CHARS {
+                            fobj.insert(
+                                "data_url".to_string(),
+                                serde_json::Value::String(String::new()),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(history) = obj.get_mut("review_history").and_then(|v| v.as_array_mut()) {
+                for rep in history.iter_mut() {
+                    if let Some(frames) = rep
+                        .as_object_mut()
+                        .and_then(|r| r.get_mut("sampled_frames"))
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        frames.truncate(MAX_REVIEW_FRAMES_PER_REQUEST);
+                        for frame in frames.iter_mut() {
+                            if let Some(fobj) = frame.as_object_mut() {
+                                let too_large = fobj
+                                    .get("data_url")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.len() > MAX_INLINE_DATA_URI_CHARS)
+                                    .unwrap_or(false);
+                                if too_large {
+                                    fobj.insert(
+                                        "data_url".to_string(),
+                                        serde_json::Value::String(String::new()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            msg
+        })
+        .collect()
+}
+
+fn load_project_workspace_state_blocking(
+    project_dir: String,
+) -> Result<ProjectWorkspaceStateResponse, String> {
+    let safe_dir = validate_safe_project_dir(&project_dir)?;
+    let chat_path = safe_dir.join("chat_history.json");
+    let memory_path = safe_dir.join("OPENVIDEO.md");
+    let session_memory_path = safe_dir.join("session_memory.json");
+
+    let messages = read_json_optional(&chat_path)
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let memory = fs::read_to_string(&memory_path).unwrap_or_default();
+    let session_memory = read_json_optional(&session_memory_path).filter(|v| v.is_object());
+
+    Ok(ProjectWorkspaceStateResponse {
+        messages,
+        memory,
+        session_memory,
+        memory_path: memory_path.to_string_lossy().to_string(),
+        chat_path: chat_path.to_string_lossy().to_string(),
+    })
+}
+
+fn save_project_workspace_state_blocking(
+    project_dir: String,
+    messages: Option<serde_json::Value>,
+    memory: Option<String>,
+    session_memory: Option<serde_json::Value>,
+) -> Result<SaveProjectWorkspaceStateResponse, String> {
+    let safe_dir = validate_safe_project_dir(&project_dir)?;
+    fs::create_dir_all(&safe_dir)
+        .map_err(|e| format!("Failed creating project directory: {e}"))?;
+    let chat_path = safe_dir.join("chat_history.json");
+    let memory_path = safe_dir.join("OPENVIDEO.md");
+    let session_memory_path = safe_dir.join("session_memory.json");
+
+    if let Some(serde_json::Value::Array(raw_msgs)) = messages {
+        let sanitized = sanitize_workspace_messages(&safe_dir, raw_msgs);
+        write_json_atomic(
+            &chat_path,
+            &serde_json::Value::Array(sanitized.clone()),
+            None,
+            None,
+        )?;
+        prune_orphaned_review_frames(&safe_dir, &sanitized);
+    }
+    if let Some(mem_text) = memory {
+        write_bytes_atomic(&memory_path, mem_text.as_bytes(), None, None)?;
+    }
+    if let Some(sm_val) = session_memory.filter(|v| v.is_object()) {
+        write_json_atomic(&session_memory_path, &sm_val, None, None)?;
+    }
+
+    Ok(SaveProjectWorkspaceStateResponse {
+        ok: true,
+        memory_path: memory_path.to_string_lossy().to_string(),
+        chat_path: chat_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn load_project_workspace_state(
+    project_dir: String,
+) -> Result<ProjectWorkspaceStateResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || load_project_workspace_state_blocking(project_dir))
+        .await
+        .map_err(|e| format!("Load project workspace state task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn save_project_workspace_state(
+    project_dir: String,
+    messages: Option<serde_json::Value>,
+    memory: Option<String>,
+    session_memory: Option<serde_json::Value>,
+) -> Result<SaveProjectWorkspaceStateResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_project_workspace_state_blocking(project_dir, messages, memory, session_memory)
+    })
+    .await
+    .map_err(|e| format!("Save project workspace state task failed: {e}"))?
 }
 
 fn normalize_path_for_check(s: &str) -> String {
@@ -1127,49 +2000,254 @@ fn is_blocked_sensitive_path(p: &Path) -> bool {
     false
 }
 
-#[tauri::command]
-fn read_project_data_asset(
+fn is_binary_document_ext(ext: &str) -> bool {
+    matches!(ext, "pdf" | "docx" | "doc" | "rtf" | "odt")
+}
+
+fn extract_document_text(file_path: &Path, ext: &str, bytes: &[u8]) -> String {
+    let lower = ext.to_ascii_lowercase();
+    let path_str = file_path.to_string_lossy().to_string();
+    let filename = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+
+    if lower == "pdf" {
+        if let Some(txt) = Command::new("pdftotext")
+            .args(["-enc", "UTF-8", "--", &path_str, "-"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| s.len() >= 20)
+        {
+            return txt;
+        }
+        let py_script = r#"
+import sys
+p = sys.argv[1]
+txt = ""
+try:
+    import pypdf
+    r = pypdf.PdfReader(p)
+    txt = "\n".join((pg.extract_text() or "") for pg in r.pages)
+except Exception:
+    try:
+        import fitz
+        doc = fitz.open(p)
+        txt = "\n".join(pg.get_text() for pg in doc)
+    except Exception:
+        pass
+sys.stdout.write(txt)
+"#;
+        if let Some(txt) = Command::new("python3")
+            .args(["-c", py_script, &path_str])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| s.len() >= 20)
+        {
+            return txt;
+        }
+        return format!(
+            "[PDF Document: {filename}, {:.1} KB]",
+            bytes.len() as f64 / 1024.0
+        );
+    }
+
+    if matches!(lower.as_str(), "docx" | "doc" | "rtf" | "odt") {
+        if cfg!(target_os = "macos") {
+            if let Some(txt) = Command::new("textutil")
+                .args(["-convert", "txt", "-stdout", "--", &path_str])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return txt;
+            }
+        }
+        if matches!(lower.as_str(), "docx" | "odt") {
+            let py_zip_script = r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ext = sys.argv[2]
+txt = ""
+try:
+    with zipfile.ZipFile(p, "r") as z:
+        target = "word/document.xml" if ext == "docx" else "content.xml"
+        if target in z.namelist():
+            root = ET.fromstring(z.read(target))
+            parts = [t.strip() for t in root.itertext() if t and t.strip()]
+            txt = "\n".join(parts)
+except Exception:
+    pass
+sys.stdout.write(txt)
+"#;
+            if let Some(txt) = Command::new("python3")
+                .args(["-c", py_zip_script, &path_str, &lower])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return txt;
+            }
+        }
+        return format!(
+            "[{} Document: {filename}, {:.1} KB]",
+            lower.to_uppercase(),
+            bytes.len() as f64 / 1024.0
+        );
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_subtitle_timestamp(raw: &str) -> Option<f64> {
+    let clean = raw.trim().replace(',', ".");
+    if clean.is_empty() {
+        return None;
+    }
+    let parts: Vec<f64> = clean
+        .split(':')
+        .map(|p| p.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<f64>>>()?;
+    if parts.iter().any(|n| !n.is_finite() || *n < 0.0) {
+        return None;
+    }
+    match parts.len() {
+        3 => Some(parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]),
+        2 => Some(parts[0] * 60.0 + parts[1]),
+        1 => Some(parts[0]),
+        _ => None,
+    }
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_srt_vtt_cues(raw: &str) -> Vec<SubtitleCue> {
+    let normalized = raw
+        .trim_start_matches('\u{FEFF}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in trimmed.split('\n') {
+        let t = line.trim();
+        if t.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(t);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut cues = Vec::new();
+    for lines in blocks {
+        let Some(tc_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((s_raw, e_part)) = lines[tc_idx].split_once("-->") else {
+            continue;
+        };
+        let e_token = e_part.split_whitespace().next().unwrap_or("");
+        let (Some(start), Some(end)) = (
+            parse_subtitle_timestamp(s_raw),
+            parse_subtitle_timestamp(e_token),
+        ) else {
+            continue;
+        };
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            continue;
+        }
+        let joined = lines[tc_idx + 1..].join(" ");
+        let stripped = strip_html_tags(&joined);
+        let text = stripped
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !text.is_empty() {
+            let start_rounded = (start * 100.0).round() / 100.0;
+            let end_rounded = (end * 100.0).round() / 100.0;
+            cues.push(SubtitleCue {
+                index: cues.len() + 1,
+                start: start_rounded,
+                end: end_rounded,
+                start_sec: start_rounded,
+                end_sec: end_rounded,
+                text,
+            });
+        }
+    }
+    cues
+}
+
+fn read_project_data_asset_blocking(
     project_dir: String,
     asset_id: String,
     start_line: Option<usize>,
     limit: Option<usize>,
     query: Option<String>,
+    parse_subtitles: Option<bool>,
 ) -> Result<DataAssetReadResponse, String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir)?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let asset = proj
         .assets
         .iter()
         .find(|a| a.id == asset_id)
         .ok_or_else(|| format!("Asset '{asset_id}' not found"))?;
-    let extracted_path = pdir.join("uploads").join(format!("{}_extracted.txt", asset.id));
+    if !asset.path.is_empty() && is_blocked_sensitive_path(Path::new(&asset.path)) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
+    let extracted_path = pdir
+        .join("uploads")
+        .join(format!("{}_extracted.txt", asset.id));
     let full_text = if extracted_path.exists() {
         fs::read_to_string(&extracted_path).unwrap_or_default()
     } else if !asset.path.is_empty() && Path::new(&asset.path).exists() {
-        let ext = Path::new(&asset.path)
+        let asset_path = Path::new(&asset.path);
+        let ext = asset_path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext == "pdf" {
-            Command::new("pdftotext")
-                .args(["-enc", "UTF-8", "--", &asset.path, "-"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| asset.data_preview.clone().unwrap_or_default())
-        } else if cfg!(target_os = "macos") && matches!(ext.as_str(), "docx" | "doc" | "rtf" | "odt") {
-            Command::new("textutil")
-                .args(["-convert", "txt", "-stdout", "--", &asset.path])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_else(|| asset.data_preview.clone().unwrap_or_default())
+        if is_binary_document_ext(&ext) {
+            let bytes = fs::read(asset_path).unwrap_or_default();
+            let extracted = extract_document_text(asset_path, &ext, &bytes);
+            if !extracted.trim().is_empty() {
+                extracted
+            } else {
+                asset.data_preview.clone().unwrap_or_default()
+            }
         } else {
-            fs::read_to_string(&asset.path).unwrap_or_else(|_| asset.data_preview.clone().unwrap_or_default())
+            fs::read_to_string(asset_path)
+                .unwrap_or_else(|_| asset.data_preview.clone().unwrap_or_default())
         }
     } else {
         asset.data_preview.clone().unwrap_or_default()
@@ -1178,7 +2256,7 @@ fn read_project_data_asset(
     let all_lines: Vec<&str> = full_text.lines().collect();
     let total_lines = all_lines.len();
     let s_line = start_line.unwrap_or(1).max(1);
-    let lim = limit.unwrap_or(120).clamp(1, 300);
+    let lim = limit.unwrap_or(120).clamp(1, 500);
     let q_lower = query
         .as_deref()
         .map(|s| s.trim().to_lowercase())
@@ -1213,6 +2291,18 @@ fn read_project_data_asset(
         .take(16000)
         .collect();
 
+    let filename_lower = asset.filename.to_ascii_lowercase();
+    let want_subs = parse_subtitles.unwrap_or(false)
+        || filename_lower.ends_with(".srt")
+        || filename_lower.ends_with(".vtt");
+    let cues = if want_subs {
+        let mut parsed = parse_srt_vtt_cues(&full_text);
+        parsed.truncate(240);
+        Some(parsed)
+    } else {
+        None
+    };
+
     Ok(DataAssetReadResponse {
         ok: true,
         filename: asset.filename.clone(),
@@ -1221,20 +2311,41 @@ fn read_project_data_asset(
         end_line,
         content,
         matched_lines,
+        cues,
     })
 }
 
 #[tauri::command]
+async fn read_project_data_asset(
+    project_dir: String,
+    asset_id: String,
+    start_line: Option<usize>,
+    limit: Option<usize>,
+    query: Option<String>,
+    parse_subtitles: Option<bool>,
+) -> Result<DataAssetReadResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_project_data_asset_blocking(
+            project_dir,
+            asset_id,
+            start_line,
+            limit,
+            query,
+            parse_subtitles,
+        )
+    })
+    .await
+    .map_err(|e| format!("Read data asset task failed: {e}"))?
+}
+
+#[tauri::command]
 fn browse_local_folder(dir_path: String) -> Result<BrowseFolderResponse, String> {
-    let expanded = if let Some(rest) = dir_path.trim().strip_prefix('~') {
-        let home = resolve_home_dir().ok_or_else(|| "Home directory unavailable".to_string())?;
-        format!("{home}{rest}")
-    } else {
-        dir_path.trim().to_string()
-    };
-    let resolved = PathBuf::from(&expanded)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(&expanded));
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing directory path".to_string());
+    }
+    let expanded = expand_home_path(trimmed);
+    let resolved = expanded.canonicalize().unwrap_or(expanded);
     if is_blocked_sensitive_path(&resolved) {
         return Err("Access to sensitive system/credential directory is blocked.".to_string());
     }
@@ -1400,11 +2511,13 @@ async fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, S
         .map_err(|e| format!("Audio fetch task failed: {e}"))?
 }
 
-#[tauri::command]
-fn add_audio_file(project_dir: String, file_path: String) -> Result<MediaAsset, String> {
-    let pdir = PathBuf::from(&project_dir);
+fn add_audio_file_blocking(project_dir: String, file_path: String) -> Result<MediaAsset, String> {
+    let pdir = validate_safe_project_dir(&project_dir)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
-    let src = PathBuf::from(&file_path);
+    let src = expand_home_path(&file_path);
+    if is_blocked_sensitive_path(&src) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
     if !src.exists() {
         return Err(format!("Audio file not found: {file_path}"));
     }
@@ -1415,6 +2528,13 @@ fn add_audio_file(project_dir: String, file_path: String) -> Result<MediaAsset, 
         .ok_or_else(|| "Failed to prepare audio file".to_string())?;
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(added)
+}
+
+#[tauri::command]
+async fn add_audio_file(project_dir: String, file_path: String) -> Result<MediaAsset, String> {
+    tauri::async_runtime::spawn_blocking(move || add_audio_file_blocking(project_dir, file_path))
+        .await
+        .map_err(|e| format!("Add audio file task failed: {e}"))?
 }
 
 fn upload_project_file_blocking(
@@ -1486,9 +2606,38 @@ fn upload_project_file_blocking(
             (added, None)
         }
         MediaKind::Data | MediaKind::Scene3d => {
-            let text = String::from_utf8_lossy(&bytes);
-            let excerpt: String = text.chars().take(4000).collect();
+            let decoded = extract_document_text(&dest, &ext, &bytes);
+            let excerpt: String = decoded.chars().take(6000).collect();
             let id = next_unique_asset_id(&proj.assets, "d");
+            if is_binary_document_ext(&ext) && !decoded.trim().is_empty() {
+                let extracted_file = upload_dir.join(format!("{id}_extracted.txt"));
+                let _ = write_bytes_atomic(&extracted_file, decoded.as_bytes(), None, None);
+            }
+            let total_lines = decoded.lines().count();
+            let srt_cue_count = if matches!(ext.as_str(), "srt" | "vtt") {
+                parse_srt_vtt_cues(&decoded).len()
+            } else {
+                0
+            };
+            let caption = if ext == "csv" {
+                format!(
+                    "CSV dataset ({} rows, {:.1} KB)",
+                    total_lines.saturating_sub(1),
+                    bytes.len() as f64 / 1024.0
+                )
+            } else if srt_cue_count > 0 {
+                format!("{} subtitles ({srt_cue_count} cues)", ext.to_uppercase())
+            } else {
+                let label = if ext.is_empty() {
+                    "DOC".to_string()
+                } else {
+                    ext.to_uppercase()
+                };
+                format!(
+                    "{label} document ({total_lines} lines, {:.1} KB)",
+                    bytes.len() as f64 / 1024.0
+                )
+            };
             let asset = MediaAsset {
                 id,
                 path: dest.to_string_lossy().to_string(),
@@ -1506,7 +2655,19 @@ fn upload_project_file_blocking(
                 data_preview: Some(excerpt.clone()),
                 scene_config: None,
                 attribution: None,
-                signals: AssetSignals::default(),
+                signals: AssetSignals {
+                    visual_caption: Some(caption),
+                    tags: vec![
+                        "data".to_string(),
+                        if ext.is_empty() {
+                            "doc".to_string()
+                        } else {
+                            ext.clone()
+                        },
+                        "uploaded".to_string(),
+                    ],
+                    ..AssetSignals::default()
+                },
             };
             proj.assets.push(asset.clone());
             (asset, Some(excerpt))
@@ -1545,7 +2706,8 @@ fn classify_file_ext(ext: &str) -> Option<MediaKind> {
         "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aiff" | "aif" => {
             Some(MediaKind::Audio)
         }
-        "csv" | "tsv" | "txt" | "md" | "json" | "srt" | "vtt" | "pdf" => Some(MediaKind::Data),
+        "csv" | "tsv" | "txt" | "md" | "json" | "srt" | "vtt" | "pdf" | "docx" | "doc"
+        | "rtf" | "odt" => Some(MediaKind::Data),
         _ => None,
     }
 }
@@ -1622,9 +2784,13 @@ fn import_project_paths_blocking(
             }
             MediaKind::Data | MediaKind::Scene3d => {
                 let bytes = fs::read(&dest).unwrap_or_default();
-                let text = String::from_utf8_lossy(&bytes);
-                let excerpt: String = text.chars().take(4000).collect();
+                let decoded = extract_document_text(&dest, &ext, &bytes);
+                let excerpt: String = decoded.chars().take(6000).collect();
                 let id = next_unique_asset_id(&proj.assets, "d");
+                if is_binary_document_ext(&ext) && !decoded.trim().is_empty() {
+                    let extracted_file = upload_dir.join(format!("{id}_extracted.txt"));
+                    let _ = write_bytes_atomic(&extracted_file, decoded.as_bytes(), None, None);
+                }
                 let asset = MediaAsset {
                     id,
                     path: dest.to_string_lossy().to_string(),
@@ -1896,23 +3062,24 @@ fn render_mp4_blocking(
     out_path: String,
     crf: Option<u8>,
     audio_master_loudnorm: Option<bool>,
+    duck_multiplier: Option<f64>,
 ) -> Result<String, String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir)?;
+    let resolved_out = validate_safe_output_path(&out_path)?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let tl = proj.active_timeline().ok_or("Missing active branch")?;
-    let out = render_timeline_to_mp4(
-        tl,
-        &proj.assets,
-        &RenderOptions {
-            out_path: PathBuf::from(out_path),
-            work_dir: pdir.join("render_cache").join(&tl.name),
-            crf: crf.unwrap_or(19),
-            skip_overlays: false,
-            audio_master_loudnorm: audio_master_loudnorm.unwrap_or(true),
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let mut opts = RenderOptions {
+        out_path: resolved_out,
+        work_dir: pdir.join("render_cache").join(&tl.name),
+        crf: crf.unwrap_or(19),
+        skip_overlays: false,
+        audio_master_loudnorm: audio_master_loudnorm.unwrap_or(true),
+        ..Default::default()
+    };
+    if let Some(dm) = duck_multiplier.filter(|v| v.is_finite() && *v > 0.0) {
+        opts.duck_multiplier = dm.clamp(0.05, 1.0);
+    }
+    let out = render_timeline_to_mp4(tl, &proj.assets, &opts).map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().to_string())
 }
 
@@ -1922,22 +3089,35 @@ async fn render_mp4(
     out_path: String,
     crf: Option<u8>,
     audio_master_loudnorm: Option<bool>,
+    duck_multiplier: Option<f64>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        render_mp4_blocking(project_dir, out_path, crf, audio_master_loudnorm)
+        render_mp4_blocking(
+            project_dir,
+            out_path,
+            crf,
+            audio_master_loudnorm,
+            duck_multiplier,
+        )
     })
     .await
     .map_err(|e| format!("Render task failed: {e}"))?
 }
 
-#[tauri::command]
-fn export_xml(project_dir: String, out_path: String) -> Result<String, String> {
-    let pdir = PathBuf::from(&project_dir);
+fn export_xml_blocking(project_dir: String, out_path: String) -> Result<String, String> {
+    let pdir = validate_safe_project_dir(&project_dir)?;
+    let resolved_out = validate_safe_output_path(&out_path)?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let tl = proj.active_timeline().ok_or("Missing active branch")?;
-    let out = PathBuf::from(&out_path);
-    export_fcpxml(tl, &proj.assets, &out).map_err(|e| e.to_string())?;
-    Ok(out_path)
+    export_fcpxml(tl, &proj.assets, &resolved_out).map_err(|e| e.to_string())?;
+    Ok(resolved_out.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn export_xml(project_dir: String, out_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || export_xml_blocking(project_dir, out_path))
+        .await
+        .map_err(|e| format!("Export FCPXML task failed: {e}"))?
 }
 
 fn configured_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
@@ -2415,19 +3595,12 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         Some("CmdOrCtrl+1"),
     )?;
-    let view_cards = MenuItem::with_id(
-        app,
-        "menu.view_cards",
-        "Cards View",
-        true,
-        Some("CmdOrCtrl+2"),
-    )?;
     let view_transcript = MenuItem::with_id(
         app,
         "menu.view_transcript",
         "Transcript View",
         true,
-        Some("CmdOrCtrl+3"),
+        Some("CmdOrCtrl+2"),
     )?;
     let zoom_in = MenuItem::with_id(app, "menu.zoom_in", "Zoom Timeline In", true, None::<&str>)?;
     let zoom_out =
@@ -2446,7 +3619,6 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &view_tracks,
-            &view_cards,
             &view_transcript,
             &PredefinedMenuItem::separator(app)?,
             &zoom_in,
@@ -2624,6 +3796,12 @@ pub fn run() {
             lint_and_fix,
             render_mp4,
             export_xml,
+            get_studio_settings,
+            save_studio_settings,
+            get_render_cache_stats,
+            clear_render_cache,
+            load_project_workspace_state,
+            save_project_workspace_state,
             get_updater_status,
             check_channel_update,
             download_channel_update,
@@ -2722,5 +3900,271 @@ mod tests {
         assert!(open_external_url("javascript:alert(1)".to_string()).is_err());
         assert!(open_external_url("https://example.com/a\nb".to_string()).is_err());
         assert!(open_external_url("https://example.com/a & calc".to_string()).is_err());
+    }
+
+    #[test]
+    fn expand_home_path_expands_tilde_prefixes_only() {
+        if let Some(home) = resolve_home_dir() {
+            assert_eq!(expand_home_path("~"), PathBuf::from(&home));
+            assert_eq!(
+                expand_home_path("~/Movies/export.mp4"),
+                PathBuf::from(&home).join("Movies/export.mp4")
+            );
+            assert_eq!(
+                expand_home_path("~\\Videos\\cut.fcpxml"),
+                PathBuf::from(&home).join("Videos\\cut.fcpxml")
+            );
+        }
+        assert_eq!(
+            expand_home_path("/tmp/demo/cut.mp4"),
+            PathBuf::from("/tmp/demo/cut.mp4")
+        );
+        assert_eq!(
+            expand_home_path("~otheruser/file.mp4"),
+            PathBuf::from("~otheruser/file.mp4")
+        );
+    }
+
+    #[test]
+    fn parse_srt_vtt_cues_parses_srt_and_vtt_with_tags() {
+        let srt = "\u{FEFF}1\r\n00:00:01,250 --> 00:00:03,500\r\n<i>Hello</i> world!\r\nSecond line.\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,125\r\nNext cue\r\n";
+        let cues = parse_srt_vtt_cues(srt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].index, 1);
+        assert_eq!(cues[0].start, 1.25);
+        assert_eq!(cues[0].end, 3.5);
+        assert_eq!(cues[0].start_sec, 1.25);
+        assert_eq!(cues[0].end_sec, 3.5);
+        assert_eq!(cues[0].text, "Hello world! Second line.");
+        assert_eq!(cues[1].index, 2);
+        assert_eq!(cues[1].start, 4.0);
+        assert_eq!(cues[1].end, 6.13);
+        assert_eq!(cues[1].text, "Next cue");
+
+        let vtt = "WEBVTT\n\n00:10.500 --> 00:12.000 align:start\n<b>Title</b>\n\n00:15.000 --> 00:14.000\nInvalid reversed\n";
+        let vtt_cues = parse_srt_vtt_cues(vtt);
+        assert_eq!(vtt_cues.len(), 1);
+        assert_eq!(vtt_cues[0].start, 10.5);
+        assert_eq!(vtt_cues[0].end, 12.0);
+        assert_eq!(vtt_cues[0].text, "Title");
+    }
+
+    #[test]
+    fn studio_settings_atomic_roundtrip_and_sensitive_path_rejection() {
+        let base = std::env::temp_dir().join(format!("openvideo_settings_test_{}", now_millis()));
+        let user_cfg = base.join("user_cfg").join("settings.json");
+        let pdir = base.join("demo.vproj");
+        fs::create_dir_all(&pdir).unwrap();
+
+        let user_val = serde_json::json!({ "theme": "dark", "apiKey": "secret-token" });
+        let proj_val = serde_json::json!({ "fps": 60 });
+        let saved = save_studio_settings_in(
+            &user_cfg,
+            Some(user_val.clone()),
+            Some(pdir.to_string_lossy().to_string()),
+            Some(proj_val.clone()),
+        )
+        .unwrap();
+        assert!(saved.ok);
+        assert_eq!(saved.user, Some(user_val.clone()));
+        assert_eq!(saved.project, Some(proj_val.clone()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&user_cfg).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(user_cfg.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let loaded =
+            get_studio_settings_in(&user_cfg, Some(pdir.to_string_lossy().to_string())).unwrap();
+        assert_eq!(loaded.user, Some(user_val));
+        assert_eq!(loaded.project, Some(proj_val));
+
+        // Sensitive path & path traversal must be rejected
+        assert!(get_studio_settings_in(&user_cfg, Some("/etc".to_string())).is_err());
+        assert!(get_studio_settings_in(&user_cfg, Some("/tmp/a/../b".to_string())).is_err());
+        assert!(save_studio_settings_in(
+            &user_cfg,
+            None,
+            Some("/etc/ssl".to_string()),
+            Some(serde_json::json!({}))
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_state_roundtrip_and_cache_stats_clear() {
+        let base = std::env::temp_dir().join(format!("openvideo_ws_test_{}", now_millis()));
+        let pdir = base.join("ws.vproj");
+        fs::create_dir_all(&pdir).unwrap();
+
+        let big_data_url = format!("data:text/plain;base64,{}", "A".repeat(3000));
+        // Tiny valid 1x1 PNG base64
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let msgs = serde_json::json!([
+            {
+                "id": "m1",
+                "role": "user",
+                "content": "hello",
+                "attachments": [{ "name": "big.txt", "dataUrl": big_data_url }],
+                "visual_review": {
+                    "sampled_frames": [{ "time": 1.0, "data_url": tiny_png }]
+                }
+            }
+        ]);
+        let session_mem = serde_json::json!({ "updated_at": 12345, "summary": "ok" });
+        let save_res = save_project_workspace_state_blocking(
+            pdir.to_string_lossy().to_string(),
+            Some(msgs),
+            Some("# Project Memory\nKeep cuts snappy.".to_string()),
+            Some(session_mem.clone()),
+        )
+        .unwrap();
+        assert!(save_res.ok);
+
+        let loaded =
+            load_project_workspace_state_blocking(pdir.to_string_lossy().to_string()).unwrap();
+        assert_eq!(loaded.memory, "# Project Memory\nKeep cuts snappy.");
+        assert_eq!(loaded.session_memory, Some(session_mem));
+        let arr = loaded.messages.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0]["attachments"][0].get("dataUrl").is_none());
+        let saved_frame_path = arr[0]["visual_review"]["sampled_frames"][0]["data_url"]
+            .as_str()
+            .unwrap();
+        assert!(saved_frame_path.ends_with(".png"));
+        assert!(Path::new(saved_frame_path).is_file());
+
+        // Reject sensitive project_dir
+        assert!(load_project_workspace_state_blocking("/etc".to_string()).is_err());
+
+        // Render cache stats & clear
+        let cache_dir = pdir.join("render_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("seg1.mp4"), vec![0u8; 512]).unwrap();
+        let stats = get_render_cache_stats_in(&base, None).unwrap();
+        assert_eq!(stats.total_bytes, 512);
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.directories, 1);
+        assert_eq!(stats.folders.len(), 1);
+
+        let cleared = clear_render_cache_in(&base, None).unwrap();
+        assert!(cleared.ok);
+        assert_eq!(cleared.freed_bytes, 512);
+        assert_eq!(cleared.removed_files, 1);
+        assert_eq!(cleared.removed_count, 1);
+        assert_eq!(cleared.stats.total_bytes, 0);
+        assert_eq!(cleared.stats.file_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_file_ext_includes_office_documents() {
+        assert_eq!(classify_file_ext("docx"), Some(MediaKind::Data));
+        assert_eq!(classify_file_ext("doc"), Some(MediaKind::Data));
+        assert_eq!(classify_file_ext("rtf"), Some(MediaKind::Data));
+        assert_eq!(classify_file_ext("odt"), Some(MediaKind::Data));
+        assert_eq!(classify_file_ext("pdf"), Some(MediaKind::Data));
+    }
+
+    #[test]
+    fn read_project_data_asset_parses_subtitles_and_blocks_sensitive_paths() {
+        let base = std::env::temp_dir().join(format!("openvideo_data_test_{}", now_millis()));
+        let pdir = base.join("subs.vproj");
+        let uploads = pdir.join("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+        let srt_file = uploads.join("captions.srt");
+        fs::write(
+            &srt_file,
+            "1\n00:00:00,500 --> 00:00:02,250\nWelcome to OpenVideo\n\n2\n00:00:03,000 --> 00:00:05,000\nStandalone parity!\n",
+        )
+        .unwrap();
+
+        let mut proj = Project::new(
+            "Subs".to_string(),
+            uploads.to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        proj.assets.push(MediaAsset {
+            id: "d01".to_string(),
+            path: srt_file.to_string_lossy().to_string(),
+            filename: "captions.srt".to_string(),
+            kind: MediaKind::Data,
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: String::new(),
+            thumb_path: String::new(),
+            keyframes: Vec::new(),
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        });
+        proj.assets.push(MediaAsset {
+            id: "d02".to_string(),
+            path: "/etc/passwd".to_string(),
+            filename: "passwd".to_string(),
+            kind: MediaKind::Data,
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: String::new(),
+            thumb_path: String::new(),
+            keyframes: Vec::new(),
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        });
+        save_project(&proj).unwrap();
+
+        let res = read_project_data_asset_blocking(
+            pdir.to_string_lossy().to_string(),
+            "d01".to_string(),
+            Some(1),
+            Some(50),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(res.ok);
+        let cues = res.cues.expect("expected parsed subtitle cues");
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Welcome to OpenVideo");
+        assert_eq!(cues[0].start_sec, 0.5);
+        assert_eq!(cues[1].end_sec, 5.0);
+
+        let err = read_project_data_asset_blocking(
+            pdir.to_string_lossy().to_string(),
+            "d02".to_string(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("blocked"));
+
+        assert!(validate_safe_output_path("/etc/out.mp4").is_err());
+        assert!(validate_safe_output_path("/tmp/foo/../bar.mp4").is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

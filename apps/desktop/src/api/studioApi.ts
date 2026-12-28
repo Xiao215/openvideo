@@ -156,6 +156,9 @@ export async function indexFolder(params: {
       name: params.name ?? null,
       minName: params.minName ?? null,
       maxFiles: params.maxFiles ?? null,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      fps: params.fps ?? null,
     });
   }
   return postJson<Project>("/api/index", params);
@@ -172,6 +175,7 @@ export async function createBlankProject(params: {
       name: params.name ?? null,
       width: params.width ?? null,
       height: params.height ?? null,
+      fps: params.fps ?? null,
     });
   }
   return postJson<Project>("/api/project/create-blank", params);
@@ -317,6 +321,7 @@ export async function renderMp4(params: {
         outPath: payload.outPath || `${resolvedDir}/${safeName}`,
         crf: payload.crf ?? 19,
         audioMasterLoudnorm: payload.audioMasterLoudnorm ?? true,
+        duckMultiplier: payload.duckMultiplier ?? null,
       });
       onProgress?.({ status: "done", percent: 100, stage: "Export complete", etaSec: 0 });
       return { ok: true, output };
@@ -368,9 +373,12 @@ export async function exportFcpxml(params: {
   exportDir?: string;
 }): Promise<{ ok: boolean; output: string }> {
   if (isTauri()) {
+    const resolvedDir = params.exportDir?.trim()
+      ? params.exportDir.trim().replace(/[\\/]+$/, "")
+      : `${params.projectDir.replace(/[\\/]+$/, "")}/exports`;
     const output = await invoke<string>("export_xml", {
       projectDir: params.projectDir,
-      outPath: params.outPath || `${params.projectDir}/exports/cut.fcpxml`,
+      outPath: params.outPath?.trim() || `${resolvedDir}/cut_${Date.now()}.fcpxml`,
     });
     return { ok: true, output };
   }
@@ -438,6 +446,7 @@ export async function readProjectDataAsset(params: {
       startLine: params.startLine ?? 1,
       limit: params.limit ?? 120,
       query: params.query ?? null,
+      parseSubtitles: params.parseSubtitles ?? null,
     });
   }
   return postJson("/api/project/read-data-asset", params);
@@ -779,6 +788,11 @@ export interface StudioSettingsPayload {
 }
 
 export async function getStudioSettings(projectDir?: string): Promise<StudioSettingsPayload> {
+  if (isTauri()) {
+    return invoke<StudioSettingsPayload>("get_studio_settings", {
+      projectDir: projectDir ?? null,
+    });
+  }
   const qs = projectDir ? `?projectDir=${encodeURIComponent(projectDir)}` : "";
   const res = await fetch(apiUrl(`/api/settings${qs}`));
   if (!res.ok) throw new Error("Failed to load settings");
@@ -790,6 +804,13 @@ export async function saveStudioSettings(params: {
   projectDir?: string;
   project?: ProjectSettingsOverride;
 }): Promise<StudioSettingsPayload & { ok: boolean }> {
+  if (isTauri()) {
+    return invoke<StudioSettingsPayload & { ok: boolean }>("save_studio_settings", {
+      user: params.user ?? null,
+      projectDir: params.projectDir ?? null,
+      project: params.project ?? null,
+    });
+  }
   return postJson("/api/settings", params);
 }
 
@@ -845,11 +866,20 @@ export async function loadProjectWorkspaceState(
   }
 
   try {
-    const res = await fetch(
-      apiUrl(`/api/project/state?projectDir=${encodeURIComponent(projectDir)}`)
-    );
-    if (res.ok) {
-      const data = (await res.json()) as Partial<ProjectWorkspaceState>;
+    let data: Partial<ProjectWorkspaceState> | null = null;
+    if (isTauri()) {
+      data = await invoke<Partial<ProjectWorkspaceState>>("load_project_workspace_state", {
+        projectDir,
+      });
+    } else {
+      const res = await fetch(
+        apiUrl(`/api/project/state?projectDir=${encodeURIComponent(projectDir)}`)
+      );
+      if (res.ok) {
+        data = (await res.json()) as Partial<ProjectWorkspaceState>;
+      }
+    }
+    if (data) {
       const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
       const serverMem = typeof data.memory === "string" ? data.memory : "";
       const serverSm = data.sessionMemory ? sanitizeSessionMemory(data.sessionMemory) : null;
@@ -917,12 +947,21 @@ export async function saveProjectWorkspaceState(
     : undefined;
 
   try {
-    await postJson("/api/project/state", {
-      projectDir,
-      ...(serverMessages !== undefined ? { messages: serverMessages } : {}),
-      ...(patch.memory !== undefined ? { memory: patch.memory } : {}),
-      ...(patch.sessionMemory !== undefined ? { sessionMemory: patch.sessionMemory } : {}),
-    });
+    if (isTauri()) {
+      await invoke("save_project_workspace_state", {
+        projectDir,
+        messages: serverMessages ?? null,
+        memory: patch.memory ?? null,
+        sessionMemory: patch.sessionMemory ?? null,
+      });
+    } else {
+      await postJson("/api/project/state", {
+        projectDir,
+        ...(serverMessages !== undefined ? { messages: serverMessages } : {}),
+        ...(patch.memory !== undefined ? { memory: patch.memory } : {}),
+        ...(patch.sessionMemory !== undefined ? { sessionMemory: patch.sessionMemory } : {}),
+      });
+    }
   } catch {
     // localStorage copy still preserved
   }
@@ -932,9 +971,19 @@ export interface RenderCacheStats {
   totalBytes: number;
   fileCount: number;
   directories: number;
+  folders?: string[];
 }
 
 export async function getRenderCacheStats(projectDir?: string): Promise<RenderCacheStats> {
+  if (isTauri()) {
+    try {
+      return await invoke<RenderCacheStats>("get_render_cache_stats", {
+        projectDir: projectDir ?? null,
+      });
+    } catch {
+      return { totalBytes: 0, fileCount: 0, directories: 0, folders: [] };
+    }
+  }
   const qs = projectDir ? `?projectDir=${encodeURIComponent(projectDir)}` : "";
   const res = await fetch(apiUrl(`/api/cache/stats${qs}`));
   if (!res.ok) return { totalBytes: 0, fileCount: 0, directories: 0 };
@@ -945,8 +994,20 @@ export async function clearRenderCacheApi(projectDir?: string): Promise<{
   ok: boolean;
   freedBytes: number;
   removedFiles: number;
+  removedCount?: number;
   stats: RenderCacheStats;
 }> {
+  if (isTauri()) {
+    return invoke<{
+      ok: boolean;
+      freedBytes: number;
+      removedFiles: number;
+      removedCount?: number;
+      stats: RenderCacheStats;
+    }>("clear_render_cache", {
+      projectDir: projectDir ?? null,
+    });
+  }
   return postJson("/api/cache/clear", { projectDir: projectDir ?? "" });
 }
 
