@@ -828,11 +828,37 @@ export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = 16) {
   return { startSec: Math.round(st * 10) / 10, endSec: Math.round(en * 10) / 10, reason: "golden_third" };
 }
 
+function detectImageMimeFromMagicBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.byteLength < 12) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // PNG: 89 50 4E 47
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
 /**
  * Fetch up to 6 remote candidate thumbnails server-side (SSRF-safe, capped bytes/timeout)
  * so the Vision Ranker can visually inspect lighting, framing & cleanliness before downloading.
  */
-export async function fetchCandidateThumbnailsDataUrls(urls = []) {
+export async function fetchCandidateThumbnailsDataUrls(urls = [], fetchOpts = {}) {
   const unique = Array.from(
     new Set(
       (Array.isArray(urls) ? urls : [])
@@ -843,20 +869,46 @@ export async function fetchCandidateThumbnailsDataUrls(urls = []) {
   const out = {};
   await Promise.all(
     unique.map(async (u) => {
+      let res = null;
+      let bodyHandled = false;
       try {
-        const res = await safeFetch(
+        res = await safeFetch(
           u,
           { headers: { "User-Agent": USER_AGENT } },
-          { allowLocalhost: false, timeoutMs: 4500, maxBytes: 600 * 1024 }
+          {
+            allowLocalhost: false,
+            timeoutMs: 4500,
+            maxBytes: 600 * 1024,
+            ...(fetchOpts.fetchImpl ? { fetchImpl: fetchOpts.fetchImpl } : {}),
+            ...(fetchOpts.lookupFn ? { lookupFn: fetchOpts.lookupFn } : {}),
+          }
         );
-        if (!res.ok) return;
-        const ct = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
-        if (!/^image\/(jpeg|jpg|png|webp)$/i.test(ct)) return;
+        if (!res.ok) {
+          bodyHandled = true;
+          await res.body?.cancel?.().catch(() => {});
+          return;
+        }
+        const ct = String(res.headers.get("content-type") || "")
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        if (!/^image\/(jpeg|jpg|png|webp)$/.test(ct)) {
+          bodyHandled = true;
+          await res.body?.cancel?.().catch(() => {});
+          return;
+        }
+        bodyHandled = true;
         const buf = await readResponseBytes(res, 600 * 1024);
         if (buf.byteLength < 512) return;
-        out[u] = `data:${ct};base64,${buf.toString("base64")}`;
+        const detectedMime = detectImageMimeFromMagicBytes(buf);
+        if (!detectedMime) return;
+        out[u] = `data:${detectedMime};base64,${buf.toString("base64")}`;
       } catch {
         // skip single thumbnail error cleanly
+      } finally {
+        if (res && !bodyHandled) {
+          await res.body?.cancel?.().catch(() => {});
+        }
       }
     })
   );
@@ -1263,6 +1315,129 @@ function nextAssetId(project, prefix) {
 }
 
 /**
+ * Resolve the effective clip window for a yt-dlp video download.
+ * Falls back to a bounded 6s..22s window if `--dump-json` fails for an unsliced video
+ * so a metadata lookup failure can never download & transcode a 1-hour video.
+ */
+export async function resolveYtDlpVideoWindow({
+  url,
+  clipStart = null,
+  clipEnd = null,
+  roleHint = "",
+  title = "",
+  execFileImpl = execFileAsync,
+}) {
+  let effStart = clipStart;
+  let effEnd = clipEnd;
+  let resolvedTitle = title;
+  const hasExplicitRange = effStart != null && effEnd != null && effEnd > effStart;
+  if (!hasExplicitRange) {
+    try {
+      const { stdout: infoRaw } = await execFileImpl(
+        "yt-dlp",
+        ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", "--", url],
+        { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const info = JSON.parse(infoRaw);
+      if (!resolvedTitle && info.title) resolvedTitle = String(info.title);
+      const dur = Number(info.duration) || 0;
+      if (dur > 24) {
+        // Pick the highest-craft 16s visual window using chapter matching -> Most-Replayed heatmap -> golden third
+        const win = chooseSmartClipWindow(info, roleHint || title, 16);
+        effStart = win.startSec;
+        effEnd = win.endSec ?? Math.min(dur, win.startSec + 16);
+      }
+    } catch {
+      if (effStart == null && effEnd == null) {
+        effStart = 6;
+        effEnd = 22;
+      }
+    }
+  }
+  return { startSec: effStart, endSec: effEnd, title: resolvedTitle };
+}
+
+/**
+ * Normalize VP9/AV1 or non-yuv420p MP4 downloads to bounded H.264 BT.709 MP4,
+ * guaranteeing explicit process limits and temp-file cleanup on failure.
+ */
+export async function normalizeVideoToH264(localVideoPath, execFileImpl = execFileAsync) {
+  if (!localVideoPath || !fs.existsSync(localVideoPath)) return false;
+  try {
+    const { stdout: codecOut } = await execFileImpl(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,pix_fmt",
+        "-of",
+        "csv=p=0",
+        localVideoPath,
+      ],
+      { timeout: 10000, maxBuffer: 2 * 1024 * 1024 }
+    );
+    const [vCodec = "", pixFmt = ""] = String(codecOut || "").trim().split(",");
+    if (vCodec && (vCodec !== "h264" || (pixFmt && pixFmt !== "yuv420p"))) {
+      const normPath = localVideoPath.replace(/\.mp4$/i, "_h264.mp4");
+      let renamed = false;
+      try {
+        await execFileImpl(
+          "ffmpeg",
+          [
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            localVideoPath,
+            "-vf",
+            "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            normPath,
+          ],
+          { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        if (fs.existsSync(normPath) && fs.statSync(normPath).size > 1024) {
+          fs.renameSync(normPath, localVideoPath);
+          renamed = true;
+          return true;
+        }
+      } finally {
+        if (!renamed) {
+          fs.rmSync(normPath, { force: true });
+        }
+      }
+    }
+  } catch {
+    // keep original mp4 if normalization fails
+  }
+  return false;
+}
+
+/**
  * Download & index an online video, photo, audio track, or YouTube/Bilibili URL (with optional start/end clipping!)
  * straight into an active OpenVideo `.vproj` project.
  */
@@ -1608,28 +1783,16 @@ export async function importOnlineResource({
   let finalTitle = title;
 
   if (isYtDlpPlatformUrl(cleanUrl)) {
-    let effStart = clipStart;
-    let effEnd = clipEnd;
-    if (!hasRange) {
-      try {
-        const { stdout: infoRaw } = await execFileAsync(
-          "yt-dlp",
-          ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", "--", cleanUrl],
-          { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
-        );
-        const info = JSON.parse(infoRaw);
-        if (!finalTitle && info.title) finalTitle = String(info.title);
-        const dur = Number(info.duration) || 0;
-        if (dur > 24) {
-          // Pick the highest-craft 16s visual window using chapter matching -> Most-Replayed heatmap -> golden third
-          const win = chooseSmartClipWindow(info, roleHint || title, 16);
-          effStart = win.startSec;
-          effEnd = win.endSec ?? Math.min(dur, win.startSec + 16);
-        }
-      } catch {
-        // proceed with default
-      }
-    }
+    const resolvedWin = await resolveYtDlpVideoWindow({
+      url: cleanUrl,
+      clipStart,
+      clipEnd,
+      roleHint,
+      title: finalTitle,
+    });
+    const effStart = resolvedWin.startSec;
+    const effEnd = resolvedWin.endSec;
+    finalTitle = resolvedWin.title;
 
     const args = [
       "--no-playlist",
@@ -1652,7 +1815,7 @@ export async function importOnlineResource({
         "--force-keyframes-at-cuts"
       );
     }
-    args.push(cleanUrl);
+    args.push("--", cleanUrl);
     try {
       await execFileAsync("yt-dlp", args, {
         timeout: 90000,
@@ -1673,62 +1836,7 @@ export async function importOnlineResource({
     }
 
     // Normalize VP9/AV1 downloads to crisp high-bitrate H.264 BT.709 MP4 so WebView & FFmpeg playback is 100% native
-    if (fs.existsSync(localVideoPath)) {
-      try {
-        const { stdout: codecOut } = await execFileAsync("ffprobe", [
-          "-v",
-          "error",
-          "-select_streams",
-          "v:0",
-          "-show_entries",
-          "stream=codec_name,pix_fmt",
-          "-of",
-          "csv=p=0",
-          localVideoPath,
-        ]);
-        const [vCodec = "", pixFmt = ""] = codecOut.trim().split(",");
-        if (vCodec && (vCodec !== "h264" || (pixFmt && pixFmt !== "yuv420p"))) {
-          const normPath = localVideoPath.replace(/\.mp4$/i, "_h264.mp4");
-          await execFileAsync("ffmpeg", [
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            localVideoPath,
-            "-vf",
-            "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            normPath,
-          ]);
-          if (fs.existsSync(normPath) && fs.statSync(normPath).size > 1024) {
-            fs.renameSync(normPath, localVideoPath);
-          }
-        }
-      } catch {
-        // keep original mp4 if normalization fails
-      }
-    }
+    await normalizeVideoToH264(localVideoPath);
   } else {
     const rawTmp = path.join(uploadDir, `v_${slug}_${stamp}_raw.mp4`);
     await downloadFileDirect(cleanUrl, rawTmp, 120 * 1024 * 1024);

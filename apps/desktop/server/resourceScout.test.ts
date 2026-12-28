@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error ESM server module tested directly by Vitest
 import {
   BGM_AUDIO_CAP_SEC,
   chooseSmartClipWindow,
+  fetchCandidateThumbnailsDataUrls,
   inferResourceSearchMode,
+  normalizeVideoToH264,
+  resolveYtDlpVideoWindow,
   scoreYouTubeCandidate,
 } from "./resourceScout.mjs";
 
@@ -102,5 +108,163 @@ describe("Server Resource Scout search mode inference & smart clip slicing", () 
     // Portrait welcomes vertical/Shorts instead of penalizing them
     const portShorts = scoreYouTubeCandidate(shortsEntry, { ...optsBase, orientation: "portrait" });
     expect(portShorts).toBeGreaterThan(landShorts + 80);
+  });
+
+  it("falls back to bounded 6s..22s clip window when yt-dlp --dump-json fails for unsliced videos", async () => {
+    const failingExec = vi.fn().mockRejectedValueOnce(new Error("yt-dlp metadata timeout"));
+    const win = await resolveYtDlpVideoWindow({
+      url: "https://www.youtube.com/watch?v=long1hour",
+      clipStart: null,
+      clipEnd: null,
+      execFileImpl: failingExec,
+    });
+    expect(failingExec).toHaveBeenCalledTimes(1);
+    expect(win.startSec).toBe(6);
+    expect(win.endSec).toBe(22);
+
+    // Explicit caller range bypasses --dump-json
+    const explicitExec = vi.fn();
+    const explicitWin = await resolveYtDlpVideoWindow({
+      url: "https://www.youtube.com/watch?v=long1hour",
+      clipStart: 30,
+      clipEnd: 45,
+      execFileImpl: explicitExec,
+    });
+    expect(explicitExec).not.toHaveBeenCalled();
+    expect(explicitWin.startSec).toBe(30);
+    expect(explicitWin.endSec).toBe(45);
+  });
+
+  it("bounds ffprobe/ffmpeg normalization processes and cleans up partial _h264.mp4 temp files on failure", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-norm-test-"));
+    try {
+      const videoPath = path.join(tmpDir, "clip.mp4");
+      const normPath = path.join(tmpDir, "clip_h264.mp4");
+      fs.writeFileSync(videoPath, Buffer.alloc(2048, 1));
+
+      const calls: Array<{ bin: string; opts: Record<string, unknown> }> = [];
+      const mockExecFail = vi.fn(async (bin: string, _args: string[], opts: Record<string, unknown>) => {
+        calls.push({ bin, opts });
+        if (bin === "ffprobe") {
+          return { stdout: "vp9,yuv420p\n" };
+        }
+        // Simulate partial output written before ffmpeg times out/errors
+        fs.writeFileSync(normPath, Buffer.alloc(4096, 2));
+        throw new Error("ffmpeg timed out");
+      });
+
+      const ok = await normalizeVideoToH264(videoPath, mockExecFail);
+      expect(ok).toBe(false);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.bin).toBe("ffprobe");
+      expect(calls[0]?.opts).toEqual({ timeout: 10000, maxBuffer: 2 * 1024 * 1024 });
+      expect(calls[1]?.bin).toBe("ffmpeg");
+      expect(calls[1]?.opts).toEqual({ timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+      expect(fs.existsSync(normPath)).toBe(false);
+      expect(fs.existsSync(videoPath)).toBe(true);
+
+      // Tiny/corrupt output (<= 1024 bytes) must also be cleaned up without replacing original
+      const mockExecTiny = vi.fn(async (bin: string) => {
+        if (bin === "ffprobe") return { stdout: "av1,yuv420p\n" };
+        fs.writeFileSync(normPath, Buffer.alloc(128, 3));
+        return { stdout: "" };
+      });
+      const okTiny = await normalizeVideoToH264(videoPath, mockExecTiny);
+      expect(okTiny).toBe(false);
+      expect(fs.existsSync(normPath)).toBe(false);
+      expect(fs.statSync(videoPath).size).toBe(2048);
+
+      // Valid normalized output replaces original cleanly
+      const mockExecOk = vi.fn(async (bin: string) => {
+        if (bin === "ffprobe") return { stdout: "vp9,yuv420p10le\n" };
+        fs.writeFileSync(normPath, Buffer.alloc(8192, 4));
+        return { stdout: "" };
+      });
+      const okGood = await normalizeVideoToH264(videoPath, mockExecOk);
+      expect(okGood).toBe(true);
+      expect(fs.existsSync(normPath)).toBe(false);
+      expect(fs.statSync(videoPath).size).toBe(8192);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fetchCandidateThumbnailsDataUrls cancels rejected body streams, requires explicit image MIME, and verifies magic bytes", async () => {
+    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    const cancelCount: Record<string, number> = {};
+
+    const makeStreamedResponse = (
+      urlKey: string,
+      status: number,
+      headers: Record<string, string>,
+      payload: Buffer,
+      { keepOpen = false } = {}
+    ) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(payload));
+          if (!keepOpen) controller.close();
+        },
+        cancel() {
+          cancelCount[urlKey] = (cancelCount[urlKey] || 0) + 1;
+        },
+      });
+      return new Response(stream, { status, headers });
+    };
+
+    const jpegBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(600, 0x11)]);
+    const pngBuf = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(600, 0x22)]);
+    const webpBuf = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x00, 0x02, 0x00, 0x00]), Buffer.from("WEBP"), Buffer.alloc(600, 0x33)]);
+    const fakeHtmlBuf = Buffer.from(`<!DOCTYPE html><html><body>${"x".repeat(700)}</body></html>`, "utf8");
+
+    const mockFetch = vi.fn(async (url: string) => {
+      if (url.includes("not-found")) {
+        return makeStreamedResponse("not-found", 404, { "content-type": "image/jpeg" }, jpegBuf, { keepOpen: true });
+      }
+      if (url.includes("no-ct")) {
+        return makeStreamedResponse("no-ct", 200, {}, jpegBuf, { keepOpen: true });
+      }
+      if (url.includes("bad-ct")) {
+        return makeStreamedResponse("bad-ct", 200, { "content-type": "text/html" }, fakeHtmlBuf, { keepOpen: true });
+      }
+      if (url.includes("spoofed")) {
+        return makeStreamedResponse("spoofed", 200, { "content-type": "image/jpeg" }, fakeHtmlBuf);
+      }
+      if (url.includes("valid.jpg")) {
+        return makeStreamedResponse("valid.jpg", 200, { "content-type": "image/jpg; charset=binary" }, jpegBuf);
+      }
+      if (url.includes("valid.png")) {
+        return makeStreamedResponse("valid.png", 200, { "content-type": "image/png" }, pngBuf);
+      }
+      return makeStreamedResponse("valid.webp", 200, { "content-type": "image/webp" }, webpBuf);
+    });
+
+    // Test rejected responses first (all 4 rejected; stream cancelled for non-ok / missing CT / bad CT)
+    const rejectedOut = await fetchCandidateThumbnailsDataUrls(
+      [
+        "https://example.com/not-found.jpg",
+        "https://example.com/no-ct.jpg",
+        "https://example.com/bad-ct.html",
+        "https://example.com/spoofed.jpg",
+      ],
+      { fetchImpl: mockFetch, lookupFn: publicLookup }
+    );
+    expect(Object.keys(rejectedOut)).toEqual([]);
+    expect(cancelCount["not-found"]).toBe(1);
+    expect(cancelCount["no-ct"]).toBe(1);
+    expect(cancelCount["bad-ct"]).toBe(1);
+
+    // Test valid JPEG, PNG, WebP magic-byte payloads
+    const validOut = await fetchCandidateThumbnailsDataUrls(
+      [
+        "https://example.com/valid.jpg",
+        "https://example.com/valid.png",
+        "https://example.com/valid.webp",
+      ],
+      { fetchImpl: mockFetch, lookupFn: publicLookup }
+    );
+    expect(validOut["https://example.com/valid.jpg"]).toMatch(/^data:image\/jpeg;base64,/);
+    expect(validOut["https://example.com/valid.png"]).toMatch(/^data:image\/png;base64,/);
+    expect(validOut["https://example.com/valid.webp"]).toMatch(/^data:image\/webp;base64,/);
   });
 });

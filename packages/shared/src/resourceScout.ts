@@ -1,4 +1,9 @@
-import { chatCompletionJson, type ChatContentPart, type ChatMessage } from "./openaiClient";
+import {
+  chatCompletionJson,
+  isVisionUnsupportedError,
+  type ChatContentPart,
+  type ChatMessage,
+} from "./openaiClient";
 import type { AutonomyMode, MediaAsset, OpenAiConfig, Project, ResourceCandidate } from "./types";
 
 export type ResourceScoutTaskKind =
@@ -391,10 +396,12 @@ export async function selectBestResourceCandidate(
     if (task.searchMode === "named_subject" && queryEntityTokens.length > 0 && matchedTokens === 0) {
       sc -= 60;
     }
-    if (c.viewCount && c.viewCount >= 10_000) {
-      sc += Math.min(26, Math.log10(c.viewCount) * 3.8);
+    if (task.searchMode !== "named_subject" || matchedTokens > 0) {
+      if (c.viewCount && c.viewCount >= 10_000) {
+        sc += Math.min(26, Math.log10(c.viewCount) * 3.8);
+      }
+      if (c.channelVerified) sc += 14;
     }
-    if (c.channelVerified) sc += 14;
     if (task.searchMode !== "named_subject") {
       if (/pexels|pixabay|nasa/i.test(c.source)) sc += 12;
       else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 8;
@@ -454,16 +461,7 @@ export async function selectBestResourceCandidate(
           ]
         : userText;
 
-    const raw = await chatCompletionJson<{
-      bestIndex?: number;
-      retryQuery?: string;
-      reason?: string;
-    }>(
-      cfg,
-      [
-        {
-          role: "system",
-          content: `You are OpenVideo's High-Craft Resource Scout Ranker. Pick the SINGLE highest-quality, best-matching candidate index for the user's actual subject and editing role — OR REJECT the entire batch if none genuinely match!
+    const systemPrompt = `You are OpenVideo's High-Craft Resource Scout Ranker. Pick the SINGLE highest-quality, best-matching candidate index for the user's actual subject and editing role — OR REJECT the entire batch if none genuinely match!
 RULES:
 - Visual & audio craft + exact subject match are #1 priority: ALWAYS prefer the highest production value (official trailers, studio showcases, crisp 4K cinematography, verified/high-view creators, clean composition) over low-craft amateur recordings or generic "royalty-free" stock filler.
 - Do NOT reject high-quality YouTube/official footage merely over copyright/license labels unless the user explicitly requested commercial royalty-free only.
@@ -471,19 +469,41 @@ RULES:
 - If the user asks for a specific named subject (a game, film, anime, show, product, landmark, person, or event), NEVER pick unrelated real-world stock footage from a different place/topic!
 - When NONE of the candidates genuinely match the requested subject (all off-topic, wrong place/franchise, clickbait/reaction/podcast spam, or too low-craft), return:
   {"bestIndex": -1, "retryQuery": "3-6 word refined query keeping the exact subject name", "reason": "Short reason why none matched"}
-Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
-        },
+Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`;
+
+    type RankerResponse = {
+      bestIndex?: number;
+      retryQuery?: string;
+      reason?: string;
+    };
+
+    const runRanker = (content: string | ChatContentPart[], modelOverride?: string) =>
+      chatCompletionJson<RankerResponse>(
+        cfg,
+        [
+          { role: "system", content: systemPrompt },
+          { role: "user", content },
+        ],
         {
-          role: "user",
-          content: userContent,
-        },
-      ],
-      {
-        modelOverride: attachedThumbs.length > 0 ? cfg.visionModel || cfg.model : undefined,
-        maxTokens: 280,
-        signal,
+          modelOverride,
+          maxTokens: 280,
+          signal,
+        }
+      );
+
+    let raw: RankerResponse;
+    try {
+      raw = await runRanker(
+        userContent,
+        attachedThumbs.length > 0 ? cfg.visionModel || cfg.model : undefined
+      );
+    } catch (err) {
+      if (attachedThumbs.length > 0 && isVisionUnsupportedError(err)) {
+        raw = await runRanker(userText, cfg.model);
+      } else {
+        throw err;
       }
-    );
+    }
     if (typeof raw.bestIndex === "number" && raw.bestIndex < 0) {
       return {
         best: null,
