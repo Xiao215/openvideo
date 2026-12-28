@@ -1,5 +1,18 @@
 import { useEffect, useState } from "react";
-import { Download, FileCode2, FileText, FolderOpen, Plus, X } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  Film,
+  FolderOpen,
+  Loader2,
+  Plus,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import { isDesktopApp, mediaUrl, pickFolderDialog, type RenderProgressEvent } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
@@ -161,8 +174,18 @@ export function OpenFolderModal({
   );
 }
 
+function formatExportDuration(sec?: number): string {
+  const s = Math.max(0, Math.round(sec || 0));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
 export function ExportModal({
+  projectName = "OpenVideo_Cut",
   branchName,
+  resolutionLabel = "1920×1080 · 30fps",
+  durationSec = 0,
   pendingDiffCount = 0,
   creditsText = "",
   srtText = "",
@@ -173,7 +196,10 @@ export function ExportModal({
   onExportXml,
   onClose,
 }: {
+  projectName?: string;
   branchName: string;
+  resolutionLabel?: string;
+  durationSec?: number;
   pendingDiffCount?: number;
   creditsText?: string;
   srtText?: string;
@@ -183,14 +209,21 @@ export function ExportModal({
   onRenderMp4: (
     crf: number,
     onProgress?: (ev: RenderProgressEvent) => void,
-    opts?: { audioMasterLoudnorm?: boolean }
+    opts?: { audioMasterLoudnorm?: boolean; fileName?: string }
   ) => Promise<string>;
   onExportXml: () => Promise<string>;
   onClose: () => void;
 }) {
+  const defaultStem =
+    projectName
+      .trim()
+      .replace(/[\\/:*?"<>|]+/g, "_")
+      .replace(/\s+/g, "_") || "OpenVideo_Cut";
+  const [fileStem, setFileStem] = useState(defaultStem);
   const [crf, setCrf] = useState(defaultCrf);
   const [audioMasterLoudnorm, setAudioMasterLoudnorm] = useState(true);
   const [copiedCredits, setCopiedCredits] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [liveProgress, setLiveProgress] = useState<RenderProgressEvent | null>(null);
@@ -221,7 +254,16 @@ export function ExportModal({
         : `~${liveProgress.etaSec}s left`
       : "";
 
+  const stage: "configure" | "exporting" | "ready" = busy
+    ? "exporting"
+    : renderedPath
+    ? "ready"
+    : "configure";
+
+  const cleanFileName = `${(fileStem.trim() || defaultStem).replace(/\.mp4$/i, "")}.mp4`;
+
   const handleRender = async (acceptPendingFirst = false) => {
+    setRenderedPath("");
     setBusy(true);
     setLiveProgress({ status: "running", percent: 1, stage: "Preparing project & timeline…", detail: "" });
     setErr("");
@@ -230,7 +272,10 @@ export function ExportModal({
         setLiveProgress({ status: "running", percent: 2, stage: "Applying pending edits…", detail: "" });
         await onAcceptAllDiff();
       }
-      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev), { audioMasterLoudnorm });
+      const out = await onRenderMp4(crf, (ev) => setLiveProgress(ev), {
+        audioMasterLoudnorm,
+        fileName: cleanFileName,
+      });
       setRenderedPath(out);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -253,17 +298,52 @@ export function ExportModal({
     }
   };
 
+  const handleDownloadSrt = () => {
+    if (!srtText.trim()) return;
+    const blob = new Blob([srtText], { type: "application/x-subrip;charset=utf-8" });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = `${(fileStem.trim() || defaultStem).replace(/[^a-zA-Z0-9_-]/g, "_")}.srt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  };
+
+  const renderedFileName = renderedPath.split("/").pop() || cleanFileName;
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <div className="artifact-title" style={{ fontSize: 15, marginBottom: 12 }}>
-          <span>Export Branch · {branchName}</span>
+      <div
+        className="modal-card export-modal-card"
+        role="dialog"
+        aria-modal="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="export-modal-header">
+          <div className="export-modal-title-wrap">
+            <span className="export-modal-title">
+              {stage === "ready"
+                ? "Export Ready"
+                : stage === "exporting"
+                ? "Exporting Video…"
+                : "Export Video"}
+            </span>
+            <span className="export-spec-pill">
+              {resolutionLabel}
+              {durationSec > 0 ? ` · ${formatExportDuration(durationSec)}` : ""}
+              {branchName !== "main" ? ` · ${branchName}` : ""}
+            </span>
+          </div>
           <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close modal">
             <X size={15} />
           </button>
         </div>
 
-        {pendingDiffCount > 0 && (
+        {/* Pending AI edits warning (Configure stage only) */}
+        {stage === "configure" && pendingDiffCount > 0 && (
           <div
             style={{
               marginBottom: 12,
@@ -291,66 +371,84 @@ export function ExportModal({
                 onClick={() => void handleRender(true)}
                 style={{ flexShrink: 0, color: "#fef3c7", borderColor: "rgba(251, 191, 36, 0.45)" }}
               >
-                Apply &amp; Render
+                Apply &amp; Export
               </button>
             )}
           </div>
         )}
 
-        <div className="field-row">
-          <label className="field-label">MP4 Quality Preset</label>
-          <StudioSelect
-            ariaLabel="MP4 Quality Preset"
-            value={String(crf)}
-            options={[
-              { value: "17", label: "Master Quality · Archival / 4K", meta: "CRF 17 · Largest" },
-              { value: "19", label: "YouTube / Bilibili · Balanced", meta: "CRF 19 · Recommended" },
-              { value: "23", label: "Shorts / Reels · Fast Social", meta: "CRF 23 · Compact" },
-            ]}
-            onChange={(val) => setCrf(Number(val))}
-            minMenuWidth={360}
-          />
-          {defaultExportDir && (
-            <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 5 }}>
-              Destination: <code>{defaultExportDir}</code>
+        {/* STAGE 1: CONFIGURE */}
+        {stage === "configure" && (
+          <>
+            <div className="field-row">
+              <label className="field-label" htmlFor="export-file-stem">
+                File Name
+              </label>
+              <div className="export-filename-wrap">
+                <input
+                  id="export-file-stem"
+                  type="text"
+                  className="export-filename-input"
+                  value={fileStem}
+                  onChange={(e) => setFileStem(e.target.value)}
+                  placeholder={defaultStem}
+                  data-testid="export-filename-input"
+                />
+                <span className="export-filename-ext">.mp4</span>
+              </div>
+              {defaultExportDir && (
+                <div className="export-dest-hint" title={defaultExportDir}>
+                  Folder: <code>{defaultExportDir}</code>
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        <div
-          className="settings-row"
-          style={{
-            marginBottom: 12,
-            padding: "8px 10px",
-            borderRadius: 8,
-            background: "rgba(255, 255, 255, 0.025)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          <div className="settings-row-info">
-            <div className="settings-row-label" style={{ fontSize: 12 }}>
-              Broadcast Loudness Mastering (-14 LUFS)
+            <div className="field-row">
+              <label className="field-label">Quality Preset</label>
+              <StudioSelect
+                ariaLabel="MP4 Quality Preset"
+                value={String(crf)}
+                options={[
+                  { value: "17", label: "Master Quality · Archival / 4K", meta: "CRF 17 · Largest" },
+                  { value: "19", label: "YouTube / Bilibili · Balanced", meta: "CRF 19 · Recommended" },
+                  { value: "23", label: "Shorts / Reels · Fast Social", meta: "CRF 23 · Compact" },
+                ]}
+                onChange={(val) => setCrf(Number(val))}
+                minMenuWidth={360}
+              />
             </div>
-            <div className="settings-row-hint" style={{ fontSize: 11 }}>
-              EBU R128 mastering (-1.5 dBTP) for YouTube, Bilibili &amp; Reels.
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={audioMasterLoudnorm}
-            className={`studio-switch ${audioMasterLoudnorm ? "on" : ""}`}
-            onClick={() => setAudioMasterLoudnorm((v) => !v)}
-            data-testid="export-loudnorm-toggle"
-          >
-            <span className="studio-switch-thumb" />
-          </button>
-        </div>
 
-        {busy && (
-          <div className="export-progress-box" data-testid="export-progress-box">
+            <div className="export-toggle-card">
+              <div className="settings-row-info">
+                <div className="settings-row-label" style={{ fontSize: 12 }}>
+                  Broadcast Loudness Mastering (-14 LUFS)
+                </div>
+                <div className="settings-row-hint" style={{ fontSize: 11 }}>
+                  EBU R128 mastering (-1.5 dBTP) for YouTube, Bilibili &amp; Reels.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={audioMasterLoudnorm}
+                className={`studio-switch ${audioMasterLoudnorm ? "on" : ""}`}
+                onClick={() => setAudioMasterLoudnorm((v) => !v)}
+                data-testid="export-loudnorm-toggle"
+              >
+                <span className="studio-switch-thumb" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* STAGE 2: EXPORTING (clean focused progress — never shows stale old preview!) */}
+        {stage === "exporting" && (
+          <div className="export-progress-box export-progress-stage" data-testid="export-progress-box">
             <div className="export-progress-head">
-              <span>{renderStage}</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600 }}>
+                <Loader2 size={14} className="spin" />
+                {renderStage}
+              </span>
               <span style={{ fontVariantNumeric: "tabular-nums", color: "var(--text-2)" }}>
                 {hasRealProgress ? `${renderPct}% · ` : ""}
                 {elapsedSec.toFixed(1)}s{etaLabel ? ` · ${etaLabel}` : ""}
@@ -362,67 +460,51 @@ export function ExportModal({
                 style={{ width: `${Math.max(4, renderPct)}%` }}
               />
             </div>
-            {renderDetail && (
-              <div
-                style={{
-                  marginTop: 5,
-                  fontSize: 11,
-                  color: "var(--text-3)",
-                  fontVariantNumeric: "tabular-nums",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-                title={renderDetail}
-              >
-                {renderDetail}
+            <div className="export-progress-sub">
+              <span>{renderDetail || `Output: ${cleanFileName}`}</span>
+            </div>
+          </div>
+        )}
+
+        {/* STAGE 3: EXPORT READY (clear preview + unmistakable primary Download MP4 button!) */}
+        {stage === "ready" && (
+          <div className="export-ready-wrap" data-testid="export-ready-view">
+            <div className="export-ready-banner">
+              <div className="export-ready-banner-left">
+                <CheckCircle2 size={16} color="var(--green)" style={{ flexShrink: 0 }} />
+                <div className="export-ready-file-info">
+                  <div className="export-ready-filename" title={renderedPath}>
+                    {renderedFileName}
+                  </div>
+                  <div className="export-ready-path" title={renderedPath}>
+                    Saved locally · Ready to download
+                  </div>
+                </div>
               </div>
-            )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(renderedPath);
+                  setCopiedPath(true);
+                  window.setTimeout(() => setCopiedPath(false), 1600);
+                }}
+                title="Copy full exported file path"
+              >
+                {copiedPath ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedPath ? "Copied" : "Copy Path"}</span>
+              </button>
+            </div>
+
+            <video
+              controls
+              src={mediaUrl(renderedPath)}
+              className="export-ready-video"
+            />
           </div>
         )}
 
         {err && <div style={{ color: "var(--red)", fontSize: 12, marginBottom: 10 }}>{err}</div>}
-
-        {renderedPath && (
-          <div style={{ marginBottom: 12 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                marginBottom: 6,
-              }}
-            >
-              <span
-                style={{
-                  fontSize: 11.5,
-                  color: "var(--green)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-                title={renderedPath}
-              >
-                ✓ Rendered MP4: {renderedPath.split("/").pop()}
-              </span>
-              <a
-                href={`${mediaUrl(renderedPath)}&download=1`}
-                download={renderedPath.split("/").pop() || "openvideo_export.mp4"}
-                className="btn btn-sm"
-                style={{ textDecoration: "none", flexShrink: 0 }}
-                data-testid="download-rendered-mp4-link"
-              >
-                <Download size={12} /> Download MP4
-              </a>
-            </div>
-            <video
-              controls
-              src={mediaUrl(renderedPath)}
-              style={{ width: "100%", borderRadius: 8, maxHeight: 240, background: "#000" }}
-            />
-          </div>
-        )}
 
         {xmlPath && (
           <div
@@ -445,12 +527,12 @@ export function ExportModal({
               className="btn btn-sm"
               style={{ textDecoration: "none", flexShrink: 0 }}
             >
-              <Download size={12} /> Download
+              <Download size={12} /> Download XML
             </a>
           </div>
         )}
 
-        {creditsText && (
+        {stage !== "exporting" && creditsText && (
           <div
             style={{
               marginBottom: 12,
@@ -470,7 +552,7 @@ export function ExportModal({
               }}
             >
               <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-2)" }}>
-                Source Attributions &amp; Credits (for Video Description)
+                Source Attributions &amp; Credits
               </span>
               <button
                 type="button"
@@ -492,7 +574,7 @@ export function ExportModal({
                 lineHeight: 1.45,
                 color: "var(--text-3)",
                 whiteSpace: "pre-wrap",
-                maxHeight: 90,
+                maxHeight: 74,
                 overflowY: "auto",
               }}
             >
@@ -501,55 +583,74 @@ export function ExportModal({
           </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => void handleXml()}
-              title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
-            >
-              <FileCode2 size={13} /> Export .fcpxml
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy || !srtText.trim()}
-              onClick={() => {
-                if (!srtText.trim()) return;
-                const blob = new Blob([srtText], { type: "application/x-subrip;charset=utf-8" });
-                const blobUrl = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = blobUrl;
-                a.download = `openvideo_${branchName.replace(/[^a-zA-Z0-9_-]/g, "_")}.srt`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
-              }}
-              title={
-                srtText.trim()
-                  ? "Download timed SubRip (.srt) subtitle file for YouTube / Bilibili"
-                  : "Add subtitles or captions to enable .srt export"
-              }
-              data-testid="export-srt-btn"
-            >
-              <FileText size={13} /> Export .srt
-            </button>
+        {/* Footer — adapts cleanly to Configure / Exporting / Ready */}
+        <div className="export-modal-footer">
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {stage === "ready" ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRenderedPath("")}
+                data-testid="export-again-btn"
+              >
+                <RotateCcw size={13} />
+                <span>Export Again</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void handleXml()}
+                  title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
+                >
+                  <FileCode2 size={13} /> Export .fcpxml
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || !srtText.trim()}
+                  onClick={handleDownloadSrt}
+                  title={
+                    srtText.trim()
+                      ? "Download timed SubRip (.srt) subtitle file for YouTube / Bilibili"
+                      : "Add subtitles or captions to enable .srt export"
+                  }
+                  data-testid="export-srt-btn"
+                >
+                  <FileText size={13} /> Export .srt
+                </button>
+              </>
+            )}
           </div>
+
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn" onClick={onClose}>
-              Close
+              {stage === "ready" ? "Done" : stage === "exporting" ? "Hide" : "Cancel"}
             </button>
-            <button
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void handleRender(false)}
-              data-testid="confirm-render-mp4-btn"
-            >
-              <Download size={13} />
-              {busy ? "Rendering MP4..." : "Render MP4"}
-            </button>
+
+            {stage === "ready" ? (
+              <a
+                href={`${mediaUrl(renderedPath)}&download=1`}
+                download={renderedFileName}
+                className="btn btn-primary"
+                style={{ textDecoration: "none" }}
+                data-testid="download-rendered-mp4-link"
+              >
+                <Download size={14} />
+                <span>Download MP4</span>
+              </a>
+            ) : (
+              <button
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleRender(false)}
+                data-testid="confirm-render-mp4-btn"
+              >
+                {busy ? <Loader2 size={13} className="spin" /> : <Film size={13} />}
+                <span>{busy ? "Exporting…" : "Export MP4"}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

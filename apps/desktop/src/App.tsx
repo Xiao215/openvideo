@@ -6006,7 +6006,10 @@ export default function App() {
 
       {showExportModal && project && (
         <ExportModal
+          projectName={project.name}
           branchName={project.active_branch}
+          resolutionLabel={`${displayTimeline?.width ?? 1920}×${displayTimeline?.height ?? 1080} · ${displayTimeline?.fps ?? 30}fps`}
+          durationSec={displayTimeline ? timelineDuration(displayTimeline) : 0}
           pendingDiffCount={project.pending_diff?.hunks.length ?? 0}
           creditsText={
             displayTimeline ? buildCreditsTextBlock(displayTimeline, project.assets) : ""
@@ -6024,6 +6027,7 @@ export default function App() {
             const res = await renderMp4({
               projectDir: latest.project_dir,
               crf,
+              fileName: opts?.fileName,
               exportDir: eff.studio.defaultExportDir || undefined,
               duckMultiplier: duckingMultiplierForStrength(eff.audio.duckingStrength),
               audioMasterLoudnorm: opts?.audioMasterLoudnorm ?? true,

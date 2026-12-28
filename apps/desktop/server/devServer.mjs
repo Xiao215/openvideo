@@ -833,8 +833,16 @@ const server = http.createServer(async (req, res) => {
       const customExportDir = expandHomePath(body.exportDir);
       const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
       fs.mkdirSync(exportBaseDir, { recursive: true });
+      const rawFileName = typeof body.fileName === "string" ? body.fileName.trim() : "";
+      const safeStem = rawFileName
+        .replace(/\.mp4$/i, "")
+        .replace(/[\\/:*?"<>|]+/g, "_")
+        .replace(/\s+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 80);
       const outPath =
-        body.outPath || path.join(exportBaseDir, `cut_${Date.now()}.mp4`);
+        body.outPath ||
+        path.join(exportBaseDir, safeStem ? `${safeStem}.mp4` : `cut_${Date.now()}.mp4`);
       const pfile = path.join(body.projectDir, "project.json");
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];

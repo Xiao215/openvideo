@@ -235,6 +235,7 @@ export async function renderMp4(params: {
   projectDir: string;
   outPath?: string;
   exportDir?: string;
+  fileName?: string;
   crf?: number;
   duckMultiplier?: number;
   audioMasterLoudnorm?: boolean;
