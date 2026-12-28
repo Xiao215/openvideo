@@ -173,6 +173,13 @@ jobs:
           prerelease: true
           args: ${{ matrix.args }} ${{ steps.tauri-env.outputs.updater_extra_args }}
 
+      - name: Notarize and staple macOS DMG
+        uses: ./.github/actions/notarize-dmg
+        with:
+          rust_target: ${{ matrix.rust_target }}
+          draft_release_id: ${{ needs.prepare.outputs.release_id }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
   finalize:
     name: Atomically Publish Rolling Beta
     needs: [prepare, publish-beta]

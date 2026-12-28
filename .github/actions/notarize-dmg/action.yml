@@ -1,0 +1,53 @@
+name: Notarize and Staple macOS DMG
+description: Submits the signed macOS DMG to Apple notarytool, staples the ticket, verifies with spctl, and replaces the draft release asset.
+
+inputs:
+  rust_target:
+    description: Rust target triple (e.g. aarch64-apple-darwin or x86_64-apple-darwin)
+    required: true
+  draft_release_id:
+    description: GitHub draft release ID containing the uploaded DMG
+    required: true
+  github_token:
+    description: GitHub token with contents:write
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Notarize, staple, and re-upload macOS DMG
+      if: runner.os == 'macOS' && env.APPLE_ID != '' && env.APPLE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        DRAFT_ID: ${{ inputs.draft_release_id }}
+        RUST_TARGET: ${{ inputs.rust_target }}
+      run: |
+        set -euo pipefail
+        DMG="$(ls "target/${RUST_TARGET}/release/bundle/dmg/"*.dmg 2>/dev/null | head -n 1 || true)"
+        if [ -z "$DMG" ]; then
+          echo "No DMG found under target/${RUST_TARGET}/release/bundle/dmg/"
+          exit 0
+        fi
+        echo "Notarizing DMG: $DMG"
+        xcrun notarytool submit "$DMG" \
+          --apple-id "$APPLE_ID" \
+          --password "$APPLE_PASSWORD" \
+          --team-id "$APPLE_TEAM_ID" \
+          --wait
+        xcrun stapler staple "$DMG"
+        xcrun stapler validate "$DMG"
+        spctl --assess --type open --context context:primary-signature -vv "$DMG"
+
+        ASSET_NAME="$(basename "$DMG")"
+        OLD_ASSET_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}/assets" \
+          --jq ".[] | select(.name == \"${ASSET_NAME}\") | .id")"
+        if [ -n "$OLD_ASSET_ID" ]; then
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_ASSET_ID}" || true
+        fi
+        curl -fsSL -X POST \
+          -H "Authorization: Bearer ${GH_TOKEN}" \
+          -H "Content-Type: application/octet-stream" \
+          --data-binary "@${DMG}" \
+          "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}/assets?name=${ASSET_NAME}" >/dev/null
+        echo "Uploaded notarized & stapled DMG: ${ASSET_NAME}"
