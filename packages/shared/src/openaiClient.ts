@@ -916,7 +916,17 @@ async function parseSseChatCompletionStream(
           slot.hasExplicitId = true;
           slotById.set(incomingId, slotIdx);
         }
-        if (incomingName) slot.name += incomingName;
+        if (incomingName) {
+          if (!slot.name) {
+            slot.name = incomingName;
+          } else if (incomingName === slot.name) {
+            // Some OpenAI-compatible gateways repeat the full function name on every chunk
+          } else if (incomingName.startsWith(slot.name)) {
+            slot.name = incomingName;
+          } else {
+            slot.name += incomingName;
+          }
+        }
         if (incomingArgs) slot.arguments += incomingArgs;
       }
       if (toolSlots.length > 0 && lastVisibleEmitted && opts?.onTextDelta) {

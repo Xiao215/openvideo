@@ -14,10 +14,27 @@ export interface DecodedWaveform {
 }
 
 const BUCKETS_PER_SEC = 200;
+const MAX_WAVEFORM_CACHE_ENTRIES = 64;
 const waveformCache = new Map<string, DecodedWaveform | null>();
 const inflightCache = new Map<string, Promise<DecodedWaveform | null>>();
 
 let sharedAudioCtx: AudioContext | null = null;
+
+function setWaveformCacheEntry(url: string, value: DecodedWaveform | null): void {
+  if (waveformCache.has(url)) {
+    waveformCache.delete(url);
+  } else if (waveformCache.size >= MAX_WAVEFORM_CACHE_ENTRIES) {
+    const oldestKey = waveformCache.keys().next().value;
+    if (oldestKey !== undefined) waveformCache.delete(oldestKey);
+  }
+  waveformCache.set(url, value);
+}
+
+export function clearWaveformCache(): void {
+  waveformCache.clear();
+  inflightCache.clear();
+  sharedAudioCtx = null;
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -37,7 +54,12 @@ export function getCachedWaveform(url: string): DecodedWaveform | null | undefin
 
 export async function loadAudioWaveform(url: string): Promise<DecodedWaveform | null> {
   if (!url) return null;
-  if (waveformCache.has(url)) return waveformCache.get(url) ?? null;
+  if (waveformCache.has(url)) {
+    const cached = waveformCache.get(url) ?? null;
+    // Touch LRU order on hit
+    setWaveformCacheEntry(url, cached);
+    return cached;
+  }
   const existing = inflightCache.get(url);
   if (existing) return existing;
 
@@ -48,12 +70,12 @@ export async function loadAudioWaveform(url: string): Promise<DecodedWaveform | 
 
       const res = await fetch(url);
       if (!res.ok) {
-        waveformCache.set(url, null);
+        // Do not permanently poison cache on transient HTTP failures
         return null;
       }
       const arrayBuf = await res.arrayBuffer();
       if (arrayBuf.byteLength < 64) {
-        waveformCache.set(url, null);
+        setWaveformCacheEntry(url, null);
         return null;
       }
 
@@ -62,7 +84,7 @@ export async function loadAudioWaveform(url: string): Promise<DecodedWaveform | 
       const channels = audioBuf.numberOfChannels;
       const totalSamples = audioBuf.length;
       if (duration <= 0 || totalSamples <= 0 || channels <= 0) {
-        waveformCache.set(url, null);
+        setWaveformCacheEntry(url, null);
         return null;
       }
 
@@ -110,10 +132,10 @@ export async function loadAudioWaveform(url: string): Promise<DecodedWaveform | 
         rms,
         maxPeak: globalMax,
       };
-      waveformCache.set(url, decoded);
+      setWaveformCacheEntry(url, decoded);
       return decoded;
     } catch {
-      waveformCache.set(url, null);
+      // Allow retry if fetch/decode transiently failed (e.g. dev server restart or aborted tab)
       return null;
     } finally {
       inflightCache.delete(url);

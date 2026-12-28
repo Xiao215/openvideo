@@ -1,5 +1,8 @@
+import { MOTION_TEMPLATES } from "../motionTemplates";
 import type { ToolDefinition } from "../openaiClient";
 import type { DirectorToolContext } from "./types";
+
+const MOTION_TEMPLATE_IDS = Object.keys(MOTION_TEMPLATES);
 
 const EASING_ENUM = [
   "linear",
@@ -118,7 +121,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                   },
                   kind: {
                     type: "string",
-                    enum: ["any", "video", "photo", "audio", "data"],
+                    enum: ["any", "video", "photo", "audio", "data", "scene_3d"],
                   },
                   usability: {
                     type: "string",
@@ -663,19 +666,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             id: { type: "string", description: "Optional existing overlay ID to update (omit to add a new template)." },
             template_id: {
               type: "string",
-              enum: [
-                "chapter_card",
-                "diagonal_split",
-                "comparison_bars",
-                "process_flow",
-                "map_route",
-                "bento_grid",
-                "browser_window",
-                "terminal_card",
-                "photo_stack",
-                "kinetic_title",
-                "svg_draw_on",
-              ],
+              enum: [...MOTION_TEMPLATE_IDS],
             },
             timeline_start: { type: "number" },
             duration: { type: "number" },
@@ -684,7 +675,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             props: {
               type: "object",
               description:
-                "Exact template properties by template_id: chapter_card={num, title, eyebrow, subtitle?, theme?, accentColor?, backdropDim?, showRadar?}; diagonal_split={leftTitle, leftEyebrow?, leftSubtitle?, leftAssetId?, rightTitle, rightEyebrow?, rightSubtitle?, rightAssetId?, centerBadge?, angleDeg?}; comparison_bars={title, subtitle?, source?, theme?, accentColor?, backdropDim?, items:[{label, value, unit?, sublabel?, highlight?}]}; process_flow={title, subtitle?, theme?, accentColor?, backdropDim?, showDots?, steps:[{num?, title, subtitle?, connector?, highlight?}]}; map_route={title, lat, lon, zoom, mapStyle, accentColor?, theme?, points:[{x, y, label}]}; bento_grid={cols?, theme?, cards:[{badge?, metric?, title, subtitle?, accent?, highlight?}]}; browser_window={title, url, assetId?, badge?, theme?, accentColor?}; terminal_card={title, lines:string[], accentColor?, charsPerSec?}; photo_stack={showTape?, cardW?, cardH?, spread?, cards:[{assetId, title?, caption?, angleDeg?}]}; kinetic_title={headline, subline?, highlightWord?, accentColor?, align?}; svg_draw_on={label, sublabel?, strokeColor?, strokeWidth?, fillResolve?, backdropDim?, paths:string[]}.",
+                "Exact template properties by template_id: chapter_card={num, title, eyebrow, subtitle?, theme?, accentColor?, backdropDim?, showRadar?}; diagonal_split={leftTitle, leftEyebrow?, leftSubtitle?, leftAssetId?, rightTitle, rightEyebrow?, rightSubtitle?, rightAssetId?, centerBadge?, angleDeg?, inactiveSide?}; comparison_bars={title, subtitle?, source?, theme?, accentColor?, backdropDim?, items:[{label, value, unit?, sublabel?, highlight?}]}; process_flow={title, subtitle?, theme?, accentColor?, backdropDim?, showDots?, steps:[{num?, title, subtitle?, connector?, highlight?}]}; map_route={title, lat, lon, zoom, mapStyle, accentColor?, theme?, points:[{x, y, label}]}; bento_grid={cols?, theme?, cards:[{badge?, metric?, title, subtitle?, accent?, highlight?}]}; browser_window={title, url, assetId?, badge?, theme?, accentColor?}; terminal_card={title, lines:string[], accentColor?, charsPerSec?}; photo_stack={showTape?, cardW?, cardH?, spread?, cards:[{assetId, title?, caption?, angleDeg?}]}; kinetic_title={headline, subline?, highlightWord?, accentColor?, align?}; svg_draw_on={label, sublabel?, strokeColor?, strokeWidth?, fillResolve?, backdropDim?, paths:string[]}.",
             },
             ops: {
               type: "array",
@@ -693,7 +684,10 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                 type: "object",
                 properties: {
                   id: { type: "string" },
-                  template_id: { type: "string" },
+                  template_id: {
+                    type: "string",
+                    enum: [...MOTION_TEMPLATE_IDS],
+                  },
                   timeline_start: { type: "number" },
                   duration: { type: "number" },
                   text: { type: "string" },

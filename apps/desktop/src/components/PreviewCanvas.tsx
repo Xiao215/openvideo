@@ -41,6 +41,7 @@ import type { TravelGlobeRenderer as TravelGlobeRendererType } from "../scene3d/
 import {
   extractGeoMapRequests,
 } from "../scene3d/customCanvasRunner";
+import { computeClipEnvelopeGain, computeSpeechDuckFactor } from "./previewAudioMath";
 import {
   overlayZRank,
   renderOverlayOnCanvas,
@@ -1117,60 +1118,21 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     clip: NonNullable<typeof primaryAudio>,
     t: number,
     duckFactor = 1.0
-  ): number => {
-    const rel = t - clip.timeline_start;
-    if (rel < 0 || rel > clip.duration) return 0;
-    let env = 1;
-    if (clip.fade_in > 0.02 && rel < clip.fade_in) {
-      env *= Math.max(0, rel / clip.fade_in);
-    }
-    const rem = clip.duration - rel;
-    if (clip.fade_out > 0.02 && rem < clip.fade_out) {
-      env *= Math.max(0, rem / clip.fade_out);
-    }
-    const baseGain = evaluateKeyframeTrack(clip.volume_keyframes, rel, clip.volume);
-    return Math.min(1, Math.max(0, baseGain * masterVolRef.current * duckFactor * env));
-  };
+  ): number => computeClipEnvelopeGain(clip, t, masterVolRef.current, duckFactor);
 
   // Smooth deterministic 0.32s attack/release speech ducking ramp matching Rust export
-  const computeSmoothDuckFactor = (t: number): number => {
-    if (!primaryAudio || !primaryAudio.duck_under_speech) return 1.0;
-    const tl = timelineRef.current;
-    const curAssets = assetsRef.current;
-    const ramp = 0.32;
-    let duckDepth = 0;
-
-    // 1. Voiceover track A1
-    if (!isTrackMuted("A1") && voiceAudio && voiceAudioAsset) {
-      const s = voiceAudio.timeline_start;
-      const e = s + voiceAudio.duration;
-      if (t >= s - ramp && t <= e + ramp) {
-        const up = t < s ? Math.max(0, 1 - (s - t) / ramp) : 1;
-        const down = t > e ? Math.max(0, 1 - (t - e) / ramp) : 1;
-        duckDepth = Math.max(duckDepth, Math.min(up, down));
-      }
-    }
-
-    // 2. Spoken V1 video clips with unmuted embedded audio
-    if (!isTrackMuted("V1") && tl) {
-      for (const vc of tl.video_clips) {
-        if (vc.track !== 1 || vc.volume <= 0.05) continue;
-        const va = assetById(curAssets, vc.asset_id);
-        if (!va || va.kind !== "video" || !va.has_audio) continue;
-        const s = vc.timeline_start;
-        const e = s + vc.duration;
-        if (t >= s - ramp && t <= e + ramp) {
-          const up = t < s ? Math.max(0, 1 - (s - t) / ramp) : 1;
-          const down = t > e ? Math.max(0, 1 - (t - e) / ramp) : 1;
-          duckDepth = Math.max(duckDepth, Math.min(up, down));
-        }
-      }
-    }
-
-    if (duckDepth <= 0.001) return 1.0;
-    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, duckDepth));
-    return 1.0 - (1.0 - duckMultiplierRef.current) * smooth;
-  };
+  const computeSmoothDuckFactor = (t: number): number =>
+    computeSpeechDuckFactor({
+      primaryAudio,
+      t,
+      timeline: timelineRef.current,
+      assets: assetsRef.current,
+      voiceAudio,
+      voiceAudioAsset,
+      isA1Muted: isTrackMuted("A1"),
+      isV1Muted: isTrackMuted("V1"),
+      duckMultiplier: duckMultiplierRef.current,
+    });
 
   const computeLiveAudioGain = (t: number): number => {
     if (!primaryAudio || isTrackMuted("A2")) return 0;

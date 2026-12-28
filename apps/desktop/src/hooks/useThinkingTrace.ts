@@ -8,6 +8,19 @@ export interface LiveThinkingState {
   streamText?: string;
 }
 
+export function sanitizeStepDetail(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/Command failed:\s*\S+[^\n]*/gi, "Command failed")
+    .replace(/\/Users\/[^\s"']+/g, "…")
+    .replace(/\/home\/[^\s"']+/g, "…")
+    .replace(/[A-Za-z]:\\Users\\[^\s"']+/g, "…")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 96 ? `${cleaned.slice(0, 93)}…` : cleaned;
+}
+
 /**
  * Clean state hook encapsulating the Director's live thinking status, deduplicated
  * tool-step timeline, live streamed prose, and final TokenUsage telemetry trace.
@@ -23,17 +36,6 @@ export function useThinkingTrace() {
     reasoning: string;
     streamText: string;
   } | null>(null);
-
-  const sanitizeStepDetail = useCallback((raw?: string): string | undefined => {
-    if (!raw) return undefined;
-    const cleaned = raw
-      .replace(/Command failed:\s*\S+[^\n]*/gi, "Command failed")
-      .replace(/\/Users\/[^\s"']+/g, "…")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!cleaned) return undefined;
-    return cleaned.length > 96 ? `${cleaned.slice(0, 93)}…` : cleaned;
-  }, []);
 
   const startThinking = useCallback((initialLabel: string) => {
     const now = Date.now();
@@ -143,7 +145,7 @@ export function useThinkingTrace() {
         streamText: "",
       });
     },
-    [startThinking, sanitizeStepDetail]
+    [startThinking]
   );
 
   const setThinkingStreamText = useCallback((textSoFar: string) => {

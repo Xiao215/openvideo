@@ -228,7 +228,8 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
       items: [{ title: "静态图表", value: 42, unit: "%" }],
     });
     expect(cb).toContain('"label":"静态图表"');
-    expect(cb).not.toContain("Year-over-year growth");
+    expect(cb).not.toContain(String(MOTION_TEMPLATES.comparison_bars.defaultProps.title));
+    expect(cb).not.toContain("Option A");
 
     const kt = compileMotionTemplateToCode("kinetic_title", {
       title: "MOTION DESIGN",
@@ -236,15 +237,16 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     });
     expect(kt).toContain("MOTION DESIGN");
     expect(kt).toContain("节奏 · 缓动 · 质感");
-    expect(kt).not.toContain("BUILT FOR CREATORS");
-    expect(kt).not.toContain("ZERO COMPROMISE");
+    expect(kt).not.toContain(String(MOTION_TEMPLATES.kinetic_title.defaultProps.headline));
+    expect(kt).not.toContain(String(MOTION_TEMPLATES.kinetic_title.defaultProps.subline));
 
     const cc = compileMotionTemplateToCode("chapter_card", {
       num: "01",
       title: "节奏与缓动",
     });
     expect(cc).toContain("节奏与缓动");
-    expect(cc).not.toContain("ACT ONE");
+    expect(cc).not.toContain(String(MOTION_TEMPLATES.chapter_card.defaultProps.eyebrow));
+    expect(cc).not.toContain(String(MOTION_TEMPLATES.chapter_card.defaultProps.title));
   });
 
   it("prevents default-copy leaks via add_or_update_motion_template and guards non-finite map coords", async () => {
@@ -258,7 +260,7 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
       toolLog: [],
     };
 
-    // 1. chapter_card without eyebrow must NOT leak "ACT ONE"
+    // 1. chapter_card without eyebrow must NOT leak its live default eyebrow or title
     const rCh = await executeDirectorTool(ctx, "add_or_update_motion_template", {
       template_id: "chapter_card",
       timeline_start: 0,
@@ -268,9 +270,10 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     expect(rCh.ok).toBe(true);
     const chOv = ctx.timeline.overlays.find((o) => o.id === rCh.data.id)!;
     expect(chOv.render_code).toContain("节奏与缓动");
-    expect(chOv.render_code).not.toContain("ACT ONE");
+    expect(chOv.render_code).not.toContain(String(MOTION_TEMPLATES.chapter_card.defaultProps.eyebrow));
+    expect(chOv.render_code).not.toContain(String(MOTION_TEMPLATES.chapter_card.defaultProps.title));
 
-    // 2. comparison_bars without subtitle must NOT leak "Year-over-year growth"
+    // 2. comparison_bars with custom title & items must NOT leak default title/items
     const rCb = await executeDirectorTool(ctx, "add_or_update_motion_template", {
       template_id: "comparison_bars",
       timeline_start: 3,
@@ -282,7 +285,8 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     });
     expect(rCb.ok).toBe(true);
     const cbOv = ctx.timeline.overlays.find((o) => o.id === rCb.data.id)!;
-    expect(cbOv.render_code).not.toContain("Year-over-year growth");
+    expect(cbOv.render_code).not.toContain(String(MOTION_TEMPLATES.comparison_bars.defaultProps.title));
+    expect(cbOv.render_code).not.toContain("Option A");
 
     // 3. bento_grid with 2 custom cards must auto-compute cols=2 instead of leaking default cols=3
     const rBg = await executeDirectorTool(ctx, "add_or_update_motion_template", {

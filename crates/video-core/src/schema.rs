@@ -10,6 +10,7 @@ pub enum MediaKind {
     Photo,
     Audio,
     Data,
+    #[serde(rename = "scene_3d", alias = "scene3d")]
     Scene3d,
 }
 
@@ -317,6 +318,7 @@ pub enum ColorLook {
 pub enum LutPreset {
     #[default]
     None,
+    #[serde(rename = "kodak_2383", alias = "kodak2383")]
     Kodak2383,
     FujiEternal,
     CineTeal,
@@ -986,3 +988,178 @@ impl Project {
         self.branches.get_mut(&self.active_branch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_project_json_deserializes_with_expected_schema_defaults() {
+        let legacy_json = r##"{
+            "version": 1,
+            "name": "Legacy Cut",
+            "root_dir": "/media",
+            "project_dir": "/proj/legacy.vproj",
+            "assets": [{
+                "id": "v01",
+                "path": "/media/v01.mp4",
+                "filename": "v01.mp4",
+                "kind": "video",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 8.0,
+                "fps": 30.0,
+                "has_audio": true,
+                "proxy_path": "/proj/proxies/v01.mp4",
+                "thumb_path": "/proj/thumbs/v01.jpg",
+                "signals": {
+                    "sharpness": 75.0,
+                    "brightness": 0.5,
+                    "contrast": 0.5,
+                    "saturation": 0.5,
+                    "quality_score": 80.0,
+                    "orientation": "landscape",
+                    "scene_group": 1,
+                    "culled": false,
+                    "cull_reason": null,
+                    "dominant_hex": "#112233"
+                }
+            }],
+            "branches": {
+                "main": {
+                    "id": "tl-main",
+                    "name": "main",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "video_clips": [{
+                        "id": "c01",
+                        "asset_id": "v01",
+                        "timeline_start": 0.0,
+                        "duration": 4.0
+                    }],
+                    "audio_clips": [{
+                        "id": "au01",
+                        "asset_id": "a01",
+                        "timeline_start": 0.0,
+                        "duration": 4.0
+                    }],
+                    "overlays": [{
+                        "id": "ov01",
+                        "kind": "title",
+                        "timeline_start": 0.5,
+                        "duration": 2.5,
+                        "text": "Opening"
+                    }]
+                }
+            },
+            "active_branch": "main"
+        }"##;
+
+        let proj: Project = serde_json::from_str(legacy_json).expect("legacy json must deserialize");
+        let tl = proj.active_timeline().expect("main branch present");
+
+        let clip = &tl.video_clips[0];
+        assert_eq!(clip.track, 1);
+        assert_eq!(clip.speed, 1.0);
+        assert_eq!(clip.volume, 1.0);
+        assert_eq!(clip.opacity, 1.0);
+        assert_eq!(clip.transition_in, TransitionKind::Cut);
+        assert_eq!(clip.motion.easing, EasingKind::EaseInOut);
+
+        let audio = &tl.audio_clips[0];
+        assert_eq!(audio.track, 2);
+        assert!((audio.volume - 0.85).abs() < 1e-6);
+        assert!((audio.fade_in - 0.8).abs() < 1e-6);
+        assert!((audio.fade_out - 0.8).abs() < 1e-6);
+        assert!(audio.duck_under_speech);
+
+        let ov = &tl.overlays[0];
+        assert!((ov.x - 0.5).abs() < 1e-6);
+        assert!((ov.y - 0.82).abs() < 1e-6);
+        assert_eq!(ov.font_size, 44);
+        assert_eq!(ov.color, "#FFFFFF");
+    }
+
+    #[test]
+    fn serde_snake_case_contracts_roundtrip_cleanly() {
+        assert_eq!(serde_json::to_string(&MediaKind::Scene3d).unwrap(), "\"scene_3d\"");
+        assert_eq!(serde_json::from_str::<MediaKind>("\"scene_3d\"").unwrap(), MediaKind::Scene3d);
+        assert_eq!(serde_json::from_str::<MediaKind>("\"scene3d\"").unwrap(), MediaKind::Scene3d);
+        assert_eq!(serde_json::to_string(&TransitionKind::WhipPan).unwrap(), "\"whip_pan\"");
+        assert_eq!(serde_json::to_string(&EasingKind::ExpoOut).unwrap(), "\"expo_out\"");
+        assert_eq!(serde_json::to_string(&OverlayKind::CustomCanvas).unwrap(), "\"custom_canvas\"");
+        assert_eq!(serde_json::to_string(&LutPreset::Kodak2383).unwrap(), "\"kodak_2383\"");
+        assert_eq!(serde_json::from_str::<LutPreset>("\"kodak_2383\"").unwrap(), LutPreset::Kodak2383);
+        assert_eq!(serde_json::from_str::<LutPreset>("\"kodak2383\"").unwrap(), LutPreset::Kodak2383);
+        assert_eq!(serde_json::to_string(&MaskShape::RoundedRect).unwrap(), "\"rounded_rect\"");
+        assert_eq!(serde_json::to_string(&DiffHunkKind::ModifyStyle).unwrap(), "\"modify_style\"");
+        assert_eq!(
+            serde_json::from_str::<OverlayKind>("\"chapter_bumper\"").unwrap(),
+            OverlayKind::ChapterBumper
+        );
+    }
+
+    #[test]
+    fn timeline_total_duration_prioritizes_visual_end_and_falls_back_to_audio_only() {
+        let mut tl = Timeline::new("main", 1920, 1080, 30);
+        assert_eq!(tl.total_duration(), 0.0);
+
+        // Audio-only timeline uses audio duration
+        tl.audio_clips.push(AudioClip {
+            id: "a1".into(),
+            asset_id: "bgm".into(),
+            track: 2,
+            timeline_start: 0.0,
+            duration: 15.0,
+            source_in: 0.0,
+            volume: 0.8,
+            fade_in: 0.5,
+            fade_out: 1.0,
+            duck_under_speech: true,
+            volume_keyframes: None,
+        });
+        assert!((tl.total_duration() - 15.0).abs() < 1e-6);
+
+        // Once visual clips exist, longer background audio must NOT inflate total_duration
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "v1".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 6.0,
+            ..VideoClip::default()
+        });
+        assert!((tl.total_duration() - 6.0).abs() < 1e-6);
+
+        // Overlays extending past video clips do extend visual_end
+        tl.overlays.push(OverlayClip {
+            id: "ov1".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 5.0,
+            duration: 3.0,
+            text: "Outro".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        assert!((tl.total_duration() - 8.0).abs() < 1e-6);
+
+        let mut proj = Project::new("Demo", "/r", "/p");
+        assert!(proj.active_timeline().is_some());
+        proj.active_branch = "missing".into();
+        assert!(proj.active_timeline().is_none());
+        assert!(proj.active_timeline_mut().is_none());
+    }
+}
+

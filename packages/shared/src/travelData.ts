@@ -188,10 +188,12 @@ export function resolveGeoPoint(cityName: string, airportCode?: string): GeoPoin
     const g = CITY_DB[key]!;
     return { name: clean, lat: g.lat, lon: g.lon, country: g.country };
   }
-  // Partial match fallback
-  const found = Object.entries(CITY_DB).find(([k]) => key.includes(k) || k.includes(key));
-  if (found) {
-    return { name: clean, lat: found[1].lat, lon: found[1].lon, country: found[1].country };
+  // Partial match fallback (require >= 3 chars so empty or 1-2 char inputs never falsely match)
+  if (key.length >= 3) {
+    const found = Object.entries(CITY_DB).find(([k]) => key.includes(k) || k.includes(key));
+    if (found) {
+      return { name: clean, lat: found[1].lat, lon: found[1].lon, country: found[1].country };
+    }
   }
   return { name: clean, lat: 0, lon: 0, country: "" };
 }

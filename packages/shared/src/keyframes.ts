@@ -50,10 +50,15 @@ export function evaluateKeyframeTrack(
   fallback: number
 ): number {
   if (!points || points.length === 0) return fallback;
+  if (!Number.isFinite(localTimeSec)) return fallback;
+  const validPoints = points.filter(
+    (p) => p && Number.isFinite(p.time_sec) && Number.isFinite(p.value)
+  );
+  if (validPoints.length === 0) return fallback;
   const sorted =
-    points.length <= 1
-      ? points
-      : [...points].sort((a, b) => a.time_sec - b.time_sec);
+    validPoints.length <= 1
+      ? validPoints
+      : [...validPoints].sort((a, b) => a.time_sec - b.time_sec);
   const first = sorted[0]!;
   if (sorted.length === 1 || localTimeSec <= first.time_sec) {
     return first.value;
@@ -86,9 +91,12 @@ export function upsertKeyframePoint(
   easing: EasingKind = "ease_in_out",
   mergeTol = 0.08
 ): KeyframePoint[] {
+  const next = [...(existing ?? [])];
+  if (!Number.isFinite(timeSec) || !Number.isFinite(value)) {
+    return next.sort((a, b) => a.time_sec - b.time_sec);
+  }
   const t = Math.max(0, round3(timeSec));
   const v = round3(value);
-  const next = [...(existing ?? [])];
   const hitIdx = next.findIndex((k) => Math.abs(k.time_sec - t) <= mergeTol);
   if (hitIdx >= 0) {
     next[hitIdx] = { time_sec: t, value: v, easing };
@@ -287,17 +295,18 @@ export function evaluateSpeedRampSourceOffset(
   localTimeSec: number,
   fallbackSpeed = 1.0
 ): number {
-  const t = Math.max(0, localTimeSec);
+  const t = Number.isFinite(localTimeSec) ? Math.max(0, localTimeSec) : 0;
+  const safeFallback = Number.isFinite(fallbackSpeed) ? Math.max(0, fallbackSpeed) : 1.0;
   if (!ramp || !Array.isArray(ramp.points) || ramp.points.length === 0) {
-    return t * (fallbackSpeed || 1);
+    return t * safeFallback;
   }
   const steps = Math.max(12, Math.min(64, Math.ceil(t * 16)));
   const dt = t / steps;
   let acc = 0;
-  let prevV = clamp(evaluateKeyframeTrack(ramp.points, 0, fallbackSpeed), 0.2, 4.5);
+  let prevV = clamp(evaluateKeyframeTrack(ramp.points, 0, safeFallback), 0.2, 4.5);
   for (let i = 1; i <= steps; i++) {
     const curT = i * dt;
-    const curV = clamp(evaluateKeyframeTrack(ramp.points, curT, fallbackSpeed), 0.2, 4.5);
+    const curV = clamp(evaluateKeyframeTrack(ramp.points, curT, safeFallback), 0.2, 4.5);
     acc += ((prevV + curV) * 0.5) * dt;
     prevV = curV;
   }

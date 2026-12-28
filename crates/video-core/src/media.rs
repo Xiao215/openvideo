@@ -47,9 +47,10 @@ pub fn discover_media_files(root: &Path, opts: &IndexOptions) -> Vec<(PathBuf, M
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| {
-            // Skip hidden files and .vproj directories
-            !e.path()
-                .components()
+            // Skip hidden files and .vproj directories relative to `root`
+            // (so indexing `./media` or a folder under `/tmp/.tmp*` never drops all files).
+            let rel = e.path().strip_prefix(root).unwrap_or_else(|_| e.path());
+            !rel.components()
                 .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         })
         .filter_map(|e| {
@@ -943,8 +944,19 @@ pub(crate) fn validate_audio_fetch_url(url: &str) -> Result<&str> {
             "Unsupported audio URL scheme (only http:// and https:// are allowed)"
         ));
     }
-    if trimmed[scheme_end + 3..].is_empty() {
-        return Err(anyhow!("Audio URL must include a host"));
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host.starts_with('.') {
+        return Err(anyhow!("Audio URL must include a valid host"));
     }
     Ok(trimmed)
 }
@@ -1647,6 +1659,114 @@ mod tests {
             info.video_codec.as_deref(),
             info.has_audio,
             info.audio_codec.as_deref()
+        ));
+    }
+
+    #[test]
+    fn validate_audio_fetch_url_rejects_empty_or_malformed_hosts_and_accepts_ipv6() {
+        for bad in [
+            "https:///only/path",
+            "https://:8080/track",
+            "https://user@/track",
+            "https://.example.com/song.mp3",
+            "http://?query=1",
+            "https://#frag",
+        ] {
+            assert!(
+                validate_audio_fetch_url(bad).is_err(),
+                "expected empty/malformed host to be rejected: {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_audio_fetch_url("https://[::1]:8080/audio.mp3").unwrap(),
+            "https://[::1]:8080/audio.mp3"
+        );
+        assert_eq!(
+            validate_audio_fetch_url("https://media.example.org:443/a.mp3").unwrap(),
+            "https://media.example.org:443/a.mp3"
+        );
+    }
+
+    #[test]
+    fn classify_extension_and_discover_media_files_respect_filters_and_hidden_entries() {
+        assert_eq!(classify_extension(Path::new("shot.HEIC")), Some(MediaKind::Photo));
+        assert_eq!(classify_extension(Path::new("clip.MoV")), Some(MediaKind::Video));
+        assert_eq!(classify_extension(Path::new("bgm.FLAC")), Some(MediaKind::Audio));
+        assert_eq!(classify_extension(Path::new("table.CSV")), Some(MediaKind::Data));
+        assert_eq!(classify_extension(Path::new("readme.pdf")), None);
+        assert_eq!(classify_extension(Path::new("no_ext")), None);
+
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a_01.jpg"), b"x").unwrap();
+        fs::write(dir.path().join("b_02.png"), b"x").unwrap();
+        fs::write(dir.path().join("c_03.mp4"), b"x").unwrap();
+        fs::write(dir.path().join("d_04.mp3"), b"x").unwrap();
+        fs::write(dir.path().join("e_05.csv"), b"k,v\n1,2").unwrap();
+        fs::write(dir.path().join(".hidden.jpg"), b"x").unwrap();
+        let hidden_dir = dir.path().join(".vproj");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("inside.png"), b"x").unwrap();
+
+        // Filter out audio, enforce min_filename & max_files (audio/data exempt from max_files)
+        let opts = IndexOptions {
+            min_filename: Some("b_02.png".to_string()),
+            max_files: Some(1),
+            include_audio: false,
+        };
+        let found = discover_media_files(dir.path(), &opts);
+        let names: Vec<String> = found
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["b_02.png", "e_05.csv"]);
+    }
+
+    #[test]
+    fn parse_fps_rotation_orientation_and_browser_mp4_limits_handle_edge_cases() {
+        // parse_fps
+        assert!((parse_fps(None) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("30000/1001")) - 29.97002997).abs() < 1e-4);
+        assert!((parse_fps(Some("0/0")) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("999/1")) - 240.0).abs() < 1e-6);
+        assert!((parse_fps(Some("0.2")) - 1.0).abs() < 1e-6);
+
+        // parse_rotation_deg
+        assert_eq!(parse_rotation_deg(&serde_json::json!(-90)), Some(-90));
+        assert_eq!(parse_rotation_deg(&serde_json::json!(90.4)), Some(90));
+        assert_eq!(parse_rotation_deg(&serde_json::json!(" 270 ")), Some(270));
+        assert_eq!(parse_rotation_deg(&serde_json::json!("not_a_num")), None);
+        assert_eq!(parse_rotation_deg(&serde_json::json!(null)), None);
+
+        // orientation_from_dims
+        assert_eq!(orientation_from_dims(0, 1080), Orientation::Landscape);
+        assert_eq!(orientation_from_dims(1920, 1080), Orientation::Landscape);
+        assert_eq!(orientation_from_dims(1080, 1920), Orientation::Portrait);
+        assert_eq!(orientation_from_dims(1080, 1080), Orientation::Square);
+
+        // is_browser_playable_mp4 rejects 4K, .mov, and HEVC
+        assert!(!is_browser_playable_mp4(
+            Path::new("/tmp/4k.mp4"),
+            3840,
+            2160,
+            Some("h264"),
+            true,
+            Some("aac"),
+        ));
+        assert!(!is_browser_playable_mp4(
+            Path::new("/tmp/camera.mov"),
+            1920,
+            1080,
+            Some("h264"),
+            true,
+            Some("aac"),
+        ));
+        assert!(!is_browser_playable_mp4(
+            Path::new("/tmp/iphone.mp4"),
+            1920,
+            1080,
+            Some("hevc"),
+            true,
+            Some("aac"),
         ));
     }
 }

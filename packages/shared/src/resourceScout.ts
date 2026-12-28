@@ -367,7 +367,11 @@ function extractEntityTokens(text: string): string[] {
       String(text || "")
         .toLowerCase()
         .split(/[^a-z0-9\u4e00-\u9fff]+/)
-        .filter((tok) => tok.length >= 3 && !GENERIC_QUERY_STOPWORDS.has(tok))
+        .filter((tok) => {
+          if (!tok || GENERIC_QUERY_STOPWORDS.has(tok)) return false;
+          const hasCjk = /[\u4e00-\u9fff]/.test(tok);
+          return hasCjk ? tok.length >= 2 : tok.length >= 3;
+        })
     )
   );
 }

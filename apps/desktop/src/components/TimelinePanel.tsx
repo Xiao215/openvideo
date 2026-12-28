@@ -2309,7 +2309,7 @@ export function TimelinePanel({
               }
             />
           )}
-          {selectedClip.alternatives.length > 0 && (
+          {(selectedClip.alternatives?.length ?? 0) > 0 && (
             <button
               className="btn btn-sm"
               disabled={selectedClipLocked}

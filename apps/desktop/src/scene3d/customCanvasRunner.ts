@@ -231,7 +231,18 @@ type CompiledRenderFn = (
 ) => void;
 
 const SHADOWED_UNDEFINED_ARGS: undefined[] = SANDBOX_SHADOWED_GLOBALS.map(() => undefined);
+const MAX_COMPILE_CACHE_ENTRIES = 256;
 const compileCache = new Map<string, CompiledRenderFn | null>();
+
+function setCompileCacheEntry(code: string, fn: CompiledRenderFn | null): void {
+  if (compileCache.has(code)) {
+    compileCache.delete(code);
+  } else if (compileCache.size >= MAX_COMPILE_CACHE_ENTRIES) {
+    const oldest = compileCache.keys().next().value;
+    if (oldest !== undefined) compileCache.delete(oldest);
+  }
+  compileCache.set(code, fn);
+}
 
 const sandboxedCtxCache = new WeakMap<
   CanvasRenderingContext2D,
@@ -307,7 +318,7 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
   const sandbox = instrumentCustomCanvasCode(trimmed);
   if (!sandbox.ok) {
     console.warn(`[OpenVideo CustomCanvas] sandbox blocked render_code: ${sandbox.reason}`);
-    compileCache.set(code, null);
+    setCompileCacheEntry(code, null);
     return null;
   }
   try {
@@ -324,11 +335,11 @@ function compileRenderCode(code: string): CompiledRenderFn | null {
       ...SANDBOX_SHADOWED_GLOBALS,
       `"use strict";\n${sandbox.code}`
     ) as CompiledRenderFn;
-    compileCache.set(code, fn);
+    setCompileCacheEntry(code, fn);
     return fn;
   } catch (err) {
     console.warn("[OpenVideo CustomCanvas] compile error:", err);
-    compileCache.set(code, null);
+    setCompileCacheEntry(code, null);
     return null;
   }
 }
@@ -1959,15 +1970,17 @@ export function extractGeoMapRequests(renderCode: string): GeoMapRequest[] {
   if (cached) return cached;
   const found: GeoMapRequest[] = [];
   const seen = new Set<string>();
-  const re =
-    /geo\s*:\s*\{\s*[^}]*lat\s*:\s*(-?\d+(?:\.\d+)?)[^}]*lon\s*:\s*(-?\d+(?:\.\d+)?)[^}]*\}/g;
+  const blockRe = /geo\s*:\s*\{([^}]*)\}/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(renderCode)) !== null) {
-    const block = m[0];
-    const lat = Math.max(-80, Math.min(80, Number(m[1])));
-    const lon = Math.max(-180, Math.min(180, Number(m[2])));
-    const zm = block.match(/zoom\s*:\s*(\d+(?:\.\d+)?)/);
-    const sm = block.match(/style\s*:\s*['"](dark|light|voyager|terrain)['"]/);
+  while ((m = blockRe.exec(renderCode)) !== null) {
+    const block = m[1] ?? "";
+    const latMatch = block.match(/\blat\s*:\s*(-?\d+(?:\.\d+)?)/);
+    const lonMatch = block.match(/\blon\s*:\s*(-?\d+(?:\.\d+)?)/);
+    if (!latMatch || !lonMatch) continue;
+    const lat = Math.max(-80, Math.min(80, Number(latMatch[1])));
+    const lon = Math.max(-180, Math.min(180, Number(lonMatch[1])));
+    const zm = block.match(/\bzoom\s*:\s*(\d+(?:\.\d+)?)/);
+    const sm = block.match(/\bstyle\s*:\s*['"](dark|light|voyager|terrain)['"]/);
     const zoom = Math.round(Math.max(3, Math.min(15, Number(zm?.[1] ?? 11))));
     const style = (sm?.[1] as "dark" | "voyager" | "light" | "terrain") || "voyager";
     const key = geoMapCacheKey({ lat, lon, zoom, style });

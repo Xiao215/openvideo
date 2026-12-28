@@ -1,0 +1,175 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_video-cli")
+}
+
+// Minimal valid 1x1 RGBA PNG (zero external image crate dependency needed for CLI tests)
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c,
+    0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00,
+    0x03, 0x03, 0x02, 0x00, 0xee, 0x9a, 0xf1, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+fn write_test_png(path: &Path) {
+    fs::write(path, TINY_PNG).expect("failed to write test png");
+}
+
+#[test]
+fn cli_end_to_end_index_ingest_lint_autofix_fcpxml_and_fetch_audio_guard() {
+    let tmp = tempdir().unwrap();
+    let media_dir = tmp.path().join("media");
+    let proj_dir = tmp.path().join("demo.vproj");
+    fs::create_dir_all(&media_dir).unwrap();
+
+    write_test_png(&media_dir.join("01_opening.png"));
+    fs::write(media_dir.join("metrics.csv"), "city,score\nTokyo,95\nKyoto,92\n").unwrap();
+
+    // 1. `index` subcommand builds .vproj and prints valid Project JSON
+    let index_out = Command::new(cli_bin())
+        .args(["index", "--dir"])
+        .arg(&media_dir)
+        .arg("--out")
+        .arg(&proj_dir)
+        .args(["--name", "CLI Integration"])
+        .output()
+        .expect("failed to run video-cli index");
+    assert!(
+        index_out.status.success(),
+        "video-cli index failed: {}",
+        String::from_utf8_lossy(&index_out.stderr)
+    );
+    let proj_json: serde_json::Value =
+        serde_json::from_slice(&index_out.stdout).expect("index stdout must be JSON");
+    assert_eq!(proj_json["name"], "CLI Integration");
+    assert_eq!(proj_json["assets"].as_array().unwrap().len(), 2);
+    assert!(proj_dir.join("project.json").exists());
+
+    // 2. `ingest-media` appends a new photo with unique ID and returns updated project
+    let extra_png = tmp.path().join("extra_shot.png");
+    write_test_png(&extra_png);
+    let ingest_out = Command::new(cli_bin())
+        .args(["ingest-media", "--file"])
+        .arg(&extra_png)
+        .arg("--project")
+        .arg(&proj_dir)
+        .args(["--filename", "second_scene.png", "--kind", "photo"])
+        .output()
+        .expect("failed to run video-cli ingest-media");
+    assert!(
+        ingest_out.status.success(),
+        "video-cli ingest-media failed: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+    let ingest_json: serde_json::Value =
+        serde_json::from_slice(&ingest_out.stdout).expect("ingest stdout must be JSON");
+    assert_eq!(ingest_json["ok"], true);
+    let second_asset_id = ingest_json["asset"]["id"]
+        .as_str()
+        .expect("ingested asset id")
+        .to_string();
+    assert_eq!(second_asset_id, "p02");
+    assert_eq!(ingest_json["asset"]["filename"], "second_scene.png");
+
+    // 3. `lint` on empty timeline reports EMPTY_TIMELINE (passed: false)
+    let lint_empty = Command::new(cli_bin())
+        .args(["lint", "--project"])
+        .arg(&proj_dir)
+        .output()
+        .expect("failed to run video-cli lint");
+    assert!(lint_empty.status.success());
+    let empty_report: serde_json::Value = serde_json::from_slice(&lint_empty.stdout).unwrap();
+    assert_eq!(empty_report["passed"], false);
+    assert!(empty_report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["code"] == "EMPTY_TIMELINE"));
+
+    // Populate active branch with a deliberate gap between p01 and p02, then run `lint --autofix`
+    let mut loaded = video_core::load_project(&proj_dir).unwrap();
+    let tl = loaded.active_timeline_mut().unwrap();
+    tl.video_clips.push(video_core::schema::VideoClip {
+        id: "c1".into(),
+        asset_id: "p01".into(),
+        track: 1,
+        timeline_start: 0.0,
+        duration: 2.0,
+        ..Default::default()
+    });
+    tl.video_clips.push(video_core::schema::VideoClip {
+        id: "c2".into(),
+        asset_id: second_asset_id,
+        track: 1,
+        timeline_start: 2.8, // 0.8s gap
+        duration: 2.0,
+        ..Default::default()
+    });
+    video_core::save_project(&loaded).unwrap();
+
+    let lint_fix = Command::new(cli_bin())
+        .args(["lint", "--project"])
+        .arg(&proj_dir)
+        .arg("--autofix")
+        .output()
+        .expect("failed to run video-cli lint --autofix");
+    assert!(
+        lint_fix.status.success(),
+        "video-cli lint --autofix failed: {}",
+        String::from_utf8_lossy(&lint_fix.stderr)
+    );
+    let fixed_report: serde_json::Value = serde_json::from_slice(&lint_fix.stdout).unwrap();
+    assert_eq!(fixed_report["passed"], true);
+    assert!(!fixed_report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["code"] == "TIMELINE_GAP"));
+
+    // Verify autofix persisted closed gap back to project.json
+    let reloaded = video_core::load_project(&proj_dir).unwrap();
+    let c2 = reloaded
+        .active_timeline()
+        .unwrap()
+        .video_clips
+        .iter()
+        .find(|c| c.id == "c2")
+        .unwrap();
+    assert!((c2.timeline_start - 2.0).abs() < 1e-6);
+
+    // 4. `export-fcpxml` writes valid XML referencing the timeline
+    let fcpxml_path = tmp.path().join("export.fcpxml");
+    let export_out = Command::new(cli_bin())
+        .args(["export-fcpxml", "--project"])
+        .arg(&proj_dir)
+        .arg("--out")
+        .arg(&fcpxml_path)
+        .output()
+        .expect("failed to run video-cli export-fcpxml");
+    assert!(
+        export_out.status.success(),
+        "video-cli export-fcpxml failed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let xml = fs::read_to_string(&fcpxml_path).unwrap();
+    assert!(xml.contains("<fcpxml"));
+    assert!(xml.contains("01_opening.png"));
+
+    // 5. `fetch-audio` rejects CLI flag injection & bad schemes with non-zero exit code
+    for bad_url in ["--exec=id", "file:///etc/passwd", "https:///no-host"] {
+        let bad_fetch = Command::new(cli_bin())
+            .args(["fetch-audio", "--url", bad_url, "--project"])
+            .arg(&proj_dir)
+            .output()
+            .expect("failed to run video-cli fetch-audio");
+        assert!(
+            !bad_fetch.status.success(),
+            "fetch-audio must fail for malicious/invalid URL {bad_url:?}"
+        );
+    }
+}

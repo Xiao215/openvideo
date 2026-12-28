@@ -1256,4 +1256,291 @@ mod tests {
             assert!((ov.x - 0.05).abs() < 1e-6 && (ov.y - 0.95).abs() < 1e-6);
         }
     }
+
+    #[test]
+    fn linter_flags_empty_short_long_duplicate_v2_and_audio_rules() {
+        use crate::schema::{OverlayAnimation, OverlayClip, OverlayKind};
+
+        // 1. EMPTY_TIMELINE
+        let empty = Timeline::new("empty", 1920, 1080, 30);
+        let empty_rep = lint_timeline(&empty, &[]);
+        assert!(!empty_rep.passed);
+        assert_eq!(empty_rep.score, 0);
+        assert!(empty_rep.issues.iter().any(|i| i.code == "EMPTY_TIMELINE"));
+
+        // 2. CLIP_TOO_SHORT, CLIP_TOO_LONG (with and without cover overlay),
+        //    CONSECUTIVE_DUPLICATE_SCENE (and same video >=2.2s exemption),
+        //    V2 MISSING_ASSET & CULLED_ASSET_USED, MISSING_AUDIO_ASSET & ABRUPT_AUDIO_END
+        let mk_asset = |id: &str, kind: MediaKind, scene: u32, culled: bool, tags: Vec<&str>| {
+            MediaAsset {
+                id: id.into(),
+                path: "".into(),
+                filename: format!("{id}.dat"),
+                kind,
+                width: 1920,
+                height: 1080,
+                duration_sec: 15.0,
+                fps: 30.0,
+                has_audio: kind != MediaKind::Photo,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals {
+                    scene_group: scene,
+                    culled,
+                    cull_reason: if culled { Some("blurry".into()) } else { None },
+                    tags: tags.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                },
+            }
+        };
+
+        let assets = vec![
+            mk_asset("p1", MediaKind::Photo, 1, false, vec![]),
+            mk_asset("p2", MediaKind::Photo, 1, false, vec![]),
+            mk_asset("v1", MediaKind::Video, 3, false, vec![]),
+            mk_asset("p_culled", MediaKind::Photo, 4, true, vec![]),
+            mk_asset("a_vo", MediaKind::Audio, 0, false, vec!["voiceover"]),
+            mk_asset("a_bgm", MediaKind::Audio, 0, false, vec![]),
+        ];
+
+        let mut tl = Timeline::new("rules", 1920, 1080, 30);
+        tl.video_clips = vec![
+            VideoClip {
+                id: "short".into(),
+                asset_id: "p1".into(),
+                track: 1,
+                timeline_start: 0.0,
+                duration: 0.4,
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "dup_long".into(),
+                asset_id: "p2".into(),
+                track: 1,
+                timeline_start: 0.4,
+                duration: 10.5, // same scene_group=1 AND >9.5s without overlay
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "vid_a".into(),
+                asset_id: "v1".into(),
+                track: 1,
+                timeline_start: 10.9,
+                duration: 2.0,
+                source_in: 0.0,
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "vid_b".into(),
+                asset_id: "v1".into(),
+                track: 1,
+                timeline_start: 12.9,
+                duration: 2.0,
+                source_in: 3.0, // >= 2.2s apart on same video -> NOT duplicate scene
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "v2_missing".into(),
+                asset_id: "does_not_exist".into(),
+                track: 2,
+                timeline_start: 1.0,
+                duration: 2.0,
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "v2_culled".into(),
+                asset_id: "p_culled".into(),
+                track: 2,
+                timeline_start: 3.0,
+                duration: 2.0,
+                ..VideoClip::default()
+            },
+            VideoClip {
+                id: "v2_adj".into(),
+                asset_id: "".into(),
+                track: 2,
+                timeline_start: 0.0,
+                duration: 4.0,
+                is_adjustment_layer: true,
+                ..VideoClip::default()
+            },
+        ];
+        tl.audio_clips = vec![
+            AudioClip {
+                id: "vo_ok".into(),
+                asset_id: "a_vo".into(),
+                track: 1,
+                timeline_start: 0.0,
+                duration: 4.0,
+                source_in: 0.0,
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.05, // >= 0.04 OK for voiceover
+                duck_under_speech: false,
+                volume_keyframes: None,
+            },
+            AudioClip {
+                id: "bgm_abrupt".into(),
+                asset_id: "a_bgm".into(),
+                track: 2,
+                timeline_start: 0.0,
+                duration: 14.9,
+                source_in: 0.0,
+                volume: 0.6,
+                fade_in: 0.5,
+                fade_out: 0.1, // < 0.3 triggers ABRUPT_AUDIO_END
+                duck_under_speech: true,
+                volume_keyframes: None,
+            },
+            AudioClip {
+                id: "au_missing".into(),
+                asset_id: "missing_audio".into(),
+                track: 2,
+                timeline_start: 0.0,
+                duration: 5.0,
+                source_in: 0.0,
+                volume: 0.5,
+                fade_in: 0.5,
+                fade_out: 0.5,
+                duck_under_speech: false,
+                volume_keyframes: None,
+            },
+        ];
+
+        let rep = lint_timeline(&tl, &assets);
+        assert!(!rep.passed);
+        assert!(rep.issues.iter().any(|i| i.code == "CLIP_TOO_SHORT" && i.clip_id.as_deref() == Some("short")));
+        assert!(rep.issues.iter().any(|i| i.code == "CLIP_TOO_LONG" && i.clip_id.as_deref() == Some("dup_long")));
+        assert!(rep.issues.iter().any(|i| i.code == "CONSECUTIVE_DUPLICATE_SCENE" && i.clip_id.as_deref() == Some("dup_long")));
+        assert!(!rep.issues.iter().any(|i| i.code == "CONSECUTIVE_DUPLICATE_SCENE" && i.clip_id.as_deref() == Some("vid_b")));
+        assert!(rep.issues.iter().any(|i| i.code == "MISSING_ASSET" && i.clip_id.as_deref() == Some("v2_missing")));
+        assert!(!rep.issues.iter().any(|i| i.code == "MISSING_ASSET" && i.clip_id.as_deref() == Some("v2_adj")));
+        assert!(rep.issues.iter().any(|i| i.code == "CULLED_ASSET_USED" && i.clip_id.as_deref() == Some("v2_culled")));
+        assert!(rep.issues.iter().any(|i| i.code == "MISSING_AUDIO_ASSET" && i.clip_id.as_deref() == Some("au_missing")));
+        assert!(rep.issues.iter().any(|i| i.code == "ABRUPT_AUDIO_END" && i.clip_id.as_deref() == Some("bgm_abrupt")));
+        assert!(!rep.issues.iter().any(|i| i.code == "ABRUPT_AUDIO_END" && i.clip_id.as_deref() == Some("vo_ok")));
+
+        // Covering a long photo with an overlay exempts CLIP_TOO_LONG
+        tl.overlays.push(OverlayClip {
+            id: "ov_cover".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 2.0,
+            duration: 3.0,
+            text: "Caption".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        let rep2 = lint_timeline(&tl, &assets);
+        assert!(!rep2.issues.iter().any(|i| i.code == "CLIP_TOO_LONG"));
+    }
+
+    #[test]
+    fn autofix_preserves_vo_audio_and_timed_custom_canvas_photo_durations() {
+        use crate::schema::{OverlayAnimation, OverlayClip, OverlayKind};
+
+        let assets = vec![
+            MediaAsset {
+                id: "p1".into(),
+                path: "".into(),
+                filename: "slide.jpg".into(),
+                kind: MediaKind::Photo,
+                width: 1920,
+                height: 1080,
+                duration_sec: 12.0,
+                fps: 30.0,
+                has_audio: false,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+            MediaAsset {
+                id: "a_vo".into(),
+                path: "".into(),
+                filename: "vo.mp3".into(),
+                kind: MediaKind::Audio,
+                width: 0,
+                height: 0,
+                duration_sec: 12.0,
+                fps: 0.0,
+                has_audio: true,
+                proxy_path: "".into(),
+                thumb_path: "".into(),
+                keyframes: vec![],
+                captured_at: None,
+                data_preview: None,
+                scene_config: None,
+                attribution: None,
+                signals: AssetSignals::default(),
+            },
+        ];
+
+        let mut tl = Timeline::new("vo-protected", 1920, 1080, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p1".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 12.0, // > 9.5s photo synced to VO & CustomCanvas
+            ..VideoClip::default()
+        });
+        tl.audio_clips.push(AudioClip {
+            id: "vo1".into(),
+            asset_id: "a_vo".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 12.0,
+            source_in: 0.0,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.05,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+        tl.overlays.push(OverlayClip {
+            id: "cc1".into(),
+            kind: OverlayKind::CustomCanvas,
+            timeline_start: 0.0,
+            duration: 12.0,
+            text: "Graphic".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 40,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: Some("ctx.fillRect(0,0,10,10);".into()),
+            template_id: None,
+            template_props: None,
+        });
+
+        auto_fix_timeline(&mut tl, &assets);
+        assert_eq!(tl.video_clips[0].duration, 12.0, "VO/CustomCanvas photo must not be truncated to 5s");
+        assert_eq!(tl.audio_clips[0].fade_in, 0.0, "A1 voiceover fade_in must not be modified");
+        assert_eq!(tl.audio_clips[0].fade_out, 0.05, "A1 voiceover fade_out must not be overwritten");
+    }
 }

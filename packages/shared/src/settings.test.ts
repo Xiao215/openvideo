@@ -300,4 +300,27 @@ describe("AppSettings schema & helpers", () => {
     };
     expect(isMajorVisualEdit(populatedTl, multiHunkDiff)).toBe(true);
   });
+
+  it("does not leak a previous TTS provider voice when project override switches ttsProvider only", () => {
+    const user = sanitizeAppSettings({
+      audio: {
+        ttsProvider: "edge",
+        ttsVoice: "en-US-AvaMultilingualNeural",
+      },
+    });
+    const effective = resolveEffectiveSettings(user, {
+      audio: { ttsProvider: "openai_compat" },
+    });
+    const activeTts = getActiveTtsConfig(effective.audio);
+    expect(activeTts.provider).toBe("openai_compat");
+    expect(activeTts.voice).not.toBe("en-US-AvaMultilingualNeural");
+    expect(activeTts.voice).toBe("nova");
+
+    // Explicit voice override on the new provider is preserved
+    const explicit = resolveEffectiveSettings(user, {
+      audio: { ttsProvider: "openai_compat", ttsVoice: "alloy" },
+    });
+    expect(getActiveTtsConfig(explicit.audio).voice).toBe("alloy");
+  });
 });
+

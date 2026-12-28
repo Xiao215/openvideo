@@ -392,7 +392,13 @@ export function buildEditorialFlowSummary(timeline: Timeline, assets: MediaAsset
   // Check beat alignment of V1 cuts against A2 BGM beats when available
   const bgm = timeline.audio_clips.find((a) => a.track === 2);
   const bgmAsset = bgm ? assetById(assets, bgm.asset_id) : undefined;
-  const beats = bgmAsset?.signals.beats ?? [];
+  const rawBeats = bgmAsset?.signals.beats ?? [];
+  const bgmStart = bgm?.timeline_start ?? 0;
+  const bgmEnd = bgm ? bgm.timeline_start + bgm.duration : Infinity;
+  const bgmSourceIn = bgm?.source_in ?? 0;
+  const beats = rawBeats
+    .map((b) => bgmStart + (b - bgmSourceIn))
+    .filter((t) => t >= bgmStart - 0.05 && t <= bgmEnd + 0.05);
   let beatAlignedCuts = 0;
   if (beats.length > 0 && v1.length > 1) {
     for (let i = 1; i < v1.length; i++) {

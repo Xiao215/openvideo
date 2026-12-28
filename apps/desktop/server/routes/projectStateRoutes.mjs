@@ -538,6 +538,9 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
                     if (buf.byteLength === 0 || buf.byteLength > MAX_REVIEW_FRAME_BYTES) {
                       return { ...f, data_url: "" };
                     }
+                    if (fs.existsSync(reviewDir) && fs.lstatSync(reviewDir).isSymbolicLink()) {
+                      return { ...f, data_url: "" };
+                    }
                     fs.mkdirSync(reviewDir, { recursive: true });
                     const ext =
                       dataMatch[1].toLowerCase() === "png"
@@ -546,6 +549,9 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
                         ? "webp"
                         : "jpg";
                     const outFile = path.join(reviewDir, `rv_${safeMsgId}_${idx}.${ext}`);
+                    if (fs.existsSync(outFile) && fs.lstatSync(outFile).isSymbolicLink()) {
+                      return { ...f, data_url: "" };
+                    }
                     fs.writeFileSync(outFile, buf);
                     decodedFramesInRequest += 1;
                     return { ...f, data_url: outFile };
@@ -577,7 +583,9 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         pruneOrphanedReviewFrames(projectDir, sanitized, resolveRealPathSafe);
       }
       if (typeof body.memory === "string") {
-        fs.writeFileSync(memoryPath, body.memory, "utf8");
+        const tmpMem = `${memoryPath}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpMem, body.memory, "utf8");
+        fs.renameSync(tmpMem, memoryPath);
       }
       if (body.sessionMemory && typeof body.sessionMemory === "object") {
         const sessionMemoryPath = path.join(projectDir, "session_memory.json");

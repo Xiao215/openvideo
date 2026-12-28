@@ -615,7 +615,7 @@ export function swapClipAlternative(tl: Timeline, clipId: string): Timeline {
   return {
     ...tl,
     video_clips: tl.video_clips.map((clip) => {
-      if (clip.id !== clipId || clip.alternatives.length === 0) return clip;
+      if (clip.id !== clipId || !Array.isArray(clip.alternatives) || clip.alternatives.length === 0) return clip;
       const [nextAsset, ...rest] = clip.alternatives;
       return {
         ...clip,

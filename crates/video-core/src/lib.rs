@@ -120,4 +120,39 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["project.json".to_string()]);
     }
+
+    #[test]
+    fn index_project_folder_and_load_project_error_handling() {
+        let dir = tempdir().unwrap();
+        let media_dir = dir.path().join("shoot");
+        let proj_dir = dir.path().join("shoot.vproj");
+        fs::create_dir_all(&media_dir).unwrap();
+
+        // Create a real small PNG photo and a CSV data asset
+        let img = image::RgbImage::from_fn(120, 80, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 140])
+        });
+        img.save(media_dir.join("01_frame.png")).unwrap();
+        fs::write(media_dir.join("notes.csv"), "col1,col2\n1,2\n").unwrap();
+
+        let proj = index_project_folder(
+            &media_dir,
+            &proj_dir,
+            None,
+            &media::IndexOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(proj.name, "shoot");
+        assert!(proj.assets.iter().any(|a| a.kind == schema::MediaKind::Photo));
+        assert!(proj.assets.iter().any(|a| a.kind == schema::MediaKind::Data));
+        assert!(proj_dir.join("project.json").exists());
+
+        // load_project rejects missing dir and corrupted JSON clearly
+        assert!(load_project(&dir.path().join("nonexistent")).is_err());
+        let bad_dir = dir.path().join("corrupt.vproj");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("project.json"), "{ not valid json").unwrap();
+        assert!(load_project(&bad_dir).is_err());
+    }
 }
+

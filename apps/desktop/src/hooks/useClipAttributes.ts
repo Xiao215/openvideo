@@ -12,6 +12,55 @@ export interface CopiedClipAttributes {
   volume: number;
 }
 
+export function extractClipAttributes(clip: VideoClip): CopiedClipAttributes {
+  return {
+    sourceLabel: clip.label || clip.id,
+    color: { ...clip.color },
+    opacity: clip.opacity,
+    blend_mode: clip.blend_mode,
+    stabilize: clip.stabilize,
+    blur: clip.blur,
+    light_leak: clip.light_leak,
+    volume: clip.volume,
+  };
+}
+
+export function applyClipAttributesToTimeline(
+  timeline: Timeline,
+  attrs: CopiedClipAttributes | null,
+  targetClipIds: string[]
+): { next: Timeline; count: number; skippedLocked: number } | null {
+  if (!attrs || targetClipIds.length === 0) return null;
+  const targetSet = new Set(targetClipIds);
+  let count = 0;
+  let skippedLocked = 0;
+  const nextClips = timeline.video_clips.map((c) => {
+    if (!targetSet.has(c.id)) return c;
+    const trackKey = `V${c.track}`;
+    if (timeline.track_states?.[trackKey]?.locked) {
+      skippedLocked += 1;
+      return c;
+    }
+    count += 1;
+    return {
+      ...c,
+      color: { ...attrs.color },
+      opacity: attrs.opacity,
+      blend_mode: attrs.blend_mode,
+      stabilize: attrs.stabilize,
+      blur: attrs.blur,
+      light_leak: attrs.light_leak,
+      volume: attrs.volume,
+    };
+  });
+  if (count === 0) return null;
+  return {
+    next: { ...timeline, video_clips: nextClips },
+    count,
+    skippedLocked,
+  };
+}
+
 /**
  * Standard NLE Copy / Paste Clip Attributes (`⌥⌘C` / `⌥⌘V`) hook:
  * Copies color grade (incl. LUT), opacity, blend mode, stabilization, blur/light-leak,
@@ -21,52 +70,23 @@ export function useClipAttributes() {
   const [copiedAttrs, setCopiedAttrs] = useState<CopiedClipAttributes | null>(null);
 
   const copyFromClip = useCallback((clip: VideoClip): CopiedClipAttributes => {
-    const snapshot: CopiedClipAttributes = {
-      sourceLabel: clip.label || clip.id,
-      color: { ...clip.color },
-      opacity: clip.opacity,
-      blend_mode: clip.blend_mode,
-      stabilize: clip.stabilize,
-      blur: clip.blur,
-      light_leak: clip.light_leak,
-      volume: clip.volume,
-    };
+    const snapshot = extractClipAttributes(clip);
     setCopiedAttrs(snapshot);
     return snapshot;
   }, []);
 
   const applyToTimeline = useCallback(
-    (timeline: Timeline, targetClipIds: string[]): { next: Timeline; count: number } | null => {
-      if (!copiedAttrs || targetClipIds.length === 0) return null;
-      const targetSet = new Set(targetClipIds);
-      let count = 0;
-      const nextClips = timeline.video_clips.map((c) => {
-        if (!targetSet.has(c.id)) return c;
-        count += 1;
-        return {
-          ...c,
-          color: { ...copiedAttrs.color },
-          opacity: copiedAttrs.opacity,
-          blend_mode: copiedAttrs.blend_mode,
-          stabilize: copiedAttrs.stabilize,
-          blur: copiedAttrs.blur,
-          light_leak: copiedAttrs.light_leak,
-          volume: copiedAttrs.volume,
-        };
-      });
-      if (count === 0) return null;
-      return {
-        next: { ...timeline, video_clips: nextClips },
-        count,
-      };
-    },
+    (timeline: Timeline, targetClipIds: string[]) =>
+      applyClipAttributesToTimeline(timeline, copiedAttrs, targetClipIds),
     [copiedAttrs]
   );
+
+  const clearCopiedAttrs = useCallback(() => setCopiedAttrs(null), []);
 
   return {
     copiedAttrs,
     copyFromClip,
     applyToTimeline,
-    clearCopiedAttrs: () => setCopiedAttrs(null),
+    clearCopiedAttrs,
   };
 }

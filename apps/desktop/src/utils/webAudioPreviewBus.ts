@@ -28,7 +28,7 @@ export type AudioBusRole = "voice" | "music" | "sfx";
  */
 export function shouldRouteThroughWebAudio(src: string | null | undefined): boolean {
   const raw = (src ?? "").trim();
-  if (!raw) return true;
+  if (!raw) return false;
   const lower = raw.toLowerCase();
   if (
     lower.startsWith("asset:") ||
@@ -69,7 +69,7 @@ interface AttachedMediaNode {
   role: AudioBusRole;
 }
 
-class WebAudioPreviewBus {
+export class WebAudioPreviewBus {
   private ctx: AudioContext | null = null;
   private voiceHp: BiquadFilterNode | null = null;
   private voicePresence: BiquadFilterNode | null = null;

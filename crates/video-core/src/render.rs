@@ -4163,4 +4163,141 @@ LUT_3D_SIZE 2
             "expected ~2.8s output (0.6 gap + 0.8 clip + 0.6 gap + 0.8 clip), got {probed_dur:.3}s"
         );
     }
+
+    #[test]
+    fn build_atempo_chain_splits_extreme_speeds_and_clamps_bounds() {
+        assert_eq!(build_atempo_chain(1.0), "atempo=1.000");
+        assert_eq!(build_atempo_chain(1.5), "atempo=1.500");
+        assert_eq!(build_atempo_chain(4.0), "atempo=2.0,atempo=2.000");
+        assert_eq!(build_atempo_chain(8.0), "atempo=2.0,atempo=2.000");
+        assert_eq!(build_atempo_chain(0.25), "atempo=0.5,atempo=0.500");
+        assert_eq!(build_atempo_chain(0.1), "atempo=0.5,atempo=0.500");
+    }
+
+    #[test]
+    fn eval_keyframes_num_sorts_unsorted_points_and_evaluates_all_easings() {
+        // Empty fallback
+        assert_eq!(eval_keyframes_num(&[], 1.0, 0.75), 0.75);
+
+        // Single point clamps everywhere
+        let single = vec![KeyframePoint {
+            time_sec: 2.0,
+            value: 0.42,
+            easing: EasingKind::Linear,
+        }];
+        assert_eq!(eval_keyframes_num(&single, 0.0, 1.0), 0.42);
+        assert_eq!(eval_keyframes_num(&single, 5.0, 1.0), 0.42);
+
+        // Unsorted points with each easing at midpoint u = 0.5
+        for (easing, check) in [
+            (EasingKind::Linear, 0.5_f64),
+            (EasingKind::EaseIn, 0.125),
+            (EasingKind::EaseOut, 0.75),
+            (EasingKind::EaseInOut, 0.5),
+            (EasingKind::ExpoOut, 1.0 - 2.0_f64.powf(-5.0)),
+            (EasingKind::Hold, 0.0),
+        ] {
+            let pts = vec![
+                KeyframePoint { time_sec: 2.0, value: 1.0, easing },
+                KeyframePoint { time_sec: 0.0, value: 0.0, easing: EasingKind::Linear },
+            ];
+            let mid = eval_keyframes_num(&pts, 1.0, -1.0);
+            assert!(
+                (mid - check).abs() < 1e-6,
+                "easing {easing:?}: expected {check}, got {mid}"
+            );
+            assert!((eval_keyframes_num(&pts, -1.0, -1.0) - 0.0).abs() < 1e-6);
+            assert!((eval_keyframes_num(&pts, 3.0, -1.0) - 1.0).abs() < 1e-6);
+        }
+
+        // BackOut overshoots > 1.0 slightly near u = 0.7
+        let back_pts = vec![
+            KeyframePoint { time_sec: 0.0, value: 0.0, easing: EasingKind::Linear },
+            KeyframePoint { time_sec: 1.0, value: 1.0, easing: EasingKind::BackOut },
+        ];
+        assert!(eval_keyframes_num(&back_pts, 0.7, 0.0) > 1.0);
+    }
+
+    #[test]
+    fn collect_procedural_sfx_events_maps_transitions_overlays_and_caps_at_16() {
+        let mut c1 = mk_clip("c1", 2.0, TransitionKind::Crossfade, 0.3);
+        c1.timeline_start = 0.0; // index 0 is skipped
+        let mut c2 = mk_clip("c2", 2.0, TransitionKind::WhipPan, 0.24);
+        c2.timeline_start = 2.0;
+        let mut c3 = mk_clip("c3", 2.0, TransitionKind::Cut, 0.0);
+        c3.timeline_start = 4.0;
+        let v1 = vec![&c1, &c2, &c3];
+
+        let mk_ov = |id: &str, kind: OverlayKind, start: f64| crate::schema::OverlayClip {
+            id: id.into(),
+            kind,
+            timeline_start: start,
+            duration: 1.0,
+            text: "X".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 40,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: crate::schema::OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        };
+
+        let overlays = vec![
+            mk_ov("o1", OverlayKind::Title, 0.5),
+            mk_ov("o2", OverlayKind::StingerWipe, 1.5),
+            mk_ov("o3", OverlayKind::Callout, 2.5),
+            mk_ov("o4", OverlayKind::Subtitle, 3.0), // ignored
+            mk_ov("o5", OverlayKind::Title, 5.9),    // too close to end (6.0 - 0.2)
+        ];
+
+        let events = collect_procedural_sfx_events(&v1, &overlays, 6.0);
+        let expected = [
+            ("whoosh", 1.86),
+            ("sub_hit", 0.5),
+            ("whoosh", 1.5),
+            ("pop", 2.5),
+        ];
+        assert_eq!(events.len(), expected.len());
+        for ((got_kind, got_t), (exp_kind, exp_t)) in events.iter().zip(expected.iter()) {
+            assert_eq!(got_kind, exp_kind);
+            assert!(
+                (got_t - exp_t).abs() < 1e-6,
+                "expected time {exp_t}, got {got_t} for {exp_kind}"
+            );
+        }
+
+        // Cap at 16 events even when 25 overlays exist
+        let many: Vec<_> = (0..25)
+            .map(|i| mk_ov(&format!("m{i}"), OverlayKind::Callout, i as f64 * 0.2))
+            .collect();
+        let capped = collect_procedural_sfx_events(&[], &many, 20.0);
+        assert_eq!(capped.len(), 16);
+    }
+
+    #[test]
+    fn xml_escape_and_path_to_file_uri_handle_special_chars_and_windows_paths() {
+        assert_eq!(
+            xml_escape(r#"A & B <tag> "quoted""#),
+            "A &amp; B &lt;tag&gt; &quot;quoted&quot;"
+        );
+        assert_eq!(
+            path_to_file_uri("/Users/demo/My Clips/镜头 1.mp4"),
+            "file:///Users/demo/My%20Clips/%E9%95%9C%E5%A4%B4%201.mp4"
+        );
+        assert_eq!(
+            path_to_file_uri(r"C:\Users\Demo\video #1.mp4"),
+            "file:///C:/Users/Demo/video%20%231.mp4"
+        );
+        assert_eq!(
+            path_to_file_uri(r"\\nas\share\cut.mp4"),
+            "file://nas/share/cut.mp4"
+        );
+    }
 }

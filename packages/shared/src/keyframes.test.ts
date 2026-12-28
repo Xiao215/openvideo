@@ -3,9 +3,12 @@ import { executeDirectorTool, type DirectorToolContext } from "./agentTools";
 import { computeTimelineDiff, findActiveOverlayClipsAt, materializeDiff } from "./diffUtils";
 import {
   applyEasing,
+  buildSpeedRampSpec,
   colorGradeToCssFilter,
   colorGradeToTintOverlay,
   evaluateKeyframeTrack,
+  evaluateSpeedRampSourceOffset,
+  hasNonDefaultColorGrade,
   removeKeyframeNear,
   upsertKeyframePoint,
 } from "./keyframes";
@@ -284,4 +287,41 @@ describe("Phase 2 — Keyframes, LUTs, Compositing & Multi-Track", () => {
     expect(computeSafeCaptionYNorm(6.0, 8.0, [lowerThird], false)).toBeCloseTo(0.87, 2);
     expect(computeSafeCaptionYNorm(1.5, 3.0, [lowerThird], false)).toBeCloseTo(0.72, 2);
   });
+
+  it("guards NaN/Infinity in keyframe evaluation, upsert, and speed-ramp integration and covers all presets", () => {
+    const valid = [
+      { time_sec: 2, value: 1.5, easing: "linear" as const },
+      { time_sec: 0, value: 1.0, easing: "linear" as const },
+    ];
+    expect(evaluateKeyframeTrack(valid, NaN, 0.75)).toBe(0.75);
+    expect(evaluateKeyframeTrack(valid, Infinity, 0.75)).toBe(0.75);
+    expect(
+      evaluateKeyframeTrack([{ time_sec: NaN, value: NaN }, ...valid], 1.0, 0)
+    ).toBeCloseTo(1.25, 3);
+
+    // Non-finite upsert must not poison the keyframe array
+    expect(upsertKeyframePoint(valid, NaN, 2.0)).toHaveLength(2);
+    expect(upsertKeyframePoint(valid, 1.0, Infinity)).toHaveLength(2);
+
+    // Speed ramp presets & integration monotonicity
+    for (const preset of ["hero_slowmo", "beat_drop", "fast_in", "fast_out"] as const) {
+      const spec = buildSpeedRampSpec(preset, 4.0);
+      expect(spec).not.toBeNull();
+      expect(spec!.points.length).toBeGreaterThanOrEqual(3);
+      const o1 = evaluateSpeedRampSourceOffset(spec, 1.0);
+      const o2 = evaluateSpeedRampSourceOffset(spec, 3.0);
+      expect(Number.isFinite(o1)).toBe(true);
+      expect(o2).toBeGreaterThan(o1);
+    }
+    expect(buildSpeedRampSpec("none", 4.0)).toBeNull();
+    expect(evaluateSpeedRampSourceOffset(null, NaN, 1.5)).toBe(0);
+    expect(evaluateSpeedRampSourceOffset(null, 2.0, 0)).toBe(0);
+
+    // hasNonDefaultColorGrade covers neutral vs any active grading parameter including lut_path
+    expect(hasNonDefaultColorGrade(null)).toBe(false);
+    expect(hasNonDefaultColorGrade({ brightness: 0, contrast: 1, saturation: 1, lut_preset: "none" })).toBe(false);
+    expect(hasNonDefaultColorGrade({ lut_path: "/luts/custom.cube" })).toBe(true);
+    expect(hasNonDefaultColorGrade({ shadows: 0.2 })).toBe(true);
+  });
 });
+

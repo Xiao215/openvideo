@@ -1819,4 +1819,81 @@ mod tests {
         assert_eq!(parse_hex_rgba("#ff8020", 245), [255, 128, 32, 245]);
         assert_eq!(parse_hex_rgba("  #0A1b2C ", 128), [10, 27, 44, 128]);
     }
+
+    #[test]
+    fn extract_stat_number_and_geometry_helpers_handle_boundaries() {
+        // UTF-8 prefix, pure integer, trailing dot not treated as decimal, no digits
+        assert_eq!(
+            extract_stat_number("里程 420km"),
+            Some(("里程 ".into(), 420.0, 0, "km".into()))
+        );
+        assert_eq!(
+            extract_stat_number("12. DONE"),
+            Some(("".into(), 12.0, 0, ". DONE".into()))
+        );
+        assert_eq!(extract_stat_number("NO NUMBERS"), None);
+
+        // even_dim always returns >= 4 and even
+        assert_eq!(even_dim(0), 4);
+        assert_eq!(even_dim(3), 4);
+        assert_eq!(even_dim(5), 6);
+        assert_eq!(even_dim(1080), 1080);
+
+        // inside_rounded_rect rejects outside & sharp corners, accepts center & edge midpoints
+        assert!(inside_rounded_rect(50, 50, 0, 0, 100, 100, 20));
+        assert!(inside_rounded_rect(50, 0, 0, 0, 100, 100, 20));
+        assert!(!inside_rounded_rect(0, 0, 0, 0, 100, 100, 20));
+        assert!(!inside_rounded_rect(-1, 50, 0, 0, 100, 100, 20));
+
+        // blend_pixel: out-of-bounds is no-op; alpha over transparent preserves color; 50% blends
+        let mut img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        blend_pixel(&mut img, -1, 0, [255, 0, 0, 255]);
+        blend_pixel(&mut img, 4, 4, [255, 0, 0, 255]);
+        blend_pixel(&mut img, 1, 1, [200, 100, 50, 255]);
+        assert_eq!(img.get_pixel(1, 1).0, [200, 100, 50, 255]);
+        blend_pixel(&mut img, 1, 1, [0, 0, 0, 128]);
+        assert!(img.get_pixel(1, 1).0[0] < 110);
+        assert_eq!(img.get_pixel(1, 1).0[3], 255);
+    }
+
+    #[test]
+    fn renders_lower_third_spotlight_route_progress_and_viewfinder_overlays() {
+        let dir = tempdir().unwrap();
+        let cases = [
+            (OverlayKind::LowerThird, "SPEAKER NAME", Some("DIRECTOR")),
+            (OverlayKind::Spotlight, "KEY DETAIL", None),
+            (OverlayKind::RouteProgress, "TOKYO -> KYOTO -> OSAKA", None),
+            (OverlayKind::Viewfinder, "REC 24FPS", None),
+        ];
+
+        for (idx, (kind, text, subtext)) in cases.into_iter().enumerate() {
+            let out = dir.path().join(format!("ov_{idx}.mov"));
+            let ov = OverlayClip {
+                id: format!("ov_{idx}"),
+                kind,
+                timeline_start: 0.0,
+                duration: 0.5,
+                text: text.into(),
+                subtext: subtext.map(String::from),
+                x: 0.5,
+                y: 0.72,
+                font_size: 40,
+                color: "#FFFFFF".into(),
+                bg_color: "rgba(10,12,18,0.6)".into(),
+                animation: OverlayAnimation::SlideUp,
+                accent_color: Some("#38bdf8".into()),
+                box_width: Some(0.32),
+                box_height: Some(0.24),
+                render_code: None,
+                template_id: None,
+                template_props: None,
+            };
+            let rendered = render_animated_overlay_mov(&ov, 640, 360, 10, &out).unwrap();
+            assert!(
+                fs::metadata(&rendered.path).unwrap().len() > 500,
+                "expected non-empty mov for {kind:?}"
+            );
+            assert!(rendered.width.is_multiple_of(2) && rendered.height.is_multiple_of(2));
+        }
+    }
 }

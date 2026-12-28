@@ -151,6 +151,7 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
       },
       { key: "accentColor", label: "Accent", type: "color" },
       { key: "backdropDim", label: "Dim Veil", type: "number", min: 0, max: 0.95, step: 0.05 },
+      { key: "showDots", label: "Progress Dots", type: "boolean" },
     ],
   },
   map_route: {
@@ -281,7 +282,12 @@ export const MOTION_TEMPLATES: Record<MotionTemplateId, MotionTemplateDef> = {
         { assetId: "", title: "Moment 2", caption: "Day 2", angleDeg: 5 },
       ],
     },
-    fields: [{ key: "showTape", label: "Archival Tape", type: "boolean" }],
+    fields: [
+      { key: "showTape", label: "Archival Tape", type: "boolean" },
+      { key: "cardW", label: "Card Width", type: "number", min: 0.14, max: 0.55, step: 0.02 },
+      { key: "cardH", label: "Card Height", type: "number", min: 0.2, max: 0.85, step: 0.02 },
+      { key: "spread", label: "Fan Spread", type: "number", min: 0.1, max: 0.45, step: 0.02 },
+    ],
   },
   kinetic_title: {
     id: "kinetic_title",

@@ -24,84 +24,40 @@ export interface FxOverlayMeta {
 export function classifyFxOverlay(ov: OverlayClip): FxOverlayMeta {
   const code = (ov.render_code || "").toLowerCase();
   const text = `${ov.text || ""} ${ov.subtext || ""}`.trim();
-  const hay = `${ov.kind} ${text} ${code}`.toLowerCase();
+  // For custom_canvas overlays, classify primarily by render_code + template_id rather than user prose
+  const codeHay = `${ov.template_id || ""} ${code}`.toLowerCase();
 
   let category: FxCategory = "graphic";
   let categoryLabel = "Graphic";
-  let previewKind: MotionPreviewKind = inferMotionPreview(`${ov.kind} ${text} ${code}`);
+  let previewKind: MotionPreviewKind = inferMotionPreview(`${ov.kind} ${ov.template_id || ""} ${code}`);
   let summary = "Animated motion graphic overlay";
 
-  if (
-    ov.kind === "stinger_wipe" ||
-    /fx\.stinger\s*\(|film_burn|whip_pan|paper_tear|ink_sweep|shutter_wipe|iris_portal|glitch_cut|flash_cut|stinger/.test(
-      hay
-    )
-  ) {
+  if (ov.kind === "stinger_wipe") {
     category = "stinger";
     categoryLabel = "Stinger";
-    if (/paper_tear/.test(hay)) {
-      previewKind = "paper_tear";
-      summary = "Torn-paper animated transition wipe";
-    } else if (/film_burn|light_leak/.test(hay)) {
-      previewKind = "light_leak";
-      summary = "Analog film-burn flash transition";
-    } else if (/glitch/.test(hay)) {
-      previewKind = "glitch";
-      summary = "Chromatic RGB glitch cut transition";
-    } else {
-      previewKind = "stinger_wipe";
-      summary = "Motion transition bridge between shots";
-    }
-  } else if (
-    ov.kind === "viewfinder" ||
-    /fx\.vfx\s*\(|light_leak|film_gate|particles|atmosphere|bokeh|dust|snow|embers|vignette|grain/.test(
-      hay
-    )
-  ) {
+    previewKind = "stinger_wipe";
+    summary = "Motion transition bridge between shots";
+  } else if (ov.kind === "viewfinder") {
     category = "vfx";
-    categoryLabel = ov.kind === "viewfinder" ? "HUD" : "Atmosphere";
-    if (ov.kind === "viewfinder" || /viewfinder|rec\b/.test(hay)) {
-      previewKind = "viewfinder";
-      summary = "Camera REC viewfinder HUD frame";
-    } else if (/light_leak|warm/.test(hay)) {
-      previewKind = "light_leak";
-      summary = "Soft analog light-leak atmosphere wash";
-    } else {
-      previewKind = "particles";
-      summary = "Ambient floating particle & light VFX";
-    }
-  } else if (
-    ov.kind === "route_progress" ||
-    /fx\.maproute|fx\.tacticalmap|map.?route|tactical.?map|roadmap/.test(hay)
-  ) {
+    categoryLabel = "HUD";
+    previewKind = "viewfinder";
+    summary = "Camera REC viewfinder HUD frame";
+  } else if (ov.kind === "route_progress") {
     category = "map";
     categoryLabel = "Map";
-    previewKind = ov.kind === "route_progress" ? "route_progress" : "map_route";
-    summary =
-      ov.kind === "route_progress"
-        ? "Animated journey milestone progress bar"
-        : "Animated route & location map graphic";
-  } else if (
-    ov.kind === "stat_counter" ||
-    /fx\.datachart|fx\.metriccallout|fx\.bentogrid|fx\.pictogramcard|fx\.flowdiagram|fx\.scalecompare|fx\.rotarydial|fx\.timelineribbon/.test(
-      hay
-    )
-  ) {
+    previewKind = "route_progress";
+    summary = "Animated journey milestone progress bar";
+  } else if (ov.kind === "stat_counter") {
     category = "data";
     categoryLabel = "Data";
-    previewKind = /browserwindow|terminalcard|bentogrid|cursor/.test(hay)
-      ? "ui_mockup"
-      : "data_chart";
+    previewKind = "data_chart";
     summary = "Animated data visualization / metric callout";
   } else if (
     ov.kind === "title" ||
     ov.kind === "kinetic_intro" ||
     ov.kind === "lower_third" ||
     ov.kind === "subtitle" ||
-    ov.kind === "chapter_bumper" ||
-    /fx\.kinetictitle|fx\.wordpop|fx\.editorialtext|fx\.docheader|fx\.subtitlebar|fx\.chapterpanel/.test(
-      hay
-    )
+    ov.kind === "chapter_bumper"
   ) {
     category = "title";
     categoryLabel =
@@ -112,7 +68,7 @@ export function classifyFxOverlay(ov: OverlayClip): FxOverlayMeta {
         : ov.kind === "chapter_bumper"
         ? "Chapter"
         : "Title";
-    if (ov.kind === "kinetic_intro" || /kinetictitle/.test(hay)) {
+    if (ov.kind === "kinetic_intro") {
       previewKind = "kinetic_intro";
       summary = "Kinetic masked typography reveal";
     } else if (ov.kind === "lower_third") {
@@ -121,28 +77,95 @@ export function classifyFxOverlay(ov: OverlayClip): FxOverlayMeta {
     } else if (ov.kind === "chapter_bumper") {
       previewKind = "chapter_bumper";
       summary = "Full-beat chapter title card";
-    } else if (/wordpop/.test(hay)) {
+    } else {
+      previewKind = "title";
+      summary = "Animated editorial title overlay";
+    }
+  } else if (ov.kind === "callout" || ov.kind === "spotlight") {
+    category = "graphic";
+    categoryLabel = ov.kind === "spotlight" ? "Spotlight" : "Callout";
+    previewKind = "callout";
+    summary = "Animated pointer callout & highlight";
+  } else if (
+    /fx\.stinger\s*\(|film_burn|whip_pan|paper_tear|ink_sweep|shutter_wipe|iris_portal|glitch_cut|flash_cut|stinger/.test(
+      codeHay
+    )
+  ) {
+    category = "stinger";
+    categoryLabel = "Stinger";
+    if (/paper_tear/.test(codeHay)) {
+      previewKind = "paper_tear";
+      summary = "Torn-paper animated transition wipe";
+    } else if (/film_burn|light_leak/.test(codeHay)) {
+      previewKind = "light_leak";
+      summary = "Analog film-burn flash transition";
+    } else if (/glitch/.test(codeHay)) {
+      previewKind = "glitch";
+      summary = "Chromatic RGB glitch cut transition";
+    } else {
+      previewKind = "stinger_wipe";
+      summary = "Motion transition bridge between shots";
+    }
+  } else if (
+    /fx\.vfx\s*\(|light_leak|film_gate|particles|atmosphere|bokeh|dust|snow|embers|vignette|grain/.test(
+      codeHay
+    )
+  ) {
+    category = "vfx";
+    categoryLabel = "Atmosphere";
+    if (/viewfinder|rec\b/.test(codeHay)) {
+      previewKind = "viewfinder";
+      summary = "Camera REC viewfinder HUD frame";
+    } else if (/light_leak|warm/.test(codeHay)) {
+      previewKind = "light_leak";
+      summary = "Soft analog light-leak atmosphere wash";
+    } else {
+      previewKind = "particles";
+      summary = "Ambient floating particle & light VFX";
+    }
+  } else if (/fx\.maproute|fx\.tacticalmap|map_route|tactical.?map|roadmap/.test(codeHay)) {
+    category = "map";
+    categoryLabel = "Map";
+    previewKind = "map_route";
+    summary = "Animated route & location map graphic";
+  } else if (
+    /fx\.datachart|fx\.metriccallout|fx\.bentogrid|fx\.pictogramcard|fx\.flowdiagram|fx\.scalecompare|fx\.rotarydial|fx\.timelineribbon|comparison_bars|process_flow|bento_grid/.test(
+      codeHay
+    )
+  ) {
+    category = "data";
+    categoryLabel = "Data";
+    previewKind = /browserwindow|terminalcard|bentogrid|bento_grid|cursor/.test(codeHay)
+      ? "ui_mockup"
+      : "data_chart";
+    summary = "Animated data visualization / metric callout";
+  } else if (
+    /fx\.kinetictitle|fx\.wordpop|fx\.editorialtext|fx\.docheader|fx\.subtitlebar|fx\.chapterpanel|fx\.chaptercard|kinetic_title|chapter_card/.test(
+      codeHay
+    )
+  ) {
+    category = "title";
+    categoryLabel = /chaptercard|chapter_card|chapterpanel/.test(codeHay) ? "Chapter" : "Title";
+    if (/kinetictitle|kinetic_title/.test(codeHay)) {
+      previewKind = "kinetic_intro";
+      summary = "Kinetic masked typography reveal";
+    } else if (/wordpop/.test(codeHay)) {
       previewKind = "word_pop";
       summary = "Dynamic word-by-word highlight caption";
     } else {
       previewKind = "title";
       summary = "Animated editorial title overlay";
     }
-  } else if (/fx\.browserwindow|fx\.terminalcard|fx\.cursor/.test(hay)) {
+  } else if (/fx\.browserwindow|fx\.terminalcard|fx\.cursor|browser_window|terminal_card/.test(codeHay)) {
     category = "graphic";
     categoryLabel = "UI Mockup";
     previewKind = "ui_mockup";
     summary = "Animated macOS app / terminal UI frame";
-  } else if (/fx\.photostack|fx\.photocard/.test(hay)) {
+  } else if (/fx\.photostack|fx\.photocard|photo_stack/.test(codeHay)) {
     category = "graphic";
     categoryLabel = "Collage";
     previewKind = "photo_stack";
     summary = "Animated Polaroid / archival photo frame";
-  } else if (ov.kind === "callout" || ov.kind === "spotlight") {
-    category = "graphic";
-    categoryLabel = ov.kind === "spotlight" ? "Spotlight" : "Callout";
-    previewKind = "callout";
-    summary = "Animated pointer callout & highlight";
   }
 
   const accent = ov.accent_color || inferAccentColor(text || categoryLabel, previewKind);

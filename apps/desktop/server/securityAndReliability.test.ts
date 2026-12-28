@@ -1035,8 +1035,8 @@ describe("Security & Reliability Backend Suite", () => {
         STUDIO_API_PORT: String(isoPort),
         HOME: fakeHome,
         USERPROFILE: fakeHome,
-        // Intentionally exclude ffprobe from PATH; include only fakeBinDir + minimal system dir for /bin/sh
-        PATH: `${fakeBinDir}:/bin`,
+        // Intentionally exclude ffprobe from PATH (do NOT include /bin because Ubuntu usrmerge symlinks /bin -> /usr/bin)
+        PATH: fakeBinDir,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -1334,8 +1334,8 @@ describe("Security & Reliability Backend Suite", () => {
 
       let maxAbs = 0;
       let nonFinite = 0;
-      const sampleCount = Math.min(dataSize / 2, 48000 * 4);
-      for (let i = 0; i < sampleCount; i++) {
+      const totalSamples = Math.floor(dataSize / 2);
+      for (let i = 0; i < totalSamples; i++) {
         const s = buf.readInt16LE(44 + i * 2);
         if (!Number.isFinite(s)) nonFinite += 1;
         const abs = Math.abs(s);

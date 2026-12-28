@@ -244,9 +244,155 @@ async function stopChildServer(child) {
   await exitPromise;
 }
 
+const TINY_PNG_BUFFER = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=",
+  "base64"
+);
+
+function createSineWavBuffer(durationSec = 2.0, sampleRate = 22050, freqHz = 440) {
+  const numSamples = Math.max(1, Math.floor(durationSec * sampleRate));
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16); // PCM chunk size
+  buf.writeUInt16LE(1, 20); // PCM format
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 12000);
+    buf.writeInt16LE(sample, 44 + i * 2);
+  }
+  return buf;
+}
+
+async function deleteProjectQuietly(apiBase, projectDir) {
+  if (!projectDir) return;
+  try {
+    await fetch(`${apiBase}/api/project/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectDir }),
+    });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+async function seedSelfContainedE2eProject(apiBase, name) {
+  const createRes = await fetch(`${apiBase}/api/project/create-blank`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, width: 1280, height: 720, fps: 30 }),
+  });
+  assert.equal(createRes.status, 200, `Expected 200 creating E2E seed project, got ${createRes.status}`);
+  let project = await createRes.json();
+  const projectDir = project.project_dir;
+  assert.ok(projectDir, "Expected project_dir on created seed project");
+
+  const uploadFile = async (fileName, contentType, body) => {
+    const qs = new URLSearchParams({ projectDir, fileName });
+    const res = await fetch(`${apiBase}/api/project/upload-raw?${qs.toString()}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": contentType,
+        "X-OpenVideo-Upload": "1",
+      },
+      body,
+    });
+    assert.equal(res.status, 200, `Expected 200 uploading ${fileName}, got ${res.status}`);
+    const payload = await res.json();
+    assert.ok(payload?.asset?.id, `Expected uploaded asset id for ${fileName}`);
+    if (payload.project) project = payload.project;
+    return payload.asset;
+  };
+
+  const photo1 = await uploadFile("e2e_shot_1.png", "image/png", TINY_PNG_BUFFER);
+  const photo2 = await uploadFile("e2e_shot_2.png", "image/png", TINY_PNG_BUFFER);
+  const audio1 = await uploadFile("e2e_score.wav", "audio/wav", createSineWavBuffer(4.0));
+
+  const mainBranch = project.branches?.[project.active_branch || "main"];
+  assert.ok(mainBranch, "Expected active branch on seed project");
+  mainBranch.video_clips = [
+    {
+      id: "e2e_c1",
+      asset_id: photo1.id,
+      track: 1,
+      timeline_start: 0,
+      duration: 2.0,
+      source_in: 0,
+      motion: { start_scale: 1, end_scale: 1.05, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+      transition_in: "cut",
+      transition_sec: 0,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: 1,
+      label: "Opening Shot",
+      alternatives: [],
+    },
+    {
+      id: "e2e_c2",
+      asset_id: photo2.id,
+      track: 1,
+      timeline_start: 2.0,
+      duration: 2.0,
+      source_in: 0,
+      motion: { start_scale: 1, end_scale: 1.05, start_x: 0.5, start_y: 0.5, end_x: 0.5, end_y: 0.5, easing: "ease_in_out" },
+      transition_in: "crossfade",
+      transition_sec: 0.3,
+      color: { brightness: 0, contrast: 1, saturation: 1 },
+      speed: 1,
+      volume: 1,
+      label: "Second Shot",
+      alternatives: [],
+    },
+  ];
+  mainBranch.audio_clips = [
+    {
+      id: "e2e_a1",
+      asset_id: audio1.id,
+      track: 2,
+      timeline_start: 0,
+      duration: 4.0,
+      source_in: 0,
+      volume: 0.75,
+      fade_in: 0.3,
+      fade_out: 0.5,
+      duck_under_speech: true,
+    },
+  ];
+
+  const saveRes = await fetch(`${apiBase}/api/project/save`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project }),
+  });
+  assert.equal(saveRes.status, 200, `Expected 200 saving E2E seed project, got ${saveRes.status}`);
+  return { projectDir, name };
+}
+
+async function waitForUndoEnabled(page, timeout = 10_000) {
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector('[data-testid="topbar-undo-btn"]');
+      return Boolean(el && !el.hasAttribute("disabled"));
+    },
+    undefined,
+    { timeout }
+  );
+}
+
 async function run() {
   const { studioUrl, apiBase, cleanup } = await ensureStudioRunning();
   const apiPort = new URL(apiBase).port || "4242";
+  const createdProjectDirs = new Set();
 
   try {
     // 1. Verify modular API endpoints, Tauri CORS headers, and security guards directly
@@ -322,6 +468,12 @@ async function run() {
       `✓ API routes, Tauri CORS, CSRF origin 403, cache stats (${cacheStats.totalBytes} B), path-traversal 403, and IPv4/IPv6 SSRF 403 guards verified`
     );
 
+    // Seed a deterministic self-contained 2-clip + A2 audio project so every timeline/drag/menu check
+    // runs reliably even on a clean CI checkout with zero pre-existing user projects (cleaned up in finally).
+    const seedName = `E2E Seed ${Date.now()}`;
+    const seeded = await seedSelfContainedE2eProject(apiBase, seedName);
+    createdProjectDirs.add(seeded.projectDir);
+
     // 2. Launch headless Chromium and test live Studio UI
     const executablePath = findBrowserExecutable();
     const browser = await chromium.launch({
@@ -348,25 +500,19 @@ async function run() {
       await page.waitForSelector('[data-testid="gallery-new-project-tile"]', { timeout: 5_000 });
 
       const galleryCards = page.locator('[data-testid="project-gallery-card"]');
+      const seededCard = page
+        .locator(`[data-testid="project-gallery-card"][data-project-name="${seedName}"]`)
+        .first();
+      await seededCard.waitFor({ state: "visible", timeout: 10_000 });
       const cardCount = await galleryCards.count();
-      let createdInitialBlankProject = false;
-      if (cardCount > 0) {
-        // Prefer the first project card that already has clips so multi-clip E2E checks run too
-        const cardWithClips = galleryCards.filter({ hasText: "clips" }).first();
-        if (await cardWithClips.count()) {
-          await cardWithClips.click();
-        } else {
-          await galleryCards.first().click();
-        }
-      } else {
-        // Clean CI runner with zero existing projects: create a blank project straight from the Gallery
-        createdInitialBlankProject = true;
-        await page.locator('[data-testid="gallery-new-project-tile"]').click();
-      }
+      const seededText = (await seededCard.innerText()) || "";
+      assert.match(seededText, /\b2\s+clips?\b/i, `Expected seeded card to show 2 clips, got: ${seededText}`);
+      await seededCard.click();
+
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
       await page.locator('[data-testid="topbar-projects-btn"]').waitFor({ state: "visible", timeout: 5_000 });
       await page.locator('[data-testid="topbar-project-title"]').waitFor({ state: "visible", timeout: 5_000 });
-      console.log(`✓ Projects Gallery start screen loaded (${cardCount} existing project${cardCount === 1 ? "" : "s"}) and navigated cleanly into Editor`);
+      console.log(`✓ Projects Gallery start screen loaded (${cardCount} project${cardCount === 1 ? "" : "s"}) and opened seeded 2-clip project`);
 
       // Check live dBFS audio meter readout, Cover Frame PNG, Export button label, & non-overlapping transport bar
       const dbText = await page.locator('[data-testid="transport-vu-db"]').textContent();
@@ -411,34 +557,18 @@ async function run() {
       await page.setViewportSize({ width: 1440, height: 900 });
       console.log(`✓ Studio loaded cleanly with 1:1 true canvas aspect ratio, non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
-      // Check TopBar Undo / Redo: press `t` to add animated title (fallback to '+ Text' button on a 0-clip blank timeline)
-      // -> Undo enabled -> click Undo -> Redo enabled -> click Redo
+      // Check TopBar Undo / Redo: press `t` to add animated title -> Undo -> Redo
       const undoBtn = page.locator('[data-testid="topbar-undo-btn"]');
       const redoBtn = page.locator('[data-testid="topbar-redo-btn"]');
       await undoBtn.waitFor({ state: "visible", timeout: 5_000 });
       await redoBtn.waitFor({ state: "visible", timeout: 5_000 });
       await page.keyboard.press("t");
-      const undoEnabledAfterKey = await page
-        .waitForFunction(
-          () => {
-            const el = document.querySelector('[data-testid="topbar-undo-btn"]');
-            return Boolean(el && !el.hasAttribute("disabled"));
-          },
-          undefined,
-          { timeout: 1_200 }
-        )
+      const undoEnabledAfterKey = await waitForUndoEnabled(page, 1_500)
         .then(() => true)
         .catch(() => false);
       if (!undoEnabledAfterKey) {
         await page.locator('[data-testid="add-graphic-menu-btn"]').click();
-        await page.waitForFunction(
-          () => {
-            const el = document.querySelector('[data-testid="topbar-undo-btn"]');
-            return Boolean(el && !el.hasAttribute("disabled"));
-          },
-          undefined,
-          { timeout: 10_000 }
-        );
+        await waitForUndoEnabled(page, 10_000);
       }
       await undoBtn.click();
       await page.waitForFunction(
@@ -450,14 +580,7 @@ async function run() {
         { timeout: 5_000 }
       );
       await redoBtn.click();
-      await page.waitForFunction(
-        () => {
-          const el = document.querySelector('[data-testid="topbar-undo-btn"]');
-          return Boolean(el && !el.hasAttribute("disabled"));
-        },
-        undefined,
-        { timeout: 5_000 }
-      );
+      await waitForUndoEnabled(page, 5_000);
       console.log("✓ TopBar Undo / Redo (add title -> Undo -> Redo) verified");
 
       // Check Export modal: -14 LUFS mastering switch + Export .srt button
@@ -476,13 +599,14 @@ async function run() {
       assert.equal(await loudnormToggle.getAttribute("aria-checked"), "true");
       await page.locator('[data-testid="export-srt-btn"]').waitFor({ state: "visible", timeout: 5_000 });
       await page.keyboard.press("Escape");
-      await page.locator('[data-testid="export-loudnorm-toggle"]').waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
+      await loudnormToggle.waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
         await page.getByRole("button", { name: "Close modal" }).click();
       });
       console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch & Export .srt button verified");
 
       // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit + 2-Step Reset Defaults Guard
-      const settingsBtn = page.locator('[title*="Settings"], [aria-label*="Settings"]').first();
+      const settingsBtn = page.locator('[data-testid="studio-settings-btn"]').first();
+      await settingsBtn.waitFor({ state: "visible", timeout: 5_000 });
       await settingsBtn.click();
       await page.getByRole("button", { name: /Director/i }).click();
       const autoIndex = page.locator('[data-testid="settings-auto-index-uploads"]');
@@ -514,8 +638,9 @@ async function run() {
       await shortcutsModal.waitFor({ state: "visible", timeout: 5_000 });
       const shortcutsText = await shortcutsModal.textContent();
       assert.ok(shortcutsText?.includes("Shuttle"), "Expected J/K/L shuttle shortcut in Shortcuts modal");
+      const vpHeight = page.viewportSize()?.height ?? 900;
       const gotItBox = await shortcutsModal.getByRole("button", { name: "Got it" }).boundingBox();
-      assert.ok(gotItBox && gotItBox.y + gotItBox.height <= 900, "Expected 'Got it' button inside viewport without clipping");
+      assert.ok(gotItBox && gotItBox.y + gotItBox.height <= vpHeight, "Expected 'Got it' button inside viewport without clipping");
 
       // Verify modal focus trap keeps focus inside [role="dialog"] on open and across Tab presses
       await page.waitForFunction(
@@ -557,7 +682,7 @@ async function run() {
         await rippleBtn.click();
       }
 
-      // Check J/K/L variable-speed shuttle playback indicator (L -> 1x, L -> 2x, K -> pause)
+      // Check J/K/L variable-speed shuttle playback indicator (L -> 1x, L -> 2x, K -> pause) + ruler scrub
       await page.keyboard.press("l");
       await page.keyboard.press("l");
       const shuttleBadge = page.locator('[data-testid="shuttle-rate-badge"]');
@@ -565,10 +690,11 @@ async function run() {
       assert.ok((await shuttleBadge.textContent())?.includes("2×"), "Expected 2× shuttle badge on double L");
       await page.keyboard.press("k");
       await shuttleBadge.waitFor({ state: "hidden", timeout: 5_000 });
-      // If we opened a pre-existing user project, undo the test title so the project stays untouched
-      if (!createdInitialBlankProject && (await undoBtn.isEnabled())) {
-        await undoBtn.click();
-      }
+
+      const ruler = page.locator('[data-testid="timeline-ruler"]');
+      const rulerBox = await ruler.boundingBox();
+      assert.ok(rulerBox && rulerBox.width > 100, "Expected visible timeline ruler");
+      await page.mouse.click(rulerBox.x + Math.min(120, rulerBox.width * 0.4), rulerBox.y + rulerBox.height / 2);
 
       // Check Cmd/Ctrl+K focuses the Video Agent chat composer, then blur cleanly
       const cmdKShortcut = process.platform === "darwin" ? "Meta+k" : "Control+k";
@@ -585,28 +711,65 @@ async function run() {
         const active = document.activeElement;
         if (active && typeof active.blur === "function") active.blur();
       });
-      console.log("✓ Shortcuts modal focus trap & key isolation, Ripple toggle, J/K/L shuttle (2×), and Cmd/Ctrl+K composer focus verified");
+      console.log("✓ Shortcuts modal focus trap & key isolation, Ripple toggle, J/K/L shuttle (2×), ruler seek & Cmd/Ctrl+K verified");
 
-      // Check Timeline Shift+Click multi-clip selection & Batch Clip Bar (when >= 2 clips exist)
+      // Check Timeline Shift+Click multi-clip selection, right-click menus, A2 containment, and internal drag overlay guard
       const v1Clips = page.locator(".clip-block.v1-filmstrip");
+      await v1Clips.nth(1).waitFor({ state: "visible", timeout: 10_000 });
       const clipCount = await v1Clips.count();
-      if (clipCount >= 2) {
-        await v1Clips.nth(0).click();
-        await v1Clips.nth(1).click({ modifiers: ["Shift"] });
-        const batchBar = page.locator('[data-testid="batch-clip-inspector-bar"]');
-        await batchBar.waitFor({ state: "visible", timeout: 5_000 });
-        const barText = await batchBar.textContent();
-        assert.ok(barText?.includes("2 clips selected"), `Unexpected batch bar text: ${barText}`);
-        await page.keyboard.press("Escape");
-        await batchBar.waitFor({ state: "hidden", timeout: 5_000 });
-        console.log(`✓ Timeline Shift+Click multi-clip selection + Escape clear verified (${clipCount} V1 clips)`);
-      } else {
-        console.log(`ℹ Skipped Shift+Click multi-select check (project has ${clipCount} V1 clip)`);
-      }
+      assert.ok(clipCount >= 2, `Expected >= 2 V1 clips in seeded project, got ${clipCount}`);
 
-      // Verify A2 soundtrack badges never overflow their parent clip bounds
+      // Regression guard: dragging a track clip or internal asset must NEVER flash native-drop-overlay at any point!
+      await page.evaluate(() => {
+        window.__e2eSawNativeDropOverlay = false;
+        const obs = new MutationObserver(() => {
+          if (document.querySelector('[data-testid="native-drop-overlay"]')) {
+            window.__e2eSawNativeDropOverlay = true;
+          }
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+        window.__e2eDropObserver = obs;
+      });
+      await v1Clips.nth(0).dragTo(v1Clips.nth(1));
+
+      // Also simulate HTML5 dragenter/dragover/dragleave with internal OpenVideo MIME types (no OS Files)
+      await page.evaluate(() => {
+        for (const mime of ["application/x-openvideo-asset", "application/x-cutgraph-clip"]) {
+          const dt = new DataTransfer();
+          dt.setData(mime, "e2e_c1");
+          window.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+          window.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+          window.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, dataTransfer: dt }));
+          window.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }
+      });
+      const sawNativeDropOverlay = await page.evaluate(() => {
+        window.__e2eDropObserver?.disconnect();
+        return Boolean(window.__e2eSawNativeDropOverlay || document.querySelector('[data-testid="native-drop-overlay"]'));
+      });
+      assert.equal(
+        sawNativeDropOverlay,
+        false,
+        "Dragging an internal timeline clip or asset must NEVER show native-drop-overlay"
+      );
+      console.log("✓ Internal timeline/asset drag regression guard (0 native-drop-overlay popups) verified");
+
+      // Shift+Click multi-clip selection & Batch Clip Bar
+      await v1Clips.nth(0).click();
+      await v1Clips.nth(1).click({ modifiers: ["Shift"] });
+      const batchBar = page.locator('[data-testid="batch-clip-inspector-bar"]');
+      await batchBar.waitFor({ state: "visible", timeout: 5_000 });
+      const barText = await batchBar.textContent();
+      assert.ok(barText?.includes("2 clips selected"), `Unexpected batch bar text: ${barText}`);
+      await page.keyboard.press("Escape");
+      await batchBar.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log(`✓ Timeline Shift+Click multi-clip selection + Escape clear verified (${clipCount} V1 clips)`);
+
+      // Verify A2 soundtrack badges never overflow their parent clip bounds & right-click context menu works
       const a2Clips = page.locator(".a2-waveform-clip");
+      await a2Clips.first().waitFor({ state: "visible", timeout: 10_000 });
       const a2Count = await a2Clips.count();
+      assert.ok(a2Count >= 1, `Expected >= 1 A2 audio clip in seeded project, got ${a2Count}`);
       for (let i = 0; i < a2Count; i++) {
         const clipBox = await a2Clips.nth(i).boundingBox();
         const badgeBox = await a2Clips.nth(i).locator(".a2-track-badge").boundingBox();
@@ -617,31 +780,26 @@ async function run() {
           );
         }
       }
-      if (a2Count > 0) {
-        console.log(`✓ A2 soundtrack badge containment verified (${a2Count} clip${a2Count === 1 ? "" : "s"})`);
-        // Verify right-clicking the A2 soundtrack bar opens the context menu cleanly (including over volume handle)
-        await a2Clips.first().click({ button: "right" });
-        const a2Ctx = page.locator('[data-testid="timeline-context-menu"]');
-        await a2Ctx.waitFor({ state: "visible", timeout: 5_000 });
-        const a2CtxText = await a2Ctx.textContent();
-        assert.ok(a2CtxText?.includes("Remove") || a2CtxText?.includes("Delete"), `Expected Delete/Remove in A2 context menu, got: ${a2CtxText}`);
-        await page.keyboard.press("Escape");
-        await a2Ctx.waitFor({ state: "hidden", timeout: 5_000 });
-        console.log("✓ A2 soundtrack right-click context menu verified");
-      }
+      await a2Clips.first().click({ button: "right" });
+      const a2Ctx = page.locator('[data-testid="timeline-context-menu"]');
+      await a2Ctx.waitFor({ state: "visible", timeout: 5_000 });
+      const a2CtxText = await a2Ctx.textContent();
+      assert.ok(a2CtxText?.includes("Remove") || a2CtxText?.includes("Delete"), `Expected Delete/Remove in A2 context menu, got: ${a2CtxText}`);
+      await page.keyboard.press("Escape");
+      await a2Ctx.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log(`✓ A2 soundtrack badge containment (${a2Count} clip${a2Count === 1 ? "" : "s"}) & right-click context menu verified`);
 
-      if (clipCount >= 1) {
-        await v1Clips.first().click({ button: "right" });
-        const v1Ctx = page.locator('[data-testid="timeline-context-menu"]');
-        await v1Ctx.waitFor({ state: "visible", timeout: 5_000 });
-        const v1CtxText = await v1Ctx.textContent();
-        assert.ok(v1CtxText?.includes("Delete Clip"), `Expected Delete Clip in V1 context menu, got: ${v1CtxText}`);
-        await page.keyboard.press("Escape");
-        await v1Ctx.waitFor({ state: "hidden", timeout: 5_000 });
-        console.log("✓ V1 clip right-click context menu verified");
-      }
+      // V1 clip right-click context menu
+      await v1Clips.first().click({ button: "right" });
+      const v1Ctx = page.locator('[data-testid="timeline-context-menu"]');
+      await v1Ctx.waitFor({ state: "visible", timeout: 5_000 });
+      const v1CtxText = await v1Ctx.textContent();
+      assert.ok(v1CtxText?.includes("Delete Clip"), `Expected Delete Clip in V1 context menu, got: ${v1CtxText}`);
+      await page.keyboard.press("Escape");
+      await v1Ctx.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log("✓ V1 clip right-click context menu verified");
 
-      // Verify '< Projects' back button returns smoothly to the Projects Gallery
+      // Verify '< Projects' back button returns smoothly to the Projects Gallery (named project has no untitled modal)
       await page.locator('[data-testid="topbar-projects-btn"]').click();
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
       console.log("✓ TopBar '< Projects' navigation back to Projects Gallery verified");
@@ -679,37 +837,48 @@ async function run() {
       );
       console.log("✓ Untouched empty project auto-discarded on '< Projects' verified");
 
-      // Non-empty throwaway project (with a Title overlay) -> untitled exit confirmation -> persists with rendered poster -> Delete dialog (Cancel then Confirm)
+      // Non-empty untitled project -> UntitledExitModal validation (empty/default disabled, Cancel, Rename & Exit) -> Delete dialog (Cancel then Confirm)
+      const renamedProjectTitle = `E2E Renamed ${Date.now()}`;
       await page.locator('[data-testid="gallery-new-project-tile"]').click();
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
       await page.keyboard.press("t");
-      await page.waitForTimeout(300);
+      await waitForUndoEnabled(page, 5_000);
       await page.locator('[data-testid="topbar-projects-btn"]').click();
       const untitledExitDialog = page.locator('[data-testid="untitled-exit-dialog"]');
       await untitledExitDialog.waitFor({ state: "visible", timeout: 5_000 });
+
+      const renameInput = page.locator('[data-testid="untitled-exit-name-input"]');
+      const renameSubmitBtn = page.locator('[data-testid="untitled-exit-rename-btn"]');
+      await renameInput.fill("");
+      assert.equal(await renameSubmitBtn.isDisabled(), true, "Rename & Exit must stay disabled when name is empty");
+      await renameInput.fill("Untitled");
+      assert.equal(await renameSubmitBtn.isDisabled(), true, "Rename & Exit must stay disabled for generic 'Untitled'");
+
       await page.locator('[data-testid="untitled-exit-cancel-btn"]').click();
       await untitledExitDialog.waitFor({ state: "hidden", timeout: 5_000 });
+
       await page.locator('[data-testid="topbar-projects-btn"]').click();
       await untitledExitDialog.waitFor({ state: "visible", timeout: 5_000 });
-      await page.locator('[data-testid="untitled-exit-keep-btn"]').click();
+      await renameInput.fill(renamedProjectTitle);
+      assert.equal(await renameSubmitBtn.isDisabled(), false, "Rename & Exit must enable for custom project name");
+      await renameSubmitBtn.click();
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
-      console.log("✓ Untitled project exit confirmation (Cancel + Leave as Untitled) verified");
       await page.waitForFunction(
         (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
         countBeforeGalleryTest + 1,
         { timeout: 10_000 }
       );
 
-      const throwawayCard = page
-        .locator('[data-testid="project-gallery-card"].is-recent-active[data-project-name="Untitled Cut"]')
+      const renamedCard = page
+        .locator(`[data-testid="project-gallery-card"][data-project-name="${renamedProjectTitle}"]`)
         .first();
-      await throwawayCard.waitFor({ state: "visible", timeout: 5_000 });
-      await throwawayCard.locator(".pg-poster-img").waitFor({ state: "visible", timeout: 10_000 });
+      await renamedCard.waitFor({ state: "visible", timeout: 5_000 });
+      await renamedCard.locator(".pg-poster-img").waitFor({ state: "visible", timeout: 10_000 });
 
       const deleteDialog = page.locator('[data-testid="pg-delete-dialog"]');
       // First attempt: open menu -> Delete -> verify role="alertdialog" -> Cancel keeps card intact
-      await throwawayCard.locator(".pg-card-more-btn").click();
-      await throwawayCard.getByRole("menuitem", { name: "Delete" }).click();
+      await renamedCard.locator(".pg-card-more-btn").click();
+      await renamedCard.getByRole("menuitem", { name: "Delete" }).click();
       await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
       assert.equal(
         await deleteDialog.getAttribute("role"),
@@ -721,12 +890,12 @@ async function run() {
       assert.equal(
         await galleryCards.count(),
         countBeforeGalleryTest + 1,
-        "Expected Cancel to keep newly created project card intact"
+        "Expected Cancel to keep renamed project card intact"
       );
 
-      // Second attempt: reopen menu -> Delete -> Confirm permanently deletes throwaway project
-      await throwawayCard.locator(".pg-card-more-btn").click();
-      await throwawayCard.getByRole("menuitem", { name: "Delete" }).click();
+      // Second attempt: reopen menu -> Delete -> Confirm permanently deletes renamed project
+      await renamedCard.locator(".pg-card-more-btn").click();
+      await renamedCard.getByRole("menuitem", { name: "Delete" }).click();
       await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
       await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
       await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
@@ -735,35 +904,50 @@ async function run() {
         countBeforeGalleryTest,
         { timeout: 10_000 }
       );
+      console.log("✓ UntitledExitModal (disabled guard + Cancel + Rename & Exit) & Delete dialog (Cancel -> Confirm) verified");
 
-      // On clean runners that started with 0 projects, also delete the initial blank project so zero test artifacts remain
-      if (createdInitialBlankProject) {
-        const initialBlankCard = page
-          .locator('[data-testid="project-gallery-card"][data-project-name="Untitled Cut"]')
-          .first();
-        if (await initialBlankCard.count()) {
-          await initialBlankCard.locator(".pg-card-more-btn").click();
-          await initialBlankCard.getByRole("menuitem", { name: "Delete" }).click();
-          await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
-          await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
-          await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
-          await page.waitForFunction(
-            () => document.querySelectorAll('[data-testid="project-gallery-card"]').length === 0,
-            undefined,
-            { timeout: 10_000 }
-          );
-        }
-      }
-      console.log("✓ Throwaway project create & Delete confirmation dialog (Cancel -> Confirm cleanup) verified");
+      // Also verify 'Leave as Untitled' path persists with poster and deletes cleanly
+      await page.locator('[data-testid="gallery-new-project-tile"]').click();
+      await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
+      await page.keyboard.press("t");
+      await waitForUndoEnabled(page, 5_000);
+      await page.locator('[data-testid="topbar-projects-btn"]').click();
+      await untitledExitDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="untitled-exit-keep-btn"]').click();
+      await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest + 1,
+        { timeout: 10_000 }
+      );
+      const untitledCard = page
+        .locator('[data-testid="project-gallery-card"].is-recent-active[data-project-name="Untitled Cut"]')
+        .first();
+      await untitledCard.waitFor({ state: "visible", timeout: 5_000 });
+      await untitledCard.locator(".pg-card-more-btn").click();
+      await untitledCard.getByRole("menuitem", { name: "Delete" }).click();
+      await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
+      await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest,
+        { timeout: 10_000 }
+      );
+      console.log("✓ UntitledExitModal 'Leave as Untitled' persistence & cleanup verified");
 
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
-      assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")} | HTTP>=400: ${failedRequests.join("; ")}`);
-      console.log("✓ 0 console errors & 0 uncaught page errors");
+      assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")}`);
+      assert.equal(failedRequests.length, 0, `Unexpected HTTP >= 400 responses: ${failedRequests.join("; ")}`);
+      console.log("✓ 0 console errors, 0 uncaught page errors & 0 HTTP >= 400 responses");
       console.log("\nALL E2E CHECKS PASSED!");
     } finally {
       await browser.close();
     }
   } finally {
+    for (const dir of createdProjectDirs) {
+      await deleteProjectQuietly(apiBase, dir);
+    }
     if (cleanup) {
       await cleanup();
     }

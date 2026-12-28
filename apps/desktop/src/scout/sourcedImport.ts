@@ -140,10 +140,19 @@ export async function importCandidatesWithQc(
       continue;
     }
 
+    if (ctx.signal.aborted || ctx.isStale()) {
+      await ctx.discardAsset(asset.id).catch(() => {});
+      break;
+    }
+
     let qc: SourcedQualityCheck | null = null;
     if (ctx.aiConnected && (asset.kind === "video" || asset.kind === "photo")) {
       ctx.progress.step(`[${tag}] Checking "${cand.title.slice(0, 26)}" for quality & subject match...`);
       qc = await runVisualQc(ctx, asset, opts.role);
+      if (ctx.signal.aborted || ctx.isStale()) {
+        await ctx.discardAsset(asset.id).catch(() => {});
+        break;
+      }
       const reject =
         opts.policy === "strict"
           ? !qc.passed && (hasNext || isSourcedQcHardFail(qc))

@@ -157,13 +157,14 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   if (openaiModel) extraHeaders["openai-model"] = openaiModel;
   if (xModel) extraHeaders["x-model"] = xModel;
 
-  // Pass through Server-Sent Events (SSE) incrementally for live agent streaming
-  if (upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body) {
-    if (isPassiveProbe && !upstream.ok) {
+  if (isPassiveProbe && !upstream.ok) {
     sendJson(res, 200, { data: [], reachable: false, upstreamStatus: upstream.status }, req);
     return true;
   }
-  res.writeHead(upstream.status, {
+
+  // Pass through Server-Sent Events (SSE) incrementally for live agent streaming
+  if (upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body) {
+    res.writeHead(upstream.status, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       "Connection": "keep-alive",

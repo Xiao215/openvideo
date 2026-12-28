@@ -674,4 +674,142 @@ mod tests {
         assert_eq!(proj.active_branch, "shorts-9x16");
         assert!(proj.pending_diff.is_none());
     }
+
+    #[test]
+    fn diff_and_materialize_cover_overlays_audio_markers_and_commit_error_paths() {
+        use crate::schema::{AudioClip, OverlayAnimation, OverlayClip, OverlayKind, TimelineMarker};
+
+        let mut base = Timeline::new("main", 1920, 1080, 30);
+        base.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "v1".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 4.0,
+            ..VideoClip::default()
+        });
+        base.overlays.push(OverlayClip {
+            id: "ov1".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.0,
+            duration: 2.0,
+            text: "Old".into(),
+            subtext: None,
+            x: 0.5,
+            y: 0.5,
+            font_size: 44,
+            color: "#FFFFFF".into(),
+            bg_color: "transparent".into(),
+            animation: OverlayAnimation::Fade,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        base.audio_clips.push(AudioClip {
+            id: "au1".into(),
+            asset_id: "bgm1".into(),
+            track: 2,
+            timeline_start: 0.0,
+            duration: 8.0,
+            source_in: 0.0,
+            volume: 0.8,
+            fade_in: 0.5,
+            fade_out: 0.8,
+            duck_under_speech: true,
+            volume_keyframes: None,
+        });
+
+        // Identical timelines yield empty hunks
+        let empty = compute_timeline_diff("d0", "No-op", &base, &base);
+        assert!(empty.hunks.is_empty());
+
+        let mut proposed = base.clone();
+        proposed.overlays[0].text = "Updated".into();
+        proposed.overlays.push(OverlayClip {
+            id: "ov2".into(),
+            kind: OverlayKind::LowerThird,
+            timeline_start: 2.0,
+            duration: 2.0,
+            text: "Speaker".into(),
+            subtext: None,
+            x: 0.2,
+            y: 0.8,
+            font_size: 32,
+            color: "#FFFFFF".into(),
+            bg_color: "rgba(0,0,0,0.6)".into(),
+            animation: OverlayAnimation::SlideUp,
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+        });
+        proposed.audio_clips.clear();
+        proposed.audio_clips.push(AudioClip {
+            id: "au2".into(),
+            asset_id: "vo1".into(),
+            track: 1,
+            timeline_start: 0.5,
+            duration: 3.5,
+            source_in: 0.0,
+            volume: 1.0,
+            fade_in: 0.1,
+            fade_out: 0.1,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+        proposed.voice_enhance = true;
+        proposed.sound_fx = true;
+        proposed.markers.push(TimelineMarker {
+            id: "m1".into(),
+            time: 2.0,
+            label: "Beat".into(),
+            kind: "beat".into(),
+        });
+
+        let mut diff = compute_timeline_diff("d1", "Full edit", &base, &proposed);
+        assert!(diff.hunks.iter().any(|h| h.kind == DiffHunkKind::AddOverlay));
+        assert!(diff.hunks.iter().any(|h| h.kind == DiffHunkKind::RemoveAudio));
+        assert!(diff.hunks.iter().any(|h| h.kind == DiffHunkKind::ModifyAudio));
+        assert!(diff.hunks.iter().any(|h| h.kind == DiffHunkKind::ModifyStyle));
+
+        // Rejecting all hunks reproduces base cleanly
+        let mut rejected = diff.clone();
+        for h in &mut rejected.hunks {
+            h.status = DiffHunkStatus::Rejected;
+        }
+        let mat_rej = materialize_diff(&base, &rejected, true);
+        assert_eq!(mat_rej.overlays.len(), 1);
+        assert_eq!(mat_rej.overlays[0].text, "Old");
+        assert_eq!(mat_rej.audio_clips[0].id, "au1");
+        assert!(!mat_rej.voice_enhance);
+
+        // Accepting all hunks reproduces proposed
+        for h in &mut diff.hunks {
+            h.status = DiffHunkStatus::Accepted;
+        }
+        let mat_acc = materialize_diff(&base, &diff, false);
+        assert_eq!(mat_acc.overlays.len(), 2);
+        assert_eq!(mat_acc.overlays[0].text, "Updated");
+        assert_eq!(mat_acc.audio_clips.len(), 1);
+        assert_eq!(mat_acc.audio_clips[0].id, "au2");
+        assert!(mat_acc.voice_enhance);
+        assert!(mat_acc.sound_fx);
+        assert_eq!(mat_acc.markers.len(), 1);
+
+        // commit_pending_diff errors cleanly when pending_diff is None
+        let mut proj = Project::new("DiffErr", "/r", "/p");
+        assert!(commit_pending_diff(&mut proj).is_err());
+
+        // All-rejected diff commits 0 accepted hunks and clears pending_diff
+        proj.branches.insert("main".into(), base);
+        proj.pending_diff = Some(rejected);
+        assert_eq!(commit_pending_diff(&mut proj).unwrap(), 0);
+        assert!(proj.pending_diff.is_none());
+    }
 }
+

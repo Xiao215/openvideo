@@ -1,3 +1,4 @@
+import { validateCustomCanvasSandbox } from "./canvasSandbox";
 import {
   computeTimelineDiff,
   materializeDiff,
@@ -109,15 +110,30 @@ export function needsVisualDailiesIndex(a: MediaAsset): boolean {
 export function detectRepeatedTakeGroups(assets: MediaAsset[]): Map<string, string> {
   const result = new Map<string, string>();
   const tokenize = (text: string): Set<string> => {
-    const clean = text
+    const tokens = new Set<string>();
+    const rawWords = text
       .toLowerCase()
       .replace(/[^\p{L}\p{N}\s]+/gu, " ")
       .split(/\s+/)
-      .filter((w) => w.length >= 2);
-    return new Set(clean);
+      .filter(Boolean);
+    for (const w of rawWords) {
+      if (/[\u4e00-\u9fff\u3040-\u30ff]/.test(w)) {
+        const chars = Array.from(w);
+        if (chars.length === 2) {
+          tokens.add(w);
+        } else if (chars.length > 2) {
+          for (let i = 0; i < chars.length - 1; i++) {
+            tokens.add(`${chars[i]}${chars[i + 1]}`);
+          }
+        }
+      } else if (w.length >= 2) {
+        tokens.add(w);
+      }
+    }
+    return tokens;
   };
   const spoken = assets
-    .filter((a) => (a.kind === "video" || a.kind === "audio") && (a.signals.transcript ?? "").trim().length >= 20)
+    .filter((a) => (a.kind === "video" || a.kind === "audio") && (a.signals.transcript ?? "").trim().length >= 12)
     .map((a) => ({ id: a.id, tokens: tokenize(a.signals.transcript!) }))
     .filter((x) => x.tokens.size >= 4);
 
@@ -1860,18 +1876,24 @@ export function sanitizeProposedTimeline(
     raw.overlays === undefined
       ? base.overlays
       : raw.overlays
-          .filter(
-            (o) =>
-              o &&
-              (o.kind === "spotlight" ||
-                o.kind === "stinger_wipe" ||
-                o.kind === "viewfinder" ||
-                o.kind === "kinetic_intro" ||
-                o.kind === "chapter_bumper" ||
-                o.kind === "route_progress" ||
-                (o.kind === "custom_canvas" && typeof o.render_code === "string" && o.render_code.trim().length > 10) ||
-                (typeof o.text === "string" && o.text.trim().length > 0))
-          )
+          .filter((o) => {
+            if (!o) return false;
+            const hasCode = typeof o.render_code === "string" && o.render_code.trim().length > 10;
+            if (hasCode) {
+              const check = validateCustomCanvasSandbox(o.render_code!.slice(0, 20000));
+              if (!check.ok) return false;
+            }
+            return (
+              o.kind === "spotlight" ||
+              o.kind === "stinger_wipe" ||
+              o.kind === "viewfinder" ||
+              o.kind === "kinetic_intro" ||
+              o.kind === "chapter_bumper" ||
+              o.kind === "route_progress" ||
+              (o.kind === "custom_canvas" && hasCode) ||
+              (typeof o.text === "string" && o.text.trim().length > 0)
+            );
+          })
           .map((o, i) => {
             const rawObj = o as Record<string, unknown>;
             const hasCode =

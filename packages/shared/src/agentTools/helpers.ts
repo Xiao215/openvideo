@@ -454,7 +454,7 @@ export function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): Lint
       });
     }
     const asset = assetById(assets, c.asset_id);
-    if (asset?.signals.culled) {
+    if (!c.is_adjustment_layer && asset?.signals.culled) {
       issues.push({
         code: "CULLED_ASSET_USED",
         severity: "warning",
@@ -515,6 +515,33 @@ export function runLocalFallbackLinter(tl: Timeline, assets: MediaAsset[]): Lint
           code: "CONSECUTIVE_DUPLICATE_SCENE",
           severity: "warning",
           message: `Clips ${prev.id} and ${c.id} share scene_group #${asset.signals.scene_group} consecutively.`,
+          time: c.timeline_start,
+          clip_id: c.id,
+          auto_fixable: false,
+        });
+      }
+    }
+  }
+
+  // Validate V2+ upper-track clips for missing/culled assets (matching Rust lint_timeline parity)
+  for (const c of tl.video_clips) {
+    if (c.track < 2 || c.is_adjustment_layer) continue;
+    if (!assetIds.has(c.asset_id)) {
+      issues.push({
+        code: "MISSING_ASSET",
+        severity: "error",
+        message: `V${c.track} clip ${c.id} references missing asset ${c.asset_id}.`,
+        time: c.timeline_start,
+        clip_id: c.id,
+        auto_fixable: false,
+      });
+    } else {
+      const asset = assetById(assets, c.asset_id);
+      if (asset?.signals.culled) {
+        issues.push({
+          code: "CULLED_ASSET_USED",
+          severity: "warning",
+          message: `V${c.track} clip ${c.id} uses a culled low-quality asset (${c.asset_id}).`,
           time: c.timeline_start,
           clip_id: c.id,
           auto_fixable: false,
@@ -708,17 +735,20 @@ export function buildClipFromInput(
     : existing?.asset_id;
   if (!isAdjustment && (!assetId || !validVisual.has(assetId))) return null;
 
+  const rawTrack = coerceFiniteNum(raw.track);
   const track =
-    raw.track !== undefined
-      ? clamp(Math.round(Number(raw.track) || 1), 1, 8)
+    rawTrack !== undefined
+      ? clamp(Math.round(rawTrack), 1, 8)
       : existing?.track ?? (isAdjustment ? 3 : 1);
   const isUpper = track >= 2;
+  const rawStart = coerceFiniteNum(raw.timeline_start);
   const timelineStart = Math.max(
     0,
-    round2(Number(raw.timeline_start ?? existing?.timeline_start ?? 0) || 0)
+    round2(rawStart ?? existing?.timeline_start ?? 0)
   );
+  const rawDur = coerceFiniteNum(raw.duration);
   const duration = clamp(
-    round2(Number(raw.duration ?? existing?.duration ?? 3.0) || 3.0),
+    round2(rawDur ?? existing?.duration ?? 3.0),
     0.5,
     60
   );
@@ -726,9 +756,10 @@ export function buildClipFromInput(
     raw.transition_in !== undefined
       ? sanitizeTransition(raw.transition_in)
       : existing?.transition_in ?? "cut";
+  const rawTransSec = coerceFiniteNum(raw.transition_sec);
   const transSec =
-    raw.transition_sec !== undefined
-      ? clamp(Number(raw.transition_sec) || 0, 0, 1.0)
+    rawTransSec !== undefined
+      ? clamp(rawTransSec, 0, 1.0)
       : raw.transition_in !== undefined
       ? transKind === "cut"
         ? 0
@@ -741,24 +772,32 @@ export function buildClipFromInput(
   const cropObj =
     raw.crop && typeof raw.crop === "object"
       ? ({
-          top: clamp(Number((raw.crop as Partial<ClipCrop>).top ?? 0) || 0, 0, 0.45),
-          right: clamp(Number((raw.crop as Partial<ClipCrop>).right ?? 0) || 0, 0, 0.45),
-          bottom: clamp(Number((raw.crop as Partial<ClipCrop>).bottom ?? 0) || 0, 0, 0.45),
-          left: clamp(Number((raw.crop as Partial<ClipCrop>).left ?? 0) || 0, 0, 0.45),
+          top: clamp(coerceFiniteNum((raw.crop as Partial<ClipCrop>).top) ?? 0, 0, 0.45),
+          right: clamp(coerceFiniteNum((raw.crop as Partial<ClipCrop>).right) ?? 0, 0, 0.45),
+          bottom: clamp(coerceFiniteNum((raw.crop as Partial<ClipCrop>).bottom) ?? 0, 0, 0.45),
+          left: clamp(coerceFiniteNum((raw.crop as Partial<ClipCrop>).left) ?? 0, 0, 0.45),
         } satisfies ClipCrop)
       : existing?.crop;
 
+  const rawMaskRadius =
+    raw.mask && typeof raw.mask === "object"
+      ? coerceFiniteNum((raw.mask as Partial<ClipMask>).radius)
+      : undefined;
+  const rawMaskFeather =
+    raw.mask && typeof raw.mask === "object"
+      ? coerceFiniteNum((raw.mask as Partial<ClipMask>).feather)
+      : undefined;
   const maskObj =
     raw.mask && typeof raw.mask === "object"
       ? ({
           shape: sanitizeMaskShape((raw.mask as Partial<ClipMask>).shape),
           radius:
-            (raw.mask as Partial<ClipMask>).radius !== undefined
-              ? clamp(Number((raw.mask as Partial<ClipMask>).radius) || 28, 0, 200)
+            rawMaskRadius !== undefined
+              ? clamp(rawMaskRadius, 0, 200)
               : existing?.mask?.radius,
           feather:
-            (raw.mask as Partial<ClipMask>).feather !== undefined
-              ? clamp(Number((raw.mask as Partial<ClipMask>).feather) || 0, 0, 1)
+            rawMaskFeather !== undefined
+              ? clamp(rawMaskFeather, 0, 1)
               : existing?.mask?.feather,
         } satisfies ClipMask)
       : existing?.mask;
@@ -766,23 +805,48 @@ export function buildClipFromInput(
   const chromaObj =
     raw.chroma_key && typeof raw.chroma_key === "object"
       ? ({
-          enabled: Boolean((raw.chroma_key as Partial<ChromaKeySpec>).enabled),
+          enabled:
+            coerceBool((raw.chroma_key as Partial<ChromaKeySpec>).enabled) ??
+            existing?.chroma_key?.enabled ??
+            false,
           color_hex:
             typeof (raw.chroma_key as Partial<ChromaKeySpec>).color_hex === "string"
               ? (raw.chroma_key as Partial<ChromaKeySpec>).color_hex!
               : existing?.chroma_key?.color_hex ?? "#00b140",
           similarity: clamp(
-            Number((raw.chroma_key as Partial<ChromaKeySpec>).similarity ?? existing?.chroma_key?.similarity ?? 0.22),
+            coerceFiniteNum((raw.chroma_key as Partial<ChromaKeySpec>).similarity) ??
+              existing?.chroma_key?.similarity ??
+              0.22,
             0.02,
             0.6
           ),
           blend: clamp(
-            Number((raw.chroma_key as Partial<ChromaKeySpec>).blend ?? existing?.chroma_key?.blend ?? 0.08),
+            coerceFiniteNum((raw.chroma_key as Partial<ChromaKeySpec>).blend) ??
+              existing?.chroma_key?.blend ??
+              0.08,
             0,
             0.4
           ),
         } satisfies ChromaKeySpec)
       : existing?.chroma_key;
+
+  const defaultVolume = (): number => {
+    if (existing) return clamp(existing.volume, 0, 1.5);
+    const asset = assets && assetId ? assetById(assets, assetId) : undefined;
+    if (asset?.kind === "video" && !hasDetectedSpeech(asset)) {
+      if (isSourcedBrollAsset(asset) || hasActiveAudioTrack) return 0;
+    }
+    return 0.85;
+  };
+  const rawVol = coerceFiniteNum(raw.volume);
+  const rawSpeed = coerceFiniteNum(raw.speed);
+  const rawSourceIn = coerceFiniteNum(raw.source_in);
+  const rawBlur = coerceFiniteNum(raw.blur);
+  const rawCameraShake = coerceFiniteNum(raw.camera_shake);
+  const rawRgbGlitch = coerceFiniteNum(raw.rgb_glitch);
+  const rawJCut = coerceFiniteNum(raw.j_cut_sec);
+  const rawOpacity = coerceFiniteNum(raw.opacity);
+  const rawRotation = coerceFiniteNum(raw.rotation_deg);
 
   return {
     id,
@@ -790,7 +854,7 @@ export function buildClipFromInput(
     track,
     timeline_start: timelineStart,
     duration,
-    source_in: Math.max(0, round2(Number(raw.source_in ?? existing?.source_in ?? 0) || 0)),
+    source_in: Math.max(0, round2(rawSourceIn ?? existing?.source_in ?? 0)),
     motion:
       raw.motion !== undefined
         ? resolveMotionInput(raw.motion, existing?.motion, isUpper)
@@ -798,14 +862,14 @@ export function buildClipFromInput(
     transition_in: transKind,
     transition_sec: transSec,
     color: {
-      brightness: clamp(Number(colorObj.brightness ?? baseColor.brightness), -0.35, 0.35),
-      contrast: clamp(Number(colorObj.contrast ?? baseColor.contrast), 0.65, 1.45),
-      saturation: clamp(Number(colorObj.saturation ?? baseColor.saturation), 0.0, 1.8),
-      temperature: clamp(Number(colorObj.temperature ?? baseColor.temperature ?? 0), -1, 1),
-      tint: clamp(Number(colorObj.tint ?? baseColor.tint ?? 0), -1, 1),
-      exposure: clamp(Number(colorObj.exposure ?? baseColor.exposure ?? 0), -1, 1),
-      highlights: clamp(Number(colorObj.highlights ?? baseColor.highlights ?? 0), -1, 1),
-      shadows: clamp(Number(colorObj.shadows ?? baseColor.shadows ?? 0), -1, 1),
+      brightness: clamp(coerceFiniteNum(colorObj.brightness) ?? baseColor.brightness, -0.35, 0.35),
+      contrast: clamp(coerceFiniteNum(colorObj.contrast) ?? baseColor.contrast, 0.65, 1.45),
+      saturation: clamp(coerceFiniteNum(colorObj.saturation) ?? baseColor.saturation, 0.0, 1.8),
+      temperature: clamp(coerceFiniteNum(colorObj.temperature) ?? baseColor.temperature ?? 0, -1, 1),
+      tint: clamp(coerceFiniteNum(colorObj.tint) ?? baseColor.tint ?? 0, -1, 1),
+      exposure: clamp(coerceFiniteNum(colorObj.exposure) ?? baseColor.exposure ?? 0, -1, 1),
+      highlights: clamp(coerceFiniteNum(colorObj.highlights) ?? baseColor.highlights ?? 0, -1, 1),
+      shadows: clamp(coerceFiniteNum(colorObj.shadows) ?? baseColor.shadows ?? 0, -1, 1),
       lut_preset:
         colorObj.lut_preset !== undefined
           ? sanitizeLutPreset(colorObj.lut_preset)
@@ -817,49 +881,38 @@ export function buildClipFromInput(
             : null
           : baseColor.lut_path ?? null,
     },
-    speed: clamp(Number(raw.speed ?? existing?.speed ?? 1) || 1, 0.25, 4.0),
-    volume: (() => {
-      if (raw.volume !== undefined) return clamp(Number(raw.volume), 0, 1.5);
-      if (existing) return clamp(existing.volume, 0, 1.5);
-      const asset = assets && assetId ? assetById(assets, assetId) : undefined;
-      if (asset?.kind === "video" && !hasDetectedSpeech(asset)) {
-        if (isSourcedBrollAsset(asset) || hasActiveAudioTrack) return 0;
-      }
-      return 0.85;
-    })(),
+    speed: clamp(rawSpeed ?? existing?.speed ?? 1, 0.25, 4.0),
+    volume: rawVol !== undefined ? clamp(rawVol, 0, 1.5) : defaultVolume(),
     label: typeof raw.label === "string" ? raw.label.slice(0, 64) : existing?.label ?? assetId!,
     alternatives: Array.isArray(raw.alternatives)
       ? raw.alternatives.map(String).filter((aid) => validVisual.has(aid) && aid !== assetId)
       : existing?.alternatives ?? [],
-    reverse: raw.reverse !== undefined ? Boolean(raw.reverse) : existing?.reverse ?? false,
-    flip_h: raw.flip_h !== undefined ? Boolean(raw.flip_h) : existing?.flip_h ?? false,
-    blur: raw.blur !== undefined ? clamp(Number(raw.blur) || 0, 0, 1) : existing?.blur ?? 0,
-    freeze_frame:
-      raw.freeze_frame !== undefined ? Boolean(raw.freeze_frame) : existing?.freeze_frame ?? false,
+    reverse: coerceBool(raw.reverse) ?? existing?.reverse ?? false,
+    flip_h: coerceBool(raw.flip_h) ?? existing?.flip_h ?? false,
+    blur: rawBlur !== undefined ? clamp(rawBlur, 0, 1) : existing?.blur ?? 0,
+    freeze_frame: coerceBool(raw.freeze_frame) ?? existing?.freeze_frame ?? false,
     layout: raw.layout !== undefined ? sanitizeLayout(raw.layout) : existing?.layout ?? "full",
     camera_shake:
-      raw.camera_shake !== undefined
-        ? clamp(Number(raw.camera_shake) || 0, 0, 1)
+      rawCameraShake !== undefined
+        ? clamp(rawCameraShake, 0, 1)
         : existing?.camera_shake ?? 0,
     rgb_glitch:
-      raw.rgb_glitch !== undefined
-        ? clamp(Number(raw.rgb_glitch) || 0, 0, 1)
+      rawRgbGlitch !== undefined
+        ? clamp(rawRgbGlitch, 0, 1)
         : existing?.rgb_glitch ?? 0,
-    light_leak:
-      raw.light_leak !== undefined ? Boolean(raw.light_leak) : existing?.light_leak ?? false,
-    zoom_punch:
-      raw.zoom_punch !== undefined ? Boolean(raw.zoom_punch) : existing?.zoom_punch ?? false,
+    light_leak: coerceBool(raw.light_leak) ?? existing?.light_leak ?? false,
+    zoom_punch: coerceBool(raw.zoom_punch) ?? existing?.zoom_punch ?? false,
     j_cut_sec:
-      raw.j_cut_sec !== undefined
-        ? clamp(round2(Number(raw.j_cut_sec) || 0), 0, 1.0)
+      rawJCut !== undefined
+        ? clamp(round2(rawJCut), 0, 1.0)
         : existing?.j_cut_sec ?? 0,
     opacity:
-      raw.opacity !== undefined
-        ? clamp(round2(Number(raw.opacity)), 0, 1)
+      rawOpacity !== undefined
+        ? clamp(round2(rawOpacity), 0, 1)
         : existing?.opacity ?? 1.0,
     rotation_deg:
-      raw.rotation_deg !== undefined
-        ? clamp(round2(Number(raw.rotation_deg) || 0), -360, 360)
+      rawRotation !== undefined
+        ? clamp(round2(rawRotation), -360, 360)
         : existing?.rotation_deg ?? 0,
     blend_mode:
       raw.blend_mode !== undefined
@@ -871,9 +924,7 @@ export function buildClipFromInput(
     keyframes: existing?.keyframes,
     is_adjustment_layer: isAdjustment,
     speed_ramp: existing?.speed_ramp ?? null,
-    stabilize:
-      raw.stabilize !== undefined ? Boolean(raw.stabilize) : existing?.stabilize ?? false,
-    smooth_slowmo:
-      raw.smooth_slowmo !== undefined ? Boolean(raw.smooth_slowmo) : existing?.smooth_slowmo ?? false,
+    stabilize: coerceBool(raw.stabilize) ?? existing?.stabilize ?? false,
+    smooth_slowmo: coerceBool(raw.smooth_slowmo) ?? existing?.smooth_slowmo ?? false,
   };
 }

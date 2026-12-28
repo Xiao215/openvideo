@@ -779,6 +779,9 @@ export function resolveEffectiveSettings(
     .filter(Boolean)
     .join("\n\n");
 
+  const switchedTtsProvider =
+    Boolean(p.audio?.ttsProvider) && p.audio?.ttsProvider !== user.audio.ttsProvider;
+
   return {
     version: 1,
     ai: { ...user.ai },
@@ -789,6 +792,7 @@ export function resolveEffectiveSettings(
     brandKit: { ...user.brandKit },
     audio: {
       ...user.audio,
+      ...(switchedTtsProvider ? { ttsVoice: "", ttsStyle: "" } : {}),
       ...(p.audio ?? {}),
     },
     studio: {

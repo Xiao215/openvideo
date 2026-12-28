@@ -7,6 +7,8 @@ import {
   resolveAudioElementCrossOrigin,
   selectAudioClipForLane,
 } from "./PreviewCanvas";
+import { computeClipEnvelopeGain, computeSpeechDuckFactor } from "./previewAudioMath";
+import { makeAsset, makeTimeline, makeVideoClip } from "../test/fixtures";
 
 function makeAudioClip(id: string, start: number, duration: number, track = 3): AudioClip {
   return {
@@ -174,4 +176,118 @@ describe("PreviewCanvas audio helpers", () => {
     expect(resolveAudioElementCrossOrigin("http://asset.localhost/C%3A%5Cbgm.mp3")).toBeUndefined();
     expect(resolveAudioElementCrossOrigin("/api/media?path=%2Ftmp%2Fbgm.mp3")).toBe("anonymous");
   });
+
+  it("computes audio clip fade-in/fade-out envelopes, volume keyframes, and smooth speech ducking", () => {
+    const bgm: AudioClip = {
+      ...makeAudioClip("bgm", 1.0, 10.0, 2),
+      volume: 0.8,
+      fade_in: 2.0,
+      fade_out: 2.0,
+      duck_under_speech: true,
+    };
+
+    // Outside clip window -> 0
+    expect(computeClipEnvelopeGain(bgm, 0.5, 1.0)).toBe(0);
+    expect(computeClipEnvelopeGain(bgm, 12.0, 1.0)).toBe(0);
+    // Mid fade-in (rel=1.0 of 2.0s fade_in -> 50%)
+    expect(computeClipEnvelopeGain(bgm, 2.0, 1.0)).toBeCloseTo(0.4, 3);
+    // Plateau
+    expect(computeClipEnvelopeGain(bgm, 5.0, 1.0)).toBeCloseTo(0.8, 3);
+    // Mid fade-out (rem=1.0 of 2.0s fade_out -> 50%)
+    expect(computeClipEnvelopeGain(bgm, 10.0, 1.0)).toBeCloseTo(0.4, 3);
+
+    // Volume keyframes override static volume
+    const keyframedBgm: AudioClip = {
+      ...bgm,
+      fade_in: 0,
+      fade_out: 0,
+      volume_keyframes: [
+        { time_sec: 0, value: 0.2, easing: "linear" },
+        { time_sec: 4, value: 1.0, easing: "linear" },
+      ],
+    };
+    expect(computeClipEnvelopeGain(keyframedBgm, 3.0, 0.5)).toBeCloseTo(0.3, 3);
+
+    // Speech ducking ramps smoothly into duckMultiplier during A1 voiceover or unmuted V1 audio
+    const vo = makeAudioClip("vo", 4.0, 3.0, 1);
+    const voAsset = makeAsset({ id: "asset_vo", kind: "audio" });
+    const v1Asset = makeAsset({ id: "v01", kind: "video", has_audio: true });
+    const tl = makeTimeline({
+      video_clips: [makeVideoClip({ id: "c1", asset_id: "v01", track: 1, timeline_start: 8.0, duration: 2.0, volume: 0.9 })],
+    });
+
+    // Far from speech -> 1.0
+    expect(
+      computeSpeechDuckFactor({
+        primaryAudio: bgm,
+        t: 2.0,
+        timeline: tl,
+        assets: [voAsset, v1Asset],
+        voiceAudio: vo,
+        voiceAudioAsset: voAsset,
+        isA1Muted: false,
+        isV1Muted: false,
+        duckMultiplier: 0.26,
+      })
+    ).toBe(1.0);
+
+    // Inside A1 voiceover -> full duckMultiplier
+    expect(
+      computeSpeechDuckFactor({
+        primaryAudio: bgm,
+        t: 5.0,
+        timeline: tl,
+        assets: [voAsset, v1Asset],
+        voiceAudio: vo,
+        voiceAudioAsset: voAsset,
+        isA1Muted: false,
+        isV1Muted: false,
+        duckMultiplier: 0.26,
+      })
+    ).toBeCloseTo(0.26, 3);
+
+    // Halfway into 0.32s attack ramp (t = 4.0 - 0.16 = 3.84) -> smooth midpoint ~0.63
+    const rampMid = computeSpeechDuckFactor({
+      primaryAudio: bgm,
+      t: 3.84,
+      timeline: tl,
+      assets: [voAsset, v1Asset],
+      voiceAudio: vo,
+      voiceAudioAsset: voAsset,
+      isA1Muted: false,
+      isV1Muted: false,
+      duckMultiplier: 0.26,
+    });
+    expect(rampMid).toBeGreaterThan(0.5);
+    expect(rampMid).toBeLessThan(0.8);
+
+    // Muted A1 disables A1 ducking, while unmuted V1 video audio still ducks at t=9.0
+    expect(
+      computeSpeechDuckFactor({
+        primaryAudio: bgm,
+        t: 5.0,
+        timeline: tl,
+        assets: [voAsset, v1Asset],
+        voiceAudio: vo,
+        voiceAudioAsset: voAsset,
+        isA1Muted: true,
+        isV1Muted: false,
+        duckMultiplier: 0.26,
+      })
+    ).toBe(1.0);
+    expect(
+      computeSpeechDuckFactor({
+        primaryAudio: bgm,
+        t: 9.0,
+        timeline: tl,
+        assets: [voAsset, v1Asset],
+        voiceAudio: vo,
+        voiceAudioAsset: voAsset,
+        isA1Muted: true,
+        isV1Muted: false,
+        duckMultiplier: 0.26,
+      })
+    ).toBeCloseTo(0.26, 3);
+  });
 });
+
