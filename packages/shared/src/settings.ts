@@ -342,7 +342,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     defaultSkill: "custom",
     editApproval: "review_diffs",
     onlineSourcing: "auto",
-    autoReview: "major_only",
+    autoReview: "off",
     autoReviewThreshold: 78,
     autoIndexUploads: true,
     globalStyleRules: "",

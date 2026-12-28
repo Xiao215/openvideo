@@ -1631,16 +1631,16 @@ export function SettingsModal({
                     <div className="settings-row-info">
                       <div className="settings-row-label">Auto Visual Review</div>
                       <div className="settings-row-hint">
-                        Runs automatically on fresh or major edits by default; use <code>/review</code> anytime for quick tweaks.
+                        Off by default — use <code>/review</code> anytime (suggested in the chat bar after visual edits), or opt in here.
                       </div>
                     </div>
                     <div className="settings-seg">
                       {(
                         [
-                          ["major_only", "Major Edits"],
-                          ["auto_fix", "Always"],
-                          ["report_only", "Report Only"],
                           ["off", "Off"],
+                          ["major_only", "Major Edits"],
+                          ["report_only", "Report Only"],
+                          ["auto_fix", "Always"],
                         ] as Array<[AutoReviewMode, string]>
                       ).map(([val, lbl]) => (
                         <button

@@ -3257,7 +3257,7 @@ export const AgentPanel = memo(function AgentPanel({
                       </span>
                     </div>
                     <div className="director-style-desc">
-                      Runs on fresh or major edits by default; use /review anytime
+                      Off by default — use /review anytime, or toggle on for automatic checks
                     </div>
                   </button>
                   {onOpenSettings && (

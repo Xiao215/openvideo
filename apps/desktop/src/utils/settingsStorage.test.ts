@@ -112,8 +112,28 @@ describe("settingsStorage openvideo.* keys with cutgraph.* legacy fallback", () 
     );
     expect(cleanStore.getItem("openvideo.settings")).not.toBeNull();
     expect(cleanStore.getItem("openvideo.aiConfig")).not.toBeNull();
-    expect(cleanStore.getItem("openvideo.autoReview")).toBe("1");
+    expect(cleanStore.getItem("openvideo.autoReview")).toBe("0");
     expect(cleanStore.getItem("cutgraph.aiConfig")).toBeNull();
     expect(cleanStore.getItem("cutgraph.autoReview")).toBeNull();
+  });
+
+  it("migrates legacy auto_fix default once to off while preserving explicit future opt-ins", () => {
+    const legacyStore = createMemoryStorage({
+      "openvideo.settings": JSON.stringify({
+        ...DEFAULT_APP_SETTINGS,
+        director: { ...DEFAULT_APP_SETTINGS.director, autoReview: "auto_fix" },
+      }),
+    });
+    const firstLoad = loadInitialSettingsFromStorage(legacyStore);
+    expect(firstLoad.director.autoReview).toBe("off");
+    expect(legacyStore.getItem("openvideo.migratedAutoReviewOptIn")).toBe("1");
+
+    // If user explicitly turns it back on afterward, preserve their choice!
+    syncSettingsToLocalStorage(
+      { ...firstLoad, director: { ...firstLoad.director, autoReview: "auto_fix" } },
+      legacyStore
+    );
+    const secondLoad = loadInitialSettingsFromStorage(legacyStore);
+    expect(secondLoad.director.autoReview).toBe("auto_fix");
   });
 });

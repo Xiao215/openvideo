@@ -228,8 +228,8 @@ describe("AppSettings schema & helpers", () => {
     expect(resolveEffectiveSettings(badHex, null).effectiveStyleRules).not.toContain("CHANNEL BRAND KIT");
   });
 
-  it("defaults autoReview to major_only and classifies fresh/major visual edits vs small tweaks", () => {
-    expect(DEFAULT_APP_SETTINGS.director.autoReview).toBe("major_only");
+  it("defaults autoReview to off (opt-in) and classifies fresh/major visual edits vs small tweaks", () => {
+    expect(DEFAULT_APP_SETTINGS.director.autoReview).toBe("off");
     expect(sanitizeAppSettings({ director: { autoReview: "major_only" } }).director.autoReview).toBe("major_only");
 
     const emptyTl: Timeline = {
