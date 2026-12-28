@@ -1,6 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowRight,
   ArrowUpDown,
   Check,
   Copy,
@@ -20,6 +19,7 @@ import {
 import { mediaUrl, type ProjectSummary } from "../api/studioApi";
 import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
+import { TopBarUpdatePill } from "./TopBarUpdatePill";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 interface ProjectGalleryProps {
@@ -40,6 +40,7 @@ interface ProjectGalleryProps {
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
   onClickUpdate?: () => void;
+  onCheckForUpdates?: () => Promise<void> | void;
   statusBanner?: ReactNode;
 }
 
@@ -95,6 +96,7 @@ export const ProjectGallery = memo(function ProjectGallery({
   onOpenSettings,
   onOpenShortcuts,
   onClickUpdate,
+  onCheckForUpdates,
   statusBanner,
 }: ProjectGalleryProps) {
   const [query, setQuery] = useState("");
@@ -191,14 +193,6 @@ export const ProjectGallery = memo(function ProjectGallery({
     return list;
   }, [projects, query, sortBy]);
 
-  const showUpdatePill =
-    !!updateState?.update &&
-    (updateState.phase === "ready_to_restart" ||
-      updateState.phase === "downloading" ||
-      updateState.phase === "installing" ||
-      (updateState.phase === "available" &&
-        updateState.dismissedVersion !== updateState.update.version));
-
   const commitRename = async (p: ProjectSummary) => {
     const next = renameDraft.trim();
     setRenamingDir(null);
@@ -221,39 +215,11 @@ export const ProjectGallery = memo(function ProjectGallery({
         </div>
 
         <div className="topbar-right">
-          {showUpdatePill && updateState?.update && onClickUpdate && (
-            <button
-              className={`btn btn-sm topbar-update-btn ${
-                updateState.phase === "ready_to_restart"
-                  ? "ready"
-                  : updateState.phase === "downloading" || updateState.phase === "installing"
-                  ? "downloading"
-                  : "available"
-              }`}
-              disabled={updateState.phase === "installing"}
-              onClick={onClickUpdate}
-              title={`OpenVideo v${updateState.update.version} — click to restart and update`}
-              data-testid="topbar-update-btn"
-            >
-              {(updateState.phase === "downloading" || updateState.phase === "installing") && (
-                <Loader2 size={12} className="spin" />
-              )}
-              <span>
-                {updateState.phase === "installing"
-                  ? "Restarting…"
-                  : updateState.phase === "downloading"
-                  ? updateState.downloadProgress !== null
-                    ? `Updating ${updateState.downloadProgress}%`
-                    : "Updating…"
-                  : updateState.update.canRestartToUpdate || updateState.phase === "ready_to_restart"
-                  ? "Restart to Update"
-                  : `Update v${updateState.update.version}`}
-              </span>
-              {updateState.phase !== "downloading" && updateState.phase !== "installing" && (
-                <ArrowRight size={12} strokeWidth={2.4} />
-              )}
-            </button>
-          )}
+          <TopBarUpdatePill
+            updateState={updateState}
+            onOpenUpdateModal={onClickUpdate}
+            onCheckForUpdates={onCheckForUpdates}
+          />
 
           <button
             className="btn btn-sm"

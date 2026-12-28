@@ -535,6 +535,55 @@ input[type="range"]::-webkit-slider-thumb:hover {
   color: #93c5fd;
 }
 
+.topbar-update-btn.status {
+  background: rgba(255, 255, 255, 0.035);
+  border-color: var(--border);
+  color: var(--text-2);
+  font-weight: 500;
+  padding: 3.5px 9px;
+  gap: 6px;
+  max-width: 190px;
+}
+
+.topbar-update-btn.status:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.topbar-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+
+.topbar-update-dot.ok {
+  background: var(--green);
+}
+
+.topbar-update-dot.err {
+  background: var(--amber);
+}
+
+.topbar-update-ver {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-update-commit {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
 /* Ghost Chrome scoped strictly to direct toolbar buttons (NEVER leaks into popovers!) */
 .transport-bar .btn:not(.btn-primary):not(.toolbar-btn-active),
 .timeline-toolbar > div > .btn:not(.btn-primary):not(.btn-green):not(.btn-red):not(.snap-active):not(.toolbar-btn-active),

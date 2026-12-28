@@ -1,6 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
-  ArrowRight,
   CheckCircle2,
   ChevronLeft,
   Download,
@@ -15,6 +14,7 @@ import type { Project } from "@video-editor/shared";
 import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 import { StudioSelect } from "./StudioSelect";
+import { TopBarUpdatePill } from "./TopBarUpdatePill";
 
 export interface TopBarExportStatus {
   busy: boolean;
@@ -42,6 +42,7 @@ interface TopBarProps {
   onOpenShortcuts: () => void;
   updateState?: AppUpdateState;
   onClickUpdate?: () => void;
+  onCheckForUpdates?: () => Promise<void> | void;
 }
 
 export const TopBar = memo(function TopBar({
@@ -63,6 +64,7 @@ export const TopBar = memo(function TopBar({
   onOpenShortcuts,
   updateState,
   onClickUpdate,
+  onCheckForUpdates,
 }: TopBarProps) {
   const branches = project ? Object.keys(project.branches) : [];
   const activeTl = project?.branches[project.active_branch];
@@ -89,14 +91,6 @@ export const TopBar = memo(function TopBar({
     if (!project || !next || next === project.name) return;
     onRenameProject?.(next);
   };
-
-  const showUpdatePill =
-    !!updateState?.update &&
-    (updateState.phase === "ready_to_restart" ||
-      updateState.phase === "downloading" ||
-      updateState.phase === "installing" ||
-      (updateState.phase === "available" &&
-        updateState.dismissedVersion !== updateState.update.version));
 
   return (
     <header className="topbar">
@@ -186,47 +180,11 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <div className="topbar-right">
-        {showUpdatePill && updateState?.update && onClickUpdate && (
-          <button
-            className={`btn btn-sm topbar-update-btn ${
-              updateState.phase === "ready_to_restart"
-                ? "ready"
-                : updateState.phase === "downloading" || updateState.phase === "installing"
-                ? "downloading"
-                : "available"
-            }`}
-            disabled={updateState.phase === "installing"}
-            onClick={onClickUpdate}
-            title={
-              updateState.phase === "ready_to_restart"
-                ? `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is ready — click to restart and update`
-                : updateState.phase === "downloading"
-                ? `Downloading OpenVideo v${updateState.update.version}...`
-                : updateState.phase === "installing"
-                ? `Installing OpenVideo v${updateState.update.version} and restarting...`
-                : `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is available — click to restart and update`
-            }
-            data-testid="topbar-update-btn"
-          >
-            {(updateState.phase === "downloading" || updateState.phase === "installing") && (
-              <Loader2 size={12} className="spin" />
-            )}
-            <span>
-              {updateState.phase === "installing"
-                ? "Restarting…"
-                : updateState.phase === "downloading"
-                ? updateState.downloadProgress !== null
-                  ? `Updating ${updateState.downloadProgress}%`
-                  : "Updating…"
-                : updateState.update.canRestartToUpdate || updateState.phase === "ready_to_restart"
-                ? "Restart to Update"
-                : `Update v${updateState.update.version}`}
-            </span>
-            {updateState.phase !== "downloading" && updateState.phase !== "installing" && (
-              <ArrowRight size={12} strokeWidth={2.4} />
-            )}
-          </button>
-        )}
+        <TopBarUpdatePill
+          updateState={updateState}
+          onOpenUpdateModal={onClickUpdate}
+          onCheckForUpdates={onCheckForUpdates}
+        />
 
         {project && onUndo && onRedo && (
           <div className="topbar-history-group" role="group" aria-label="Edit history">
