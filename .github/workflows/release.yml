@@ -201,7 +201,7 @@ jobs:
 
           # Rewrite /releases/latest/download/ -> /releases/download/${RELEASE_TAG}/ for immutable asset URLs
           mkdir -p /tmp/ov-stable-latest
-          if gh release download "${RELEASE_TAG}" -p "latest.json" -O /tmp/ov-stable-latest/latest.json --clobber 2>/dev/null; then
+          if gh release download "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" -p "latest.json" -O /tmp/ov-stable-latest/latest.json --clobber 2>/dev/null; then
             node -e '
               const fs = require("node:fs");
               const p = "/tmp/ov-stable-latest/latest.json";
@@ -214,5 +214,5 @@ jobs:
               }
               fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
             '
-            gh release upload "${RELEASE_TAG}" /tmp/ov-stable-latest/latest.json --clobber
+            gh release upload "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" /tmp/ov-stable-latest/latest.json --clobber
           fi
