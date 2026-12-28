@@ -281,6 +281,23 @@ async function run() {
         console.log(`ℹ Skipped Shift+Click multi-select check (project has ${clipCount} V1 clip)`);
       }
 
+      // Verify A2 soundtrack badges never overflow their parent clip bounds
+      const a2Clips = page.locator(".a2-waveform-clip");
+      const a2Count = await a2Clips.count();
+      for (let i = 0; i < a2Count; i++) {
+        const clipBox = await a2Clips.nth(i).boundingBox();
+        const badgeBox = await a2Clips.nth(i).locator(".a2-track-badge").boundingBox();
+        if (clipBox && badgeBox) {
+          assert.ok(
+            badgeBox.x >= clipBox.x - 1 && badgeBox.x + badgeBox.width <= clipBox.x + clipBox.width + 1,
+            `A2 badge[${i}] overflows clip bounds: badge=[${badgeBox.x.toFixed(1)}, ${(badgeBox.x + badgeBox.width).toFixed(1)}] clip=[${clipBox.x.toFixed(1)}, ${(clipBox.x + clipBox.width).toFixed(1)}]`
+          );
+        }
+      }
+      if (a2Count > 0) {
+        console.log(`✓ A2 soundtrack badge containment verified (${a2Count} clip${a2Count === 1 ? "" : "s"})`);
+      }
+
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
       assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")} | HTTP>=400: ${failedRequests.join("; ")}`);
       console.log("✓ 0 console errors & 0 uncaught page errors");

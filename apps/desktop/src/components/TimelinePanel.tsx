@@ -3835,14 +3835,36 @@ export function TimelinePanel({
                         if (clip.stabilize) badges.push("STAB");
                         if (clip.chroma_key?.enabled) badges.push("KEY");
                         if (badges.length === 0) return null;
+                        if (clipWidthPx < 38) {
+                          return (
+                            <span
+                              title={badges.join(" · ")}
+                              style={{
+                                position: "absolute",
+                                top: 4,
+                                right: 4,
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                background: "#60a5fa",
+                                boxShadow: "0 0 0 1.5px rgba(10, 14, 24, 0.85)",
+                                pointerEvents: "none",
+                                zIndex: 3,
+                              }}
+                            />
+                          );
+                        }
                         return (
                           <div
                             style={{
                               position: "absolute",
                               top: 3,
-                              right: 4,
+                              left: 3,
+                              right: 3,
                               display: "flex",
+                              justifyContent: "flex-end",
                               gap: 3,
+                              overflow: "hidden",
                               pointerEvents: "none",
                               zIndex: 3,
                             }}
@@ -3851,6 +3873,7 @@ export function TimelinePanel({
                               <span
                                 key={b}
                                 style={{
+                                  flexShrink: 0,
                                   fontSize: 8.5,
                                   fontWeight: 700,
                                   letterSpacing: 0.3,
@@ -4443,7 +4466,7 @@ export function TimelinePanel({
                   const effFadeOut = thisLiveEdit ? thisLiveEdit.fade_out : a2Clip.fade_out;
                   const effVol = thisLiveEdit ? thisLiveEdit.volume : a2Clip.volume;
                   const safeAudioDur = Math.max(0.05, effAudioDur);
-                  const canvasH = 48;
+                  const canvasH = 36;
                   const topY = 4;
                   const baseY = canvasH - 2;
                   const spanY = Math.max(1, baseY - topY);
@@ -4715,12 +4738,24 @@ export function TimelinePanel({
                           zIndex: 3,
                         }}
                       >
-                        ♪ {a2Asset?.filename ?? a2Clip.asset_id}
-                        {a2Asset?.signals.bpm
-                          ? ` · ${Math.round(a2Asset.signals.bpm)} BPM`
-                          : ""}
-                        {` · ${Math.round(effVol * 100)}%`}
-                        {thisLiveDur !== null ? ` · ${thisLiveDur.toFixed(1)}s` : ""}
+                        <span className="a2-track-badge-text">
+                          ♪ {a2Asset?.filename ?? a2Clip.asset_id}
+                        </span>
+                        {audioWidthPx >= 220 && a2Asset?.signals.bpm ? (
+                          <span className="a2-track-badge-meta">
+                            · {Math.round(a2Asset.signals.bpm)} BPM
+                          </span>
+                        ) : null}
+                        {audioWidthPx >= 115 ? (
+                          <span className="a2-track-badge-meta">
+                            · {Math.round(effVol * 100)}%
+                          </span>
+                        ) : null}
+                        {thisLiveDur !== null ? (
+                          <span className="a2-track-badge-meta">
+                            · {thisLiveDur.toFixed(1)}s
+                          </span>
+                        ) : null}
                       </span>
 
                       <div
