@@ -1,6 +1,6 @@
 {
   "name": "openvideo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Open-source, local-first agent-native video editor (Tauri v2 desktop app + web studio + Rust video engine).",
   "license": "MIT",
   "private": true,

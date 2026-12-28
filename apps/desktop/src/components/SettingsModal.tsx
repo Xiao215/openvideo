@@ -2467,7 +2467,7 @@ export function SettingsModal({
 
                   <div className="settings-section-title">Software Updates</div>
                   <div className="settings-section-desc">
-                    Automatically check for new OpenVideo releases and stage updates in the background for one-click restart.
+                    Check for new OpenVideo builds and show a Restart to Update button in the top-right bar. Updates only install when you click it.
                   </div>
 
                   {updateState && (
@@ -2636,7 +2636,7 @@ export function SettingsModal({
                     <div className="settings-row-info">
                       <div className="settings-row-label">Check for updates automatically</div>
                       <div className="settings-row-hint">
-                        Silently check on startup and every few hours in the background.
+                        Periodically check for newer releases and show &ldquo;Restart to Update&rdquo; in the top-right bar (never installs automatically).
                       </div>
                     </div>
                     <StudioSwitch
@@ -2653,9 +2653,9 @@ export function SettingsModal({
 
                   <div className="settings-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-label">Download updates in background</div>
+                      <div className="settings-row-label">Pre-download updates in background</div>
                       <div className="settings-row-hint">
-                        Pre-download signed desktop updates so &ldquo;Restart to Update&rdquo; is ready instantly.
+                        Off by default. Turn on to download updates ahead of time before you click &ldquo;Restart to Update&rdquo;.
                       </div>
                     </div>
                     <StudioSwitch

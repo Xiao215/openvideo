@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import {
-  ArrowUpCircle,
+  ArrowRight,
   CheckCircle2,
   ChevronLeft,
   Download,
@@ -8,7 +8,6 @@ import {
   Loader2,
   Pencil,
   Redo2,
-  RotateCw,
   Settings,
   Undo2,
 } from "lucide-react";
@@ -205,28 +204,27 @@ export const TopBar = memo(function TopBar({
                 ? `Downloading OpenVideo v${updateState.update.version}...`
                 : updateState.phase === "installing"
                 ? `Installing OpenVideo v${updateState.update.version} and restarting...`
-                : `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is available`
+                : `OpenVideo v${updateState.update.version}${updateState.update.channel === "beta" ? " (Beta)" : ""} is available — click to restart and update`
             }
             data-testid="topbar-update-btn"
           >
-            {updateState.phase === "downloading" || updateState.phase === "installing" ? (
+            {(updateState.phase === "downloading" || updateState.phase === "installing") && (
               <Loader2 size={12} className="spin" />
-            ) : updateState.phase === "ready_to_restart" ? (
-              <RotateCw size={12} />
-            ) : (
-              <ArrowUpCircle size={12} />
             )}
             <span>
               {updateState.phase === "installing"
                 ? "Restarting…"
-                : updateState.phase === "ready_to_restart"
-                ? "Restart to update"
                 : updateState.phase === "downloading"
                 ? updateState.downloadProgress !== null
                   ? `Updating ${updateState.downloadProgress}%`
                   : "Updating…"
+                : updateState.update.canRestartToUpdate || updateState.phase === "ready_to_restart"
+                ? "Restart to Update"
                 : `Update v${updateState.update.version}`}
             </span>
+            {updateState.phase !== "downloading" && updateState.phase !== "installing" && (
+              <ArrowRight size={12} strokeWidth={2.4} />
+            )}
           </button>
         )}
 

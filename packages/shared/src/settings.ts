@@ -388,7 +388,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   updates: {
     channel: "beta",
     autoCheck: true,
-    autoDownload: true,
+    autoDownload: false,
   },
 };
 

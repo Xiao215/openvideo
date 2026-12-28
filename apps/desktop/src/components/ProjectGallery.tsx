@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpCircle,
+  ArrowRight,
   ArrowUpDown,
   Check,
   Copy,
@@ -12,7 +12,6 @@ import {
   Pencil,
   Play,
   Plus,
-  RotateCw,
   Search,
   Settings,
   Trash2,
@@ -233,25 +232,26 @@ export const ProjectGallery = memo(function ProjectGallery({
               }`}
               disabled={updateState.phase === "installing"}
               onClick={onClickUpdate}
+              title={`OpenVideo v${updateState.update.version} — click to restart and update`}
+              data-testid="topbar-update-btn"
             >
-              {updateState.phase === "downloading" || updateState.phase === "installing" ? (
+              {(updateState.phase === "downloading" || updateState.phase === "installing") && (
                 <Loader2 size={12} className="spin" />
-              ) : updateState.phase === "ready_to_restart" ? (
-                <RotateCw size={12} />
-              ) : (
-                <ArrowUpCircle size={12} />
               )}
               <span>
-                {updateState.phase === "ready_to_restart"
-                  ? "Restart to Update"
+                {updateState.phase === "installing"
+                  ? "Restarting…"
                   : updateState.phase === "downloading"
                   ? updateState.downloadProgress !== null
                     ? `Updating ${updateState.downloadProgress}%`
                     : "Updating…"
-                  : updateState.phase === "installing"
-                  ? "Installing…"
+                  : updateState.update.canRestartToUpdate || updateState.phase === "ready_to_restart"
+                  ? "Restart to Update"
                   : `Update v${updateState.update.version}`}
               </span>
+              {updateState.phase !== "downloading" && updateState.phase !== "installing" && (
+                <ArrowRight size={12} strokeWidth={2.4} />
+              )}
             </button>
           )}
 

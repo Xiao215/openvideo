@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  APP_VERSION,
   GITHUB_BETA_RELEASE_API,
   compareSemver,
   createAppUpdaterController,
@@ -100,14 +101,14 @@ describe("createAppUpdaterController", () => {
     const mockFetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
-          tag_name: "v0.2.0",
-          html_url: "https://github.com/Xiao215/openvideo/releases/tag/v0.2.0",
+          tag_name: "v99.0.0",
+          html_url: "https://github.com/Xiao215/openvideo/releases/tag/v99.0.0",
           body: "Added restart-to-update support.",
           published_at: "2026-12-26T00:00:00Z",
           assets: [
             {
-              name: "OpenVideo_0.2.0_aarch64.dmg",
-              browser_download_url: "https://github.com/Xiao215/openvideo/releases/download/v0.2.0/OpenVideo_0.2.0_aarch64.dmg",
+              name: "OpenVideo_99.0.0_aarch64.dmg",
+              browser_download_url: "https://github.com/Xiao215/openvideo/releases/download/v99.0.0/OpenVideo_99.0.0_aarch64.dmg",
             },
           ],
         }),
@@ -121,12 +122,12 @@ describe("createAppUpdaterController", () => {
 
     const result = await controller.checkForUpdates({ silent: false });
     expect(result.phase).toBe("available");
-    expect(result.update?.version).toBe("0.2.0");
+    expect(result.update?.version).toBe("99.0.0");
     expect(result.update?.releaseNotes).toContain("restart-to-update");
     expect(phases).toEqual(["checking", "available"]);
 
     controller.dismissUpdate();
-    expect(controller.getState().dismissedVersion).toBe("0.2.0");
+    expect(controller.getState().dismissedVersion).toBe("99.0.0");
 
     unsub();
     await controller.dispose();
@@ -136,9 +137,9 @@ describe("createAppUpdaterController", () => {
     const mockFetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
-          tag_name: "v0.1.0",
-          html_url: "https://github.com/Xiao215/openvideo/releases/tag/v0.1.0",
-          body: "Initial release",
+          tag_name: `v${APP_VERSION}`,
+          html_url: `https://github.com/Xiao215/openvideo/releases/tag/v${APP_VERSION}`,
+          body: "Current release",
           assets: [],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -176,13 +177,13 @@ describe("createAppUpdaterController", () => {
       return new Response(
         JSON.stringify({
           tag_name: "beta",
-          name: "OpenVideo Beta v0.1.1-beta.7",
+          name: "OpenVideo Beta v99.0.1-beta.7",
           html_url: "https://github.com/Xiao215/openvideo/releases/tag/beta",
           body: "Rolling beta build from main.",
           prerelease: true,
           assets: [
             {
-              name: "OpenVideo_0.1.1-beta.7_aarch64.dmg",
+              name: "OpenVideo_99.0.1-beta.7_aarch64.dmg",
               browser_download_url: "https://example.com/beta7.dmg",
             },
           ],
@@ -200,7 +201,7 @@ describe("createAppUpdaterController", () => {
     expect(res.phase).toBe("available");
     expect(res.channel).toBe("beta");
     expect(res.update?.channel).toBe("beta");
-    expect(res.update?.version).toBe("0.1.1-beta.7");
+    expect(res.update?.version).toBe("99.0.1-beta.7");
     await controller.dispose();
   });
 });
