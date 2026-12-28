@@ -71,35 +71,56 @@ function drawElevatedCard(
 ) {
   const r = Math.max(0, Math.min(radius, w / 2, h / 2));
 
-  // Pass 1: broad soft ambient shadow
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.34)";
-  ctx.shadowBlur = 28 * s;
-  ctx.shadowOffsetX = 0;
-  ctx.shadowOffsetY = 10 * s;
-  ctx.fillStyle = bg;
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
-  ctx.fill();
-  ctx.shadowColor = "transparent";
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-  ctx.restore();
+  // Pass 1 & 2: broad soft ambient shadow + crisp close contact shadow.
+  // Clip both shadow passes strictly to the exterior of (x, y, w, h, r) via evenodd
+  // so translucent `bg` fills are never double-painted (no 2× alpha compounding).
+  const shadowLayers = [
+    { color: "rgba(0, 0, 0, 0.34)", blur: 28 * s, dy: 10 * s },
+    { color: "rgba(0, 0, 0, 0.22)", blur: 6 * s, dy: 2 * s },
+  ];
+  for (const layer of shadowLayers) {
+    ctx.save();
+    try {
+      const padClip = Math.ceil(layer.blur * 2 + Math.abs(layer.dy) + Math.max(16, 16 * s));
+      const clipLeft = Math.min(0, x - padClip);
+      const clipTop = Math.min(0, y - padClip);
+      const clipRight = Math.max(ctx.canvas?.width ?? 0, x + w + padClip);
+      const clipBottom = Math.max(ctx.canvas?.height ?? 0, y + h + padClip);
+      ctx.beginPath();
+      ctx.rect(clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
+      ctx.roundRect(x, y, w, h, r);
+      ctx.clip("evenodd");
 
-  // Pass 2: crisp close contact shadow + clean fill
+      ctx.shadowColor = layer.color;
+      ctx.shadowBlur = layer.blur;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = layer.dy;
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fill();
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+    } finally {
+      ctx.restore();
+    }
+  }
+
+  // Pass 3: single unclipped interior fill with zero shadow
   ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.22)";
-  ctx.shadowBlur = 6 * s;
-  ctx.shadowOffsetX = 0;
-  ctx.shadowOffsetY = 2 * s;
-  ctx.fillStyle = bg;
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
-  ctx.fill();
-  ctx.shadowColor = "transparent";
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-  ctx.restore();
+  try {
+    ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+  } finally {
+    ctx.restore();
+  }
 
   // Subtle top specular highlight
   if (opts?.topHighlight !== false && w > 18 * s) {

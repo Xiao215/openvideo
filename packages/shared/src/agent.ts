@@ -75,6 +75,8 @@ const VALID_ROLES = new Set<EditorialRole>([
 ]);
 const VALID_SCALES = new Set<ShotScale>(["wide", "medium", "close_up", "aerial", "screen", "mixed"]);
 const VALID_MOTIONS = new Set<CameraMotion>(["static", "smooth", "handheld", "shaky", "mixed"]);
+const isVisualAsset = (a: MediaAsset) =>
+  a.kind === "photo" || a.kind === "video" || a.kind === "scene_3d";
 
 /**
  * Detects legacy synthetic captions written by older upload/import stubs so old projects
@@ -1495,7 +1497,7 @@ export function buildDeterministicStoryPlan(
 ): StoryPlan {
   const skill = skillId ?? recommendSkill(project.assets);
   const kept = project.assets
-    .filter((a) => (a.kind === "photo" || a.kind === "video") && !a.signals.culled)
+    .filter((a) => isVisualAsset(a) && !a.signals.culled)
     .sort((a, b) => b.signals.quality_score - a.signals.quality_score);
 
   // Pick one top asset per distinct scene group for maximum variety
@@ -1578,7 +1580,7 @@ export function buildDeterministicCut(
   // Collect runner-ups per scene group
   const byScene = new Map<number, MediaAsset[]>();
   for (const a of project.assets) {
-    if ((a.kind === "photo" || a.kind === "video") && !a.signals.culled) {
+    if (isVisualAsset(a) && !a.signals.culled) {
       const list = byScene.get(a.signals.scene_group) ?? [];
       list.push(a);
       byScene.set(a.signals.scene_group, list);
@@ -1603,7 +1605,7 @@ export function buildDeterministicCut(
 
     ids.forEach((assetId, idx) => {
       const asset = assetMap.get(assetId);
-      if (!asset || (asset.kind !== "photo" && asset.kind !== "video")) return;
+      if (!asset || !isVisualAsset(asset)) return;
       let dur = baseClipDur;
       if (beats.length > 0) {
         const targetEnd = cursor + dur;
@@ -1777,7 +1779,7 @@ export function sanitizeProposedTimeline(
   }
 ): Timeline {
   const validVisual = new Set(
-    assets.filter((a) => a.kind === "photo" || a.kind === "video").map((a) => a.id)
+    assets.filter(isVisualAsset).map((a) => a.id)
   );
   const validAudio = new Set(
     assets.filter((a) => a.kind === "audio").map((a) => a.id)
@@ -2065,12 +2067,12 @@ Return ONLY valid JSON:
   };
 }
 
-function sanitizeDuelCards(
+export function sanitizeDuelCards(
   cards: DuelCard[],
   timeline: Timeline,
   assets: MediaAsset[]
 ): DuelCard[] {
-  const validAssets = new Set(assets.filter((a) => a.kind !== "audio").map((a) => a.id));
+  const validAssets = new Set(assets.filter(isVisualAsset).map((a) => a.id));
   const validClips = new Set(timeline.video_clips.map((c) => c.id));
   return cards
     .filter(

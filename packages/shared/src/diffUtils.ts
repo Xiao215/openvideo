@@ -49,17 +49,29 @@ export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): st
         : `transition: ${nextClip.transition_in.replace(/_/g, " ")}`
     );
   }
-  if (
+  const oldEasing = oldClip.motion?.easing ?? "ease_in_out";
+  const nextEasing = nextClip.motion?.easing ?? "ease_in_out";
+  const motionTransformChanged =
     !approxEq(oldClip.motion?.start_scale, nextClip.motion?.start_scale, 0.015) ||
     !approxEq(oldClip.motion?.end_scale, nextClip.motion?.end_scale, 0.015) ||
     !approxEq(oldClip.motion?.start_x, nextClip.motion?.start_x, 0.015) ||
     !approxEq(oldClip.motion?.start_y, nextClip.motion?.start_y, 0.015) ||
     !approxEq(oldClip.motion?.end_x, nextClip.motion?.end_x, 0.015) ||
-    !approxEq(oldClip.motion?.end_y, nextClip.motion?.end_y, 0.015)
-  ) {
-    changes.push(
-      `motion ${nextClip.motion.start_scale.toFixed(2)}×→${nextClip.motion.end_scale.toFixed(2)}×`
-    );
+    !approxEq(oldClip.motion?.end_y, nextClip.motion?.end_y, 0.015);
+  const motionEasingChanged = oldEasing !== nextEasing;
+  if (motionTransformChanged || motionEasingChanged) {
+    const startScale = nextClip.motion?.start_scale ?? 1;
+    const endScale = nextClip.motion?.end_scale ?? 1;
+    const easingLabel = nextEasing.replace(/_/g, " ");
+    if (motionTransformChanged && motionEasingChanged) {
+      changes.push(
+        `motion ${startScale.toFixed(2)}×→${endScale.toFixed(2)}× (easing: ${easingLabel})`
+      );
+    } else if (motionEasingChanged) {
+      changes.push(`motion easing: ${easingLabel}`);
+    } else {
+      changes.push(`motion ${startScale.toFixed(2)}×→${endScale.toFixed(2)}×`);
+    }
   }
   if (
     !approxEq(oldClip.color?.brightness, nextClip.color?.brightness, 0.015) ||
