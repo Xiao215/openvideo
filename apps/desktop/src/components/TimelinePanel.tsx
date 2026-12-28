@@ -1518,60 +1518,6 @@ export function TimelinePanel({
           )}
 
           {viewMode === "tracks" && (
-            <div
-              className="pill-group timeline-zoom-group"
-              title="Zoom timeline (⌥/⌘ + Scroll, +/- keys, or drag slider)"
-            >
-              <button
-                type="button"
-                className="pill-btn"
-                style={{ padding: "3px 5px" }}
-                onClick={() => applyTimelineZoom(pxPerSec / 1.3)}
-                aria-label="Zoom out timeline"
-              >
-                <Minus size={11} />
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={1}
-                value={pxToZoomSlider(pxPerSec)}
-                onChange={(e) => applyTimelineZoom(zoomSliderToPx(Number(e.target.value)))}
-                className="timeline-zoom-slider"
-                aria-label="Timeline zoom level"
-                data-testid="timeline-zoom-slider"
-              />
-              <button
-                type="button"
-                className="pill-btn"
-                style={{ padding: "3px 5px" }}
-                onClick={() => applyTimelineZoom(pxPerSec * 1.3)}
-                aria-label="Zoom in timeline"
-              >
-                <Plus size={11} />
-              </button>
-              <button
-                type="button"
-                className="pill-btn"
-                style={{ padding: "3px 6px", fontSize: 10.5 }}
-                onClick={() => {
-                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
-                  setPxPerSec(
-                    Math.max(
-                      MIN_PX_PER_SEC,
-                      Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10)
-                    )
-                  );
-                }}
-                title="Fit timeline to window (⇧Z)"
-              >
-                Fit
-              </button>
-            </div>
-          )}
-
-          {viewMode === "tracks" && (
             <button
               type="button"
               className={`btn btn-sm ${snapEnabled ? "snap-active" : ""}`}
@@ -1823,6 +1769,70 @@ export function TimelinePanel({
                 {lintReport ? `Polish ${lintReport.score}` : "Auto-Polish"}
               </button>
             </>
+          )}
+
+          {viewMode === "tracks" && (
+            <div
+              className="timeline-zoom-bar"
+              title="Zoom timeline (drag slider, ⌥/⌘ + Scroll, +/- keys, or double-click to Fit)"
+            >
+              <button
+                type="button"
+                className="timeline-zoom-icon-btn"
+                onClick={() => applyTimelineZoom(pxPerSec / 1.3)}
+                aria-label="Zoom out timeline"
+                title="Zoom out (−)"
+              >
+                <Minus size={12} />
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={pxToZoomSlider(pxPerSec)}
+                onChange={(e) => applyTimelineZoom(zoomSliderToPx(Number(e.target.value)))}
+                onDoubleClick={() => {
+                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
+                  setPxPerSec(
+                    Math.max(
+                      MIN_PX_PER_SEC,
+                      Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10)
+                    )
+                  );
+                }}
+                className="timeline-zoom-slider"
+                aria-label="Timeline zoom level"
+                data-testid="timeline-zoom-slider"
+              />
+              <button
+                type="button"
+                className="timeline-zoom-icon-btn"
+                onClick={() => applyTimelineZoom(pxPerSec * 1.3)}
+                aria-label="Zoom in timeline"
+                title="Zoom in (+)"
+              >
+                <Plus size={12} />
+              </button>
+              <button
+                type="button"
+                className="timeline-zoom-fit-btn"
+                onClick={() => {
+                  const dur = contentDur > 0 ? Math.max(contentDur, 8) : 30;
+                  setPxPerSec(
+                    Math.max(
+                      MIN_PX_PER_SEC,
+                      Math.min(MAX_PX_PER_SEC, Math.round((viewportLaneWidth / dur) * 10) / 10)
+                    )
+                  );
+                }}
+                title="Fit timeline to window (⇧Z)"
+                aria-label="Fit timeline to window"
+                data-testid="timeline-zoom-fit-btn"
+              >
+                Fit
+              </button>
+            </div>
           )}
         </div>
       </div>
