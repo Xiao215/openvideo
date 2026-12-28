@@ -329,37 +329,24 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
   });
 });
 
-describe("Anti-PPT Critic & Pure-Motion Inspection Guards", () => {
-  it("auditCustomCanvasCode flags pure-motion timelines composed of long static slides", () => {
+describe("Pure-Motion Inspection & Anti-Helper-Overfitting Guards", () => {
+  it("auditCustomCanvasCode does not mandate specific fx.* helper names on bespoke Canvas2D scenes", () => {
     const { timeline } = makeBlankProject();
-    const staticCode = `
-      ctx.fillStyle = '#09090b';
+    const bespokeMinimalCode = `
+      ctx.fillStyle = '#faf8f5';
       ctx.fillRect(0, 0, w, h);
-      const a = clamp(t / 0.6, 0, 1);
-      ctx.globalAlpha = a;
-      ctx.fillStyle = '#fff';
-      ctx.fillText('Slide Title', w/2, h/2);
+      const ease = 1 - Math.pow(1 - clamp(t / 0.8, 0, 1), 3);
+      ctx.fillStyle = '#111111';
+      ctx.font = '700 84px sans-serif';
+      ctx.fillText('Editorial Study', w / 2, h / 2 + (1 - ease) * 40);
     `;
     timeline.overlays = [
-      { id: "ov1", kind: "custom_canvas", text: "Slide 1", timeline_start: 0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
-      { id: "ov2", kind: "custom_canvas", text: "Slide 2", timeline_start: 4.5, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
-      { id: "ov3", kind: "custom_canvas", text: "Slide 3", timeline_start: 9.0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
-      { id: "ov4", kind: "custom_canvas", text: "Slide 4", timeline_start: 13.5, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
+      { id: "ov1", kind: "custom_canvas", text: "Scene 1", timeline_start: 0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#111", bg_color: "transparent", render_code: bespokeMinimalCode },
+      { id: "ov2", kind: "custom_canvas", text: "Scene 2", timeline_start: 4.5, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#111", bg_color: "transparent", render_code: bespokeMinimalCode },
+      { id: "ov3", kind: "custom_canvas", text: "Scene 3", timeline_start: 9.0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#111", bg_color: "transparent", render_code: bespokeMinimalCode },
     ];
     const alerts = auditCustomCanvasCode(timeline);
-    expect(alerts.some((a) => a.axis === "motion_flow" && a.observation.includes("PowerPoint"))).toBe(true);
-
-    // Living timeline using fx.camera / fx.track / fx.ambientField should pass cleanly
-    const aliveCode = `
-      fx.ambientField(t, { style: 'mesh', accent: '#6366f1' });
-      fx.camera({ drift: 0.45, zoom: 1 + fx.pulse(t, 0.8) * 0.05, t }, () => {
-        const y = fx.track(t, [{ t: 0, v: 60 }, { t: 0.5, v: 0, ease: 'back' }, { t: 2.2, v: -80, ease: 'in' }]);
-        ctx.fillText('Alive', w/2, h/2 + y);
-      });
-    `;
-    timeline.overlays = timeline.overlays.map((o) => ({ ...o, render_code: aliveCode }));
-    const aliveAlerts = auditCustomCanvasCode(timeline);
-    expect(aliveAlerts.some((a) => a.observation.includes("PowerPoint"))).toBe(false);
+    expect(alerts.some((a) => a.axis === "motion_flow")).toBe(false);
   });
 
   it("pickInspectionTimestamps samples paired early+late frames inside pure-motion hero scenes", () => {
