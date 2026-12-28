@@ -214,7 +214,7 @@ export const TopBar = memo(function TopBar({
         </button>
 
         <button
-          className="icon-action-btn topbar-export-btn"
+          className="btn btn-primary btn-sm topbar-export-btn"
           disabled={
             !activeTl ||
             (activeTl.video_clips.length === 0 && activeTl.overlays.length === 0)
@@ -224,7 +224,8 @@ export const TopBar = memo(function TopBar({
           aria-label="Export MP4"
           data-testid="export-mp4-btn"
         >
-          <Download size={14} strokeWidth={2} />
+          <Download size={13} strokeWidth={2.2} />
+          <span>Export</span>
         </button>
       </div>
     </header>

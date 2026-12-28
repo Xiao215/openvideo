@@ -173,11 +173,21 @@ async function run() {
       await page.goto(STUDIO_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
 
-      // Check live dBFS audio meter readout & Cover Frame PNG button
+      // Check live dBFS audio meter readout, Cover Frame PNG, Export button label, & non-overlapping transport bar
       const dbText = await page.locator('[data-testid="transport-vu-db"]').textContent();
       assert.ok(dbText && (dbText.includes("dB") || dbText.includes("−∞")), `Unexpected dB readout: ${dbText}`);
       await page.locator('[data-testid="grab-cover-frame-btn"]').waitFor({ state: "visible", timeout: 5_000 });
-      console.log(`✓ Studio loaded cleanly with live dBFS meter (${dbText.trim()}) & Cover PNG button`);
+      const exportTopText = await page.locator('[data-testid="export-mp4-btn"]').textContent();
+      assert.ok(exportTopText?.includes("Export"), `Expected visible 'Export' label on TopBar button, got: ${exportTopText}`);
+
+      const playBox = await page.locator('[data-testid="play-toggle-btn"]').boundingBox();
+      const muteBox = await page.locator('[aria-label="Mute audio"], [aria-label="Unmute audio"]').first().boundingBox();
+      assert.ok(playBox && muteBox, "Expected play and mute transport buttons to have bounding boxes");
+      assert.ok(
+        playBox.x + playBox.width <= muteBox.x + 1,
+        `Transport bar collision! Play ends at ${playBox.x + playBox.width}px but Mute starts at ${muteBox.x}px`
+      );
+      console.log(`✓ Studio loaded cleanly with non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
       // Check Export modal: -14 LUFS mastering switch + Export .srt button
       const exportBtn = page.getByRole("button", { name: /export/i }).first();
@@ -215,6 +225,8 @@ async function run() {
       await shortcutsModal.waitFor({ state: "visible", timeout: 5_000 });
       const shortcutsText = await shortcutsModal.textContent();
       assert.ok(shortcutsText?.includes("Shuttle"), "Expected J/K/L shuttle shortcut in Shortcuts modal");
+      const gotItBox = await shortcutsModal.getByRole("button", { name: "Got it" }).boundingBox();
+      assert.ok(gotItBox && gotItBox.y + gotItBox.height <= 900, "Expected 'Got it' button inside viewport without clipping");
       await page.keyboard.press("Escape");
       await shortcutsModal.waitFor({ state: "hidden", timeout: 5_000 });
 

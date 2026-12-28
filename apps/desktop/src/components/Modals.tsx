@@ -509,7 +509,7 @@ export function ExportModal({
               onClick={() => void handleXml()}
               title="Export project timeline XML for Final Cut Pro, Premiere, or Resolve"
             >
-              <FileCode2 size={13} /> Export XML
+              <FileCode2 size={13} /> Export .fcpxml
             </button>
             <button
               type="button"
@@ -612,13 +612,19 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-card"
-        style={{ width: 780, maxWidth: "94vw", maxHeight: "88vh", overflowY: "auto" }}
+        style={{
+          width: 960,
+          maxWidth: "95vw",
+          maxHeight: "88vh",
+          display: "flex",
+          flexDirection: "column",
+        }}
         role="dialog"
         aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         data-testid="shortcuts-modal"
       >
-        <div className="artifact-title" style={{ fontSize: 15, marginBottom: 12 }}>
+        <div className="artifact-title" style={{ fontSize: 15, marginBottom: 10, flexShrink: 0 }}>
           <span>Keyboard Shortcuts</span>
           <button className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close shortcuts">
             <X size={15} />
@@ -628,9 +634,11 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-            gap: 14,
-            marginBottom: 14,
+            gridTemplateColumns: "repeat(auto-fit, minmax(275px, 1fr))",
+            gap: 12,
+            overflowY: "auto",
+            paddingRight: 2,
+            marginBottom: 12,
           }}
         >
           {sections.map((sec) => (
@@ -641,13 +649,13 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
                   fontWeight: 700,
                   textTransform: "uppercase",
                   letterSpacing: "0.06em",
-                  color: "var(--text-3)",
-                  marginBottom: 6,
+                  color: "var(--text-2)",
+                  marginBottom: 5,
                 }}
               >
                 {sec.title}
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 {sec.rows.map(([key, desc]) => (
                   <div
                     key={key}
@@ -655,30 +663,33 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: 12,
-                      padding: "5px 8px",
+                      gap: 10,
+                      padding: "4px 7px",
                       borderRadius: 6,
                       background: "var(--bg-2)",
                       border: "1px solid var(--border)",
-                      fontSize: 12,
+                      fontSize: 11.5,
                     }}
                   >
                     <span
                       style={{
                         fontFamily: "var(--font-mono)",
-                        fontSize: 11.5,
+                        fontSize: 11,
                         fontWeight: 600,
                         color: "var(--text-1)",
-                        background: "rgba(255, 255, 255, 0.06)",
-                        padding: "2px 7px",
+                        background: "rgba(255, 255, 255, 0.07)",
+                        padding: "2px 6px",
                         borderRadius: 5,
                         border: "1px solid rgba(255, 255, 255, 0.14)",
                         whiteSpace: "nowrap",
+                        flexShrink: 0,
                       }}
                     >
                       {key}
                     </span>
-                    <span style={{ color: "var(--text-2)", textAlign: "right" }}>{desc}</span>
+                    <span style={{ color: "var(--text-2)", textAlign: "right", lineHeight: 1.3 }}>
+                      {desc}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -686,7 +697,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
           ))}
         </div>
 
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <div style={{ display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
           <button className="btn btn-primary btn-sm" onClick={onClose}>
             Got it
           </button>

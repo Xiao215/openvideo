@@ -481,11 +481,11 @@ export default function App() {
     try {
       const saved = Number(localStorage.getItem("cutgraph.timelineHeight"));
       if (Number.isFinite(saved) && saved >= 190 && saved <= 440) {
-        return saved === 266 ? 298 : saved;
+        return saved === 266 || saved === 298 ? 328 : saved;
       }
-      return 298;
+      return 328;
     } catch {
-      return 298;
+      return 328;
     }
   });
 
@@ -517,7 +517,6 @@ export default function App() {
     }
   }, [rightPanelWidth]);
   const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
-  const [mediumTabDir, setMediumTabDir] = useState<"none" | "left" | "right">("none");
   const mediumRightTabRef = useRef<"agent" | "media">("agent");
   mediumRightTabRef.current = mediumRightTab;
   const [compactTab, setCompactTab] = useState<"agent" | "media" | "timeline">("agent");
@@ -528,7 +527,6 @@ export default function App() {
   const selectMediumRightTab = useCallback((next: "agent" | "media") => {
     const prev = mediumRightTabRef.current;
     if (prev === next) return;
-    setMediumTabDir(next === "media" ? "right" : "left");
     setMediumRightTab(next);
   }, []);
 
@@ -5688,11 +5686,11 @@ export default function App() {
                   Media ({project?.assets.length ?? 0})
                 </button>
               </div>
-              <div
-                key={mediumRightTab}
-                className={`drawer-tab-pane${mediumTabDir !== "none" ? ` ui-tab-panel ui-tab-panel--${mediumTabDir}` : ""}`}
-              >
-                {mediumRightTab === "agent" ? agentEl : mediaBinEl}
+              <div className="drawer-tab-pane" style={{ display: mediumRightTab === "agent" ? "flex" : "none", flexDirection: "column" }}>
+                {agentEl}
+              </div>
+              <div className="drawer-tab-pane" style={{ display: mediumRightTab === "media" ? "flex" : "none", flexDirection: "column" }}>
+                {mediaBinEl}
               </div>
             </div>
           </main>

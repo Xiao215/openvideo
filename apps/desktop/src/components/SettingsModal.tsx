@@ -2137,9 +2137,9 @@ export function SettingsModal({
                     <div className="settings-seg">
                       {(
                         [
-                          [17, "Master (17)"],
-                          [19, "Balanced (19)"],
-                          [23, "Compact (23)"],
+                          [17, "Master · Archival"],
+                          [19, "Balanced · YouTube"],
+                          [23, "Compact · Social"],
                         ] as Array<[17 | 19 | 23, string]>
                       ).map(([crf, lbl]) => (
                         <button
