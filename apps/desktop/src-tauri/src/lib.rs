@@ -38,6 +38,8 @@ struct ProjectSummary {
     branch_count: usize,
     updated_at: u64,
     thumb_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumb_updated_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,18 +252,30 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                 .or_else(|| proj.branches.values().next());
             let mut duration_sec: f64 = 0.0;
             let mut clip_count: usize = 0;
+            let mut overlay_count: usize = 0;
             let mut width: u32 = 1920;
             let mut height: u32 = 1080;
             let mut fps: u32 = 30;
-            let mut thumb_path: Option<String> = None;
+            let poster_path = pdir.join("thumbs").join("poster.jpg");
+            let mut thumb_path: Option<String> = fs::metadata(&poster_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0)
+                .map(|_| poster_path.to_string_lossy().to_string());
 
             if let Some(tl) = tl {
                 clip_count = tl.video_clips.len();
+                overlay_count = tl.overlays.len();
                 width = tl.width;
                 height = tl.height;
                 fps = tl.fps;
                 for c in &tl.video_clips {
                     let end = c.timeline_start + c.duration;
+                    if end > duration_sec {
+                        duration_sec = end;
+                    }
+                }
+                for ov in &tl.overlays {
+                    let end = ov.timeline_start + ov.duration;
                     if end > duration_sec {
                         duration_sec = end;
                     }
@@ -274,48 +288,84 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                         }
                     }
                 }
-                let mut v1_clips: Vec<_> = tl.video_clips.iter().filter(|c| c.track == 1).collect();
-                v1_clips.sort_by(|a, b| {
-                    a.timeline_start
-                        .partial_cmp(&b.timeline_start)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for c in v1_clips {
-                    if let Some(asset) = proj.assets.iter().find(|a| a.id == c.asset_id) {
-                        if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
-                            thumb_path = Some(asset.thumb_path.clone());
-                            break;
-                        }
-                        if let Some(kf) = asset
-                            .keyframes
-                            .iter()
-                            .find(|k| !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists())
-                        {
-                            thumb_path = Some(kf.thumb_path.clone());
-                            break;
+                if thumb_path.is_none() {
+                    let mut v1_clips: Vec<_> =
+                        tl.video_clips.iter().filter(|c| c.track == 1).collect();
+                    v1_clips.sort_by(|a, b| {
+                        a.timeline_start
+                            .partial_cmp(&b.timeline_start)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let mut other_clips: Vec<_> =
+                        tl.video_clips.iter().filter(|c| c.track != 1).collect();
+                    other_clips.sort_by(|a, b| {
+                        a.timeline_start
+                            .partial_cmp(&b.timeline_start)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for c in v1_clips.into_iter().chain(other_clips) {
+                        if let Some(asset) = proj.assets.iter().find(|a| a.id == c.asset_id) {
+                            if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists()
+                            {
+                                thumb_path = Some(asset.thumb_path.clone());
+                                break;
+                            }
+                            if let Some(kf) = asset.keyframes.iter().find(|k| {
+                                !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists()
+                            }) {
+                                thumb_path = Some(kf.thumb_path.clone());
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if thumb_path.is_none() {
-                for asset in &proj.assets {
-                    if matches!(asset.kind, MediaKind::Audio) {
-                        continue;
-                    }
+            // Only fall back to an unused bin asset when the timeline has neither video clips
+            // nor motion/title overlays. Never show an unused/pasted screenshot as the poster
+            // for a pure-motion project.
+            if thumb_path.is_none() && clip_count == 0 && overlay_count == 0 {
+                let visual_candidates: Vec<&MediaAsset> = proj
+                    .assets
+                    .iter()
+                    .filter(|asset| {
+                        !matches!(asset.kind, MediaKind::Audio | MediaKind::Data)
+                            && !asset.signals.culled
+                            && ((!asset.thumb_path.is_empty()
+                                && Path::new(&asset.thumb_path).exists())
+                                || asset.keyframes.iter().any(|k| {
+                                    !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists()
+                                }))
+                    })
+                    .collect();
+                let is_likely_chat_ui = |asset: &&MediaAsset| {
+                    asset.signals.tags.iter().any(|t| {
+                        let low = t.to_ascii_lowercase();
+                        low == "chat-input" || low == "screen-capture"
+                    })
+                };
+                let picked = visual_candidates
+                    .iter()
+                    .find(|a| !is_likely_chat_ui(a))
+                    .or_else(|| visual_candidates.first())
+                    .copied();
+                if let Some(asset) = picked {
                     if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
                         thumb_path = Some(asset.thumb_path.clone());
-                        break;
-                    }
-                    if let Some(kf) = asset
-                        .keyframes
-                        .iter()
-                        .find(|k| !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists())
-                    {
+                    } else if let Some(kf) = asset.keyframes.iter().find(|k| {
+                        !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists()
+                    }) {
                         thumb_path = Some(kf.thumb_path.clone());
-                        break;
                     }
                 }
             }
+
+            let thumb_updated_at = thumb_path.as_deref().and_then(|tp| {
+                fs::metadata(tp)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+            });
 
             found.push(ProjectSummary {
                 name: proj.name,
@@ -329,6 +379,7 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
                 branch_count: proj.branches.len().max(1),
                 updated_at,
                 thumb_path,
+                thumb_updated_at,
             });
         }
     }
@@ -2093,6 +2144,36 @@ async fn save_project_workspace_state(
     })
     .await
     .map_err(|e| format!("Save project workspace state task failed: {e}"))?
+}
+
+fn save_project_poster_blocking(project_dir: String, data_url: String) -> Result<String, String> {
+    let safe_dir = validate_safe_project_dir(&project_dir, true)?;
+    let (_, b64_payload) = parse_inline_image_data_uri(data_url.trim())
+        .ok_or_else(|| "Invalid poster image data URL".to_string())?;
+    const MAX_POSTER_BYTES: usize = 600 * 1024;
+    let estimated_bytes = b64_payload.len().div_ceil(4).saturating_mul(3);
+    if estimated_bytes > MAX_POSTER_BYTES + 4 {
+        return Err("Poster image exceeds maximum size (600 KB)".to_string());
+    }
+    let buf = base64::engine::general_purpose::STANDARD
+        .decode(b64_payload)
+        .map_err(|e| format!("Invalid poster base64 payload: {e}"))?;
+    if buf.is_empty() || buf.len() > MAX_POSTER_BYTES {
+        return Err("Poster image exceeds maximum size (600 KB)".to_string());
+    }
+    let thumbs_dir = safe_dir.join("thumbs");
+    fs::create_dir_all(&thumbs_dir)
+        .map_err(|e| format!("Failed creating thumbs directory: {e}"))?;
+    let poster_path = thumbs_dir.join("poster.jpg");
+    write_bytes_atomic(&poster_path, &buf, None, None)?;
+    Ok(poster_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn save_project_poster(project_dir: String, data_url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save_project_poster_blocking(project_dir, data_url))
+        .await
+        .map_err(|e| format!("Save project poster task failed: {e}"))?
 }
 
 fn normalize_path_for_check(s: &str) -> String {
@@ -4895,6 +4976,7 @@ pub fn run() {
             clear_render_cache,
             load_project_workspace_state,
             save_project_workspace_state,
+            save_project_poster,
             get_updater_status,
             check_channel_update,
             download_channel_update,
@@ -5998,6 +6080,76 @@ mod tests {
         .unwrap();
         assert!(bed.ok);
         assert!(bed.duration_sec >= 6.4, "Expected >= 6.4s with reverb tail, got {}", bed.duration_sec);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_projects_in_prefers_poster_and_skips_unused_asset_for_motion_projects() {
+        let base = std::env::temp_dir().join(format!("ov_poster_test_{}", now_millis()));
+        let pdir = base.join("motion_only.vproj");
+        fs::create_dir_all(pdir.join("thumbs")).unwrap();
+
+        let unused_thumb = pdir.join("thumbs").join("p01.jpg");
+        fs::write(&unused_thumb, b"fake-jpeg-bytes").unwrap();
+
+        let mut proj = Project::new(
+            "Motion Showcase".to_string(),
+            pdir.to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        let asset: MediaAsset = serde_json::from_value(serde_json::json!({
+            "id": "p01",
+            "kind": "photo",
+            "filename": "image.png",
+            "path": unused_thumb.to_string_lossy().to_string(),
+            "proxy_path": "",
+            "thumb_path": unused_thumb.to_string_lossy().to_string(),
+            "duration_sec": 0.0,
+            "width": 800,
+            "height": 200,
+            "fps": 0.0,
+            "has_audio": false,
+            "signals": AssetSignals::default()
+        }))
+        .unwrap();
+        proj.assets.push(asset);
+        if let Some(tl) = proj.branches.get_mut("main") {
+            let ov: video_core::schema::OverlayClip = serde_json::from_value(serde_json::json!({
+                "id": "ov01",
+                "kind": "title",
+                "text": "Hello Motion",
+                "timeline_start": 0.0,
+                "duration": 12.5
+            }))
+            .unwrap();
+            tl.overlays.push(ov);
+        }
+        save_project(&proj).unwrap();
+
+        let before = list_projects_in(&base);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].duration_sec, 12.5);
+        assert!(
+            before[0].thumb_path.is_none(),
+            "Pure-motion project must not fall back to an unused screenshot asset"
+        );
+
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=";
+        let saved = save_project_poster_blocking(
+            pdir.to_string_lossy().to_string(),
+            valid_png.to_string(),
+        )
+        .unwrap();
+        assert!(saved.ends_with("poster.jpg"));
+
+        let after = list_projects_in(&base);
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].thumb_path.as_deref().and_then(|p| fs::canonicalize(p).ok()),
+            fs::canonicalize(&saved).ok()
+        );
+        assert!(after[0].thumb_updated_at.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -2155,4 +2155,58 @@ describe("Security & Reliability Backend Suite", () => {
       fs.rmSync(tmpProj, { recursive: true, force: true });
     }
   });
+
+  it("POST /api/project/poster saves thumbs/poster.jpg atomically and enforces path + format guards", async () => {
+    const validPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=";
+    const saveRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: sampleProjectDir,
+        dataUrl: validPng,
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+    const savedJson = JSON.parse(saveRes.body.toString("utf8"));
+    expect(savedJson.ok).toBe(true);
+    const expectedPoster = path.join(sampleProjectDir, "thumbs", "poster.jpg");
+    expect(fs.existsSync(expectedPoster)).toBe(true);
+    expect(fs.statSync(expectedPoster).size).toBeGreaterThan(0);
+
+    const traversalRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: "/etc",
+        dataUrl: validPng,
+      }),
+    });
+    expect(traversalRes.status).toBe(403);
+
+    const badFormatRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: sampleProjectDir,
+        dataUrl: "data:text/html;base64,PGh0bWw+PC9odG1sPg==",
+      }),
+    });
+    expect(badFormatRes.status).toBe(400);
+  });
 });

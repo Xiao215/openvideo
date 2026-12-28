@@ -128,6 +128,7 @@ import {
   renameProject,
   renderMp4,
   saveProject,
+  saveProjectPoster,
   saveProjectWorkspaceState,
   saveStudioSettings,
   searchOnlineResources,
@@ -3710,6 +3711,21 @@ export default function App() {
               autoAppliedEdits = true;
             }
 
+            if (hasVisualDiffChange && finalProj.project_dir) {
+              const posterDir = finalProj.project_dir;
+              const posterTl =
+                finalProj.branches[finalProj.active_branch] ??
+                Object.values(finalProj.branches)[0];
+              if (posterTl) {
+                requestAnimationFrame(() => {
+                  const dataUrl = previewCanvasRef.current?.capturePosterDataUrl(posterTl);
+                  if (dataUrl) {
+                    void saveProjectPoster(posterDir, dataUrl);
+                  }
+                });
+              }
+            }
+
             const steps = [
               autoAppliedEdits
                 ? `Auto-applied ${finalRes.diff.hunks.length} ${finalRes.diff.hunks.length === 1 ? "change" : "changes"} to timeline (⌘Z to undo).`
@@ -4952,11 +4968,22 @@ export default function App() {
     }
   });
   const stableOpenGallery = useStableCallback(() => {
-    void projectSaverRef.current?.flush();
+    const curProj = projectRef.current;
+    const posterDir = curProj?.project_dir;
+    const posterDataUrl = posterDir ? previewCanvasRef.current?.capturePosterDataUrl() : null;
+    const flushPromise = projectSaverRef.current?.flush() ?? Promise.resolve();
     setIsPlaying(false);
     setPlaybackRate(1);
     setStudioView("gallery");
-    refreshAvailableProjects();
+    if (posterDir && posterDataUrl) {
+      void Promise.all([flushPromise, saveProjectPoster(posterDir, posterDataUrl)]).then(() => {
+        refreshAvailableProjects();
+      });
+    } else {
+      void flushPromise.then(() => {
+        refreshAvailableProjects();
+      });
+    }
   });
   const stableRenameCurrentProject = useStableCallback((nextName: string) => {
     const cur = projectRef.current;

@@ -154,6 +154,42 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     return true;
   }
 
+  if (req.method === "POST" && pathname === "/api/project/poster") {
+    const body = await readJsonBody(req);
+    const rawDir = String(body.projectDir || "").trim();
+    const dataUrl = String(body.dataUrl || "").trim();
+    if (!rawDir || !dataUrl) {
+      sendJson(res, 400, { error: "Missing projectDir or dataUrl" }, req);
+      return true;
+    }
+    if (!isAllowedProjectDir(rawDir, true)) {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
+    const match = /^data:image\/(?:jpeg|jpg|png);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    if (!match) {
+      sendJson(res, 400, { error: "Invalid poster image data URL" }, req);
+      return true;
+    }
+    const MAX_POSTER_BYTES = 600 * 1024;
+    const buf = Buffer.from(match[1], "base64");
+    if (!buf.length || buf.length > MAX_POSTER_BYTES) {
+      sendJson(res, 413, { error: "Poster image exceeds maximum size (600 KB)" }, req);
+      return true;
+    }
+    const safeDir = resolveRealPathSafe(rawDir);
+    const thumbsDir = path.join(safeDir, "thumbs");
+    const posterPath = path.join(thumbsDir, "poster.jpg");
+    await withProjectLock(safeDir, async () => {
+      fs.mkdirSync(thumbsDir, { recursive: true });
+      const tmpPath = `${posterPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, posterPath);
+    });
+    sendJson(res, 200, { ok: true, thumbPath: posterPath }, req);
+    return true;
+  }
+
   if (req.method === "POST" && pathname === "/api/project/rename") {
     const body = await readJsonBody(req);
     const rawDir = String(body.projectDir || "").trim();

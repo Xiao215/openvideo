@@ -978,8 +978,21 @@ function listAvailableProjects() {
         const st = fs.statSync(pfile);
         if (!st.isFile()) continue;
         seenFiles.add(pfile);
+        const posterPath = path.join(pdir, "thumbs", "poster.jpg");
+        let posterMtimeMs = 0;
+        try {
+          const pst = fs.statSync(posterPath);
+          if (pst.isFile() && pst.size > 0) posterMtimeMs = pst.mtimeMs;
+        } catch {
+          posterMtimeMs = 0;
+        }
         const cached = projectMetaCache.get(pfile);
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (
+          cached &&
+          cached.mtimeMs === st.mtimeMs &&
+          cached.size === st.size &&
+          cached.posterMtimeMs === posterMtimeMs
+        ) {
           found.push(cached.summary);
           continue;
         }
@@ -989,12 +1002,20 @@ function listAvailableProjects() {
         const tl = parsed.branches?.[activeBranch] || Object.values(parsed.branches || {})[0] || null;
         const vClips = Array.isArray(tl?.video_clips) ? tl.video_clips : [];
         const aClips = Array.isArray(tl?.audio_clips) ? tl.audio_clips : [];
+        const overlays = Array.isArray(tl?.overlays) ? tl.overlays : [];
         const v1Sorted = vClips
           .filter((c) => (c?.track ?? 1) === 1)
+          .sort((a, b) => (a?.timeline_start ?? 0) - (b?.timeline_start ?? 0));
+        const vOtherSorted = vClips
+          .filter((c) => (c?.track ?? 1) !== 1)
           .sort((a, b) => (a?.timeline_start ?? 0) - (b?.timeline_start ?? 0));
         let durationSec = 0;
         for (const c of vClips) {
           const end = Number(c?.timeline_start || 0) + Number(c?.duration || 0);
+          if (end > durationSec) durationSec = end;
+        }
+        for (const ov of overlays) {
+          const end = Number(ov?.timeline_start || 0) + Number(ov?.duration || 0);
           if (end > durationSec) durationSec = end;
         }
         if (durationSec <= 0) {
@@ -1008,23 +1029,42 @@ function listAvailableProjects() {
           if (!candidate || typeof candidate !== "string") return null;
           return fs.existsSync(candidate) ? candidate : null;
         };
-        let thumbPath = null;
-        for (const c of v1Sorted) {
-          const a = assetMap.get(c?.asset_id);
-          const hit = resolveValidThumb(a?.thumb_path) || resolveValidThumb(a?.keyframes?.[0]?.thumb_path);
-          if (hit) {
-            thumbPath = hit;
-            break;
-          }
-        }
+        let thumbPath = posterMtimeMs > 0 ? posterPath : null;
         if (!thumbPath) {
-          for (const a of assets) {
-            if (a?.kind === "audio") continue;
+          for (const c of [...v1Sorted, ...vOtherSorted]) {
+            const a = assetMap.get(c?.asset_id);
             const hit = resolveValidThumb(a?.thumb_path) || resolveValidThumb(a?.keyframes?.[0]?.thumb_path);
             if (hit) {
               thumbPath = hit;
               break;
             }
+          }
+        }
+        // Only fall back to an unused bin asset when the timeline is completely empty
+        // (no video clips AND no motion/title overlays). Never pull an unused or pasted
+        // chat screenshot as the poster for a pure-motion project.
+        if (!thumbPath && vClips.length === 0 && overlays.length === 0) {
+          const visualCandidates = assets.filter((a) => {
+            if (!a || a.kind === "audio" || a.kind === "data") return false;
+            if (a.signals?.culled) return false;
+            return Boolean(resolveValidThumb(a.thumb_path) || resolveValidThumb(a.keyframes?.[0]?.thumb_path));
+          });
+          const isLikelyChatUiCapture = (a) => {
+            const tags = Array.isArray(a?.signals?.tags) ? a.signals.tags.map((t) => String(t).toLowerCase()) : [];
+            return tags.includes("chat-input") || tags.includes("screen-capture");
+          };
+          const picked =
+            visualCandidates.find((a) => !isLikelyChatUiCapture(a)) || visualCandidates[0] || null;
+          if (picked) {
+            thumbPath = resolveValidThumb(picked.thumb_path) || resolveValidThumb(picked.keyframes?.[0]?.thumb_path);
+          }
+        }
+        let thumbUpdatedAt = posterMtimeMs > 0 && thumbPath === posterPath ? Math.round(posterMtimeMs) : undefined;
+        if (!thumbUpdatedAt && thumbPath) {
+          try {
+            thumbUpdatedAt = Math.round(fs.statSync(thumbPath).mtimeMs);
+          } catch {
+            thumbUpdatedAt = undefined;
           }
         }
         const summary = {
@@ -1039,8 +1079,9 @@ function listAvailableProjects() {
           branchCount: parsed.branches && typeof parsed.branches === "object" ? Object.keys(parsed.branches).length : 1,
           updatedAt: Math.round(st.mtimeMs),
           thumbPath,
+          ...(thumbUpdatedAt ? { thumbUpdatedAt } : {}),
         };
-        projectMetaCache.set(pfile, { mtimeMs: st.mtimeMs, size: st.size, summary });
+        projectMetaCache.set(pfile, { mtimeMs: st.mtimeMs, size: st.size, posterMtimeMs, summary });
         found.push(summary);
       } catch {
         // skip unreadable or missing project.json

@@ -111,6 +111,7 @@ export interface ProjectSummary {
   branchCount?: number;
   updatedAt?: number;
   thumbPath?: string | null;
+  thumbUpdatedAt?: number;
 }
 
 export async function getHealth(): Promise<{
@@ -1025,6 +1026,19 @@ export async function saveProjectWorkspaceState(
     }
   } catch {
     // localStorage copy still preserved
+  }
+}
+
+export async function saveProjectPoster(projectDir: string, dataUrl: string): Promise<void> {
+  if (!projectDir || !dataUrl) return;
+  try {
+    if (isTauri()) {
+      await invoke("save_project_poster", { projectDir, dataUrl });
+    } else {
+      await postJson("/api/project/poster", { projectDir, dataUrl });
+    }
+  } catch {
+    // non-fatal: gallery falls back gracefully if poster save fails
   }
 }
 

@@ -59,6 +59,7 @@ export interface PreviewCanvasHandle {
     targetTimeline: Timeline,
     moments: InspectionMoment[]
   ) => Promise<CapturedStripResult>;
+  capturePosterDataUrl: (targetTimeline?: Timeline) => string | null;
   toggleMute: () => boolean;
 }
 
@@ -2634,6 +2635,108 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           frames: samples,
           contactSheetDataUrl: sheet.toDataURL("image/jpeg", 0.9),
         };
+      },
+      capturePosterDataUrl: (targetTimeline) => {
+        const tl = targetTimeline ?? timeline;
+        if (!tl) return null;
+        const hasContent =
+          (tl.video_clips?.length ?? 0) > 0 || (tl.overlays?.length ?? 0) > 0;
+        if (!hasContent) return null;
+
+        const isMostlyBlankBlack = (src: HTMLCanvasElement): boolean => {
+          try {
+            const probe = document.createElement("canvas");
+            probe.width = 24;
+            probe.height = 14;
+            const pctx = probe.getContext("2d");
+            if (!pctx) return false;
+            pctx.drawImage(src, 0, 0, probe.width, probe.height);
+            const data = pctx.getImageData(0, 0, probe.width, probe.height).data;
+            let maxLum = 0;
+            for (let i = 0; i < data.length; i += 4) {
+              const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+              if (lum > maxLum) maxLum = lum;
+            }
+            return maxLum < 18;
+          } catch {
+            return false;
+          }
+        };
+
+        const downscaleToPosterDataUrl = (src: HTMLCanvasElement): string | null => {
+          if (!src.width || !src.height) return null;
+          try {
+            const maxEdge = 480;
+            const scale = Math.min(1, maxEdge / Math.max(src.width, src.height));
+            const outW = Math.max(2, Math.round(src.width * scale));
+            const outH = Math.max(2, Math.round(src.height * scale));
+            const out = document.createElement("canvas");
+            out.width = outW;
+            out.height = outH;
+            const octx = out.getContext("2d");
+            if (!octx) return null;
+            octx.fillStyle = "#080a0f";
+            octx.fillRect(0, 0, outW, outH);
+            octx.drawImage(src, 0, 0, outW, outH);
+            return out.toDataURL("image/jpeg", 0.82);
+          } catch {
+            return null;
+          }
+        };
+
+        // Prefer the live preview canvas when the user has already scrubbed onto a non-black frame.
+        if (!targetTimeline && canvasRef.current && !isMostlyBlankBlack(canvasRef.current)) {
+          return downscaleToPosterDataUrl(canvasRef.current);
+        }
+
+        const renderFn = renderSceneRef.current;
+        if (!renderFn) {
+          return canvasRef.current ? downscaleToPosterDataUrl(canvasRef.current) : null;
+        }
+
+        const { width: capW, height: capH } = computePreviewCanvasSize(tl.width, tl.height);
+        const off = document.createElement("canvas");
+        off.width = capW;
+        off.height = capH;
+
+        const dur = Math.max(0.1, timelineDuration(tl));
+        const candidates: number[] = [];
+        const sortedOverlays = [...(tl.overlays ?? [])].sort(
+          (a, b) => (a.timeline_start ?? 0) - (b.timeline_start ?? 0)
+        );
+        if (sortedOverlays.length > 0) {
+          const firstOv = sortedOverlays[0];
+          candidates.push(
+            Math.max(0, firstOv.timeline_start + Math.min(1.2, Math.max(0.25, firstOv.duration * 0.45)))
+          );
+        }
+        candidates.push(Math.min(Math.max(1.5, dur * 0.2), Math.max(0.1, dur - 0.25)));
+        candidates.push(Math.min(Math.max(0.5, dur * 0.45), Math.max(0.1, dur - 0.2)));
+        candidates.push(Math.max(0, Math.min(currentTime, dur)));
+
+        let chosenDataUrl: string | null = null;
+        for (const t of candidates) {
+          try {
+            renderFn(off, tl, t, false);
+            if (!isMostlyBlankBlack(off)) {
+              chosenDataUrl = downscaleToPosterDataUrl(off);
+              break;
+            }
+            if (!chosenDataUrl) {
+              chosenDataUrl = downscaleToPosterDataUrl(off);
+            }
+          } catch {
+            // try next candidate timestamp
+          }
+        }
+
+        if (canvasRef.current && globeRendererRef.current) {
+          globeRendererRef.current.resize(canvasRef.current.width, canvasRef.current.height);
+          if (timeline) {
+            renderFn(canvasRef.current, timeline, currentTime, false);
+          }
+        }
+        return chosenDataUrl;
       },
       toggleMute: () => {
         const nextMuted = !mutedRef.current;

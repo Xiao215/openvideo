@@ -420,7 +420,11 @@ export const ProjectGallery = memo(function ProjectGallery({
                       {showThumb ? (
                         <img
                           className="pg-poster-img"
-                          src={mediaUrl(p.thumbPath!)}
+                          src={(() => {
+                            const base = mediaUrl(p.thumbPath!);
+                            if (!base || !p.thumbUpdatedAt) return base;
+                            return `${base}${base.includes("?") ? "&" : "?"}v=${p.thumbUpdatedAt}`;
+                          })()}
                           alt={p.name}
                           loading="lazy"
                           draggable={false}
