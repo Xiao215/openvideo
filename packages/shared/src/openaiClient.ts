@@ -458,7 +458,7 @@ export async function listOpenAiModels(
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
-          body: JSON.stringify({ url, method: "GET", apiKey: cfg.apiKey.trim() }),
+          body: JSON.stringify({ url, method: "GET", apiKey: cfg.apiKey.trim(), probe: true }),
         })
       : await fetch(url, {
           headers: cfg.apiKey.trim()

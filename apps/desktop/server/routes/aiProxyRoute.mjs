@@ -86,6 +86,7 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   const body = await readJsonBody(req);
   const targetUrl = String(body.url || "");
   const method = body.method === "GET" ? "GET" : "POST";
+  const isPassiveProbe = method === "GET" && body.probe === true;
 
   const allowedLocalOrigins = collectAllowedLocalOrigins(loadUserSettingsRaw);
   let check;
@@ -137,7 +138,14 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   } catch (err) {
     if (proxyAbort.signal.aborted && (res.writableEnded || res.destroyed)) return true;
     const status = typeof err?.statusCode === "number" ? err.statusCode : 502;
-    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    const message = err instanceof Error ? err.message : String(err);
+    // Passive /models discovery probes should never spam 502 console errors when no local LLM is running;
+    // still enforce strict 403 for any SSRF/policy violation on redirect hops.
+    if (isPassiveProbe && status !== 403) {
+      sendJson(res, 200, { data: [], reachable: false, error: message }, req);
+      return true;
+    }
+    sendJson(res, status, { error: message }, req);
     return true;
   }
 
@@ -150,7 +158,11 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
 
   // Pass through Server-Sent Events (SSE) incrementally for live agent streaming
   if (upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body) {
-    res.writeHead(upstream.status, {
+    if (isPassiveProbe && !upstream.ok) {
+    sendJson(res, 200, { data: [], reachable: false, upstreamStatus: upstream.status }, req);
+    return true;
+  }
+  res.writeHead(upstream.status, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       "Connection": "keep-alive",
@@ -178,6 +190,10 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
   } catch (err) {
     const status = typeof err?.statusCode === "number" ? err.statusCode : 502;
     sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    return true;
+  }
+  if (isPassiveProbe && !upstream.ok) {
+    sendJson(res, 200, { data: [], reachable: false, upstreamStatus: upstream.status }, req);
     return true;
   }
   res.writeHead(upstream.status, {
