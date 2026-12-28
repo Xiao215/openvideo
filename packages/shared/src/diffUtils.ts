@@ -923,8 +923,8 @@ export function detachAudioFromClip(
   const durSec = Math.round(clip.duration * 100) / 100;
   const endSec = startSec + durSec;
 
-  // Pick A1 if free during [startSec, endSec]; otherwise pick the first non-overlapping A3+ lane
-  // so detached audio NEVER overlaps Voiceover (A1) or BGM (A2)!
+  // Always route detached clip audio to the first non-overlapping A3+ lane so A1 VO stays
+  // strictly dedicated to Voiceover/Narration (no accidental Voice EQ or BGM ducking!) and A2 stays Music.
   const overlapsTrack = (trackNum: number): boolean =>
     tl.audio_clips.some((a) => {
       if (a.track !== trackNum) return false;
@@ -933,12 +933,9 @@ export function detachAudioFromClip(
       return aStart < endSec - 0.02 && aEnd > startSec + 0.02;
     });
 
-  let targetTrack = 1;
-  if (overlapsTrack(1)) {
-    targetTrack = 3;
-    while (overlapsTrack(targetTrack)) {
-      targetTrack += 1;
-    }
+  let targetTrack = 3;
+  while (overlapsTrack(targetTrack)) {
+    targetTrack += 1;
   }
 
   const audioClip: AudioClip = {
@@ -1025,14 +1022,12 @@ export function resolveAudioTrackLanes(
 
   const track1 = audioClips
     .filter((a) => a.track === 1)
-    .sort((a, b) => {
-      const detA = isDetachedVideo(a) ? 1 : 0;
-      const detB = isDetachedVideo(b) ? 1 : 0;
-      if (detA !== detB) return detA - detB;
-      return a.timeline_start - b.timeline_start;
-    });
+    .sort((a, b) => a.timeline_start - b.timeline_start);
   for (const clip of track1) {
-    if (!overlaps(a1, clip.timeline_start, clip.timeline_start + clip.duration)) {
+    // Detached video audio never belongs on the A1 VO bus — always display on A3+ even for legacy saves
+    if (isDetachedVideo(clip)) {
+      placeInExtra(clip, 3);
+    } else if (!overlaps(a1, clip.timeline_start, clip.timeline_start + clip.duration)) {
       a1.push(clip);
     } else {
       placeInExtra(clip, 3);

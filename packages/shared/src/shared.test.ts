@@ -1533,7 +1533,8 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     const detached = detachAudioFromClip(tl, "c01", assets);
     expect(detached).not.toBeNull();
     expect(detached!.timeline.video_clips.find((c) => c.id === "c01")!.volume).toBe(0);
-    expect(detached!.audioClip.track).toBe(1);
+    // Detached clip audio always lands on A3 (never A1 VO, even when A1 is empty!)
+    expect(detached!.audioClip.track).toBe(3);
     expect(detached!.audioClip.asset_id).toBe("v01");
     expect(detached!.audioClip.timeline_start).toBe(1.5);
     expect(detached!.audioClip.duration).toBe(4.5);
@@ -1541,14 +1542,14 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(detached!.audioClip.volume).toBe(0.85);
     expect(detached!.timeline.audio_clips.length).toBe(1);
 
-    // When A1 is already occupied by a Voiceover overlapping [1.5..6.0], detaching MUST pick A3 (track 3) with zero overlap!
-    const tlWithVo = {
+    // When A3 is already occupied during [1.5..6.0], detaching spills cleanly to A4 (track 4) with zero overlap!
+    const tlWithA3 = {
       ...tl,
       audio_clips: [
         {
-          id: "au_vo",
+          id: "au_prev_det",
           asset_id: "v01",
-          track: 1,
+          track: 3,
           timeline_start: 0,
           duration: 10,
           source_in: 0,
@@ -1559,11 +1560,12 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
         },
       ],
     };
-    const detachedNoOverlap = detachAudioFromClip(tlWithVo, "c01", assets);
+    const detachedNoOverlap = detachAudioFromClip(tlWithA3, "c01", assets);
     expect(detachedNoOverlap).not.toBeNull();
-    expect(detachedNoOverlap!.audioClip.track).toBe(3);
+    expect(detachedNoOverlap!.audioClip.track).toBe(4);
 
-    // Legacy projects with overlapping track-1 voiceover + detached video audio must auto-separate into A1 + A3
+    // Legacy projects with detached video audio saved on track 1 (whether overlapping VO or after VO ends)
+    // must ALWAYS separate detached clip audio into A3 so A1 VO stays voiceover-only!
     const voAsset: MediaAsset = {
       ...makeAsset("a_vo", 1, 90),
       kind: "audio",
@@ -1585,12 +1587,24 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
           duck_under_speech: false,
         },
         {
-          id: "au_det_legacy",
+          id: "au_det_legacy_overlap",
           asset_id: "v01",
           track: 1,
           timeline_start: 6.5,
           duration: 6,
           source_in: 1,
+          volume: 0.85,
+          fade_in: 0.05,
+          fade_out: 0.05,
+          duck_under_speech: false,
+        },
+        {
+          id: "au_det_legacy_after_vo",
+          asset_id: "v01",
+          track: 1,
+          timeline_start: 30,
+          duration: 6.5,
+          source_in: 0,
           volume: 0.85,
           fade_in: 0.05,
           fade_out: 0.05,
@@ -1602,7 +1616,10 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(legacyResolved.a1.map((c) => c.id)).toEqual(["au_vo"]);
     expect(legacyResolved.extra.length).toBe(1);
     expect(legacyResolved.extra[0]!.track).toBe(3);
-    expect(legacyResolved.extra[0]!.clips.map((c) => c.id)).toEqual(["au_det_legacy"]);
+    expect(legacyResolved.extra[0]!.clips.map((c) => c.id)).toEqual([
+      "au_det_legacy_overlap",
+      "au_det_legacy_after_vo",
+    ]);
   });
 
   it("auto-compacts older conversation turns into bounded SessionMemory while keeping recent turns verbatim", () => {
