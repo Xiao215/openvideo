@@ -1088,6 +1088,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
   // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
   const handlePlayButtonClick = () => {
+    if (trueDur <= 0 && !isPlaying) return;
     const nextPlaying = !isPlaying;
     if (nextPlaying) {
       webAudioPreviewBus.unlock();
@@ -2857,7 +2858,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   };
 
   const jumpCut = (dir: -1 | 1) => {
-    if (!timeline) return;
+    if (!timeline || trueDur <= 0) return;
     const v1 = timeline.video_clips
       .filter((c) => c.track === 1)
       .sort((a, b) => a.timeline_start - b.timeline_start);
@@ -3258,6 +3259,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           <button
             className="transport-icon-btn"
             onClick={() => jumpCut(-1)}
+            disabled={trueDur <= 0}
             aria-label="Previous cut"
             title="Previous cut"
           >
@@ -3266,6 +3268,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           <button
             className={`transport-play-btn ${isPlaying ? "playing" : ""}`}
             onClick={handlePlayButtonClick}
+            disabled={trueDur <= 0 && !isPlaying}
             aria-label={isPlaying ? "Pause" : "Play"}
             title={isPlaying ? "Pause (Space)" : "Play (Space)"}
             data-testid="play-toggle-btn"
@@ -3279,6 +3282,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           <button
             className="transport-icon-btn"
             onClick={() => jumpCut(1)}
+            disabled={trueDur <= 0}
             aria-label="Next cut"
             title="Next cut"
           >

@@ -57,7 +57,7 @@ export async function loadAudioWaveform(url: string): Promise<DecodedWaveform | 
         return null;
       }
 
-      const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
+      const audioBuf = await ctx.decodeAudioData(arrayBuf);
       const duration = audioBuf.duration;
       const channels = audioBuf.numberOfChannels;
       const totalSamples = audioBuf.length;

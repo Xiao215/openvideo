@@ -148,12 +148,17 @@ export const MediaBin = memo(function MediaBin({
   const isUrlInput = useMemo(() => looksLikeMediaUrl(webQuery), [webQuery]);
 
   const stopAudioPreview = (resetPosForId?: string) => {
-    if (previewAudioRef.current) {
+    const prev = previewAudioRef.current;
+    if (prev) {
       if (!resetPosForId && playingPreviewId) {
-        pausedAudioPosRef.current[playingPreviewId] = previewAudioRef.current.currentTime || 0;
+        pausedAudioPosRef.current[playingPreviewId] = prev.currentTime || 0;
       }
-      previewAudioRef.current.pause();
-      previewAudioRef.current.currentTime = 0;
+      prev.onended = null;
+      prev.onerror = null;
+      prev.ontimeupdate = null;
+      prev.onloadedmetadata = null;
+      prev.pause();
+      prev.currentTime = 0;
       previewAudioRef.current = null;
     }
     if (resetPosForId) {
@@ -174,11 +179,20 @@ export const MediaBin = memo(function MediaBin({
     stopAudioPreview();
     const audio = new Audio(cand.previewUrl);
     audio.volume = 0.7;
-    audio.onended = () => stopAudioPreview();
-    audio.onerror = () => stopAudioPreview();
+    audio.onended = () => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview();
+    };
+    audio.onerror = () => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview();
+    };
     previewAudioRef.current = audio;
     setPlayingPreviewId(cand.id);
-    void audio.play().catch(() => stopAudioPreview());
+    void audio.play().catch(() => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview();
+    });
   };
 
   const toggleLocalAudioPreview = (asset: MediaAsset, seekFrac?: number) => {
@@ -208,24 +222,35 @@ export const MediaBin = memo(function MediaBin({
         ? Math.max(0, Math.min(estDur, seekFrac * estDur))
         : Math.max(0, Math.min(estDur, pausedAudioPosRef.current[asset.id] ?? 0));
     const syncProgress = () => {
+      if (previewAudioRef.current !== audio) return;
       const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estDur;
       pausedAudioPosRef.current[asset.id] = audio.currentTime;
       setAudioPlayProgress({ id: asset.id, cur: audio.currentTime, dur });
     };
     audio.ontimeupdate = syncProgress;
     audio.onloadedmetadata = () => {
+      if (previewAudioRef.current !== audio) return;
       const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estDur;
       if (resumeSec > 0 && resumeSec < dur - 0.15) {
         audio.currentTime = resumeSec;
       }
       syncProgress();
     };
-    audio.onended = () => stopAudioPreview(asset.id);
-    audio.onerror = () => stopAudioPreview(asset.id);
+    audio.onended = () => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview(asset.id);
+    };
+    audio.onerror = () => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview(asset.id);
+    };
     previewAudioRef.current = audio;
     setPlayingPreviewId(asset.id);
     setAudioPlayProgress({ id: asset.id, cur: resumeSec, dur: estDur });
-    void audio.play().catch(() => stopAudioPreview(asset.id));
+    void audio.play().catch(() => {
+      if (previewAudioRef.current !== audio) return;
+      stopAudioPreview(asset.id);
+    });
   };
 
   useEffect(() => {

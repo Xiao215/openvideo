@@ -194,7 +194,6 @@ export function TimelinePanel({
   onAdjustClipDuration,
   onTrimClipStart,
   onSetClipTransition,
-  onSetClipSpeed,
   onSetClipVolume,
   onSetClipMotion,
   onNudgeClipBrightness,
@@ -1517,6 +1516,7 @@ export function TimelinePanel({
     setBinDropTarget(null);
     setDraggingOsFiles(false);
     timelineOsDragDepthRef.current = 0;
+    const destTrackKey = track.toUpperCase();
 
     // V1 clip dragged up onto V2 track -> promote to V2 Picture-in-Picture / overlay!
     if (track === "v2" && onMoveClipTrack && isClipReorderDrag(e)) {
@@ -1524,6 +1524,11 @@ export function TimelinePanel({
       if (clipId) {
         e.preventDefault();
         e.stopPropagation();
+        if (guardTrackLock("V1") || guardTrackLock("V2")) {
+          setDraggedClipId(null);
+          setReorderHover(null);
+          return;
+        }
         const rect = e.currentTarget.getBoundingClientRect();
         const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
         const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
@@ -1538,6 +1543,11 @@ export function TimelinePanel({
     if (track === "v1" && draggedClipId && v1.length > 1) {
       e.preventDefault();
       e.stopPropagation();
+      if (guardTrackLock("V1")) {
+        setDraggedClipId(null);
+        setReorderHover(null);
+        return;
+      }
       const rect = e.currentTarget.getBoundingClientRect();
       const dropTime = Math.max(0, (e.clientX - rect.left) / pxPerSec);
       const beforeTarget = v1.find((c) => c.timeline_start + c.duration * 0.5 > dropTime);
@@ -1556,6 +1566,7 @@ export function TimelinePanel({
       if (!assetId) return;
       e.preventDefault();
       e.stopPropagation();
+      if (guardTrackLock(destTrackKey)) return;
       const rect = e.currentTarget.getBoundingClientRect();
       const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
       const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
@@ -1568,6 +1579,7 @@ export function TimelinePanel({
       if (files.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
+      if (guardTrackLock(destTrackKey)) return;
       const rect = e.currentTarget.getBoundingClientRect();
       const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
       const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
@@ -2108,11 +2120,28 @@ export function TimelinePanel({
       />
 
       {/* Contextual Inspector Strip — ONLY shown when a single Clip or Graphic is clicked! */}
-      {selectedClip && selectedMultiClips.length < 2 && (
+      {selectedClip && selectedMultiClips.length < 2 && (() => {
+        const selectedClipTrackKey = `V${selectedClip.track}`;
+        const selectedClipLocked = isTrackLocked(selectedClipTrackKey);
+        const safeUpdateSelectedClip = (next: VideoClip) => {
+          if (selectedClipLocked) return;
+          onUpdateClip(next);
+        };
+        return (
         <div className="inspector-bar" data-testid="clip-inspector-bar">
           <span style={{ fontWeight: 600, color: "var(--accent)" }}>
             Clip: {selectedClip.label || selectedClip.asset_id} ({selectedClip.duration.toFixed(1)}s)
           </span>
+          {selectedClipLocked && (
+            <span
+              className="inspector-locked-pill"
+              title={`Track ${selectedClipTrackKey} is locked — right-click ${selectedClipTrackKey} header to unlock`}
+              data-testid="clip-inspector-locked-pill"
+            >
+              <Lock size={10} />
+              <span>Locked</span>
+            </span>
+          )}
           {(() => {
             const selAsset = assetById(assets, selectedClip.asset_id);
             if (
@@ -2130,6 +2159,7 @@ export function TimelinePanel({
                   prefix="3D Style:"
                   direction="up"
                   minMenuWidth={154}
+                  disabled={selectedClipLocked}
                   value={curStyle}
                   options={[
                     { value: "wrapped", label: "Wrapped (Rec)" },
@@ -2137,12 +2167,13 @@ export function TimelinePanel({
                     { value: "editorial", label: "Editorial Serif" },
                     { value: "modern", label: "Modern Sans" },
                   ]}
-                  onChange={(v) =>
+                  onChange={(v) => {
+                    if (selectedClipLocked) return;
                     onSetScene3dStyle(
                       selAsset.id,
                       v as "wrapped" | "editorial" | "modern" | "journal"
-                    )
-                  }
+                    );
+                  }}
                 />
               );
             }
@@ -2152,6 +2183,7 @@ export function TimelinePanel({
             ariaLabel="Clip transition"
             prefix="In:"
             direction="up"
+            disabled={selectedClipLocked}
             value={selectedClip.transition_in}
             options={[
               { value: "cut", label: "Cut" },
@@ -2166,13 +2198,17 @@ export function TimelinePanel({
               { value: "radial", label: "Radial Sweep" },
               { value: "pixelize", label: "Pixelize" },
             ]}
-            onChange={(v) => onSetClipTransition(selectedClip.id, v as TransitionKind)}
+            onChange={(v) => {
+              if (selectedClipLocked) return;
+              onSetClipTransition(selectedClip.id, v as TransitionKind);
+            }}
           />
           <StudioSelect
             ariaLabel="Clip speed or speed ramp"
             prefix="Speed:"
             direction="up"
             minMenuWidth={155}
+            disabled={selectedClipLocked}
             value={
               selectedClip.speed_ramp?.preset && selectedClip.speed_ramp.preset !== "none"
                 ? `ramp:${selectedClip.speed_ramp.preset}`
@@ -2191,20 +2227,20 @@ export function TimelinePanel({
               { value: "ramp:fast_out", label: "Ramp · Fast Out" },
             ]}
             onChange={(v) => {
+              if (selectedClipLocked) return;
               if (v.startsWith("ramp:")) {
                 const preset = v.slice(5) as SpeedRampPreset;
-                onUpdateClip({
+                safeUpdateSelectedClip({
                   ...selectedClip,
                   speed: 1,
                   speed_ramp: buildSpeedRampSpec(preset, selectedClip.duration),
                 });
               } else {
-                onUpdateClip({
+                safeUpdateSelectedClip({
                   ...selectedClip,
                   speed: Number(v),
                   speed_ramp: null,
                 });
-                onSetClipSpeed(selectedClip.id, Number(v));
               }
             }}
           />
@@ -2214,6 +2250,7 @@ export function TimelinePanel({
               prefix="Layout:"
               direction="up"
               minMenuWidth={138}
+              disabled={selectedClipLocked}
               value={selectedClip.layout ?? "pip"}
               options={[
                 { value: "pip", label: "PiP Corner" },
@@ -2224,14 +2261,18 @@ export function TimelinePanel({
                 { value: "full", label: "Full Cutaway" },
               ]}
               onChange={(v) =>
-                onUpdateClip({ ...selectedClip, layout: v as ClipLayout })
+                safeUpdateSelectedClip({ ...selectedClip, layout: v as ClipLayout })
               }
             />
           )}
           {selectedClip.alternatives.length > 0 && (
             <button
               className="btn btn-sm"
-              onClick={() => onSwapAlt(selectedClip.id)}
+              disabled={selectedClipLocked}
+              onClick={() => {
+                if (selectedClipLocked) return;
+                onSwapAlt(selectedClip.id);
+              }}
               title="Swap with runner-up alternative shot"
             >
               <RefreshCw size={11} /> Swap Alt
@@ -2242,6 +2283,7 @@ export function TimelinePanel({
             prefix="Motion:"
             direction="up"
             minMenuWidth={128}
+            disabled={selectedClipLocked}
             value={
               Math.abs(selectedClip.motion.end_scale - selectedClip.motion.start_scale) < 0.01 &&
               Math.abs(selectedClip.motion.end_x - selectedClip.motion.start_x) < 0.01
@@ -2261,21 +2303,24 @@ export function TimelinePanel({
               { value: "pan_left", label: "Pan Left" },
               { value: "static", label: "Static" },
             ]}
-            onChange={(v) =>
+            onChange={(v) => {
+              if (selectedClipLocked) return;
               onSetClipMotion(
                 selectedClip.id,
                 v as "zoom_in" | "zoom_out" | "pan_right" | "pan_left" | "static"
-              )
-            }
+              );
+            }}
           />
           <button
             className="btn btn-sm"
-            onClick={() =>
+            disabled={selectedClipLocked}
+            onClick={() => {
+              if (selectedClipLocked) return;
               onSetClipVolume(
                 selectedClip.id,
                 selectedClip.volume > 0.05 ? 0 : 0.85
-              )
-            }
+              );
+            }}
             title="Toggle clip audio mute/unmute (M)"
             aria-label={selectedClip.volume > 0.05 ? "Mute clip audio" : "Unmute clip audio"}
           >
@@ -2294,6 +2339,7 @@ export function TimelinePanel({
             prefix="FX:"
             direction="up"
             minMenuWidth={145}
+            disabled={selectedClipLocked}
             value={
               (selectedClip.rgb_glitch ?? 0) > 0.05
                 ? "rgb_glitch"
@@ -2316,7 +2362,7 @@ export function TimelinePanel({
               { value: "blur", label: "Depth Blur" },
             ]}
             onChange={(v) =>
-              onUpdateClip({
+              safeUpdateSelectedClip({
                 ...selectedClip,
                 blur: v === "blur" ? 0.45 : 0,
                 camera_shake: v === "camera_shake" ? 0.65 : 0,
@@ -2328,7 +2374,11 @@ export function TimelinePanel({
           />
           <button
             className="btn btn-sm"
-            onClick={onSplitAtPlayhead}
+            disabled={selectedClipLocked}
+            onClick={() => {
+              if (selectedClipLocked) return;
+              onSplitAtPlayhead();
+            }}
             title="Split clip at playhead (⌘B or S)"
           >
             <Scissors size={11} /> Split
@@ -2339,7 +2389,11 @@ export function TimelinePanel({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => onDetachAudio(selectedClip.id)}
+                disabled={selectedClipLocked}
+                onClick={() => {
+                  if (selectedClipLocked) return;
+                  onDetachAudio(selectedClip.id);
+                }}
                 title="Detach embedded audio to dedicated audio track A3+ (⌥⌘B)"
                 data-testid="detach-audio-btn"
               >
@@ -2351,12 +2405,14 @@ export function TimelinePanel({
           <div ref={clipColorRef} style={{ position: "relative" }}>
             <button
               type="button"
+              disabled={selectedClipLocked}
               className={`btn btn-sm ${
                 clipColorOpen || hasNonDefaultColorGrade(selectedClip.color)
                   ? "toolbar-btn-active"
                   : ""
               }`}
               onClick={() => {
+                if (selectedClipLocked) return;
                 setClipColorOpen((v) => !v);
                 setClipMoreOpen(false);
                 setClipKfOpen(false);
@@ -2366,7 +2422,7 @@ export function TimelinePanel({
             >
               <Palette size={11} /> Color
             </button>
-            {clipColorOpen && (
+            {clipColorOpen && !selectedClipLocked && (
               <div className="clip-more-popover" style={{ width: 256 }} data-testid="clip-color-popover">
                 <div className="toggle-row">
                   <span>Film LUT</span>
@@ -2374,13 +2430,14 @@ export function TimelinePanel({
                     ariaLabel="Clip Film LUT"
                     align="right"
                     minMenuWidth={140}
+                    disabled={selectedClipLocked}
                     value={selectedClip.color.lut_preset ?? "none"}
                     options={Object.values(LUT_PRESETS).map((l) => ({
                       value: l.id,
                       label: l.label,
                     }))}
                     onChange={(v) =>
-                      onUpdateClip({
+                      safeUpdateSelectedClip({
                         ...selectedClip,
                         color: { ...selectedClip.color, lut_preset: v as LutPreset },
                       })
@@ -2406,8 +2463,9 @@ export function TimelinePanel({
                         max={maxV}
                         step={stepV}
                         value={val}
+                        disabled={selectedClipLocked}
                         onChange={(e) =>
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             color: { ...selectedClip.color, [field]: Number(e.target.value) },
                           })
@@ -2423,9 +2481,10 @@ export function TimelinePanel({
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={selectedClipLocked}
                   style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
                   onClick={() =>
-                    onUpdateClip({
+                    safeUpdateSelectedClip({
                       ...selectedClip,
                       color: {
                         brightness: 0,
@@ -2465,8 +2524,10 @@ export function TimelinePanel({
                 <>
                   <button
                     type="button"
+                    disabled={selectedClipLocked}
                     className={`btn btn-sm ${clipKfOpen || kfCount > 0 ? "toolbar-btn-active" : ""}`}
                     onClick={() => {
+                      if (selectedClipLocked) return;
                       setClipKfOpen((v) => !v);
                       setClipColorOpen(false);
                       setClipMoreOpen(false);
@@ -2477,7 +2538,7 @@ export function TimelinePanel({
                   >
                     ◆{kfCount > 0 ? ` ${kfCount}` : ""}
                   </button>
-                  {clipKfOpen && (
+                  {clipKfOpen && !selectedClipLocked && (
                     <div className="clip-more-popover" style={{ minWidth: 225 }} data-testid="clip-keyframes-popover">
                       <div className="popover-section-title">
                         Keyframes @ {localPlayT.toFixed(1)}s
@@ -2485,6 +2546,7 @@ export function TimelinePanel({
                       <button
                         type="button"
                         className="popover-action-btn"
+                        disabled={selectedClipLocked}
                         onClick={() => {
                           const curScale = evaluateKeyframeTrack(
                             selectedClip.keyframes?.scale,
@@ -2501,7 +2563,7 @@ export function TimelinePanel({
                             localPlayT,
                             selectedClip.motion.end_y || 0.5
                           );
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             keyframes: {
                               ...(selectedClip.keyframes ?? {}),
@@ -2517,9 +2579,10 @@ export function TimelinePanel({
                       <button
                         type="button"
                         className="popover-action-btn"
+                        disabled={selectedClipLocked}
                         onClick={() => {
                           const d = Math.max(1.2, selectedClip.duration);
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             keyframes: {
                               ...(selectedClip.keyframes ?? {}),
@@ -2539,10 +2602,11 @@ export function TimelinePanel({
                       <button
                         type="button"
                         className="popover-action-btn"
+                        disabled={selectedClipLocked}
                         onClick={() => {
                           const d = Math.max(0.8, selectedClip.duration);
                           const f = Math.min(0.45, d * 0.25);
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             keyframes: {
                               ...(selectedClip.keyframes ?? {}),
@@ -2565,8 +2629,9 @@ export function TimelinePanel({
                           <button
                             type="button"
                             className="btn btn-sm btn-red"
+                            disabled={selectedClipLocked}
                             style={{ width: "100%", justifyContent: "center" }}
-                            onClick={() => onUpdateClip({ ...selectedClip, keyframes: undefined })}
+                            onClick={() => safeUpdateSelectedClip({ ...selectedClip, keyframes: undefined })}
                           >
                             Clear Keyframes ({kfCount})
                           </button>
@@ -2604,8 +2669,9 @@ export function TimelinePanel({
                     max={1}
                     step={0.05}
                     value={selectedClip.opacity ?? 1}
+                    disabled={selectedClipLocked}
                     onChange={(e) =>
-                      onUpdateClip({ ...selectedClip, opacity: Number(e.target.value) })
+                      safeUpdateSelectedClip({ ...selectedClip, opacity: Number(e.target.value) })
                     }
                     style={{ flex: 1, accentColor: "var(--accent)" }}
                   />
@@ -2621,8 +2687,9 @@ export function TimelinePanel({
                     max={45}
                     step={1}
                     value={selectedClip.rotation_deg ?? 0}
+                    disabled={selectedClipLocked}
                     onChange={(e) =>
-                      onUpdateClip({ ...selectedClip, rotation_deg: Number(e.target.value) })
+                      safeUpdateSelectedClip({ ...selectedClip, rotation_deg: Number(e.target.value) })
                     }
                     style={{ flex: 1, accentColor: "var(--accent)" }}
                   />
@@ -2638,6 +2705,7 @@ export function TimelinePanel({
                         ariaLabel="Blend mode"
                         align="right"
                         minMenuWidth={120}
+                        disabled={selectedClipLocked}
                         value={selectedClip.blend_mode ?? "normal"}
                         options={[
                           { value: "normal", label: "Normal" },
@@ -2647,7 +2715,7 @@ export function TimelinePanel({
                           { value: "lighten", label: "Lighten" },
                         ]}
                         onChange={(v) =>
-                          onUpdateClip({ ...selectedClip, blend_mode: v as BlendMode })
+                          safeUpdateSelectedClip({ ...selectedClip, blend_mode: v as BlendMode })
                         }
                       />
                     </div>
@@ -2657,6 +2725,7 @@ export function TimelinePanel({
                         ariaLabel="Mask shape"
                         align="right"
                         minMenuWidth={125}
+                        disabled={selectedClipLocked}
                         value={selectedClip.mask?.shape ?? "none"}
                         options={[
                           { value: "none", label: "None" },
@@ -2665,7 +2734,7 @@ export function TimelinePanel({
                           { value: "split_feather", label: "Soft Split" },
                         ]}
                         onChange={(v) =>
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             mask: {
                               shape: v as MaskShape,
@@ -2679,8 +2748,9 @@ export function TimelinePanel({
                       <span>Green Screen</span>
                       <StudioSwitch
                         checked={Boolean(selectedClip.chroma_key?.enabled)}
+                        disabled={selectedClipLocked}
                         onChange={() =>
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             chroma_key: {
                               enabled: !selectedClip.chroma_key?.enabled,
@@ -2702,8 +2772,12 @@ export function TimelinePanel({
                     <button
                       className="pill-btn"
                       style={{ padding: "2px 6px" }}
+                      disabled={selectedClipLocked}
                       aria-label="Decrease clip exposure"
-                      onClick={() => onNudgeClipBrightness(selectedClip.id, -0.05)}
+                      onClick={() => {
+                        if (selectedClipLocked) return;
+                        onNudgeClipBrightness(selectedClip.id, -0.05);
+                      }}
                     >
                       −
                     </button>
@@ -2714,8 +2788,12 @@ export function TimelinePanel({
                     <button
                       className="pill-btn"
                       style={{ padding: "2px 6px" }}
+                      disabled={selectedClipLocked}
                       aria-label="Increase clip exposure"
-                      onClick={() => onNudgeClipBrightness(selectedClip.id, 0.05)}
+                      onClick={() => {
+                        if (selectedClipLocked) return;
+                        onNudgeClipBrightness(selectedClip.id, 0.05);
+                      }}
                     >
                       +
                     </button>
@@ -2727,7 +2805,8 @@ export function TimelinePanel({
                   </span>
                   <StudioSwitch
                     checked={Boolean(selectedClip.flip_h)}
-                    onChange={() => onUpdateClip({ ...selectedClip, flip_h: !selectedClip.flip_h })}
+                    disabled={selectedClipLocked}
+                    onChange={() => safeUpdateSelectedClip({ ...selectedClip, flip_h: !selectedClip.flip_h })}
                     ariaLabel="Mirror or Flip clip"
                   />
                 </div>
@@ -2739,8 +2818,9 @@ export function TimelinePanel({
                       </span>
                       <StudioSwitch
                         checked={Boolean(selectedClip.reverse)}
+                        disabled={selectedClipLocked}
                         onChange={() =>
-                          onUpdateClip({ ...selectedClip, reverse: !selectedClip.reverse })
+                          safeUpdateSelectedClip({ ...selectedClip, reverse: !selectedClip.reverse })
                         }
                         ariaLabel="Reverse clip"
                       />
@@ -2751,8 +2831,9 @@ export function TimelinePanel({
                       </span>
                       <StudioSwitch
                         checked={Boolean(selectedClip.freeze_frame)}
+                        disabled={selectedClipLocked}
                         onChange={() =>
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             freeze_frame: !selectedClip.freeze_frame,
                           })
@@ -2764,8 +2845,9 @@ export function TimelinePanel({
                       <span>Stabilize Handheld</span>
                       <StudioSwitch
                         checked={Boolean(selectedClip.stabilize)}
+                        disabled={selectedClipLocked}
                         onChange={() =>
-                          onUpdateClip({
+                          safeUpdateSelectedClip({
                             ...selectedClip,
                             stabilize: !selectedClip.stabilize,
                           })
@@ -2779,9 +2861,10 @@ export function TimelinePanel({
                         <button
                           className="pill-btn"
                           style={{ padding: "2px 5px" }}
+                          disabled={selectedClipLocked}
                           aria-label="Slip clip in-point earlier by 2 seconds"
                           onClick={() =>
-                            onUpdateClip({
+                            safeUpdateSelectedClip({
                               ...selectedClip,
                               source_in: Math.max(0, Math.round((selectedClip.source_in - 2) * 10) / 10),
                             })
@@ -2795,13 +2878,28 @@ export function TimelinePanel({
                         <button
                           className="pill-btn"
                           style={{ padding: "2px 5px" }}
+                          disabled={selectedClipLocked}
                           aria-label="Slip clip in-point later by 2 seconds"
-                          onClick={() =>
-                            onUpdateClip({
+                          onClick={() => {
+                            if (selectedClipLocked) return;
+                            const asset = assetById(assets, selectedClip.asset_id);
+                            const rawNext = Math.round((selectedClip.source_in + 2) * 10) / 10;
+                            const nextSourceIn =
+                              asset && asset.duration_sec > 0
+                                ? Math.min(
+                                    rawNext,
+                                    Math.max(
+                                      0,
+                                      (asset.duration_sec || 0) -
+                                        selectedClip.duration * (selectedClip.speed || 1)
+                                    )
+                                  )
+                                : rawNext;
+                            safeUpdateSelectedClip({
                               ...selectedClip,
-                              source_in: Math.round((selectedClip.source_in + 2) * 10) / 10,
-                            })
-                          }
+                              source_in: nextSourceIn,
+                            });
+                          }}
                         >
                           +2s
                         </button>
@@ -2825,6 +2923,7 @@ export function TimelinePanel({
                 {onPasteClipAttributes && copiedAttrLabel && (
                   <button
                     className="btn btn-sm"
+                    disabled={selectedClipLocked}
                     style={{
                       width: "100%",
                       justifyContent: "center",
@@ -2833,6 +2932,7 @@ export function TimelinePanel({
                       color: "var(--accent)",
                     }}
                     onClick={() => {
+                      if (selectedClipLocked) return;
                       onPasteClipAttributes([selectedClip.id]);
                       setClipMoreOpen(false);
                     }}
@@ -2843,8 +2943,10 @@ export function TimelinePanel({
                 )}
                 <button
                   className="btn btn-sm"
+                  disabled={selectedClipLocked}
                   style={{ width: "100%", justifyContent: "center", marginTop: 2 }}
                   onClick={() => {
+                    if (selectedClipLocked) return;
                     onDuplicateClip(selectedClip.id);
                     setClipMoreOpen(false);
                   }}
@@ -2864,7 +2966,8 @@ export function TimelinePanel({
             <X size={11} />
           </button>
         </div>
-      )}
+        );
+      })()}
 
       {/* Overlay / Text / AI Template properties now live cleanly in the right-side InspectorPanel + direct on-canvas text editor */}
 

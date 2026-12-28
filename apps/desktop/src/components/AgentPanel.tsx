@@ -440,9 +440,14 @@ export const AgentPanel = memo(function AgentPanel({
   });
 
   const stopPreviewAudio = () => {
-    if (audioPreviewRef.current) {
-      audioPreviewRef.current.pause();
-      audioPreviewRef.current.currentTime = 0;
+    const prev = audioPreviewRef.current;
+    if (prev) {
+      prev.onended = null;
+      prev.onerror = null;
+      prev.ontimeupdate = null;
+      prev.onloadedmetadata = null;
+      prev.pause();
+      prev.currentTime = 0;
       audioPreviewRef.current = null;
     }
     setPlayingAudioId(null);
@@ -457,11 +462,20 @@ export const AgentPanel = memo(function AgentPanel({
     stopPreviewAudio();
     const audio = new Audio(previewUrl);
     audio.volume = 0.72;
-    audio.onended = () => setPlayingAudioId(null);
-    audio.onerror = () => setPlayingAudioId(null);
+    audio.onended = () => {
+      if (audioPreviewRef.current !== audio) return;
+      stopPreviewAudio();
+    };
+    audio.onerror = () => {
+      if (audioPreviewRef.current !== audio) return;
+      stopPreviewAudio();
+    };
     audioPreviewRef.current = audio;
     setPlayingAudioId(id);
-    void audio.play().catch(() => setPlayingAudioId(null));
+    void audio.play().catch(() => {
+      if (audioPreviewRef.current !== audio) return;
+      stopPreviewAudio();
+    });
   };
 
   useEffect(() => () => stopPreviewAudio(), []);

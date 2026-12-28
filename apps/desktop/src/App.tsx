@@ -643,6 +643,7 @@ export default function App() {
   const sessionMemoryRef = useRef<SessionMemory>(sessionMemory);
   sessionMemoryRef.current = sessionMemory;
   const chatHydratedDirRef = useRef<string>("");
+  const switchSeqRef = useRef(0);
 
   projectRef.current = project;
   messagesRef.current = messages;
@@ -913,6 +914,7 @@ export default function App() {
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
       abortRef.current?.abort();
+      chatHydratedDirRef.current = "";
       setIsPlaying(false);
       setPlaybackRate(1);
       setCurrentTime(0);
@@ -1333,11 +1335,13 @@ export default function App() {
         return;
       }
 
-      const total = activeBaseTimeline ? Math.max(timelineDuration(activeBaseTimeline), 1) : 1;
+      const rawTotal = activeBaseTimeline ? timelineDuration(activeBaseTimeline) : 0;
+      const total = Math.max(rawTotal, 1);
       const frameStep = 1 / Math.max(24, activeBaseTimeline?.fps || 30);
 
       if (!mod && !e.altKey && e.code === "Space") {
         e.preventDefault();
+        if (rawTotal <= 0 && !isPlayingRef.current) return;
         webAudioPreviewBus.unlock();
         playbackRateRef.current = 1;
         setPlaybackRate(1);
@@ -1353,6 +1357,7 @@ export default function App() {
       } else if (!mod && !e.altKey && key === "j") {
         // Premiere/FCP/DaVinci J-K-L variable-speed reverse shuttle (−1× → −2× → −4×)
         e.preventDefault();
+        if (rawTotal <= 0) return;
         webAudioPreviewBus.unlock();
         const curRate = playbackRateRef.current;
         if (isPlayingRef.current && curRate > 1) {
@@ -1376,6 +1381,7 @@ export default function App() {
       } else if (!mod && !e.altKey && key === "l") {
         // Premiere/FCP/DaVinci J-K-L variable-speed forward shuttle (1× → 2× → 4×)
         e.preventDefault();
+        if (rawTotal <= 0) return;
         webAudioPreviewBus.unlock();
         const curRate = playbackRateRef.current;
         if (!isPlayingRef.current || curRate < 0) {
@@ -4144,15 +4150,17 @@ export default function App() {
   }, [handleAttachFiles, flashToast]);
 
   const updateActiveTimeline = async (fn: (tl: NonNullable<typeof activeBaseTimeline>) => NonNullable<typeof activeBaseTimeline>) => {
-    if (!project || !activeBaseTimeline) return;
-    const effectiveTl = project.pending_diff
-      ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
-      : activeBaseTimeline;
+    const curProj = projectRef.current;
+    const curBaseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    if (!curProj || !curBaseTl) return;
+    const effectiveTl = curProj.pending_diff
+      ? materializeDiff(curBaseTl, curProj.pending_diff, true)
+      : curBaseTl;
     const updated = fn(effectiveTl);
     await persistProject({
-      ...project,
+      ...curProj,
       pending_diff: null,
-      branches: { ...project.branches, [project.active_branch]: updated },
+      branches: { ...curProj.branches, [curProj.active_branch]: updated },
     });
   };
 
@@ -4527,14 +4535,18 @@ export default function App() {
 
   const stableSwitchProject = useStableCallback(async (dir: string) => {
     if (projectRef.current?.project_dir === dir) {
+      switchSeqRef.current += 1;
+      setOpeningProjectDir(null);
       setStudioView("editor");
       return;
     }
+    const seq = ++switchSeqRef.current;
     setOpeningProjectDir(dir);
-    resetProjectSessionState(dir);
     try {
       const loaded = await loadProject(dir);
+      if (seq !== switchSeqRef.current) return;
       const normalized = normalizeProjectDetachedAudioTracks(loaded);
+      resetProjectSessionState(dir);
       projectRef.current = normalized;
       setProject(normalized);
       setLastActiveProjectDir(dir);
@@ -4543,9 +4555,12 @@ export default function App() {
       setCurrentTime(0);
       setStudioView("editor");
     } catch (err) {
+      if (seq !== switchSeqRef.current) return;
       flashToast(`Failed to open project: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setOpeningProjectDir(null);
+      if (seq === switchSeqRef.current) {
+        setOpeningProjectDir(null);
+      }
     }
   });
   const stableOpenGallery = useStableCallback(() => {
@@ -5615,7 +5630,7 @@ export default function App() {
         void updateActiveTimeline((tl) => ({
           ...tl,
           video_clips: tl.video_clips.map((c) =>
-            c.id === clipId ? { ...c, speed } : c
+            c.id === clipId ? { ...c, speed, speed_ramp: null } : c
           ),
         }))
       }
@@ -6474,7 +6489,9 @@ export default function App() {
           projectDir={project?.project_dir ?? null}
           onConnectorsChange={setConnectors}
           onImportedProject={(nextProj, summary) => {
-            resetProjectSessionState(nextProj.project_dir);
+            if (nextProj.project_dir !== projectRef.current?.project_dir) {
+              resetProjectSessionState(nextProj.project_dir);
+            }
             projectRef.current = nextProj;
             setProject(nextProj);
             setStudioView("editor");

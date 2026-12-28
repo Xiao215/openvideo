@@ -22,6 +22,7 @@ import {
   type RenderProgressEvent,
 } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
+import { StudioSwitch } from "./StudioSwitch";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 export function OpenFolderModal({
@@ -434,17 +435,12 @@ export function ExportModal({
                   EBU R128 mastering (-1.5 dBTP) for YouTube, Bilibili &amp; Reels.
                 </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-label="Broadcast Loudness Mastering (-14 LUFS)"
-                aria-checked={audioMasterLoudnorm}
-                className={`studio-switch ${audioMasterLoudnorm ? "on" : ""}`}
-                onClick={() => onUpdateJobConfig({ audioMasterLoudnorm: !audioMasterLoudnorm })}
-                data-testid="export-loudnorm-toggle"
-              >
-                <span className="studio-switch-thumb" />
-              </button>
+              <StudioSwitch
+                checked={audioMasterLoudnorm}
+                onChange={() => onUpdateJobConfig({ audioMasterLoudnorm: !audioMasterLoudnorm })}
+                ariaLabel="Broadcast Loudness Mastering (-14 LUFS)"
+                testId="export-loudnorm-toggle"
+              />
             </div>
           </>
         )}

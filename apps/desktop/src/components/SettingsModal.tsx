@@ -1699,13 +1699,9 @@ export function SettingsModal({
                         Automatically analyze dropped footage in the background to tag Hero shots, stability, and Best Moments.
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-label="Auto-Index Uploads (Film Dailies)"
-                      aria-checked={draft.director.autoIndexUploads}
-                      className={`studio-switch ${draft.director.autoIndexUploads ? "on" : ""}`}
-                      onClick={() =>
+                    <StudioSwitch
+                      checked={draft.director.autoIndexUploads}
+                      onChange={() =>
                         setDraft((d) => ({
                           ...d,
                           director: {
@@ -1714,10 +1710,9 @@ export function SettingsModal({
                           },
                         }))
                       }
-                      data-testid="settings-auto-index-uploads"
-                    >
-                      <span className="studio-switch-thumb" />
-                    </button>
+                      ariaLabel="Auto-Index Uploads (Film Dailies)"
+                      testId="settings-auto-index-uploads"
+                    />
                   </div>
 
                   <div className="settings-divider" />
@@ -1802,22 +1797,17 @@ export function SettingsModal({
                         Reusable channel identity (accent color, LUT, caption style &amp; typography notes) applied across every Director edit.
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-label="Channel Brand Kit"
-                      aria-checked={draft.brandKit.enabled}
-                      className={`studio-switch ${draft.brandKit.enabled ? "on" : ""}`}
-                      onClick={() =>
+                    <StudioSwitch
+                      checked={draft.brandKit.enabled}
+                      onChange={() =>
                         setDraft((d) => ({
                           ...d,
                           brandKit: { ...d.brandKit, enabled: !d.brandKit.enabled },
                         }))
                       }
-                      data-testid="settings-brandkit-toggle"
-                    >
-                      <span className="studio-switch-thumb" />
-                    </button>
+                      ariaLabel="Channel Brand Kit"
+                      testId="settings-brandkit-toggle"
+                    />
                   </div>
 
                   {draft.brandKit.enabled && (
