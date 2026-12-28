@@ -1,10 +1,93 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { synthesizeTravelScoreWav } from "./synthScore.mjs";
 
-const CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const execFileAsync = promisify(execFile);
+
+function findChromeExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    ...(process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+      : process.platform === "win32"
+      ? [
+          path.join(process.env.PROGRAMFILES || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+          path.join(
+            process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)",
+            "Google",
+            "Chrome",
+            "Application",
+            "chrome.exe"
+          ),
+          path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+          path.join(
+            process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)",
+            "Microsoft",
+            "Edge",
+            "Application",
+            "msedge.exe"
+          ),
+        ]
+      : [
+          "/usr/bin/google-chrome",
+          "/usr/bin/google-chrome-stable",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+          "/snap/bin/chromium",
+        ]),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function buildGpuArgs(extraArgs = []) {
+  const args = ["--enable-webgl", "--ignore-gpu-blocklist", "--no-sandbox"];
+  if (process.platform === "darwin") {
+    args.unshift("--use-gl=angle", "--use-angle=metal");
+  }
+  return [...args, ...extraArgs];
+}
+
+async function writeFrameToFfmpeg(ff, ffDone, buf) {
+  if (ff.exitCode !== null || ff.stdin.destroyed || ff.stdin.writableEnded) {
+    await ffDone;
+    throw new Error("ffmpeg exited before accepting all frames");
+  }
+  if (!ff.stdin.write(buf)) {
+    await Promise.race([
+      new Promise((resolve) => {
+        ff.stdin.once("drain", resolve);
+        ff.stdin.once("close", resolve);
+        ff.stdin.once("error", resolve);
+      }),
+      ffDone.catch(() => {}),
+    ]);
+  }
+}
+
+function cleanupFfmpegChild(ff) {
+  if (!ff) return;
+  try {
+    if (ff.stdin && !ff.stdin.destroyed) ff.stdin.destroy();
+  } catch {
+    // ignore
+  }
+  if (ff.exitCode === null && !ff.killed) {
+    try {
+      ff.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
 
 async function renderFrameSlice({
   browser,
@@ -26,6 +109,8 @@ async function renderFrameSlice({
     deviceScaleFactor: 1,
   });
   page.on("pageerror", (err) => console.error(`[3D Worker ${workerIdx}]`, err));
+  let ff = null;
+  let ffDone = null;
   try {
     await page.goto(viteUrl, { waitUntil: "networkidle" });
     await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
@@ -39,7 +124,7 @@ async function renderFrameSlice({
       throw new Error(`Worker ${workerIdx} failed to initialize scene`);
     }
 
-    const ff = spawn(
+    ff = spawn(
       "ffmpeg",
       [
         "-y",
@@ -65,14 +150,16 @@ async function renderFrameSlice({
       ],
       { stdio: ["pipe", "inherit", "inherit"] }
     );
+    ff.stdin.on("error", () => {});
 
-    const ffDone = new Promise((resolve, reject) => {
+    ffDone = new Promise((resolve, reject) => {
       ff.on("error", reject);
       ff.on("close", (code) => {
         if (code === 0) resolve();
         else reject(new Error(`ffmpeg worker ${workerIdx} exited with code ${code}`));
       });
     });
+    ffDone.catch(() => {});
 
     const totalSlice = endFrame - startFrame;
     const t0 = Date.now();
@@ -91,9 +178,7 @@ async function renderFrameSlice({
         fs.writeFileSync(path.join(snapshotDir, snapName), buf);
       }
 
-      if (!ff.stdin.write(buf)) {
-        await new Promise((r) => ff.stdin.once("drain", r));
-      }
+      await writeFrameToFfmpeg(ff, ffDone, buf);
 
       const doneInSlice = f - startFrame + 1;
       if (doneInSlice % 240 === 0 || doneInSlice === totalSlice) {
@@ -107,6 +192,7 @@ async function renderFrameSlice({
     ff.stdin.end();
     await ffDone;
   } finally {
+    cleanupFfmpegChild(ff);
     await page.close();
   }
 }
@@ -149,17 +235,11 @@ export async function render3dSceneToMp4({
   );
   const tStart = Date.now();
 
+  const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
-    args: [
-      "--use-gl=angle",
-      "--use-angle=metal",
-      "--enable-webgl",
-      "--ignore-gpu-blocklist",
-      "--no-sandbox",
-      `--window-size=${width},${height}`,
-    ],
+    args: buildGpuArgs([`--window-size=${width},${height}`]),
   });
 
   try {
@@ -199,7 +279,7 @@ export async function render3dSceneToMp4({
       listFile,
       segPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
     );
-    execFileSync(
+    await execFileAsync(
       "ffmpeg",
       [
         "-y",
@@ -230,7 +310,7 @@ export async function render3dSceneToMp4({
         "+faststart",
         outMp4,
       ],
-      { stdio: "inherit" }
+      { maxBuffer: 10 * 1024 * 1024 }
     );
 
     const totalSec = ((Date.now() - tStart) / 1000).toFixed(1);
@@ -257,16 +337,11 @@ export async function renderStylePreviewFrames({
   viteUrl = "http://localhost:1425/?sceneRender=1",
 }) {
   fs.mkdirSync(outDir, { recursive: true });
+  const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
-    args: [
-      "--use-gl=angle",
-      "--use-angle=metal",
-      "--enable-webgl",
-      "--ignore-gpu-blocklist",
-      "--no-sandbox",
-    ],
+    args: buildGpuArgs(),
   });
   const saved = [];
   try {
@@ -341,6 +416,8 @@ async function renderOverlayFrameShard({
     viewport: { width, height },
     deviceScaleFactor: 1,
   });
+  let ff = null;
+  let ffDone = null;
   try {
     await page.goto(viteUrl, { waitUntil: "networkidle" });
     await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
@@ -393,14 +470,16 @@ async function renderOverlayFrameShard({
           outPath,
         ];
 
-    const ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "inherit"] });
-    const ffDone = new Promise((resolve, reject) => {
+    ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "inherit"] });
+    ff.stdin.on("error", () => {});
+    ffDone = new Promise((resolve, reject) => {
       ff.on("error", reject);
       ff.on("close", (code) => {
         if (code === 0) resolve();
         else reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
       });
     });
+    ffDone.catch(() => {});
 
     let pendingDelta = 0;
     for (let f = startFrame; f < endFrame; f++) {
@@ -415,9 +494,7 @@ async function renderOverlayFrameShard({
         { ts: localT, useJpeg: opaque }
       );
       const buf = Buffer.from(b64, "base64");
-      if (!ff.stdin.write(buf)) {
-        await new Promise((r) => ff.stdin.once("drain", r));
-      }
+      await writeFrameToFfmpeg(ff, ffDone, buf);
       pendingDelta++;
       if (onFramesDelta && (pendingDelta >= 8 || f === endFrame - 1)) {
         onFramesDelta(pendingDelta);
@@ -428,6 +505,7 @@ async function renderOverlayFrameShard({
     ff.stdin.end();
     await ffDone;
   } finally {
+    cleanupFfmpegChild(ff);
     await page.close();
   }
 }
@@ -537,10 +615,10 @@ async function renderOneOverlayOnBrowser({
     shardPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
   );
   try {
-    execFileSync(
+    await execFileAsync(
       "ffmpeg",
       ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", targetPath],
-      { stdio: "inherit" }
+      { maxBuffer: 10 * 1024 * 1024 }
     );
   } finally {
     fs.rmSync(listPath, { force: true });
@@ -562,8 +640,9 @@ export async function renderCustomCanvasOverlayMov({
   viteUrl = "http://localhost:1425/?sceneRender=1",
   assetUrls = {},
 }) {
+  const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
     args: ["--no-sandbox", `--window-size=${width},${height}`],
   });
@@ -619,8 +698,9 @@ export async function renderCustomCanvasBatchMovs({
   };
   emitProgress();
 
+  const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
     args: ["--no-sandbox", `--window-size=${width},${height}`],
   });

@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "../jsonAtomic.mjs";
 
 /**
  * Modular route handlers for local media/document reading, folder browsing,
@@ -10,13 +12,13 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
   const {
     readJsonBody,
     sendJson,
-    safeJsonStringify,
     runCli,
     extractDocumentText,
     parseSrtVttCues,
     isBlockedSensitivePath,
     isPathInside,
     isAllowedProjectDir,
+    resolveRealPathSafe,
     classifyLocalFileKind,
   } = deps;
 
@@ -155,7 +157,9 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     const addedAssets = [];
     let latestProj = JSON.parse(fs.readFileSync(pfile, "utf8"));
 
+    let fileIdx = 0;
     for (const rawP of rawPaths) {
+      fileIdx += 1;
       const expanded = rawP.startsWith("~") ? path.join(os.homedir(), rawP.slice(1)) : rawP;
       const resolved = path.resolve(expanded);
       if (
@@ -170,7 +174,8 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       const kind = classifyLocalFileKind(ext);
       if (!kind) continue;
       const safeName = origName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const dest = path.join(uploadDir, `${Date.now()}_${safeName}`);
+      const uniqueTag = `${Date.now()}_${fileIdx}_${crypto.randomBytes(3).toString("hex")}`;
+      const dest = path.join(uploadDir, `${uniqueTag}_${safeName}`);
       fs.copyFileSync(resolved, dest);
 
       if (kind === "data") {
@@ -223,7 +228,7 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
           },
         };
         latestProj.assets.push(dataAsset);
-        fs.writeFileSync(pfile, JSON.stringify(latestProj, null, 2));
+        writeJsonAtomic(pfile, latestProj);
         addedAssets.push(dataAsset);
       } else {
         const ingested = await runCli([
@@ -249,15 +254,24 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
 
   if (req.method === "POST" && pathname === "/api/media/contact-sheet") {
     const body = await readJsonBody(req);
-    const projectDir = String(body.projectDir || "");
+    const rawProjectDir = String(body.projectDir || "").trim();
     const assetId = String(body.assetId || "");
     const startSec = Number(body.startSec) || 0;
     const endSec = Number(body.endSec) || 0;
     const count = Math.max(1, Math.min(9, Number(body.count) || 6));
-    const pfile = path.join(projectDir, "project.json");
     const safeAssetId = assetId.replace(/[^a-zA-Z0-9_-]/g, "");
-    if (!projectDir || !safeAssetId || !fs.existsSync(pfile)) {
+    if (!rawProjectDir || !safeAssetId) {
       sendJson(res, 400, { error: "Missing projectDir or valid assetId" }, req);
+      return true;
+    }
+    if (!isAllowedProjectDir(rawProjectDir, true)) {
+      sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      return true;
+    }
+    const projectDir = resolveRealPathSafe(rawProjectDir);
+    const pfile = path.join(projectDir, "project.json");
+    if (!fs.existsSync(pfile)) {
+      sendJson(res, 404, { error: "project.json not found" }, req);
       return true;
     }
     const outDir = path.join(projectDir, "thumbs", "contact_sheets");
@@ -319,7 +333,7 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       cleanFile(target.thumb_path);
       for (const kf of target.keyframes || []) cleanFile(kf?.thumb_path);
       proj.assets = (proj.assets || []).filter((a) => a.id !== assetId);
-      fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+      writeJsonAtomic(pfile, proj);
     }
     sendJson(res, 200, { ok: true, project: proj }, req);
     return true;

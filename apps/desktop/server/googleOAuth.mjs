@@ -2,13 +2,46 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "./jsonAtomic.mjs";
 
 const CONFIG_DIR = path.join(os.homedir(), ".cutgraph");
 const OAUTH_APP_FILE = path.join(CONFIG_DIR, "google-oauth-app.json");
 const REDIRECT_URI = "http://127.0.0.1:4242/api/oauth/google/callback";
+const DEFAULT_STUDIO_ORIGIN = "http://localhost:1425";
 
 // In-memory pending PKCE sessions keyed by `state`
 const pendingStates = new Map();
+
+function isAllowedStudioOrigin(origin) {
+  if (!origin || typeof origin !== "string") return false;
+  return (
+    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin) ||
+    /^tauri:\/\/localhost$/i.test(origin) ||
+    /^https?:\/\/tauri\.localhost$/i.test(origin)
+  );
+}
+
+function resolveStudioOrigin(origin) {
+  return isAllowedStudioOrigin(origin) ? origin : DEFAULT_STUDIO_ORIGIN;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeInlineJson(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
 
 function base64Url(buf) {
   return buf
@@ -47,16 +80,15 @@ export function loadGoogleOAuthApp() {
 }
 
 export function saveGoogleOAuthApp({ clientId, clientSecret = "" }) {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
   const payload = {
     clientId: String(clientId || "").trim(),
     clientSecret: String(clientSecret || "").trim(),
   };
-  fs.writeFileSync(OAUTH_APP_FILE, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  writeJsonAtomic(OAUTH_APP_FILE, payload, { mode: 0o600, dirMode: 0o700 });
   return { ...payload, source: "saved", redirectUri: REDIRECT_URI };
 }
 
-export function createGoogleAuthSession(connectorKind) {
+export function createGoogleAuthSession(connectorKind, openerOrigin = DEFAULT_STUDIO_ORIGIN) {
   const app = loadGoogleOAuthApp();
   if (!app.clientId) {
     return { needsSetup: true, redirectUri: REDIRECT_URI };
@@ -64,6 +96,7 @@ export function createGoogleAuthSession(connectorKind) {
   const state = base64Url(crypto.randomBytes(24));
   const codeVerifier = base64Url(crypto.randomBytes(48));
   const codeChallenge = base64Url(crypto.createHash("sha256").update(codeVerifier).digest());
+  const targetOrigin = resolveStudioOrigin(openerOrigin);
 
   const scopes = [
     "openid",
@@ -77,6 +110,7 @@ export function createGoogleAuthSession(connectorKind) {
   pendingStates.set(state, {
     connectorKind,
     codeVerifier,
+    targetOrigin,
     createdAt: Date.now(),
   });
 
@@ -107,12 +141,18 @@ export function createGoogleAuthSession(connectorKind) {
 }
 
 export async function completeGoogleAuthCallback({ code, state, error }) {
-  if (error) {
-    throw new Error(`Google authorization declined: ${error}`);
-  }
   const session = pendingStates.get(state);
+  const targetOrigin = resolveStudioOrigin(session?.targetOrigin);
+  if (error) {
+    if (session) pendingStates.delete(state);
+    const err = new Error(`Google authorization declined: ${error}`);
+    err.targetOrigin = targetOrigin;
+    throw err;
+  }
   if (!session) {
-    throw new Error("OAuth session expired or invalid state. Please click Sign in with Google again.");
+    const err = new Error("OAuth session expired or invalid state. Please click Sign in with Google again.");
+    err.targetOrigin = DEFAULT_STUDIO_ORIGIN;
+    throw err;
   }
   pendingStates.delete(state);
 
@@ -159,6 +199,7 @@ export async function completeGoogleAuthCallback({ code, state, error }) {
 
   return {
     connectorKind: session.connectorKind,
+    targetOrigin,
     accessToken: String(tokenData.access_token),
     refreshToken: tokenData.refresh_token ? String(tokenData.refresh_token) : "",
     expiresAt: Date.now() + (Number(tokenData.expires_in) || 3500) * 1000,
@@ -194,20 +235,25 @@ export async function refreshGoogleAccessToken(refreshToken) {
   };
 }
 
-export function renderOAuthCallbackHtml({ ok, connectorKind, email, error }) {
-  const payload = JSON.stringify({
+export function renderOAuthCallbackHtml({ ok, connectorKind, email, error, targetOrigin, nonce }) {
+  const safeOrigin = resolveStudioOrigin(targetOrigin);
+  const payload = safeInlineJson({
     type: "cutgraph-oauth-done",
-    ok,
-    connectorKind,
-    email: email || "",
-    error: error || "",
+    ok: Boolean(ok),
+    connectorKind: connectorKind === "gmail" ? "gmail" : "gdrive",
+    email: String(email || ""),
+    error: String(error || ""),
   });
+  const originLiteral = safeInlineJson(safeOrigin);
+  const safeEmailHtml = escapeHtml(email || "");
+  const safeErrorHtml = escapeHtml(error || "Authorization was not completed.");
+  const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : "";
   return `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
   <title>OpenVideo — Google Sign-In</title>
-  <style>
+  <style${nonceAttr}>
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0f19; color:#eef2ff; display:flex; align-items:center; justify-content:center; height:100vh; }
     .card { background:#131926; border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:26px 28px; max-width:380px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,0.6); }
     h2 { margin:0 0 8px; font-size:17px; }
@@ -221,13 +267,13 @@ export function renderOAuthCallbackHtml({ ok, connectorKind, email, error }) {
     <p>${
       ok
         ? `Authorized ${connectorKind === "gmail" ? "Gmail" : "Google Drive"}${
-            email ? ` as <strong>${email}</strong>` : ""
+            safeEmailHtml ? ` as <strong>${safeEmailHtml}</strong>` : ""
           }. You can close this window.`
-        : String(error || "Authorization was not completed.")
+        : safeErrorHtml
     }</p>
   </div>
-  <script>
-    try { window.opener && window.opener.postMessage(${payload}, "*"); } catch (e) {}
+  <script${nonceAttr}>
+    try { window.opener && window.opener.postMessage(${payload}, ${originLiteral}); } catch (e) {}
     ${ok ? "setTimeout(() => window.close(), 1100);" : ""}
   </script>
 </body>

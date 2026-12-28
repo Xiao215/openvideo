@@ -16,46 +16,80 @@ export async function handleSettingsAndUtilityRoutes(req, res, url, pathname, de
     clearRenderCache,
     probeTtsProvider,
     synthesizeVoicePreviewBase64,
+    isAllowedProjectDir,
+    resolveRealPathSafe,
   } = deps;
 
   if (req.method === "GET" && pathname === "/api/settings") {
-    const projectDir = url.searchParams.get("projectDir") || "";
-    sendJson(res, 200, {
-      user: loadUserSettingsRaw(),
-      project: projectDir ? loadProjectSettingsRaw(projectDir) : null,
-      settingsPath: USER_SETTINGS_FILE,
-      projectSettingsPath: projectDir ? projectSettingsPath(projectDir) : "",
-    });
+    const rawProjectDir = String(url.searchParams.get("projectDir") || "").trim();
+    if (rawProjectDir && !isAllowedProjectDir(rawProjectDir)) {
+      sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      return true;
+    }
+    const projectDir = rawProjectDir ? resolveRealPathSafe(rawProjectDir) : "";
+    sendJson(
+      res,
+      200,
+      {
+        user: loadUserSettingsRaw(),
+        project: projectDir ? loadProjectSettingsRaw(projectDir) : null,
+        settingsPath: USER_SETTINGS_FILE,
+        projectSettingsPath: projectDir ? projectSettingsPath(projectDir) : "",
+      },
+      req
+    );
     return true;
   }
 
   if (req.method === "POST" && pathname === "/api/settings") {
     const body = await readJsonBody(req);
+    const rawProjectDir = String(body.projectDir || "").trim();
+    if (rawProjectDir && !isAllowedProjectDir(rawProjectDir)) {
+      sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      return true;
+    }
+    const projectDir = rawProjectDir ? resolveRealPathSafe(rawProjectDir) : "";
     if (body.user !== undefined) {
       saveUserSettingsRaw(body.user);
     }
-    if (body.projectDir && body.project !== undefined) {
-      saveProjectSettingsRaw(String(body.projectDir), body.project);
+    if (projectDir && body.project !== undefined) {
+      saveProjectSettingsRaw(projectDir, body.project);
     }
-    sendJson(res, 200, {
-      ok: true,
-      user: loadUserSettingsRaw(),
-      project: body.projectDir ? loadProjectSettingsRaw(String(body.projectDir)) : null,
-      settingsPath: USER_SETTINGS_FILE,
-      projectSettingsPath: body.projectDir ? projectSettingsPath(String(body.projectDir)) : "",
-    });
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        user: loadUserSettingsRaw(),
+        project: projectDir ? loadProjectSettingsRaw(projectDir) : null,
+        settingsPath: USER_SETTINGS_FILE,
+        projectSettingsPath: projectDir ? projectSettingsPath(projectDir) : "",
+      },
+      req
+    );
     return true;
   }
 
   if (req.method === "GET" && pathname === "/api/cache/stats") {
-    const projectDir = url.searchParams.get("projectDir") || "";
-    sendJson(res, 200, getRenderCacheStats(REPO_ROOT, projectDir));
+    const rawProjectDir = String(url.searchParams.get("projectDir") || "").trim();
+    if (rawProjectDir && !isAllowedProjectDir(rawProjectDir, true)) {
+      sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      return true;
+    }
+    const projectDir = rawProjectDir ? resolveRealPathSafe(rawProjectDir) : "";
+    sendJson(res, 200, getRenderCacheStats(REPO_ROOT, projectDir), req);
     return true;
   }
 
   if (req.method === "POST" && pathname === "/api/cache/clear") {
     const body = await readJsonBody(req);
-    sendJson(res, 200, clearRenderCache(REPO_ROOT, String(body.projectDir || "")));
+    const rawProjectDir = String(body.projectDir || "").trim();
+    if (rawProjectDir && !isAllowedProjectDir(rawProjectDir, true)) {
+      sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      return true;
+    }
+    const projectDir = rawProjectDir ? resolveRealPathSafe(rawProjectDir) : "";
+    sendJson(res, 200, clearRenderCache(REPO_ROOT, projectDir), req);
     return true;
   }
 

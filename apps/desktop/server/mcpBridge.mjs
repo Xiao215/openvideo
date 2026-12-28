@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { writeJsonAtomic } from "./jsonAtomic.mjs";
 
 const CONFIG_DIR = path.join(os.homedir(), ".cutgraph");
 const CONFIG_FILE = path.join(CONFIG_DIR, "connectors.json");
@@ -43,8 +44,7 @@ export function loadConnectorConfigs() {
 }
 
 export function saveConnectorConfigs(connectors) {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify({ connectors }, null, 2));
+  writeJsonAtomic(CONFIG_FILE, { connectors }, { mode: 0o600, dirMode: 0o700 });
   return connectors;
 }
 

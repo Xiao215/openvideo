@@ -669,8 +669,7 @@ fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> 
     out
 }
 
-#[tauri::command]
-fn synthesize_sfx(
+fn synthesize_sfx_blocking(
     project_dir: String,
     name: Option<String>,
     duration_sec: Option<f64>,
@@ -830,6 +829,20 @@ fn synthesize_sfx(
 }
 
 #[tauri::command]
+async fn synthesize_sfx(
+    project_dir: String,
+    name: Option<String>,
+    duration_sec: Option<f64>,
+    cues: Vec<SfxCueInput>,
+) -> Result<SynthesizeSfxResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        synthesize_sfx_blocking(project_dir, name, duration_sec, cues)
+    })
+    .await
+    .map_err(|e| format!("SFX synthesis task failed: {e}"))?
+}
+
+#[tauri::command]
 fn get_health(app: tauri::AppHandle) -> HealthResponse {
     let root = projects_root_dir(&app);
     let projects = list_projects_in(&root);
@@ -897,7 +910,7 @@ fn create_blank_project(
 }
 
 #[tauri::command]
-fn index_folder(
+async fn index_folder(
     app: tauri::AppHandle,
     root_dir: String,
     project_dir: Option<String>,
@@ -921,8 +934,12 @@ fn index_folder(
         max_files,
         include_audio: true,
     };
-    index_project_folder(root_path.as_path(), out_dir.as_path(), name, &opts)
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        index_project_folder(root_path.as_path(), out_dir.as_path(), name, &opts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Index folder task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -935,9 +952,36 @@ fn write_project(project: Project) -> Result<(), String> {
     save_project(&project).map_err(|e| e.to_string())
 }
 
+const MAX_BASE64_FILE_BYTES: u64 = 25 * 1024 * 1024;
+
 #[tauri::command]
 fn read_file_base64(path: String) -> Result<String, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing file path".to_string());
+    }
+    let raw_path = PathBuf::from(trimmed);
+    if is_blocked_sensitive_path(&raw_path) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
+    let canonical = fs::canonicalize(&raw_path)
+        .map_err(|e| format!("Failed to resolve {trimmed}: {e}"))?;
+    if is_blocked_sensitive_path(&canonical) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| format!("Failed to stat {}: {e}", canonical.display()))?;
+    if !meta.is_file() {
+        return Err("Target path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_BASE64_FILE_BYTES {
+        return Err(format!(
+            "File exceeds {} MB limit for base64 read",
+            MAX_BASE64_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = fs::read(&canonical)
+        .map_err(|e| format!("Failed to read {}: {e}", canonical.display()))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
@@ -981,9 +1025,35 @@ struct BrowseFolderResponse {
     truncated: bool,
 }
 
+fn resolve_home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+fn normalize_path_for_check(s: &str) -> String {
+    let replaced = s.replace('\\', "/");
+    let stripped = replaced.strip_prefix("//?/").unwrap_or(&replaced);
+    stripped.trim_end_matches('/').to_lowercase()
+}
+
 fn is_blocked_sensitive_path(p: &Path) -> bool {
-    let norm = p.to_string_lossy().to_lowercase();
-    let home = std::env::var("HOME").unwrap_or_default().to_lowercase();
+    let raw_norm = normalize_path_for_check(&p.to_string_lossy());
+    let canon_norm = fs::canonicalize(p)
+        .ok()
+        .map(|cp| normalize_path_for_check(&cp.to_string_lossy()));
+    let mut candidates = vec![raw_norm];
+    if let Some(c) = canon_norm {
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+
     let mut blocked = vec![
         "/etc".to_string(),
         "/private/etc".to_string(),
@@ -991,17 +1061,68 @@ fn is_blocked_sensitive_path(p: &Path) -> bool {
         "/sbin".to_string(),
         "/usr/sbin".to_string(),
         "/var/db".to_string(),
+        "/private/var/db".to_string(),
     ];
-    if !home.is_empty() {
-        blocked.push(format!("{home}/.ssh"));
-        blocked.push(format!("{home}/.aws"));
-        blocked.push(format!("{home}/.gnupg"));
-        blocked.push(format!("{home}/.kube"));
-        blocked.push(format!("{home}/library/keychains"));
+    if let Some(home_raw) = resolve_home_dir() {
+        let mut homes = vec![normalize_path_for_check(&home_raw)];
+        if let Ok(canon_home) = fs::canonicalize(&home_raw) {
+            let ch = normalize_path_for_check(&canon_home.to_string_lossy());
+            if !homes.contains(&ch) {
+                homes.push(ch);
+            }
+        }
+        for home in homes {
+            if home.is_empty() {
+                continue;
+            }
+            for rel in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".kube",
+                ".docker",
+                ".config",
+                ".cutgraph",
+                ".openvideo",
+                ".env",
+                ".npmrc",
+                ".netrc",
+                ".pypirc",
+                ".git-credentials",
+                "library/keychains",
+            ] {
+                blocked.push(format!("{home}/{rel}"));
+            }
+        }
     }
-    blocked
-        .iter()
-        .any(|b| norm == *b || norm.starts_with(&format!("{b}/")))
+    let blocked_basenames = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "known_hosts",
+        "authorized_keys",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+    ];
+    for norm in &candidates {
+        if let Some(base) = norm.rsplit('/').next() {
+            if blocked_basenames.contains(&base) {
+                return true;
+            }
+        }
+        if blocked
+            .iter()
+            .any(|b| norm == b || norm.starts_with(&format!("{b}/")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]
@@ -1030,7 +1151,7 @@ fn read_project_data_asset(
             .to_ascii_lowercase();
         if ext == "pdf" {
             Command::new("pdftotext")
-                .args(["-enc", "UTF-8", &asset.path, "-"])
+                .args(["-enc", "UTF-8", "--", &asset.path, "-"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -1039,7 +1160,7 @@ fn read_project_data_asset(
                 .unwrap_or_else(|| asset.data_preview.clone().unwrap_or_default())
         } else if cfg!(target_os = "macos") && matches!(ext.as_str(), "docx" | "doc" | "rtf" | "odt") {
             Command::new("textutil")
-                .args(["-convert", "txt", "-stdout", &asset.path])
+                .args(["-convert", "txt", "-stdout", "--", &asset.path])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -1104,7 +1225,7 @@ fn read_project_data_asset(
 #[tauri::command]
 fn browse_local_folder(dir_path: String) -> Result<BrowseFolderResponse, String> {
     let expanded = if let Some(rest) = dir_path.trim().strip_prefix('~') {
-        let home = std::env::var("HOME").map_err(|_| "HOME directory unavailable".to_string())?;
+        let home = resolve_home_dir().ok_or_else(|| "Home directory unavailable".to_string())?;
         format!("{home}{rest}")
     } else {
         dir_path.trim().to_string()
@@ -1163,8 +1284,7 @@ fn browse_local_folder(dir_path: String) -> Result<BrowseFolderResponse, String>
     })
 }
 
-#[tauri::command]
-fn build_asset_contact_sheet(
+fn build_asset_contact_sheet_blocking(
     project_dir: String,
     asset_id: String,
     start_sec: Option<f64>,
@@ -1235,11 +1355,33 @@ fn build_asset_contact_sheet(
 }
 
 #[tauri::command]
-fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, String> {
+async fn build_asset_contact_sheet(
+    project_dir: String,
+    asset_id: String,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+    count: Option<usize>,
+) -> Result<ContactSheetResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        build_asset_contact_sheet_blocking(project_dir, asset_id, start_sec, end_sec, count)
+    })
+    .await
+    .map_err(|e| format!("Contact sheet task failed: {e}"))?
+}
+
+fn add_audio_url_blocking(project_dir: String, url: String) -> Result<MediaAsset, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid audio URL".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Invalid audio URL".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Only http(s) URLs are allowed".to_string());
+    }
     let pdir = PathBuf::from(&project_dir);
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let downloaded =
-        fetch_audio_from_url(&url, &pdir.join("audio")).map_err(|e| e.to_string())?;
+        fetch_audio_from_url(parsed.as_str(), &pdir.join("audio")).map_err(|e| e.to_string())?;
     let added = ingest_media_batch(&mut proj, &[(downloaded, MediaKind::Audio, None)])
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -1247,6 +1389,13 @@ fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, String>
         .ok_or_else(|| "Failed to prepare downloaded audio".to_string())?;
     save_project(&proj).map_err(|e| e.to_string())?;
     Ok(added)
+}
+
+#[tauri::command]
+async fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, String> {
+    tauri::async_runtime::spawn_blocking(move || add_audio_url_blocking(project_dir, url))
+        .await
+        .map_err(|e| format!("Audio fetch task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1266,8 +1415,7 @@ fn add_audio_file(project_dir: String, file_path: String) -> Result<MediaAsset, 
     Ok(added)
 }
 
-#[tauri::command]
-fn upload_project_file(
+fn upload_project_file_blocking(
     project_dir: String,
     filename: String,
     mime_type: Option<String>,
@@ -1370,6 +1518,20 @@ fn upload_project_file(
         project: proj,
         text_excerpt,
     })
+}
+
+#[tauri::command]
+async fn upload_project_file(
+    project_dir: String,
+    filename: String,
+    mime_type: Option<String>,
+    base64_data: String,
+) -> Result<UploadFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        upload_project_file_blocking(project_dir, filename, mime_type, base64_data)
+    })
+    .await
+    .map_err(|e| format!("Upload task failed: {e}"))?
 }
 
 fn classify_file_ext(ext: &str) -> Option<MediaKind> {
@@ -1526,12 +1688,22 @@ fn remove_project_asset(
     asset_id: String,
 ) -> Result<RemoveAssetResponse, String> {
     let pdir = PathBuf::from(&project_dir);
-    let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    let canon_pdir = fs::canonicalize(&pdir)
+        .map_err(|e| format!("Invalid project directory: {e}"))?;
+    let mut proj = load_project(&canon_pdir).map_err(|e| e.to_string())?;
 
     if let Some(target) = proj.assets.iter().find(|a| a.id == asset_id).cloned() {
         let clean_file = |p: &str| {
-            if !p.is_empty() && p.starts_with(&project_dir) {
-                let _ = fs::remove_file(p);
+            if p.is_empty() {
+                return;
+            }
+            if let Ok(canon_file) = fs::canonicalize(p) {
+                if canon_file.starts_with(&canon_pdir)
+                    && canon_file != canon_pdir
+                    && canon_file.is_file()
+                {
+                    let _ = fs::remove_file(&canon_file);
+                }
             }
         };
         clean_file(&target.path);
@@ -1550,10 +1722,14 @@ fn remove_project_asset(
     })
 }
 
-#[tauri::command]
-fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
+fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
     let raw_url = url.trim().to_string();
-    if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+    let valid_url = (!raw_url.is_empty()
+        && !raw_url.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .then(|| tauri::Url::parse(&raw_url).ok())
+        .flatten()
+        .filter(|u| u.scheme() == "http" || u.scheme() == "https");
+    let Some(parsed_url) = valid_url else {
         return ReferenceVideoAnalysis {
             ok: false,
             url: raw_url,
@@ -1566,10 +1742,10 @@ fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
             thumbnail_data_url: None,
             error: Some("Invalid reference video URL".to_string()),
         };
-    }
+    };
 
     let output = Command::new("yt-dlp")
-        .args(["--dump-json", "--no-download", "--no-playlist", &raw_url])
+        .args(["--dump-json", "--no-download", "--no-playlist", "--", parsed_url.as_str()])
         .output();
 
     match output {
@@ -1670,7 +1846,25 @@ fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
 }
 
 #[tauri::command]
-fn lint_and_fix(project_dir: String, autofix: bool) -> Result<(Project, LintReport), String> {
+async fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
+    let fallback_url = url.clone();
+    tauri::async_runtime::spawn_blocking(move || analyze_reference_video_blocking(url))
+        .await
+        .unwrap_or_else(|e| ReferenceVideoAnalysis {
+            ok: false,
+            url: fallback_url,
+            title: None,
+            uploader: None,
+            duration_sec: None,
+            tags: None,
+            chapters: None,
+            description: None,
+            thumbnail_data_url: None,
+            error: Some(format!("Reference analysis task failed: {e}")),
+        })
+}
+
+fn lint_and_fix_blocking(project_dir: String, autofix: bool) -> Result<(Project, LintReport), String> {
     let pdir = PathBuf::from(&project_dir);
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let assets = proj.assets.clone();
@@ -1689,7 +1883,13 @@ fn lint_and_fix(project_dir: String, autofix: bool) -> Result<(Project, LintRepo
 }
 
 #[tauri::command]
-fn render_mp4(
+async fn lint_and_fix(project_dir: String, autofix: bool) -> Result<(Project, LintReport), String> {
+    tauri::async_runtime::spawn_blocking(move || lint_and_fix_blocking(project_dir, autofix))
+        .await
+        .map_err(|e| format!("Lint task failed: {e}"))?
+}
+
+fn render_mp4_blocking(
     project_dir: String,
     out_path: String,
     crf: Option<u8>,
@@ -1711,6 +1911,20 @@ fn render_mp4(
     )
     .map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn render_mp4(
+    project_dir: String,
+    out_path: String,
+    crf: Option<u8>,
+    audio_master_loudnorm: Option<bool>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        render_mp4_blocking(project_dir, out_path, crf, audio_master_loudnorm)
+    })
+    .await
+    .map_err(|e| format!("Render task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1906,15 +2120,22 @@ fn clear_staged_update(app: tauri::AppHandle) {
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid external URL".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Invalid external URL".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http(s) URLs can be opened externally".to_string());
     }
+    let safe_url = parsed.as_str();
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(trimmed).status();
+    let status = Command::new("open").args(["--", safe_url]).status();
     #[cfg(target_os = "linux")]
-    let status = Command::new("xdg-open").arg(trimmed).status();
+    let status = Command::new("xdg-open").arg(safe_url).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", trimmed]).status();
+    let status = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", safe_url])
+        .status();
 
     match status {
         Ok(s) if s.success() => Ok(()),
@@ -1929,19 +2150,32 @@ fn reveal_in_folder(file_path: String) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Missing file path".to_string());
     }
-    let path = PathBuf::from(trimmed);
-    if !path.exists() {
+    let raw_path = PathBuf::from(trimmed);
+    if is_blocked_sensitive_path(&raw_path) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
+    if !raw_path.exists() {
         return Err("File not found".to_string());
     }
+    let canonical = fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    if is_blocked_sensitive_path(&canonical) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").args(["-R", trimmed]).status();
-    #[cfg(target_os = "windows")]
-    let status = Command::new("explorer")
-        .arg(format!("/select,{trimmed}"))
+    let status = Command::new("open")
+        .args(["-R", "--", &canonical.to_string_lossy()])
         .status();
+    #[cfg(target_os = "windows")]
+    let status = {
+        let win_path = canonical.to_string_lossy().replace('/', "\\");
+        let clean_win = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
+        Command::new("explorer")
+            .arg(format!("/select,{clean_win}"))
+            .status()
+    };
     #[cfg(target_os = "linux")]
     let status = {
-        let dir = path.parent().unwrap_or(path.as_path());
+        let dir = canonical.parent().unwrap_or(canonical.as_path());
         Command::new("xdg-open").arg(dir).status()
     };
 
@@ -2397,4 +2631,93 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenVideo");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_path_blocks_system_and_dotdirs() {
+        assert!(is_blocked_sensitive_path(Path::new("/etc/passwd")));
+        assert!(is_blocked_sensitive_path(Path::new("/private/etc/hosts")));
+        if let Some(home) = resolve_home_dir() {
+            assert!(is_blocked_sensitive_path(&PathBuf::from(&home).join(".ssh/id_rsa")));
+            assert!(is_blocked_sensitive_path(&PathBuf::from(&home).join(".cutgraph/settings.json")));
+            assert!(is_blocked_sensitive_path(&PathBuf::from(&home).join(".openvideo/token.json")));
+        }
+        assert!(is_blocked_sensitive_path(Path::new("/tmp/project/.env.local")));
+        assert!(!is_blocked_sensitive_path(Path::new("/tmp/demo.vproj/uploads/clip.mp4")));
+    }
+
+    #[test]
+    fn read_file_base64_blocks_sensitive_and_oversized_files() {
+        let err = read_file_base64("/etc/passwd".to_string()).unwrap_err();
+        assert!(err.to_lowercase().contains("blocked"));
+
+        let tmp = std::env::temp_dir().join(format!("openvideo_b64_test_{}", now_millis()));
+        fs::create_dir_all(&tmp).unwrap();
+        let small = tmp.join("hello.txt");
+        fs::write(&small, b"hello").unwrap();
+        let encoded = read_file_base64(small.to_string_lossy().to_string()).unwrap();
+        assert_eq!(encoded, "aGVsbG8=");
+
+        // Sparse/oversized file > 25 MB must be rejected
+        let big = tmp.join("too_big.bin");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_BASE64_FILE_BYTES + 1).unwrap();
+        let size_err = read_file_base64(big.to_string_lossy().to_string()).unwrap_err();
+        assert!(size_err.contains("limit"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_project_asset_prevents_sibling_prefix_deletion() {
+        let base = std::env::temp_dir().join(format!("openvideo_rm_test_{}", now_millis()));
+        let pdir = base.join("demo.vproj");
+        let evil_dir = base.join("demo.vproj_evil");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::create_dir_all(&evil_dir).unwrap();
+        let victim = evil_dir.join("victim.txt");
+        fs::write(&victim, b"do not delete").unwrap();
+
+        let mut proj = Project::new(
+            "Test".to_string(),
+            pdir.to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        proj.assets.push(MediaAsset {
+            id: "d01".to_string(),
+            path: victim.to_string_lossy().to_string(),
+            filename: "victim.txt".to_string(),
+            kind: MediaKind::Data,
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: String::new(),
+            thumb_path: String::new(),
+            keyframes: Vec::new(),
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        });
+        save_project(&proj).unwrap();
+
+        remove_project_asset(pdir.to_string_lossy().to_string(), "d01".to_string()).unwrap();
+        assert!(victim.exists(), "Sibling prefix file must NOT be deleted");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_external_url_rejects_bad_schemes_and_control_chars() {
+        assert!(open_external_url("file:///etc/passwd".to_string()).is_err());
+        assert!(open_external_url("javascript:alert(1)".to_string()).is_err());
+        assert!(open_external_url("https://example.com/a\nb".to_string()).is_err());
+        assert!(open_external_url("https://example.com/a & calc".to_string()).is_err());
+    }
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "./jsonAtomic.mjs";
 
 export const CONFIG_DIR = path.join(os.homedir(), ".cutgraph");
 export const USER_SETTINGS_FILE = path.join(CONFIG_DIR, "settings.json");
@@ -27,8 +28,7 @@ export function loadUserSettingsRaw() {
 }
 
 export function saveUserSettingsRaw(settings) {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(USER_SETTINGS_FILE, JSON.stringify(settings, null, 2));
+  writeJsonAtomic(USER_SETTINGS_FILE, settings, { mode: 0o600, dirMode: 0o700 });
   return settings;
 }
 
@@ -53,8 +53,7 @@ export function loadProjectSettingsRaw(projectDir) {
 export function saveProjectSettingsRaw(projectDir, override) {
   const p = projectSettingsPath(projectDir);
   if (!p) return null;
-  fs.mkdirSync(projectDir, { recursive: true });
-  fs.writeFileSync(p, JSON.stringify(override ?? {}, null, 2));
+  writeJsonAtomic(p, override ?? {});
   return override;
 }
 

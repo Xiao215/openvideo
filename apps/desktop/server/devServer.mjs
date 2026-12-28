@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,6 +7,7 @@ import zlib from "node:zlib";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { safeJsonStringify, writeJsonAtomic } from "./jsonAtomic.mjs";
 import {
   callMcpTool,
   loadConnectorConfigs,
@@ -56,9 +58,10 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 const PORT = Number(process.env.STUDIO_API_PORT || 4242);
 
 function resolveCliBinary() {
-  const release = path.join(REPO_ROOT, "target/release/video-cli");
+  const binName = process.platform === "win32" ? "video-cli.exe" : "video-cli";
+  const release = path.join(REPO_ROOT, "target", "release", binName);
   if (fs.existsSync(release)) return release;
-  const debug = path.join(REPO_ROOT, "target/debug/video-cli");
+  const debug = path.join(REPO_ROOT, "target", "debug", binName);
   if (fs.existsSync(debug)) return debug;
   throw new Error("video-cli binary not built. Run `cargo build --release -p video-cli`.");
 }
@@ -84,7 +87,7 @@ async function extractDocumentText(filePath, ext, buf) {
   const lower = String(ext || "").toLowerCase();
   if (lower === "pdf") {
     try {
-      const { stdout } = await execFileAsync("pdftotext", ["-enc", "UTF-8", filePath, "-"], {
+      const { stdout } = await execFileAsync("pdftotext", ["-enc", "UTF-8", "--", filePath, "-"], {
         timeout: 12000,
         maxBuffer: 10 * 1024 * 1024,
       });
@@ -165,7 +168,7 @@ sys.stdout.write(txt)
 
   if (["docx", "doc", "rtf", "odt"].includes(lower) && process.platform === "darwin") {
     try {
-      const { stdout } = await execFileAsync("textutil", ["-convert", "txt", "-stdout", filePath], {
+      const { stdout } = await execFileAsync("textutil", ["-convert", "txt", "-stdout", "--", filePath], {
         timeout: 12000,
         maxBuffer: 10 * 1024 * 1024,
       });
@@ -234,6 +237,8 @@ function isBlockedSensitivePath(targetPath) {
       path.join(h, ".kube"),
       path.join(h, ".docker"),
       path.join(h, ".config"),
+      path.join(h, ".cutgraph"),
+      path.join(h, ".openvideo"),
       path.join(h, ".env"),
       path.join(h, ".npmrc"),
       path.join(h, ".netrc"),
@@ -324,20 +329,116 @@ function parseSrtVttCues(raw) {
   return cues;
 }
 
+function hasPathTraversalSegment(rawPath) {
+  return String(rawPath || "")
+    .split(/[\\/]/)
+    .includes("..");
+}
+
+function validateHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /[\r\n\0\s]/.test(s)) return null;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedHost(hostHeader) {
+  const h = String(hostHeader || "").trim().toLowerCase();
+  return (
+    h === `127.0.0.1:${PORT}` ||
+    h === `localhost:${PORT}` ||
+    h === `[::1]:${PORT}`
+  );
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin || typeof origin !== "string") return false;
+  return (
+    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin) ||
+    /^tauri:\/\/localhost$/i.test(origin) ||
+    /^https?:\/\/tauri\.localhost$/i.test(origin)
+  );
+}
+
 function resolveCorsOrigin(req) {
   const origin = req?.headers?.origin;
   if (!origin) return "http://localhost:1425";
-  if (
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
-    /^tauri:\/\/localhost$/i.test(origin) ||
-    /^https?:\/\/tauri\.localhost$/i.test(origin)
-  ) {
+  if (isAllowedOrigin(origin)) {
     return origin;
   }
   return "http://localhost:1425";
 }
 
+function validateExportTargets({ rawProjectDir, rawExportDir, rawOutPath, requiredExt }) {
+  if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+    const err = new Error("Forbidden or invalid projectDir");
+    err.statusCode = 403;
+    throw err;
+  }
+  const projectDir = resolveRealPathSafe(rawProjectDir);
+
+  let exportBaseDir = path.join(projectDir, "exports");
+  if (rawExportDir !== undefined && rawExportDir !== null && String(rawExportDir).trim()) {
+    const dirStr = String(rawExportDir).trim();
+    if (hasPathTraversalSegment(dirStr)) {
+      const err = new Error("Path traversal is not allowed in exportDir");
+      err.statusCode = 403;
+      throw err;
+    }
+    const expandedDir = expandHomePath(dirStr);
+    if (isBlockedSensitivePath(expandedDir) || isBlockedSensitivePath(resolveRealPathSafe(expandedDir))) {
+      const err = new Error("Forbidden exportDir path");
+      err.statusCode = 403;
+      throw err;
+    }
+    exportBaseDir = resolveRealPathSafe(expandedDir);
+  }
+
+  let explicitOutPath = "";
+  if (rawOutPath !== undefined && rawOutPath !== null && String(rawOutPath).trim()) {
+    const outStr = String(rawOutPath).trim();
+    if (hasPathTraversalSegment(outStr)) {
+      const err = new Error("Path traversal is not allowed in outPath");
+      err.statusCode = 403;
+      throw err;
+    }
+    const expandedOut = expandHomePath(outStr);
+    const resolvedOut = resolveRealPathSafe(expandedOut);
+    if (
+      isBlockedSensitivePath(expandedOut) ||
+      isBlockedSensitivePath(resolvedOut) ||
+      isBlockedSensitivePath(path.dirname(resolvedOut))
+    ) {
+      const err = new Error("Forbidden outPath");
+      err.statusCode = 403;
+      throw err;
+    }
+    if (requiredExt && path.extname(resolvedOut).toLowerCase() !== requiredExt.toLowerCase()) {
+      const err = new Error(`outPath must end with ${requiredExt}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    explicitOutPath = resolvedOut;
+  }
+
+  return { projectDir, exportBaseDir, explicitOutPath };
+}
+
 async function readJsonBody(req) {
+  const ct = String(req.headers["content-type"] || "")
+    .toLowerCase()
+    .split(";")[0]
+    .trim();
+  if (ct && ct !== "application/json") {
+    const err = new Error("Unsupported Media Type: Content-Type must be application/json");
+    err.statusCode = 415;
+    throw err;
+  }
   const chunks = [];
   let totalBytes = 0;
   for await (const chunk of req) {
@@ -351,6 +452,11 @@ async function readJsonBody(req) {
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw) return {};
+  if (ct !== "application/json") {
+    const err = new Error("Unsupported Media Type: Content-Type must be application/json");
+    err.statusCode = 415;
+    throw err;
+  }
   try {
     return JSON.parse(raw);
   } catch {
@@ -430,17 +536,6 @@ function runFfmpegWithProgress(args, totalDurationSec, onProgress) {
   });
 }
 
-function safeJsonStringify(obj, space = 2) {
-  return JSON.stringify(
-    obj,
-    (_k, v) =>
-      typeof v === "string"
-        ? v.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
-        : v,
-    space
-  );
-}
-
 function sendJson(res, status, data, req) {
   const actualReq = req || res.req;
   res.writeHead(status, {
@@ -473,23 +568,55 @@ function mimeForPath(filePath) {
   return map[ext] || "application/octet-stream";
 }
 
+function parseByteRange(rangeHeader, fileSize) {
+  if (!Number.isFinite(fileSize) || fileSize <= 0) return null;
+  const match = String(rangeHeader || "").trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return null;
+  const [, startStr, endStr] = match;
+  if (startStr === "" && endStr === "") return null;
+
+  if (startStr === "") {
+    // Suffix byte range: bytes=-N (last N bytes per RFC 9110 §14.1.2)
+    const suffixLen = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+    const start = Math.max(0, fileSize - suffixLen);
+    return { start, end: fileSize - 1 };
+  }
+
+  const start = Number.parseInt(startStr, 10);
+  if (!Number.isFinite(start) || start < 0 || start >= fileSize) return null;
+
+  if (endStr === "") {
+    return { start, end: fileSize - 1 };
+  }
+
+  const parsedEnd = Number.parseInt(endStr, 10);
+  if (!Number.isFinite(parsedEnd) || parsedEnd < start) return null;
+  // Clamp over-range end to fileSize - 1 per RFC 9110 §14.1.2
+  return { start, end: Math.min(parsedEnd, fileSize - 1) };
+}
+
 function serveMediaFile(req, res, filePath, download = false) {
+  const corsHeaders = {
+    "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+    "Vary": "Origin",
+  };
   if (!filePath || isBlockedSensitivePath(filePath) || !fs.existsSync(filePath)) {
     const blocked = Boolean(filePath) && isBlockedSensitivePath(filePath);
-    res.writeHead(blocked ? 403 : 404);
+    res.writeHead(blocked ? 403 : 404, corsHeaders);
     res.end(blocked ? "Forbidden" : "Not found");
     return;
   }
   const realPath = fs.realpathSync(filePath);
   const ext = path.extname(realPath).toLowerCase();
   if (isBlockedSensitivePath(realPath) || !ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
-    res.writeHead(403);
+    res.writeHead(403, corsHeaders);
     res.end("Forbidden media file type");
     return;
   }
   const stat = fs.statSync(realPath);
   if (!stat.isFile()) {
-    res.writeHead(403);
+    res.writeHead(403, corsHeaders);
     res.end("Forbidden");
     return;
   }
@@ -497,26 +624,33 @@ function serveMediaFile(req, res, filePath, download = false) {
   const range = req.headers.range;
   const safeDownloadName = path.basename(realPath).replace(/["\\\r\n]/g, "_");
   const baseHeaders = {
+    ...corsHeaders,
     "Content-Type": mime,
     "Accept-Ranges": "bytes",
-    "Access-Control-Allow-Origin": resolveCorsOrigin(req),
-    "Vary": "Origin",
     "Cache-Control": "no-cache",
     ...(download ? { "Content-Disposition": `attachment; filename="${safeDownloadName}"` } : {}),
   };
 
+  const pipeMediaStream = (streamOpts) => {
+    const stream = fs.createReadStream(realPath, streamOpts);
+    res.on("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on("error", (err) => {
+      console.error("[serveMediaFile stream error]", err);
+      if (!res.headersSent) {
+        res.writeHead(500, corsHeaders);
+        res.end("Failed to read media file");
+      } else if (!res.writableEnded) {
+        res.destroy(err);
+      }
+    });
+    stream.pipe(res);
+  };
+
   if (range) {
-    const [startStr, endStr] = range.replace(/bytes=/, "").split("-");
-    const start = parseInt(startStr, 10);
-    const end = endStr ? parseInt(endStr, 10) : stat.size - 1;
-    if (
-      !Number.isFinite(start) ||
-      !Number.isFinite(end) ||
-      start < 0 ||
-      start >= stat.size ||
-      end < start ||
-      end >= stat.size
-    ) {
+    const parsedRange = parseByteRange(range, stat.size);
+    if (!parsedRange) {
       res.writeHead(416, {
         ...baseHeaders,
         "Content-Range": `bytes */${stat.size}`,
@@ -524,6 +658,7 @@ function serveMediaFile(req, res, filePath, download = false) {
       res.end();
       return;
     }
+    const { start, end } = parsedRange;
     const chunkSize = end - start + 1;
     res.writeHead(206, {
       ...baseHeaders,
@@ -534,7 +669,7 @@ function serveMediaFile(req, res, filePath, download = false) {
       res.end();
       return;
     }
-    fs.createReadStream(realPath, { start, end }).pipe(res);
+    pipeMediaStream({ start, end });
   } else {
     res.writeHead(200, {
       ...baseHeaders,
@@ -544,7 +679,7 @@ function serveMediaFile(req, res, filePath, download = false) {
       res.end();
       return;
     }
-    fs.createReadStream(realPath).pipe(res);
+    pipeMediaStream();
   }
 }
 
@@ -656,6 +791,33 @@ function discoverDefaultProject() {
 }
 
 const server = http.createServer(async (req, res) => {
+  // DNS rebinding protection: strictly require a local Host matching this server port
+  if (!isAllowedHost(req.headers.host)) {
+    return sendJson(res, 403, { error: "Forbidden host header" }, req);
+  }
+
+  let url;
+  try {
+    url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+  } catch {
+    return sendJson(res, 400, { error: "Malformed request URL" }, req);
+  }
+  const pathname = url.pathname;
+
+  // Localhost CSRF protection: block cross-origin / cross-site browser requests
+  // (exempting only GET /api/oauth/google/callback which receives redirects from Google)
+  const isOAuthCallback = req.method === "GET" && pathname === "/api/oauth/google/callback";
+  const reqOrigin = req.headers.origin;
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (!isOAuthCallback) {
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) {
+      return sendJson(res, 403, { error: "Forbidden cross-origin request" }, req);
+    }
+    if (secFetchSite === "cross-site" && !isAllowedOrigin(reqOrigin)) {
+      return sendJson(res, 403, { error: "Forbidden cross-site request" }, req);
+    }
+  }
+
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": resolveCorsOrigin(req),
@@ -666,9 +828,6 @@ const server = http.createServer(async (req, res) => {
     res.end();
     return;
   }
-
-  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
-  const pathname = url.pathname;
 
   try {
     if (req.method === "GET" && pathname === "/api/health") {
@@ -715,18 +874,27 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/index") {
       const body = await readJsonBody(req);
-      const rootDir = body.rootDir;
+      const rootDir = String(body.rootDir || "").trim();
       if (!rootDir || !fs.existsSync(rootDir)) {
-        return sendJson(res, 400, { error: `Folder not found: ${rootDir}` });
+        return sendJson(res, 400, { error: `Folder not found: ${rootDir}` }, req);
       }
-      const projectDir =
-        body.projectDir ||
-        path.join(REPO_ROOT, "eval/output", `${path.basename(rootDir)}.vproj`);
-      const args = ["index", "--dir", rootDir, "--out", projectDir];
-      if (body.name) args.push("--name", body.name);
-      if (body.minName) args.push("--min-name", body.minName);
+      if (isBlockedSensitivePath(rootDir)) {
+        return sendJson(res, 403, { error: "Forbidden rootDir" }, req);
+      }
+      const projectDir = body.projectDir
+        ? String(body.projectDir).trim()
+        : path.join(REPO_ROOT, "eval/output", `${path.basename(rootDir)}.vproj`);
+      if (!isAllowedProjectDir(projectDir)) {
+        return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
+      }
+      if (body.audioPath && isBlockedSensitivePath(String(body.audioPath))) {
+        return sendJson(res, 403, { error: "Forbidden audioPath" }, req);
+      }
+      const args = ["index", "--dir", resolveRealPathSafe(rootDir), "--out", resolveRealPathSafe(projectDir)];
+      if (body.name) args.push("--name", String(body.name));
+      if (body.minName) args.push("--min-name", String(body.minName));
       if (body.maxFiles) args.push("--max-files", String(body.maxFiles));
-      if (body.audioPath) args.push("--audio", body.audioPath);
+      if (body.audioPath) args.push("--audio", resolveRealPathSafe(String(body.audioPath)));
       const project = await runCli(args);
       const reqW = Number(body.width);
       const reqH = Number(body.height);
@@ -744,7 +912,7 @@ const server = http.createServer(async (req, res) => {
         if (Number.isFinite(reqFps) && reqFps >= 24 && reqFps <= 60) {
           tl.fps = Math.round(reqFps);
         }
-        fs.writeFileSync(path.join(project.project_dir, "project.json"), safeJsonStringify(project, 2));
+        writeJsonAtomic(path.join(project.project_dir, "project.json"), project);
       }
       return sendJson(res, 200, project);
     }
@@ -764,37 +932,58 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/audio/url") {
       const body = await readJsonBody(req);
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const cleanUrl = validateHttpUrl(body.url);
+      if (!cleanUrl) {
+        return sendJson(res, 400, { error: "Invalid audio URL" }, req);
+      }
       const added = await runCli([
         "fetch-audio",
         "--url",
-        body.url,
+        cleanUrl,
         "--project",
-        body.projectDir,
+        resolveRealPathSafe(rawProjectDir),
       ]);
-      return sendJson(res, 200, added);
+      return sendJson(res, 200, added, req);
     }
 
     if (req.method === "POST" && pathname === "/api/audio/file") {
       const body = await readJsonBody(req);
+      const rawProjectDir = String(body.projectDir || "").trim();
+      const rawFilePath = String(body.filePath || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      if (!rawFilePath || isBlockedSensitivePath(rawFilePath)) {
+        return sendJson(res, 403, { error: "Forbidden audio filePath" }, req);
+      }
       const added = await runCli([
         "add-audio",
         "--file",
-        body.filePath,
+        resolveRealPathSafe(rawFilePath),
         "--project",
-        body.projectDir,
+        resolveRealPathSafe(rawProjectDir),
       ]);
-      return sendJson(res, 200, added);
+      return sendJson(res, 200, added, req);
     }
 
     if (req.method === "POST" && pathname === "/api/lint") {
       const body = await readJsonBody(req);
-      const args = ["lint", "--project", body.projectDir];
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      const args = ["lint", "--project", projectDir];
       if (body.autofix) args.push("--autofix");
       const report = await runCli(args);
       const project = JSON.parse(
-        fs.readFileSync(path.join(body.projectDir, "project.json"), "utf8")
+        fs.readFileSync(path.join(projectDir, "project.json"), "utf8")
       );
-      return sendJson(res, 200, { project, report });
+      return sendJson(res, 200, { project, report }, req);
     }
 
     if (req.method === "GET" && pathname === "/api/render/progress") {
@@ -853,12 +1042,16 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { error: "Forbidden file path" }, req);
       }
       const plat = process.platform;
+      const winTarget = realTarget.replace(/\//g, "\\");
       const child =
         plat === "darwin"
-          ? spawn("open", ["-R", realTarget], { detached: true, stdio: "ignore" })
+          ? spawn("open", ["-R", "--", realTarget], { detached: true, stdio: "ignore" })
           : plat === "win32"
-          ? spawn("explorer", [`/select,${realTarget}`], { detached: true, stdio: "ignore" })
+          ? spawn("explorer", [`/select,${winTarget}`], { detached: true, stdio: "ignore" })
           : spawn("xdg-open", [path.dirname(realTarget)], { detached: true, stdio: "ignore" });
+      child.on("error", (err) => {
+        console.warn("[reveal-file spawn error]", err instanceof Error ? err.message : String(err));
+      });
       child.unref();
       return sendJson(res, 200, { ok: true, revealed: realTarget }, req);
     }
@@ -867,9 +1060,13 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const renderId = typeof body.renderId === "string" && body.renderId.trim() ? body.renderId.trim() : null;
       const renderStartedAt = Date.now();
-      const customExportDir = expandHomePath(body.exportDir);
-      const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
-      fs.mkdirSync(exportBaseDir, { recursive: true });
+      const { projectDir, exportBaseDir, explicitOutPath } = validateExportTargets({
+        rawProjectDir: body.projectDir,
+        rawExportDir: body.exportDir,
+        rawOutPath: body.outPath,
+        requiredExt: ".mp4",
+      });
+      fs.mkdirSync(explicitOutPath ? path.dirname(explicitOutPath) : exportBaseDir, { recursive: true });
       const rawFileName = typeof body.fileName === "string" ? body.fileName.trim() : "";
       const safeStem = rawFileName
         .replace(/\.mp4$/i, "")
@@ -878,9 +1075,9 @@ const server = http.createServer(async (req, res) => {
         .replace(/^_+|_+$/g, "")
         .slice(0, 80);
       const outPath =
-        body.outPath ||
+        explicitOutPath ||
         path.join(exportBaseDir, safeStem ? `${safeStem}.mp4` : `cut_${Date.now()}.mp4`);
-      const pfile = path.join(body.projectDir, "project.json");
+      const pfile = path.join(projectDir, "project.json");
       const proj = fs.existsSync(pfile) ? JSON.parse(fs.readFileSync(pfile, "utf8")) : null;
       const activeTl = proj?.branches?.[proj.active_branch];
       const v1Clips = (activeTl?.video_clips ?? []).filter((c) => c && c.track === 1);
@@ -1123,7 +1320,7 @@ const server = http.createServer(async (req, res) => {
         const args = [
           "render",
           "--project",
-          body.projectDir,
+          projectDir,
           "--out",
           baseOut,
           "--crf",
@@ -1146,7 +1343,7 @@ const server = http.createServer(async (req, res) => {
         const w = Number(activeTl?.width) || 1920;
         const h = Number(activeTl?.height) || 1080;
         const fps = Number(activeTl?.fps) || 30;
-        const tmpDir = path.join(body.projectDir, "exports", `.custom_ov_${Date.now()}`);
+        const tmpDir = path.join(projectDir, "exports", `.custom_ov_${Date.now()}`);
         fs.mkdirSync(tmpDir, { recursive: true });
         try {
           // Build local media URLs for project photos/video thumbs so custom_canvas (`fx.photoCard({ assetId })`) renders real user photos!
@@ -1284,6 +1481,10 @@ const server = http.createServer(async (req, res) => {
           etaSec: null,
         });
         throw renderErr;
+      } finally {
+        if (baseOut !== outPath) {
+          fs.rmSync(baseOut, { force: true });
+        }
       }
     }
 
@@ -1301,35 +1502,46 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/export-fcpxml") {
       const body = await readJsonBody(req);
-      const customExportDir = expandHomePath(body.exportDir);
-      const exportBaseDir = customExportDir || path.join(body.projectDir, "exports");
-      fs.mkdirSync(exportBaseDir, { recursive: true });
+      const { projectDir, exportBaseDir, explicitOutPath } = validateExportTargets({
+        rawProjectDir: body.projectDir,
+        rawExportDir: body.exportDir,
+        rawOutPath: body.outPath,
+        requiredExt: ".fcpxml",
+      });
+      fs.mkdirSync(explicitOutPath ? path.dirname(explicitOutPath) : exportBaseDir, { recursive: true });
       const outPath =
-        body.outPath || path.join(exportBaseDir, `cut_${Date.now()}.fcpxml`);
+        explicitOutPath || path.join(exportBaseDir, `cut_${Date.now()}.fcpxml`);
       const result = await runCli([
         "export-fcpxml",
         "--project",
-        body.projectDir,
+        projectDir,
         "--out",
         outPath,
       ]);
-      return sendJson(res, 200, result);
+      return sendJson(res, 200, result, req);
     }
 
     // ── Drag-and-Drop / Attach Document, Image, or Media Upload into Project ──
     if (req.method === "POST" && pathname === "/api/project/upload") {
       const body = await readJsonBody(req);
-      const projectDir = body.projectDir;
+      const rawProjectDir = String(body.projectDir || "").trim();
       const rawName = String(body.filename || `upload_${Date.now()}.txt`);
-      const safeName = rawName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
+      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
       const mime = String(body.mimeType || "application/octet-stream").toLowerCase();
       const b64 = String(body.base64 || "");
-      if (!projectDir || !fs.existsSync(path.join(projectDir, "project.json"))) {
-        return sendJson(res, 400, { error: "Active project not found" });
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      if (!fs.existsSync(path.join(projectDir, "project.json"))) {
+        return sendJson(res, 400, { error: "Active project not found" }, req);
       }
       const uploadDir = path.join(projectDir, "uploads");
       fs.mkdirSync(uploadDir, { recursive: true });
-      const filePath = path.join(uploadDir, `${Date.now()}_${safeName}`);
+      const filePath = path.join(
+        uploadDir,
+        `${Date.now()}_${crypto.randomBytes(3).toString("hex")}_${safeName}`
+      );
       const buf = Buffer.from(b64, "base64");
       fs.writeFileSync(filePath, buf);
 
@@ -1680,8 +1892,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       project.assets.push(asset);
-      fs.writeFileSync(pfile, safeJsonStringify(project, 2));
-      return sendJson(res, 200, { ok: true, asset, project, textExcerpt });
+      writeJsonAtomic(pfile, project);
+      return sendJson(res, 200, { ok: true, asset, project, textExcerpt }, req);
     }
 
     // ── MCP & External Connectors (delegated to routes/connectorRoutes.mjs) ──
@@ -1690,6 +1902,9 @@ const server = http.createServer(async (req, res) => {
         readJsonBody,
         sendJson,
         safeJsonStringify,
+        resolveCorsOrigin,
+        isAllowedProjectDir,
+        resolveRealPathSafe,
         loadGoogleOAuthApp,
         saveGoogleOAuthApp,
         createGoogleAuthSession,
@@ -1718,7 +1933,8 @@ const server = http.createServer(async (req, res) => {
         "Content-Type": "image/png",
         "Content-Length": String(data.byteLength),
         "Cache-Control": "public, max-age=86400",
-        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Origin": resolveCorsOrigin(req),
+        "Vary": "Origin",
       });
       res.end(data);
       return;
@@ -1726,10 +1942,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/audio/tts") {
       const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
       const pfile = path.join(projectDir, "project.json");
-      if (!projectDir || !fs.existsSync(pfile)) {
-        return sendJson(res, 400, { error: "Missing or invalid projectDir" });
+      if (!fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Missing or invalid projectDir" }, req);
       }
       const tts = await synthesizeVoiceoverTrack({
         projectDir,
@@ -1787,14 +2007,14 @@ const server = http.createServer(async (req, res) => {
         },
       };
       proj.assets = [...(proj.assets || []), asset];
-      fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+      writeJsonAtomic(pfile, proj);
       return sendJson(res, 200, {
         ok: true,
         asset,
         project: proj,
         total_duration_sec: tts.totalDurationSec,
         cues: tts.cues,
-      });
+      }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/audio/sfx") {
@@ -1859,7 +2079,7 @@ const server = http.createServer(async (req, res) => {
         },
       };
       proj.assets = [...(proj.assets || []), asset];
-      fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+      writeJsonAtomic(pfile, proj);
       return sendJson(res, 200, {
         ok: true,
         asset,
@@ -1871,11 +2091,15 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/audio/transcribe") {
       const body = await readJsonBody(req);
-      const projectDir = String(body.projectDir || "");
+      const rawProjectDir = String(body.projectDir || "").trim();
       const assetId = String(body.assetId || "");
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
       const pfile = path.join(projectDir, "project.json");
-      if (!projectDir || !fs.existsSync(pfile)) {
-        return sendJson(res, 400, { error: "Project not found" });
+      if (!fs.existsSync(pfile)) {
+        return sendJson(res, 400, { error: "Project not found" }, req);
       }
       const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
       const asset = (proj.assets || []).find((a) => a.id === assetId);
@@ -1906,13 +2130,13 @@ const server = http.createServer(async (req, res) => {
           transcript: resT.text,
           transcript_words: resT.words,
         };
-        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+        writeJsonAtomic(pfile, proj);
       } else if (resT.speechSegments?.length > 0) {
         asset.signals = {
           ...(asset.signals || {}),
           speech_segments: resT.speechSegments,
         };
-        fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+        writeJsonAtomic(pfile, proj);
       }
       return sendJson(res, 200, {
         ...resT,
@@ -1945,6 +2169,7 @@ const server = http.createServer(async (req, res) => {
         isBlockedSensitivePath,
         isPathInside,
         isAllowedProjectDir,
+        resolveRealPathSafe,
         classifyLocalFileKind,
       })
     ) {
@@ -1953,8 +2178,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/resources/import") {
       const body = await readJsonBody(req);
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
       const imported = await importOnlineResource({
-        projectDir: String(body.projectDir || ""),
+        projectDir: resolveRealPathSafe(rawProjectDir),
         url: String(body.url || ""),
         kind: String(body.kind || "auto"),
         title: String(body.title || ""),
@@ -1971,14 +2200,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {
       const body = await readJsonBody(req);
-      const rawUrl = String(body.url || "").trim();
-      if (!/^https?:\/\/\S+/i.test(rawUrl)) {
-        return sendJson(res, 400, { error: "Invalid reference video URL" });
+      const rawUrl = validateHttpUrl(body.url);
+      if (!rawUrl) {
+        return sendJson(res, 400, { error: "Invalid reference video URL" }, req);
       }
       try {
         const { stdout } = await execFileAsync(
           "yt-dlp",
-          ["--dump-json", "--no-download", "--no-playlist", rawUrl],
+          ["--dump-json", "--no-download", "--no-playlist", "--", rawUrl],
           { timeout: 18000, maxBuffer: 10 * 1024 * 1024 }
         );
         const info = JSON.parse(stdout);
@@ -2040,17 +2269,34 @@ const server = http.createServer(async (req, res) => {
         clearRenderCache,
         probeTtsProvider,
         synthesizeVoicePreviewBase64,
+        isAllowedProjectDir,
+        resolveRealPathSafe,
       })
     ) {
       return;
     }
 
-    sendJson(res, 404, { error: `Unknown route ${pathname}` });
+    sendJson(res, 404, { error: `Unknown route ${pathname}` }, req);
   } catch (err) {
     console.error("[devServer error]", err);
     const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
-    sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    if (!res.headersSent) {
+      sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   }
+});
+
+server.on("error", (err) => {
+  if (err && err.code === "EADDRINUSE") {
+    console.error(
+      `[OpenVideo API] Port ${PORT} is already in use on 127.0.0.1. Stop the existing server or set STUDIO_API_PORT to a free port.`
+    );
+    process.exit(1);
+  }
+  console.error("[OpenVideo API] Server error:", err);
+  process.exit(1);
 });
 
 server.listen(PORT, "127.0.0.1", () => {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeJsonAtomic } from "../jsonAtomic.mjs";
 
 /**
  * Modular route handlers for project lifecycle and per-project persisted state:
@@ -72,7 +73,7 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       duel_cards: [],
       lint_report: null,
     };
-    fs.writeFileSync(path.join(projectDir, "project.json"), safeJsonStringify(project, 2));
+    writeJsonAtomic(path.join(projectDir, "project.json"), project);
     sendJson(res, 200, project, req);
     return true;
   }
@@ -89,8 +90,7 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       return true;
     }
     const safeDir = resolveRealPathSafe(proj.project_dir);
-    fs.mkdirSync(safeDir, { recursive: true });
-    fs.writeFileSync(path.join(safeDir, "project.json"), safeJsonStringify(proj, 2));
+    writeJsonAtomic(path.join(safeDir, "project.json"), proj);
     sendJson(res, 200, { ok: true }, req);
     return true;
   }
@@ -115,7 +115,7 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     }
     const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
     parsed.name = nextName;
-    fs.writeFileSync(pfile, safeJsonStringify(parsed, 2));
+    writeJsonAtomic(pfile, parsed);
     sendJson(res, 200, { ok: true, project: parsed }, req);
     return true;
   }
@@ -164,7 +164,7 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
           }))
         : [],
     };
-    fs.writeFileSync(path.join(dstDir, "project.json"), safeJsonStringify(nextProj, 2));
+    writeJsonAtomic(path.join(dstDir, "project.json"), nextProj);
     sendJson(res, 200, { ok: true, project: nextProj }, req);
     return true;
   }
@@ -308,14 +308,14 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         }
         return copy;
       });
-      fs.writeFileSync(chatPath, safeJsonStringify(sanitized, 2));
+      writeJsonAtomic(chatPath, sanitized);
     }
     if (typeof body.memory === "string") {
       fs.writeFileSync(memoryPath, body.memory, "utf8");
     }
     if (body.sessionMemory && typeof body.sessionMemory === "object") {
       const sessionMemoryPath = path.join(projectDir, "session_memory.json");
-      fs.writeFileSync(sessionMemoryPath, safeJsonStringify(body.sessionMemory, 2));
+      writeJsonAtomic(sessionMemoryPath, body.sessionMemory);
     }
     sendJson(res, 200, { ok: true, memoryPath, chatPath }, req);
     return true;

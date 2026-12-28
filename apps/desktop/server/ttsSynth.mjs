@@ -457,12 +457,15 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
     ? `Speak in the following style (${cleanStyle}). Read the exact text below aloud naturally:\n${text}`
     : text;
 
-  const url = `${base}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
+  const url = `${base}/models/${encodeURIComponent(modelId)}:generateContent`;
   let res;
   try {
     res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key,
+      },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: promptText }] }],
         generationConfig: {
@@ -773,7 +776,7 @@ async function synthLocalOs(text, tmpDir, prefix, { voice, speed }) {
   }
   const wavPath = path.join(tmpDir, `${prefix}_local.wav`);
   try {
-    await execFileAsync("espeak-ng", ["-w", wavPath, text], { timeout: 30000 });
+    await execFileAsync("espeak-ng", ["-w", wavPath, "--", text], { timeout: 30000 });
     return { srcPath: wavPath, engine: "macos", voiceUsed: "espeak-ng", needsAtempo: false };
   } catch (err) {
     throw makeProviderError(
@@ -934,10 +937,10 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
         };
       }
       const base = normalizeBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
-      const res = await fetch(
-        `${base}/models?key=${encodeURIComponent(key)}&pageSize=100`,
-        { signal: AbortSignal.timeout(12000) }
-      );
+      const res = await fetch(`${base}/models?pageSize=100`, {
+        headers: { "x-goog-api-key": key },
+        signal: AbortSignal.timeout(12000),
+      });
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
         return {

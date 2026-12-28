@@ -2,21 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { stripLoneSurrogates, writeJsonAtomic } from "./jsonAtomic.mjs";
 
 const execFileAsync = promisify(execFile);
 const USER_AGENT =
   "OpenVideo/1.0 (https://github.com/Xiao215/openvideo; local desktop studio)";
-
-/**
- * Removes unpaired UTF-16 surrogates (e.g. from JS .slice() splitting an emoji or Math Bold char)
- * so Rust serde_json (`video-cli lint` / `render`) never crashes with "unexpected end of hex escape".
- */
-function stripLoneSurrogates(str) {
-  return String(str ?? "").replace(
-    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
-    ""
-  );
-}
 
 /**
  * Codepoint-safe truncation so astral Unicode characters (emoji, Mathematical Bold titles) are never cut in half.
@@ -25,12 +15,16 @@ function safeSlice(str, maxLen) {
   return stripLoneSurrogates(Array.from(String(str ?? "")).slice(0, maxLen).join(""));
 }
 
-function safeJsonStringify(obj, space = 2) {
-  return JSON.stringify(
-    obj,
-    (_k, v) => (typeof v === "string" ? stripLoneSurrogates(v) : v),
-    space
-  );
+function validateHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /[\r\n\0\s]/.test(s)) return null;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function safeSlug(str, fallback = "media") {
@@ -619,7 +613,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6) {
     const searchExpr = `ytsearch${Math.min(12, limit + 6)}:${qStr} ${suffix}`;
     const { stdout } = await execFileAsync(
       "yt-dlp",
-      ["--dump-single-json", "--flat-playlist", "--no-warnings", searchExpr],
+      ["--dump-single-json", "--flat-playlist", "--no-warnings", "--", searchExpr],
       { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
     );
     const parsed = JSON.parse(stdout);
@@ -887,8 +881,8 @@ export async function importOnlineResource({
   endSec,
   runCli,
 }) {
-  const cleanUrl = String(url || "").trim();
-  if (!/^https?:\/\/\S+/i.test(cleanUrl)) {
+  const cleanUrl = validateHttpUrl(url);
+  if (!cleanUrl) {
     throw new Error("Please provide a valid http(s) media URL.");
   }
   const pfile = path.join(projectDir, "project.json");
@@ -966,7 +960,7 @@ export async function importOnlineResource({
         // Cap anonymous YouTube audio downloads at 75s directly (skipping slow extra --dump-json roundtrip)
         args.push("--download-sections", "*0:00-1:15");
       }
-      args.push(cleanUrl);
+      args.push("--", cleanUrl);
       try {
         const { stdout } = await execFileAsync("yt-dlp", args, {
           timeout: 60000,
@@ -1040,7 +1034,7 @@ export async function importOnlineResource({
           target.signals.tags = Array.from(
             new Set([...(target.signals.tags || []), "sourced", source, "audio"])
           );
-          fs.writeFileSync(pfile, safeJsonStringify(refreshed, 2));
+          writeJsonAtomic(pfile, refreshed);
         }
         return { ok: true, asset: target || analyzed, project: refreshed };
       } catch {
@@ -1088,7 +1082,7 @@ export async function importOnlineResource({
       },
     };
     project.assets.push(asset);
-    fs.writeFileSync(pfile, safeJsonStringify(project, 2));
+    writeJsonAtomic(pfile, project);
     return { ok: true, asset, project };
   }
 
@@ -1192,7 +1186,7 @@ export async function importOnlineResource({
         if (hit) {
           hit.attribution = buildAttribution(title || slug);
           hit.signals.tags = Array.from(new Set([...(hit.signals.tags || []), "sourced", source, "photo"]));
-          fs.writeFileSync(pfile, JSON.stringify(pNext, null, 2));
+          writeJsonAtomic(pfile, pNext);
           return { ok: true, asset: hit, project: pNext };
         }
       }
@@ -1200,7 +1194,7 @@ export async function importOnlineResource({
       // fall back to inline record below
     }
     project.assets.push(asset);
-    fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+    writeJsonAtomic(pfile, project);
     return { ok: true, asset, project };
   }
 
@@ -1216,7 +1210,7 @@ export async function importOnlineResource({
       try {
         const { stdout: infoRaw } = await execFileAsync(
           "yt-dlp",
-          ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", cleanUrl],
+          ["--dump-json", "--no-download", "--no-playlist", "--no-warnings", "--", cleanUrl],
           { timeout: 14000, maxBuffer: 8 * 1024 * 1024 }
         );
         const info = JSON.parse(infoRaw);
@@ -1329,7 +1323,7 @@ export async function importOnlineResource({
         if (hit) {
           hit.attribution = buildAttribution(finalTitle || slug);
           hit.signals.tags = Array.from(new Set([...(hit.signals.tags || []), "sourced", source, "video", "broll"]));
-          fs.writeFileSync(pfile, JSON.stringify(pNext, null, 2));
+          writeJsonAtomic(pfile, pNext);
           return { ok: true, asset: hit, project: pNext };
         }
       }
@@ -1386,6 +1380,6 @@ export async function importOnlineResource({
     },
   };
   project.assets.push(asset);
-  fs.writeFileSync(pfile, JSON.stringify(project, null, 2));
+  writeJsonAtomic(pfile, project);
   return { ok: true, asset, project };
 }
