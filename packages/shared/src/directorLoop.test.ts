@@ -1309,7 +1309,10 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     };
     const emptyCtx: DirectorToolContext = {
       project: emptyProj,
-      timeline: JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline,
+      timeline: {
+        ...(JSON.parse(JSON.stringify(proj.branches.main!)) as Timeline),
+        video_clips: [],
+      },
       activePin: null,
       allowDialogue: false,
       sourcedResources: [],
@@ -1319,6 +1322,10 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     const emptyToolNames = buildDirectorToolDefinitions(emptyCtx).map((t) => t.function.name);
     expect(emptyToolNames).not.toContain("remove_filler_words");
     expect(emptyToolNames).not.toContain("auto_color_match");
+    expect(emptyToolNames).not.toContain("auto_match_broll");
+    expect(emptyToolNames).not.toContain("polish_pacing");
+    expect(emptyToolNames).not.toContain("apply_speed_ramp");
+    expect(emptyToolNames).not.toContain("add_adjustment_layer");
 
     // 2. Batch add_or_update_motion_template ops creates multiple MOGRTs in ONE call
     const ctx: DirectorToolContext = {
