@@ -51,27 +51,27 @@ export function pickInspectionTimestamps(
     .filter((o) => o.kind === "custom_canvas")
     .sort((a, b) => a.timeline_start - b.timeline_start);
 
+const HERO_FX_PATTERN =
+  /fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/;
+
+const FULL_SCENE_FX_PATTERN =
+  /fx\.(paperBg|auroraBg|mapRoute|tacticalMap|dataChart|bentoGrid|browserWindow|terminalCard|svgDrawOn|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow|flowDiagram|timelineRibbon|splitCard)\s*\(/;
+
   // If the timeline has multiple custom_canvas overlays, prioritize distinct HERO graphic scenes
   // evenly across the FULL timeline (NEVER waste inspection slots on subtitle bars, credits, or scrims!).
   if (customOverlays.length >= 2) {
     const isSubtitleOnly = (o: Timeline["overlays"][number]) =>
       /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
-        o.render_code ?? ""
-      );
+      !HERO_FX_PATTERN.test(o.render_code ?? "");
     const isCreditOrScrim = (o: Timeline["overlays"][number]) =>
       (/fx\.sourceCredit\s*\(/.test(o.render_code ?? "") &&
-        !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
-          o.render_code ?? ""
-        )) ||
+        !HERO_FX_PATTERN.test(o.render_code ?? "")) ||
       /^(?:credit|cr\d+|scrim|素材来源|字幕底部渐变)/i.test(`${o.id} ${o.text || ""}`);
     const isStinger = (o: Timeline["overlays"][number]) =>
       o.duration < 1.3 || /fx\.stinger\s*\(/.test(o.render_code ?? "") || /burn|stinger|wipe|flash/i.test(o.text ?? "");
     const isFullAmbient = (o: Timeline["overlays"][number]) =>
       o.duration >= total * 0.8 &&
-      !/fx\.(paperBg|auroraBg|mapRoute|tacticalMap|dataChart|bentoGrid|browserWindow|photoStack|chapterCard|diagonalSplit|comparisonBars|processFlow|flowDiagram)\s*\(/.test(
-        o.render_code ?? ""
-      );
+      !FULL_SCENE_FX_PATTERN.test(o.render_code ?? "");
 
     const heroCards = customOverlays.filter(
       (o) => !isSubtitleOnly(o) && !isCreditOrScrim(o) && !isStinger(o) && !isFullAmbient(o)
@@ -243,7 +243,7 @@ export function isSubtitleOverlay(o: Timeline["overlays"][number]): boolean {
     o.kind === "subtitle" ||
     (o.kind === "custom_canvas" &&
       /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+      !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/.test(
         o.render_code ?? ""
       ))
   );
@@ -256,7 +256,7 @@ export function isHeroSceneOverlay(o: Timeline["overlays"][number]): boolean {
   const code = o.render_code ?? "";
   if (
     /fx\.sourceCredit\s*\(/.test(code) &&
-    !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|flowDiagram|scaleCompare|quoteStrips)\s*\(/.test(
+    !/fx\.(chapterCard|comparisonBars|processFlow|galleryFrame|editorialNotes|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout|bentoGrid|browserWindow|terminalCard|svgDrawOn|wordPop|flowDiagram|scaleCompare|quoteStrips|timelineRibbon|splitCard)\s*\(/.test(
       code
     )
   ) {
@@ -1108,25 +1108,25 @@ export async function critiqueRenderedFrames(
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a Ruthless Cinema Art Director, Sound Designer & Lead Film Editor reviewing ACTUAL RENDERED OUTPUT FRAMES plus the full Shot-Flow and Audio Mix ledgers of a video edited in OpenVideo.
-Judge against Apple Keynote / Spotify Wrapped / National Geographic documentary broadcast quality — NEVER grade leniently, and ONLY emit actionable in-NLE fixes (never complain about inherent camera quality the editor cannot reshoot)!
+      text: `You are a Ruthless Art Director, Motion Designer, Sound Designer & Lead Film Editor reviewing ACTUAL RENDERED OUTPUT FRAMES plus the full Shot-Flow and Audio Mix ledgers of a video edited in OpenVideo.
+Judge against studio-grade broadcast craft FOR THE USER'S REQUESTED GENRE & MOOD (whether motion-design showcase, product commercial, creator/social edit, music montage, tutorial, or documentary) — NEVER force one genre's aesthetic onto another, NEVER grade leniently, and ONLY emit actionable in-NLE fixes (never complain about inherent camera quality the editor cannot reshoot)!
 
 PROJECT: "${project.name}" (${timeline.width}×${timeline.height} @ ${timeline.fps}fps, look=${timeline.color_look || "natural"})
 USER INTENT: ${userIntent || "Cinema-grade, polished, visually engaging video cut"}
 PANELS IN ${gridLabel} CONTACT SHEET (left-to-right, top-to-bottom): ${frameLegend}
 ACTIVE OVERLAYS: ${overlaySummary || "(none)"}${editorialFlowBlock}${audioMixBlock}${alignmentBlock}${memoryBlock}${staticAlertBlock}
 
-NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D \`fx.*\` helpers, FFmpeg motion/color/transitions, audio mix controls, or layout adjustments — never suggest generating new AI artwork or stock photos.
+NON-GENERATIVE CONSTRAINT: OpenVideo NEVER generates AI images or AI video. Every fix_directive MUST use the user's real Media Bin footage + deterministic programmatic Canvas2D graphics (\`fx.*\` or clean custom Canvas2D), FFmpeg motion/color/transitions, audio mix controls, or layout adjustments — never suggest generating new AI artwork or stock photos.
 
 STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
-1. Ghosted / Double-Rendered / Blurred Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons/pins (from leaked ctx.shadowOffsetY/shadowColor), smeared/overlapping labels, or clipped PiP pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
-2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh white/yellow blobs -> mark severity "critical" on graphics_craft (<65).
-3. Texture / Map Pixelation, Cheap Gradients, or Unnecessary Opaque Backdrops: blurry low-res terrain, dated glossy cylinder gradients, awkward hand-coded cards/charts/splits when built-in fx.* helpers exist, OR opaque fx.paperBg/fx.auroraBg completely covering real user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74).
-4. HUD / Subject Collision, Cartoon Outlines, or Weak Hierarchy: text colliding with focal subjects, chunky highlighter rectangles behind individual words, thick cartoon black strokes around letters, loud neon card outlines, or cramped bottom cards -> mark severity "high" on typography/composition (<70).
+1. Ghosted / Double-Rendered / Broken Text or Shapes (CRITICAL): ANY double-drawn text, sharp colored shadow-clone offset below/beside text or icons (from leaked ctx.shadowOffsetY/shadowColor), literal "undefined"/"NaN", smeared/overlapping labels, or clipped pill text -> IMMEDIATELY mark severity "critical" on typography (<50) and verdict "refine"!
+2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh unreadable blobs -> mark severity "critical" on graphics_craft (<65).
+3. Texture / Map Pixelation, Clumsy Graphics, or Unnecessary Opaque Backdrops: blurry low-res maps, crude unbalanced shapes, OR opaque backdrops completely covering real V1 user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74). (Do NOT penalize bespoke custom Canvas2D art or bold palettes when they are well-crafted and fit the user's brief!)
+4. Subject Collision or Weak Visual Hierarchy: text colliding with focal subjects, messy clashing outlines/strokes that hurt readability, cramped layouts, or unclear focal point -> mark severity "high" on typography/composition (<70).
 5. Static / Lifeless Progression or Broken Editorial Pacing: minimal visual evolution across panels, monotonous identical clip durations, repeated same-scene jump cuts, gimmicky transition spam, or text disappearing too fast to read -> mark severity "high" on motion_flow/pacing_flow (<72).
 6. Visual / Narration Desync (CRITICAL): Compare visible subtitles & the VISUAL ↔ CAPTION ALIGNMENT MAP against both graphics AND V1 footage! If narration talks about one subject/chapter while the visual already jumped ahead or shows an unrelated clip -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & pacing_flow (<55), verdict "refine", and specify the exact clip/overlay timing or swap needed!
 7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number, axis label, and diagram card! Tiny speck-sized numbers or huge mostly-empty boxes (>65% dead space) -> mark severity "high" on typography (<70) & composition (<72), verdict "refine".
-8. Poor Page Harmony, Watermarks, or Low Legibility (HIGH): Penalize low-contrast text over busy footage without a scrim, truncated words, uncoordinated palettes, or stock watermarks visible in any panel -> mark severity "high" on composition/typography (<72), verdict "refine".
+8. Poor Page Harmony, Watermarks, or Low Legibility (HIGH): Penalize low-contrast text over busy footage without a scrim, truncated words, mismatched language placeholders (e.g. English defaults on non-English slides), uncoordinated palettes, or stock watermarks visible in any panel -> mark severity "high" on composition/typography (<72), verdict "refine".
 9. Audio Mix, Continuity & Balance (HIGH/CRITICAL): Check the AUDIO MIX LEDGER! Penalize unmuted sourced B-roll clashing with BGM/VO, dual simultaneous speech, vocal BGM clashing with narration, unducked music under VO, abrupt 0s music splices, or >2.5s dead-silence voids -> score audio_mix (<65) and prescribe exact edit_video_clips / edit_audio_and_style fixes!
 
 Score 7 axes (0-100):
@@ -1353,7 +1353,7 @@ ${keepLines}
 
 TIMING & SYNC LOCK: Voiceover audio and synced subtitle timestamps are LOCKED — NEVER shift subtitle cues or shorten total video duration below the final spoken caption. When fixing any graphic/caption mismatch, update each hero graphic overlay's timeline_start and duration so it starts and ends cleanly on its matching spoken subtitle boundaries.
 
-If this edit uses "custom_canvas" overlays, PREFER OpenVideo's built-in state-isolated fx.* helpers (fx.chapterCard, fx.diagonalSplit, fx.comparisonBars, fx.processFlow, fx.mapRoute, fx.stinger, fx.vfx, fx.photoStack, fx.browserWindow, fx.terminalCard, fx.bentoGrid, fx.kineticTitle, fx.wordCaption, fx.wordPop, fx.dataChart) instead of hand-rolling raw ctx.shadowOffsetY/ctx.arc boilerplate! When real footage exists on V1, keep B-roll alive underneath infographics via backdropDim instead of opaque fx.paperBg/fx.auroraBg. If writing any custom ctx shadows, ALWAYS wrap them in ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & icons stay razor-sharp with ZERO ghosted double-rendering, aiming for 90+/100 on Pass ${
+For "custom_canvas" overlays, match the aesthetic of the user's request — use typed templates / \`fx.*\` helpers for clean standard charts, chapters, maps, or UI mockups, and keep bespoke Canvas2D craft razor-sharp when the prompt calls for custom motion design. When real footage exists on V1, let B-roll breathe underneath infographics via translucent backdropDim instead of opaque backgrounds. Always isolate custom shadows inside ctx.save()/ctx.restore() and reset shadowColor='transparent', shadowOffsetX=0, shadowOffsetY=0, shadowBlur=0 so text & shapes stay crisp with ZERO ghosting, aiming for 90+/100 on Pass ${
     report.pass + 1
   }!`;
 }

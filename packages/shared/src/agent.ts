@@ -9,6 +9,7 @@ import {
   type ChatContentPart,
   type ChatMessage,
 } from "./openaiClient";
+import { FX_TOOLKIT_GUIDE } from "./fxGuide";
 import { BUILTIN_SKILLS, recommendSkill } from "./skills";
 import { detectMusicDrops, formatAssetAttribution } from "./studioFeatures";
 import type {
@@ -1285,60 +1286,9 @@ CAPABILITIES YOU CAN CONTROL (100% pure deterministic code — NEVER invent fake
   * "chapter_bumper": 1.4-2.2s full-width frosted chapter card with live filling progress rule bridging acts
   * "route_progress": Animated multi-node story roadmap bar (text separated by " · " or " -> ", e.g. "DAY · DUSK · NIGHT", animating glowing progress dot-to-dot!)
   * "viewfinder": Camera REC viewfinder HUD (corner brackets, pulsing red ● REC, live ticking timecode, lens info in text!)
-  * "custom_canvas": UNIVERSAL PROGRAMMABLE MOTION-DESIGN ENGINE! Use this for bespoke animations, editorial explainers, tactile dials/gauges, quote clippings, animated charts, maps, UI showcases, particle systems, or full-screen zero-footage motion-graphic videos!
-    Provide a crisp short label in "text" (e.g. "Policy Dial Turning") AND set "render_code": a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx) where ctx is CanvasRenderingContext2D, w & h are pixel dimensions, t is local seconds (0..dur), p is progress (0..1), accent is hex color, and \`fx\` is OpenVideo's BUILT-IN EDITORIAL MOTION DESIGN TOOLKIT:
-    - Timing & Easing: fx.s (scale = min(w,h)/1080), fx.clamp(v,lo,hi), fx.lerp(a,b,x), fx.easeOut(x), fx.easeInOut(x), fx.easeBack(x), fx.stage(t, startSec, durSec) -> 0..1
-    - Tactile Documentary Backgrounds: fx.paperBg("charcoal" | "emerald_dark" | "warm_paper" | "editorial_navy" | "crimson_noir") — radial studio lighting, drafting grid & paper grain!
-    - Modern Apple / SaaS Aurora Backgrounds: fx.auroraBg("apple_dark" | "linear_midnight" | "ember_dark" | "emerald_tech" | "light_studio", t) — silky moving mesh gradients & precision micro-grid!
-    - Studio Transition Stingers (过场动画 — place 0.5-0.9s overlay straddling a cut!): fx.stinger("whip_pan" | "film_burn" | "paper_tear" | "shutter_wipe" | "glitch_slice" | "iris_portal" | "ink_sweep", p, { color, secondaryColor, label, direction })
-    - Visual Effects & Atmosphere (视觉特效 / VFX — leave background transparent over footage!): fx.vfx("light_leak" | "particles" | "film_gate" | "crt_scan" | "speed_lines", t, { intensity, color, mode: "dust"|"embers"|"snow"|"bokeh"|"sparks", count, cx, cy, label })
-    - Apple / SaaS Product Showcase Primitives:
-      * fx.browserWindow(x, y, cw, ch, { url, title, assetId, theme: "dark"|"light", progress, tiltDeg, accentColor, badge })
-      * fx.terminalCard(x, y, cw, ch, ["$ openvideo render", "✓ Exported 1080p60"], t, { title, charsPerSec, progress, accentColor })
-      * fx.cursor(x0, y0, x1, y1, progress, { clickProgress, color, scale })
-      * fx.bentoGrid(x, y, cw, ch, [{ badge, metric, title, subtitle, accent, highlight }], progress, { cols, theme: "dark"|"light" })
-    - Kinetic Typography & Creator Word-Pop Captions:
-      * fx.kineticTitle([{ text, delay, size, weight, color, highlightWord, highlightColor }], x, y, t, { align, lineGap, accentRule, accentColor }) — true baseline-masked rise!
-      * fx.wordPop(["STOP", "USING", "BORING", "CUTS"], x, y, t, { wordDur, fontSize, accentColor, textColor })
-    - Multi-Photo Polaroid Stack & 2D Editorial Map Route:
-      * fx.photoStack([{ assetId: "p01", title, caption, angleDeg }], cx, cy, progress, { cardW, cardH, spread, showTape })
-      * fx.mapRoute([{ x: 0.2, y: 0.65, label: "Origin" }, { x: 0.78, y: 0.32, label: "Destination" }], x, y, cw, ch, progress, { theme: "dark"|"paper", accentColor, title, geo: { lat, lon, zoom, style: "dark"|"voyager"|"light"|"terrain" } }) — ALWAYS include real \`geo: { lat, lon, zoom, style }\` coordinates whenever showing a real city/country/island/border so real Carto/OSM map tiles render instead of an empty blank rectangle!
-    - Documentary, Editorial & Analytical Storytelling Primitives (BROADCAST-GRADE — keep render_code 1-3 lines instead of hand-rolling raw Canvas2D!):
-      * fx.chapterCard(num, title, eyebrow, t, dur, { backdropDim: 0.72, accentColor: "#d4af68", showRadar: true, showBaseline: true, subtitle }) — brushed metallic silver numeral + razor-thin vertical gold hairline + bilingual serif/eyebrow lockup + bottom-left blueprint radar arc HUD over translucent darkened V1 footage!
-      * fx.diagonalSplit({ title, eyebrow, subtitle, assetId: "p01" }, { title, eyebrow, subtitle, assetId: "p03" }, p, { angleDeg: 14, centerBadge: "VS", inactiveSide: "left" }) — ~75° glowing diagonal slash compositing 2 real Media Bin assets with automatic inactive-side dimming, Ken Burns drift, centered frosted pill badge & clean side labels!
-      * fx.comparisonBars([{ label: "2025", value: 20, unit: "%" }, { label: "2026", value: 40, unit: "%", highlight: true }], w*0.07, h*0.09, w*0.86, h*0.82, p, { title, subtitle, source, backdropDim: 0.74 }) — translucent frosted-glass vs brushed metallic steel-silver vertical comparison bars over darkened live B-roll with micro source citation & hairline grid!
-      * fx.processFlow([{ num: "01", title, subtitle, connector: "Then" }, { num: "02", title, subtitle, connector: "Next" }, { num: "03", title, subtitle }], p, { title, subtitle, caption, source, backdropDim: 0.74, showDots: true }) — 3-5 horizontal frosted-glass bilingual cards linked by animated vector double chevrons (»») + floating connector labels + subtle dot-matrix texture + optional unboxed bottom subtitle over darkened live B-roll!
-      * fx.galleryFrame(p, { color: "#d4d8dc", startInset: 0.095, endInset: 0.0, expandStart: 0.72, expandEnd: 1.0, topLabel, bottomLabel }) — crisp museum/editorial matte border framing opening montage footage that smoothly expands outward to full-bleed widescreen cinema!
-      * fx.editorialNotes(title, [{ label: "Summer (Jun–Aug)", items: ["Warmest weather", "Dryer climate", "Midnight sun"] }], p, { backdropDim: 0.42, typewriter: true }) — minimalist unboxed luxury serif travel/editorial guide screen with smooth two-column typewriter reveal over gently dimmed live footage!
-      * fx.sourceCredit("Source: Creator · Wikimedia (CC-BY)", { position: "top-right" | "bottom-right" | "bottom-left", alpha: 0.72 }) — restrained documentary corner source/music citation for externally sourced clips!
-      * fx.docHeader(dateStr, subtitle, chapterPill, { theme: "paper"|"dark", accentColor, pillColor }) — persistent top-left date/context stamp + optional top-right chapter pill!
-      * fx.tacticalMap({ routes: [{ points: [[x0,y0],[x1,y1]], color, dashed, arrow, label }], border: { points, labelLeft, labelRight, color }, markers: [{ x, y, label, kind: "city"|"battle"|"blockade"|"capital" }] }, x, y, cw, ch, progress, { style: "parchment"|"transit"|"dark", title, geo: { lat, lon, zoom, style: "voyager"|"dark"|"light"|"terrain" } }) — pass optional \`geo\` for real street/dark/terrain map tiles underneath your routes when depicting real locations!
-      * fx.pictogramCard(x, y, cw, ch, { title, totalIcons, activeIcons, valueText, sublabel }, progress, { theme: "paper"|"dark" })
-      * fx.flowDiagram([{ title, subtitle, badge, accent }], x, y, cw, ch, progress, { theme: "paper"|"dark" })
-      * fx.chapterPanel(chapterNum, title, bodyLines, progress, { quote, speaker, theme: "paper"|"dark", assetId })
-      * fx.scaleCompare([{ label, value, unit, color, highlight }], x, y, cw, ch, progress, { title, theme: "dark"|"paper" })
-      * fx.subtitleBar(primaryText, optionalSecondaryLine, { style: "clean"|"capsule"|"bilingual"|"broadcast" }) — ALWAYS emit each subtitle line as its OWN standalone custom_canvas overlay containing ONLY fx.subtitleBar(...) (NEVER embed fx.subtitleBar inside a composite map/chart/scene overlay, so voiceover sync can align each subtitle to the exact spoken millisecond!). Use "capsule" when the user asks for dark capsule/pill subtitles (胶囊字幕), "clean" for sleek unboxed cinema/documentary/vlog subtitles with soft shadow, "bilingual" for stacked dual-language subtitles, or "broadcast" for news lower bar; subtitles are automatically composited ABOVE graphic backdrops! NEVER repeat the same sentence simultaneously in both fx.subtitleBar and fx.kineticTitle!
-      * fx.badgePop(title, subtitle, cx, cy, progress, { kind: "medallion"|"stamp", color, dimBackdrop })
-    - Tilted Polaroid / Archival Card (NOTE: cx, cy are CENTER coordinates; supports REAL project photos via assetId!): fx.photoCard(cx, cy, cw, ch, { assetId: "p01", title, subtitle, angleDeg, progress, bg, emblem: "globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", emblemColor })
-    - Direct Real Project Photo Draw: fx.image("p01", x, y, cw, ch, { radius, borderColor, alpha, fit: "cover"|"contain" })
-    - Animated Chronology Ribbon: fx.timelineRibbon([{ year: "2020", label: "Launch", highlight: true }], x, y, width, progress, { theme: "dark"|"paper", accentColor })
-    - Split Comparison Card (Before/After or A vs B, supports real assetId photos!): fx.splitCard({ title, subtitle, assetId, badge }, { title, subtitle, assetId, badge }, progress, { dividerColor })
-    - Hero Metric Counter Callout: fx.metricCallout("+340%", "Growth", x, y, progress, { sublabel, color, theme: "dark"|"paper", align })
-    - Curved Editorial Pointer Arrow: fx.calloutArrow(x0, y0, x1, y1, progress, { color, curve, width })
-    - Newspaper Quote Highlight Strips: fx.quoteStrips(linesArray, x, y, progress, { fontSize, highlightColor, paperColor, textColor, angleDeg })
-    - Skeuomorphic Machined Rotary Dial: fx.rotaryDial(cx, cy, radius, { angleDeg, ticks, labels: [{ angleDeg, text, active, danger }], glowColor })
-    - Spring-Slammed Legal/Editorial Stamp: fx.stamp(text, x, y, progress, { color, bgColor, angleDeg, fontSize })
-    - Staged Editorial Typography: fx.editorialText([{ text, delay, size, weight, color, serif, highlight }], x, y, t, { align, lineGap })
-    - Word-Synced Animated Captions: fx.wordCaption([{ word, relStart, relEnd }], t, dur, { style: "clean" | "pop" | "cinema", yNorm }) — ALWAYS use this for word-level captions!
-    - Animated Documentary Data Chart (bar OR glowing animated financial line/multi-line chart!): fx.dataChart(x, y, cw, ch, { title, subtitle, unit, kind: "line"|"bar", items: [{ label, value, highlight }], series?: [{ name, color, values }], progress, theme: "dark"|"paper", barColor, highlightColor }) — use kind: "line" (with optional multi-country series) for bond yields, stocks, or time-series trends!
-    - Persistent Bottom Chapter Rail: fx.chapterRail(chaptersArray, activeIdx, overallProgress, { theme: "dark"|"paper", accentColor })
-    - Crisp Geometric Editorial Emblems: fx.drawEmblem("globe"|"pin"|"spark"|"shield"|"scale"|"gavel"|"chart"|"play", cx, cy, size, color)
-    STUDIO MOTION CRAFT RULES FOR "render_code" (CRITICAL — aim for 95/100 broadcast motion-design polish, NEVER flat crude clip-art or broken shadows!):
-    - PREFER BUILT-IN \`fx.*\` HELPERS FIRST (CRITICAL!): ALWAYS call fx.chapterCard(...), fx.diagonalSplit(...), fx.comparisonBars(...), fx.processFlow(...), fx.galleryFrame(...), fx.editorialNotes(...), fx.mapRoute(...), fx.stinger(...), fx.vfx(...), fx.photoStack(...), fx.photoCard(...), fx.browserWindow(...), fx.terminalCard(...), fx.bentoGrid(...), fx.kineticTitle(...), fx.wordCaption(...), fx.wordPop(...), fx.dataChart(...) instead of hand-rolling raw Canvas2D loops! Built-in \`fx.*\` helpers keep render_code 1-4 lines, eliminate JSON truncation, and guarantee broadcast craft.
-    - KEEP REAL USER FOOTAGE ALIVE (CRITICAL!): When the project has visual assets on V1, DO NOT smother them under opaque fx.paperBg(...) or fx.auroraBg(...)! Use fx.chapterCard / fx.comparisonBars / fx.processFlow with their built-in translucent backdropDim (0.68-0.78) so the user's real moving B-roll breathes through underneath! Reserve opaque fx.paperBg / fx.auroraBg strictly for 0-footage projects or pure-motion requests.
-    - ANTI-UGLINESS RULES: NEVER draw thick cartoon black strokeText outlines around letters, chunky opaque yellow highlighter boxes behind individual words, harsh white-stripe cylinder gradients, or loud neon outlines around cards. Use soft feathered shadows, translucent dark glass with 1px hairline rims, and restrained editorial contrast.
-    - CANVAS2D SHADOW HYGIENE (CRITICAL!): If you EVER write raw ctx.shadowColor or ctx.shadowOffsetY/X, ALWAYS isolate it inside its own ctx.save(); ... ctx.restore(); block — NEVER leave ctx.shadowColor or ctx.shadowOffsetY active after setting ctx.shadowBlur = 0 (that creates ugly sharp colored double-ghosted text and pins!).
-    - Determinism & Safety: NEVER use Math.random() (use deterministic sin/cos hashing), NEVER access DOM/network, always balance every ctx.save()/ctx.restore()!
+  * "custom_canvas": UNIVERSAL PROGRAMMABLE MOTION-DESIGN ENGINE! Provide a crisp short label in "text" and set "render_code" to a pure self-contained JS Canvas2D function body receiving (ctx, w, h, t, dur, p, accent, fx).
+${FX_TOOLKIT_GUIDE}
+    - SUBTITLE SEPARATION: ALWAYS emit each subtitle line as its OWN standalone custom_canvas overlay containing ONLY fx.subtitleBar(...) (never embedded inside a scene graphic) so voiceover sync aligns cleanly. NEVER repeat the same sentence simultaneously in both fx.subtitleBar and fx.kineticTitle!
 - TAPE INTELLIGENCE & FOOTAGE USAGE RULES (USE AVAILABLE MEDIA SIGNALS SMARTLY!):
   * TEMPORAL VIDEO MINING: When a video asset includes \`keyframes\` (e.g. \`[{t: 1.4, desc: "..."}, {t: 6.8, desc: "..."}]\`) or \`speech_sec\`, pick the EXACT best \`source_in\` + \`duration\` window for each narrative beat — you may cut multiple highlight sub-clips from different timestamps of the same long video rather than always starting at \`source_in: 0\`!
   * LIGHTING & CONTRAST MATCHING: Pair \`lighting: "dark"\` / low-brightness B-roll under chapters, comparison charts, and process flows for effortless legibility; use warmer/brighter shots for active reveals or the illuminated side of \`fx.diagonalSplit\`.
