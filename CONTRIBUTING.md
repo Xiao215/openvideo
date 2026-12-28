@@ -30,13 +30,26 @@ openvideo/
 
 ## Verification Checklist Before Opening a PR
 
-Run the full check suite locally — CI enforces the exact same commands:
+Run the full verification commands locally — [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) enforces the same checks on every PR:
 
 ```bash
+# TypeScript typecheck + Rust clippy + all Rust & Vitest unit tests + desktop production bundle
 pnpm check
+
+# Director + Visual Critic deterministic eval harness
+pnpm eval:director
+
+# Self-contained headless Chromium E2E regression suite (auto-spawns Studio if not running)
+pnpm test:e2e
 ```
 
-This runs:
+If you modify files under `apps/desktop/server/`, also verify route syntax directly:
+
+```bash
+node --check apps/desktop/server/devServer.mjs apps/desktop/server/routes/*.mjs
+```
+
+`pnpm check` runs:
 - `pnpm typecheck` (`tsc --noEmit` across `packages/shared` and `apps/desktop`)
 - `pnpm lint:rust` (`cargo clippy --workspace --all-targets -- -D warnings`)
 - `pnpm test` (`cargo test --workspace` + `vitest run`)
@@ -54,5 +67,5 @@ This runs:
 
 1. Fork the repository and create a feature branch (`git checkout -b feat/your-feature`).
 2. Keep commits focused and descriptive.
-3. Run `pnpm check` and verify your changes visually in the studio if touching UI.
+3. Run `pnpm check`, `pnpm eval:director`, and `pnpm test:e2e`, and verify your changes visually in the studio if touching UI.
 4. Open a PR using the repository PR template with clear before/after context (and screenshots/clips for UI changes).

@@ -8,6 +8,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -51,10 +53,151 @@ async function waitForUrl(url, timeoutMs = 25_000) {
   return false;
 }
 
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function fetchHealthJson(apiBase) {
+  try {
+    const res = await fetch(`${apiBase}/api/health`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function isHealthFromDifferentRepo(health) {
+  if (!health || typeof health !== "object") return false;
+  const normalizedRoot = path.resolve(REPO_ROOT).toLowerCase();
+  const samplePaths = [
+    health.cli,
+    health.defaultProjectDir,
+    ...(Array.isArray(health.projects) ? health.projects.slice(0, 3).map((p) => p?.projectDir) : []),
+  ].filter((p) => typeof p === "string" && p.length > 0);
+  if (samplePaths.length === 0) return false;
+  return samplePaths.every((p) => !path.resolve(p).toLowerCase().startsWith(normalizedRoot));
+}
+
+async function spawnIsolatedStudio() {
+  const apiPort = await getFreePort();
+  const vitePort = await getFreePort();
+  const webPort = await getFreePort();
+  const desktopDir = path.join(REPO_ROOT, "apps/desktop");
+  const apiBase = `http://127.0.0.1:${apiPort}`;
+  const studioUrl = `http://127.0.0.1:${webPort}/`;
+
+  const apiChild = spawn(process.execPath, [path.join(desktopDir, "server/devServer.mjs")], {
+    cwd: desktopDir,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+    env: { ...process.env, STUDIO_API_PORT: String(apiPort) },
+  });
+
+  const viteBin = path.join(desktopDir, "node_modules/vite/bin/vite.js");
+  const viteArgs = ["--host", "127.0.0.1", "--port", String(vitePort), "--strictPort", "--configLoader", "native"];
+  const viteChild = fs.existsSync(viteBin)
+    ? spawn(process.execPath, [viteBin, ...viteArgs], {
+        cwd: desktopDir,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+        env: { ...process.env },
+      })
+    : spawn(
+        process.platform === "win32" ? "pnpm.cmd" : "pnpm",
+        ["exec", "vite", ...viteArgs],
+        {
+          cwd: desktopDir,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+          env: { ...process.env },
+        }
+      );
+
+  let stderrTail = "";
+  apiChild.stderr?.on("data", (d) => {
+    stderrTail = (stderrTail + d.toString()).slice(-1200);
+  });
+  viteChild.stderr?.on("data", (d) => {
+    stderrTail = (stderrTail + d.toString()).slice(-1200);
+  });
+
+  const proxyServer = http.createServer((req, res) => {
+    const isApi = (req.url || "").startsWith("/api/");
+    const targetPort = isApi ? apiPort : vitePort;
+    const headers = { ...req.headers, host: `127.0.0.1:${targetPort}` };
+    const upstream = http.request(
+      { hostname: "127.0.0.1", port: targetPort, path: req.url, method: req.method, headers },
+      (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        upRes.pipe(res);
+      }
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end("Bad Gateway");
+    });
+    req.pipe(upstream);
+  });
+  proxyServer.on("upgrade", (req, socket, head) => {
+    const upstream = net.connect(vitePort, "127.0.0.1", () => {
+      const headerLines = Object.entries(req.headers)
+        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+        .join("\r\n");
+      upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${headerLines}\r\n\r\n`);
+      if (head && head.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+  });
+  await new Promise((resolve, reject) => {
+    proxyServer.once("error", reject);
+    proxyServer.listen(webPort, "127.0.0.1", resolve);
+  });
+
+  const cleanup = async () => {
+    await new Promise((resolve) => proxyServer.close(() => resolve()));
+    await Promise.all([stopChildServer(apiChild), stopChildServer(viteChild)]);
+  };
+
+  const readyApi = await waitForUrl(`${apiBase}/api/health`, 25_000);
+  const readyWeb = await waitForUrl(studioUrl, 25_000);
+  if (!readyApi || !readyWeb) {
+    await cleanup();
+    throw new Error(
+      `Isolated Studio server did not become ready (api=${readyApi}, web=${readyWeb}). stderr:\n${stderrTail}`
+    );
+  }
+  return { studioUrl, apiBase, cleanup };
+}
+
 async function ensureStudioRunning() {
-  const apiUp = await isReachable(`${API_BASE}/api/health`);
+  const customEnv = Boolean(process.env.OPENVIDEO_E2E_URL || process.env.OPENVIDEO_API_URL);
+  const health = await fetchHealthJson(API_BASE);
+  const apiUp = Boolean(health);
   const webUp = await isReachable(STUDIO_URL);
-  if (apiUp && webUp) return null;
+
+  if (apiUp && webUp && (customEnv || !isHealthFromDifferentRepo(health))) {
+    return { studioUrl: STUDIO_URL, apiBase: API_BASE, cleanup: null };
+  }
+
+  if (!customEnv && (apiUp || webUp)) {
+    console.log(
+      "ℹ Default Studio ports are occupied by another checkout — spawning isolated ephemeral Studio for E2E…"
+    );
+    return await spawnIsolatedStudio();
+  }
 
   console.log("ℹ Studio dev server not running — auto-spawning ephemeral dev:full server for E2E…");
   const child = spawn(process.execPath, [path.join(REPO_ROOT, "apps/desktop/scripts/dev-full.mjs")], {
@@ -76,7 +219,7 @@ async function ensureStudioRunning() {
       `Auto-spawned Studio server did not become ready (api=${readyApi}, web=${readyWeb}). stderr:\n${stderrTail}`
     );
   }
-  return child;
+  return { studioUrl: STUDIO_URL, apiBase: API_BASE, cleanup: () => stopChildServer(child) };
 }
 
 async function stopChildServer(child) {
@@ -102,12 +245,13 @@ async function stopChildServer(child) {
 }
 
 async function run() {
-  const spawnedServer = await ensureStudioRunning();
+  const { studioUrl, apiBase, cleanup } = await ensureStudioRunning();
+  const apiPort = new URL(apiBase).port || "4242";
 
   try {
     // 1. Verify modular API endpoints, Tauri CORS headers, and security guards directly
     for (const ep of ["/api/health", "/api/settings", "/api/connectors"]) {
-      const res = await fetch(`${API_BASE}${ep}`, {
+      const res = await fetch(`${apiBase}${ep}`, {
         headers: { Origin: "tauri://localhost" },
       });
       assert.equal(res.status, 200, `Expected 200 from ${ep}, got ${res.status}`);
@@ -119,35 +263,64 @@ async function run() {
       const data = await res.json();
       assert.equal(typeof data, "object", `Expected JSON object from ${ep}`);
     }
-    const mediaBlocked = await fetch(`${API_BASE}/api/media?path=/etc/passwd`);
+    const mediaBlocked = await fetch(`${apiBase}/api/media?path=/etc/passwd`);
     assert.equal(mediaBlocked.status, 403, `Expected 403 for /api/media?path=/etc/passwd, got ${mediaBlocked.status}`);
-    const thumbBlocked = await fetch(`${API_BASE}/api/thumb-base64?path=/etc/passwd`);
+    const thumbBlocked = await fetch(`${apiBase}/api/thumb-base64?path=/etc/passwd`);
     assert.equal(thumbBlocked.status, 403, `Expected 403 for /api/thumb-base64?path=/etc/passwd, got ${thumbBlocked.status}`);
-    const ssrfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    const ssrfBlocked = await fetch(`${apiBase}/api/ai/proxy`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: "http://169.254.169.254/latest/meta-data/", method: "GET" }),
     });
     assert.equal(ssrfBlocked.status, 403, `Expected 403 for metadata SSRF, got ${ssrfBlocked.status}`);
-    const selfSsrfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    const selfSsrfBlocked = await fetch(`${apiBase}/api/ai/proxy`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: `${API_BASE}/api/health`, method: "GET" }),
+      body: JSON.stringify({ url: `${apiBase}/api/health`, method: "GET" }),
     });
     assert.equal(selfSsrfBlocked.status, 403, `Expected 403 for loopback devServer SSRF, got ${selfSsrfBlocked.status}`);
-    const ipv6MetaBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    const ipv6MetaBlocked = await fetch(`${apiBase}/api/ai/proxy`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: "http://[::ffff:169.254.169.254]/v1/models", method: "GET" }),
     });
     assert.equal(ipv6MetaBlocked.status, 403, `Expected 403 for IPv4-mapped IPv6 metadata SSRF, got ${ipv6MetaBlocked.status}`);
-    const ipv6SelfBlocked = await fetch(`${API_BASE}/api/ai/proxy`, {
+    const ipv6SelfBlocked = await fetch(`${apiBase}/api/ai/proxy`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: "http://[::ffff:127.0.0.1]:4242/v1/models", method: "GET" }),
+      body: JSON.stringify({ url: `http://[::ffff:127.0.0.1]:${apiPort}/v1/models`, method: "GET" }),
     });
     assert.equal(ipv6SelfBlocked.status, 403, `Expected 403 for IPv4-mapped IPv6 loopback SSRF, got ${ipv6SelfBlocked.status}`);
-    console.log("✓ API routes, Tauri CORS, path-traversal 403, and IPv4/IPv6 SSRF 403 guards verified");
+
+    // Cross-origin CSRF guard on POST /api/settings + Cache Stats contract
+    const evilOriginSettings = await fetch(`${apiBase}/api/settings`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(
+      evilOriginSettings.status,
+      403,
+      `Expected 403 for cross-origin POST /api/settings, got ${evilOriginSettings.status}`
+    );
+    const cacheStatsRes = await fetch(`${apiBase}/api/cache/stats`);
+    assert.equal(
+      cacheStatsRes.status,
+      200,
+      `Expected 200 from /api/cache/stats, got ${cacheStatsRes.status}`
+    );
+    const cacheStats = await cacheStatsRes.json();
+    assert.equal(
+      typeof cacheStats.totalBytes,
+      "number",
+      `Expected numeric totalBytes from /api/cache/stats, got ${JSON.stringify(cacheStats)}`
+    );
+    console.log(
+      `✓ API routes, Tauri CORS, CSRF origin 403, cache stats (${cacheStats.totalBytes} B), path-traversal 403, and IPv4/IPv6 SSRF 403 guards verified`
+    );
 
     // 2. Launch headless Chromium and test live Studio UI
     const executablePath = findBrowserExecutable();
@@ -170,12 +343,13 @@ async function run() {
         if (msg.type() === "error") consoleErrors.push(msg.text());
       });
 
-      await page.goto(STUDIO_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.goto(studioUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
       await page.waitForSelector('[data-testid="project-gallery"]', { timeout: 15_000 });
       await page.waitForSelector('[data-testid="gallery-new-project-tile"]', { timeout: 5_000 });
 
       const galleryCards = page.locator('[data-testid="project-gallery-card"]');
       const cardCount = await galleryCards.count();
+      let createdInitialBlankProject = false;
       if (cardCount > 0) {
         // Prefer the first project card that already has clips so multi-clip E2E checks run too
         const cardWithClips = galleryCards.filter({ hasText: "clips" }).first();
@@ -186,6 +360,7 @@ async function run() {
         }
       } else {
         // Clean CI runner with zero existing projects: create a blank project straight from the Gallery
+        createdInitialBlankProject = true;
         await page.locator('[data-testid="gallery-new-project-tile"]').click();
       }
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
@@ -236,20 +411,65 @@ async function run() {
       await page.setViewportSize({ width: 1440, height: 900 });
       console.log(`✓ Studio loaded cleanly with 1:1 true canvas aspect ratio, non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
-      // Check Export modal: -14 LUFS mastering switch + Export .srt button
-      // On a clean CI runner with an empty project, press T to add a title overlay so Export is enabled
-      const exportBtn = page.locator('[data-testid="export-mp4-btn"]');
-      if (await exportBtn.isDisabled()) {
-        await page.keyboard.press("t");
+      // Check TopBar Undo / Redo: press `t` to add animated title (fallback to '+ Text' button on a 0-clip blank timeline)
+      // -> Undo enabled -> click Undo -> Redo enabled -> click Redo
+      const undoBtn = page.locator('[data-testid="topbar-undo-btn"]');
+      const redoBtn = page.locator('[data-testid="topbar-redo-btn"]');
+      await undoBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await redoBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await page.keyboard.press("t");
+      const undoEnabledAfterKey = await page
+        .waitForFunction(
+          () => {
+            const el = document.querySelector('[data-testid="topbar-undo-btn"]');
+            return Boolean(el && !el.hasAttribute("disabled"));
+          },
+          undefined,
+          { timeout: 1_200 }
+        )
+        .then(() => true)
+        .catch(() => false);
+      if (!undoEnabledAfterKey) {
+        await page.locator('[data-testid="add-graphic-menu-btn"]').click();
         await page.waitForFunction(
           () => {
-            const el = document.querySelector('[data-testid="export-mp4-btn"]');
+            const el = document.querySelector('[data-testid="topbar-undo-btn"]');
             return Boolean(el && !el.hasAttribute("disabled"));
           },
           undefined,
           { timeout: 10_000 }
         );
       }
+      await undoBtn.click();
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-testid="topbar-redo-btn"]');
+          return Boolean(el && !el.hasAttribute("disabled"));
+        },
+        undefined,
+        { timeout: 5_000 }
+      );
+      await redoBtn.click();
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-testid="topbar-undo-btn"]');
+          return Boolean(el && !el.hasAttribute("disabled"));
+        },
+        undefined,
+        { timeout: 5_000 }
+      );
+      console.log("✓ TopBar Undo / Redo (add title -> Undo -> Redo) verified");
+
+      // Check Export modal: -14 LUFS mastering switch + Export .srt button
+      const exportBtn = page.locator('[data-testid="export-mp4-btn"]');
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-testid="export-mp4-btn"]');
+          return Boolean(el && !el.hasAttribute("disabled"));
+        },
+        undefined,
+        { timeout: 10_000 }
+      );
       await exportBtn.click();
       const loudnormToggle = page.locator('[data-testid="export-loudnorm-toggle"]');
       await loudnormToggle.waitFor({ state: "visible", timeout: 5_000 });
@@ -259,9 +479,13 @@ async function run() {
       await page.locator('[data-testid="export-loudnorm-toggle"]').waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
         await page.getByRole("button", { name: "Close modal" }).click();
       });
+      // If we opened a pre-existing user project, undo the test title so the project stays untouched
+      if (!createdInitialBlankProject && (await undoBtn.isEnabled())) {
+        await undoBtn.click();
+      }
       console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch & Export .srt button verified");
 
-      // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit
+      // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit + 2-Step Reset Defaults Guard
       const settingsBtn = page.locator('[title*="Settings"], [aria-label*="Settings"]').first();
       await settingsBtn.click();
       await page.getByRole("button", { name: /Director/i }).click();
@@ -275,10 +499,20 @@ async function run() {
       if (!initiallyOn) await brandToggle.click();
       await page.locator('[data-testid="settings-brandkit-panel"]').waitFor({ state: "visible", timeout: 5_000 });
       if (!initiallyOn) await brandToggle.click();
-      await page.getByRole("button", { name: "Cancel" }).click();
-      console.log("✓ Settings Auto-Index Uploads & Channel Brand Kit verified");
 
-      // Check Keyboard Shortcuts modal (?) + Ripple Edit toggle + J/K/L shuttle badge
+      const resetDefaultsBtn = page.locator('[data-testid="settings-reset-defaults-btn"]');
+      await resetDefaultsBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await resetDefaultsBtn.click();
+      const confirmResetText = (await resetDefaultsBtn.textContent())?.trim() || "";
+      assert.ok(
+        confirmResetText.includes("Confirm Reset?"),
+        `Expected 2-step reset button to flip to 'Confirm Reset?', got: ${confirmResetText}`
+      );
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await resetDefaultsBtn.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log("✓ Settings Auto-Index Uploads, Channel Brand Kit & 2-Step Reset Defaults guard verified");
+
+      // Check Keyboard Shortcuts modal (?), Focus Trap, Modal Keyboard Isolation + Ripple Edit toggle + J/K/L shuttle badge
       await page.keyboard.press("?");
       const shortcutsModal = page.locator('[data-testid="shortcuts-modal"]');
       await shortcutsModal.waitFor({ state: "visible", timeout: 5_000 });
@@ -286,6 +520,36 @@ async function run() {
       assert.ok(shortcutsText?.includes("Shuttle"), "Expected J/K/L shuttle shortcut in Shortcuts modal");
       const gotItBox = await shortcutsModal.getByRole("button", { name: "Got it" }).boundingBox();
       assert.ok(gotItBox && gotItBox.y + gotItBox.height <= 900, "Expected 'Got it' button inside viewport without clipping");
+
+      // Verify modal focus trap keeps focus inside [role="dialog"] on open and across Tab presses
+      await page.waitForFunction(
+        () => {
+          const dialog = document.querySelector('[data-testid="shortcuts-modal"][role="dialog"]');
+          return Boolean(dialog && document.activeElement && dialog.contains(document.activeElement));
+        },
+        undefined,
+        { timeout: 5_000 }
+      );
+      for (let tabStep = 1; tabStep <= 2; tabStep++) {
+        await page.keyboard.press("Tab");
+        const focusInsideDialog = await page.evaluate(() => {
+          const dialog = document.querySelector('[data-testid="shortcuts-modal"][role="dialog"]');
+          return Boolean(dialog && document.activeElement && dialog.contains(document.activeElement));
+        });
+        assert.equal(
+          focusInsideDialog,
+          true,
+          `Expected Tab #${tabStep} focus to remain trapped inside Shortcuts [role="dialog"]`
+        );
+      }
+      // Verify editor playback hotkeys are isolated while modal is open
+      await page.keyboard.press("l");
+      await page.keyboard.press("l");
+      assert.equal(
+        await page.locator('[data-testid="shuttle-rate-badge"]').count(),
+        0,
+        "Expected shuttle-rate-badge NOT to appear when pressing L inside Shortcuts modal"
+      );
       await page.keyboard.press("Escape");
       await shortcutsModal.waitFor({ state: "hidden", timeout: 5_000 });
 
@@ -305,7 +569,23 @@ async function run() {
       assert.ok((await shuttleBadge.textContent())?.includes("2×"), "Expected 2× shuttle badge on double L");
       await page.keyboard.press("k");
       await shuttleBadge.waitFor({ state: "hidden", timeout: 5_000 });
-      console.log("✓ Shortcuts modal (?), Ripple toggle, and J/K/L shuttle (2×) verified");
+
+      // Check Cmd/Ctrl+K focuses the Video Agent chat composer, then blur cleanly
+      const cmdKShortcut = process.platform === "darwin" ? "Meta+k" : "Control+k";
+      await page.keyboard.press(cmdKShortcut);
+      await page.waitForFunction(
+        () => {
+          const input = document.querySelector('[data-testid="agent-prompt-input"]');
+          return Boolean(input && document.activeElement === input);
+        },
+        undefined,
+        { timeout: 5_000 }
+      );
+      await page.evaluate(() => {
+        const active = document.activeElement;
+        if (active && typeof active.blur === "function") active.blur();
+      });
+      console.log("✓ Shortcuts modal focus trap & key isolation, Ripple toggle, J/K/L shuttle (2×), and Cmd/Ctrl+K composer focus verified");
 
       // Check Timeline Shift+Click multi-clip selection & Batch Clip Bar (when >= 2 clips exist)
       const v1Clips = page.locator(".clip-block.v1-filmstrip");
@@ -366,6 +646,93 @@ async function run() {
       await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
       console.log("✓ TopBar '< Projects' navigation back to Projects Gallery verified");
 
+      // Gallery Search empty state + Clear search restore
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-testid="project-gallery-card"]').length >= 1,
+        undefined,
+        { timeout: 10_000 }
+      );
+      const countBeforeGalleryTest = await galleryCards.count();
+      const searchInput = page.locator('[data-testid="project-gallery-search"]');
+      await searchInput.fill("__no_match_openvideo_e2e__");
+      const emptySearchState = page.locator(".pg-empty");
+      await emptySearchState.waitFor({ state: "visible", timeout: 5_000 });
+      const emptyText = (await emptySearchState.textContent()) || "";
+      assert.ok(emptyText.includes("No projects match"), `Expected 'No projects match' empty state, got: ${emptyText}`);
+      await emptySearchState.getByRole("button", { name: "Clear search" }).click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest,
+        { timeout: 5_000 }
+      );
+      console.log("✓ Gallery search empty state ('No projects match') & Clear search restore verified");
+
+      // Throwaway project create -> return to Gallery -> Delete confirmation dialog (Cancel then Confirm)
+      await page.locator('[data-testid="gallery-new-project-btn"]').click();
+      await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
+      await page.locator('[data-testid="topbar-projects-btn"]').click();
+      await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest + 1,
+        { timeout: 10_000 }
+      );
+
+      const throwawayCard = page
+        .locator('[data-testid="project-gallery-card"].is-recent-active[data-project-name="Untitled Cut"]')
+        .first();
+      await throwawayCard.waitFor({ state: "visible", timeout: 5_000 });
+
+      const deleteDialog = page.locator('[data-testid="pg-delete-dialog"]');
+      // First attempt: open menu -> Delete -> verify role="alertdialog" -> Cancel keeps card intact
+      await throwawayCard.locator(".pg-card-more-btn").click();
+      await throwawayCard.getByRole("menuitem", { name: "Delete" }).click();
+      await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await deleteDialog.getAttribute("role"),
+        "alertdialog",
+        "Expected delete confirmation dialog to have role='alertdialog'"
+      );
+      await deleteDialog.getByRole("button", { name: "Cancel" }).click();
+      await deleteDialog.waitFor({ state: "hidden", timeout: 5_000 });
+      assert.equal(
+        await galleryCards.count(),
+        countBeforeGalleryTest + 1,
+        "Expected Cancel to keep newly created project card intact"
+      );
+
+      // Second attempt: reopen menu -> Delete -> Confirm permanently deletes throwaway project
+      await throwawayCard.locator(".pg-card-more-btn").click();
+      await throwawayCard.getByRole("menuitem", { name: "Delete" }).click();
+      await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
+      await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest,
+        { timeout: 10_000 }
+      );
+
+      // On clean runners that started with 0 projects, also delete the initial blank project so zero test artifacts remain
+      if (createdInitialBlankProject) {
+        const initialBlankCard = page
+          .locator('[data-testid="project-gallery-card"][data-project-name="Untitled Cut"]')
+          .first();
+        if (await initialBlankCard.count()) {
+          await initialBlankCard.locator(".pg-card-more-btn").click();
+          await initialBlankCard.getByRole("menuitem", { name: "Delete" }).click();
+          await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
+          await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
+          await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
+          await page.waitForFunction(
+            () => document.querySelectorAll('[data-testid="project-gallery-card"]').length === 0,
+            undefined,
+            { timeout: 10_000 }
+          );
+        }
+      }
+      console.log("✓ Throwaway project create & Delete confirmation dialog (Cancel -> Confirm cleanup) verified");
+
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
       assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")} | HTTP>=400: ${failedRequests.join("; ")}`);
       console.log("✓ 0 console errors & 0 uncaught page errors");
@@ -374,8 +741,8 @@ async function run() {
       await browser.close();
     }
   } finally {
-    if (spawnedServer) {
-      await stopChildServer(spawnedServer);
+    if (cleanup) {
+      await cleanup();
     }
   }
 }

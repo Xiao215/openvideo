@@ -160,18 +160,22 @@ Click the model pill in the top-right bar to configure any OpenAI-compatible pro
 
 | Shortcut | Action |
 |---|---|
-| `Space` / `K` | Play / Pause (or single-click empty video canvas) |
-| `J` / `L` (`⇧`) | Jump back / forward 2s (5s with Shift) |
+| `Space` / `K` | Play / Pause (resets shuttle speed to `1×`) |
+| `J` / `K` / `L` | NLE variable-speed shuttle: `J` reverse (`-1×`/`-2×`/`-4×`), `K` pause & reset, `L` forward (`1×`/`2×`/`4×`) |
 | `←` / `→` or `,` / `.` | Step exact 1 frame (`⇧` = ±1s) |
 | `↑` / `↓` | Jump to Previous / Next cut |
 | `⌘B` or `S` | Blade — Split clip at playhead |
+| `⌥⌘B` | Detach Audio from selected video clip to `A3+` |
 | `⌘D` | Duplicate selected clip or FX graphic |
 | `[` / `]` | Trim selected clip ±0.2s |
+| `R` | Toggle Ripple Edit mode (close gaps vs. lift in place) |
 | `N` | Toggle Magnetic Snap (beats, cuts & playhead) |
 | `T` | Add animated title at playhead |
 | `+` / `-` / `⇧Z` | Zoom timeline in / out / Zoom to Fit |
 | `M` | Mute / Unmute selected clip or master audio |
-| `⌘K` | Inline AI edit on selected clip or range |
+| `⌘1` / `⌘2` | Switch Tracks / Transcript view |
+| `F` | Toggle Full-Page Video Preview (`Esc` to exit) |
+| `⌘K` | Focus Video Agent composer with selected `@clip`/`@overlay`/`@time` context |
 | `/` & `@` in chat | Open Slash Actions & `@` Mentions |
 | `⇧Tab` in chat | Toggle Plan ↔ Turbo mode |
 | `⌘Z` / `⌘⇧Z` | Undo / Redo |
@@ -185,6 +189,12 @@ Click the model pill in the top-right bar to configure any OpenAI-compatible pro
 ```bash
 # Run full check suite (TypeScript typecheck + Rust clippy + all Rust & Vitest tests + desktop build)
 pnpm check
+
+# Run Director + Visual Critic evaluation harness
+pnpm eval:director
+
+# Run self-contained headless Chromium E2E suite (auto-spawns Studio if not running)
+pnpm test:e2e
 ```
 
 ## Contributing & License
