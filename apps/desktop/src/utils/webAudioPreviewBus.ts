@@ -15,6 +15,55 @@
 
 export type AudioBusRole = "voice" | "music" | "sfx";
 
+/**
+ * Determine whether an `<audio>` element's media URL can be safely routed through
+ * `AudioContext.createMediaElementSource()`.
+ *
+ * In Tauri desktop webviews (WKWebView on macOS, WebKitGTK on Linux, WebView2 on Windows),
+ * local files are served via Tauri's custom asset protocol (`asset://localhost/...` or
+ * `http(s)://asset.localhost/...`). Routing custom-protocol media through
+ * `createMediaElementSource()` permanently disconnects native audio output and can
+ * silently output all-zero silence on WebKit (`WKURLSchemeHandler` / `AudioSourceProviderAVFObjC`).
+ * Returning `false` keeps native `<audio>` playback intact with guaranteed sound.
+ */
+export function shouldRouteThroughWebAudio(src: string | null | undefined): boolean {
+  const raw = (src ?? "").trim();
+  if (!raw) return true;
+  const lower = raw.toLowerCase();
+  if (
+    lower.startsWith("asset:") ||
+    lower.startsWith("tauri:") ||
+    lower.startsWith("file:")
+  ) {
+    return false;
+  }
+  try {
+    const base =
+      typeof window !== "undefined" && window.location?.href
+        ? window.location.href
+        : "http://localhost/";
+    const parsed = new URL(raw, base);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:" && proto !== "blob:") {
+      return false;
+    }
+    if (parsed.hostname.toLowerCase() === "asset.localhost") {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function readElementMediaSrc(el: HTMLMediaElement): string {
+  return (
+    el.currentSrc ||
+    el.src ||
+    (typeof el.getAttribute === "function" ? el.getAttribute("src") || "" : "")
+  );
+}
+
 interface AttachedMediaNode {
   source: MediaElementAudioSourceNode;
   role: AudioBusRole;
@@ -87,6 +136,12 @@ class WebAudioPreviewBus {
       limiter.connect(analyser);
       analyser.connect(ctx.destination);
 
+      ctx.onstatechange = () => {
+        if (ctx.state === "running") {
+          this.flushPending();
+        }
+      };
+
       this.ctx = ctx;
       this.voiceInput = voiceInput;
       this.voiceHp = voiceHp;
@@ -144,6 +199,7 @@ class WebAudioPreviewBus {
     for (const [el, role] of this.pending.entries()) {
       this.pending.delete(el);
       if (this.attached.has(el) || !el.isConnected) continue;
+      if (!shouldRouteThroughWebAudio(readElementMediaSrc(el))) continue;
       try {
         const source = this.ctx.createMediaElementSource(el);
         source.connect(role === "voice" ? this.voiceInput : this.musicInput);
@@ -158,11 +214,12 @@ class WebAudioPreviewBus {
   unlock(): void {
     this.pruneDisconnectedPending();
     if (!this.ensureGraph() || !this.ctx) return;
-    if (this.ctx.state === "running") {
+    const state = this.ctx.state as string;
+    if (state === "running") {
       this.flushPending();
       return;
     }
-    if (this.ctx.state === "suspended") {
+    if (state === "suspended" || state === "interrupted") {
       void this.ctx
         .resume()
         .then(() => {
@@ -177,6 +234,7 @@ class WebAudioPreviewBus {
     this.pruneDisconnectedPending();
     if (!el || !el.isConnected) return;
     if (this.attached.has(el)) return;
+    if (!shouldRouteThroughWebAudio(readElementMediaSrc(el))) return;
     if (!this.ensureGraph() || !this.ctx || !this.voiceInput || !this.musicInput) return;
     if (this.ctx.state !== "running") {
       this.pending.set(el, role);

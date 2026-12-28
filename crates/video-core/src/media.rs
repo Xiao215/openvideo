@@ -188,6 +188,7 @@ pub struct MediaProbeInfo {
     pub has_audio: bool,
     pub captured_at: Option<String>,
     pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
 }
 
 fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
@@ -197,6 +198,7 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
     let mut has_audio = false;
     let mut stream_dur = 0.0f64;
     let mut video_codec: Option<String> = None;
+    let mut audio_codec: Option<String> = None;
 
     if let Some(streams) = parsed.streams {
         for s in streams {
@@ -222,6 +224,9 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
                 }
                 Some("audio") => {
                     has_audio = true;
+                    if audio_codec.is_none() {
+                        audio_codec = s.codec_name.clone();
+                    }
                     if let Some(d) = s.duration.and_then(|v| v.parse::<f64>().ok()) {
                         stream_dur = stream_dur.max(d);
                     }
@@ -258,6 +263,7 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
         has_audio,
         captured_at,
         video_codec,
+        audio_codec,
     }
 }
 
@@ -533,15 +539,30 @@ fn pick_keyframe_timestamps(src: &Path, duration_sec: f64) -> Vec<f64> {
     chosen
 }
 
-fn is_browser_playable_mp4(src: &Path, width: u32, height: u32, codec: Option<&str>) -> bool {
+fn is_browser_playable_mp4(
+    src: &Path,
+    width: u32,
+    height: u32,
+    video_codec: Option<&str>,
+    has_audio: bool,
+    audio_codec: Option<&str>,
+) -> bool {
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_mp4 = matches!(ext.as_str(), "mp4" | "m4v");
-    let is_h264 = matches!(codec, Some("h264") | Some("avc1"));
-    is_mp4 && is_h264 && width <= 1920 && height <= 1920
+    let is_h264 = matches!(
+        video_codec.map(|c| c.to_ascii_lowercase()).as_deref(),
+        Some("h264") | Some("avc1")
+    );
+    let audio_ok = !has_audio
+        || matches!(
+            audio_codec.map(|c| c.to_ascii_lowercase()).as_deref(),
+            Some("aac") | Some("mp3")
+        );
+    is_mp4 && is_h264 && audio_ok && width <= 1920 && height <= 1920
 }
 
 fn build_video_proxy_ffmpeg_args() -> &'static [&'static str] {
@@ -560,6 +581,10 @@ fn build_video_proxy_ffmpeg_args() -> &'static [&'static str] {
         "yuv420p",
         "-c:a",
         "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
         "-b:a",
         "128k",
         "-movflags",
@@ -568,7 +593,8 @@ fn build_video_proxy_ffmpeg_args() -> &'static [&'static str] {
 }
 
 /// Generate scene-aware multi-keyframe thumbnails (4–9 timed moments) and lightweight scrub proxy for a video clip.
-/// Returns `(keyframes, effective_proxy_path)` — skips redundant transcoding when source is already browser-playable H.264 MP4 <= 1080p.
+/// Returns `(keyframes, effective_proxy_path)` — skips redundant transcoding when source is already browser-playable H.264/AAC MP4 <= 1080p.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_video_proxies_smart(
     src: &Path,
     proxy_path: &Path,
@@ -577,6 +603,8 @@ pub fn generate_video_proxies_smart(
     width: u32,
     height: u32,
     video_codec: Option<&str>,
+    has_audio: bool,
+    audio_codec: Option<&str>,
 ) -> Result<(Vec<VideoKeyframe>, PathBuf)> {
     let thumb_dir = thumb_path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(thumb_dir)?;
@@ -644,7 +672,7 @@ pub fn generate_video_proxies_smart(
         }
     }
 
-    if is_browser_playable_mp4(src, width, height, video_codec) {
+    if is_browser_playable_mp4(src, width, height, video_codec, has_audio, audio_codec) {
         return Ok((keyframes, src.to_path_buf()));
     }
 
@@ -691,7 +719,17 @@ pub fn generate_video_proxies(
     thumb_path: &Path,
     duration_sec: f64,
 ) -> Result<Vec<VideoKeyframe>> {
-    let (kfs, _) = generate_video_proxies_smart(src, proxy_path, thumb_path, duration_sec, 0, 0, None)?;
+    let (kfs, _) = generate_video_proxies_smart(
+        src,
+        proxy_path,
+        thumb_path,
+        duration_sec,
+        0,
+        0,
+        None,
+        true,
+        None,
+    )?;
     Ok(kfs)
 }
 
@@ -1117,6 +1155,8 @@ pub fn prepare_assets_with_ids(
                         w,
                         h,
                         info.video_codec.as_deref(),
+                        has_audio,
+                        info.audio_codec.as_deref(),
                     )?;
                     let signals = AssetSignals {
                         orientation: orientation_from_dims(w, h),
@@ -1509,6 +1549,8 @@ mod tests {
             320,
             240,
             Some("mpeg4"),
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(effective_proxy, vid_proxy);
@@ -1569,5 +1611,42 @@ mod tests {
             validate_audio_fetch_url("  http://example.com/song.mp3  ").unwrap(),
             "http://example.com/song.mp3"
         );
+    }
+
+    #[test]
+    fn is_browser_playable_mp4_requires_web_safe_audio_codec_when_audio_present() {
+        let mp4 = Path::new("/tmp/sample.mp4");
+        // H.264 + AAC / MP3 or silent H.264 MP4 <= 1080p can skip transcoding
+        assert!(is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, Some("aac")));
+        assert!(is_browser_playable_mp4(mp4, 1920, 1080, Some("avc1"), true, Some("mp3")));
+        assert!(is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), false, None));
+
+        // H.264 MP4 with non-browser-playable audio (camera PCM, AC-3, Opus, ALAC, unknown)
+        // MUST transcode a proxy so WebKit/Chrome preview playback is never silent!
+        assert!(!is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, Some("pcm_s16le")));
+        assert!(!is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, Some("pcm_s16be")));
+        assert!(!is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, Some("ac3")));
+        assert!(!is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, Some("opus")));
+        assert!(!is_browser_playable_mp4(mp4, 1920, 1080, Some("h264"), true, None));
+
+        // Verify ffprobe parser captures audio_codec cleanly
+        let probe_json = r#"{
+            "streams": [
+                { "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "r_frame_rate": "30/1" },
+                { "codec_type": "audio", "codec_name": "pcm_s16be", "duration": "4.2" }
+            ],
+            "format": { "duration": "4.2" }
+        }"#;
+        let info = parse_ffprobe_output(serde_json::from_str(probe_json).unwrap());
+        assert!(info.has_audio);
+        assert_eq!(info.audio_codec.as_deref(), Some("pcm_s16be"));
+        assert!(!is_browser_playable_mp4(
+            mp4,
+            info.width,
+            info.height,
+            info.video_codec.as_deref(),
+            info.has_audio,
+            info.audio_codec.as_deref()
+        ));
     }
 }

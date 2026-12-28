@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { AudioClip, Timeline } from "@video-editor/shared";
 import {
   computePreviewCanvasSize,
+  computeVideoClipAudioState,
   isPipClipTrackLocked,
+  resolveAudioElementCrossOrigin,
   selectAudioClipForLane,
 } from "./PreviewCanvas";
 
@@ -95,5 +97,81 @@ describe("isPipClipTrackLocked", () => {
     expect(isPipClipTrackLocked(timeline, "v3-clip")).toBe(false);
     expect(isPipClipTrackLocked(timeline, "missing")).toBe(false);
     expect(isPipClipTrackLocked(null, "v2-clip")).toBe(false);
+  });
+});
+
+describe("PreviewCanvas audio helpers", () => {
+  it("computes audible video playback state cleanly and guards NaN/undefined volumes", () => {
+    expect(
+      computeVideoClipAudioState({
+        clipVolume: 0.8,
+        trackMuted: false,
+        globalMuted: false,
+        masterVol: 0.85,
+        isPlaying: true,
+        isScrubbing: false,
+      })
+    ).toEqual({
+      shouldPlay: true,
+      muted: false,
+      volume: 0.68,
+    });
+
+    // Undefined volume defaults safely to 1.0 instead of NaN
+    expect(
+      computeVideoClipAudioState({
+        clipVolume: undefined,
+        trackMuted: false,
+        globalMuted: false,
+        masterVol: 0.85,
+        isPlaying: true,
+        isScrubbing: false,
+      })
+    ).toEqual({
+      shouldPlay: true,
+      muted: false,
+      volume: 0.85,
+    });
+
+    // Scrubbing, reverse shuttle, freeze-frame, track mute, or clip volume <= 0.05 mutes cleanly
+    expect(
+      computeVideoClipAudioState({
+        clipVolume: 0.9,
+        trackMuted: false,
+        globalMuted: false,
+        masterVol: 0.85,
+        isPlaying: true,
+        isScrubbing: true,
+      })
+    ).toMatchObject({ shouldPlay: false, muted: true });
+
+    expect(
+      computeVideoClipAudioState({
+        clipVolume: 0.9,
+        trackMuted: false,
+        globalMuted: false,
+        masterVol: 0.85,
+        isPlaying: true,
+        isScrubbing: false,
+        playbackRate: -2,
+      })
+    ).toMatchObject({ shouldPlay: false, muted: true });
+
+    expect(
+      computeVideoClipAudioState({
+        clipVolume: 0,
+        trackMuted: false,
+        globalMuted: false,
+        masterVol: 0.85,
+        isPlaying: true,
+        isScrubbing: false,
+      })
+    ).toMatchObject({ shouldPlay: true, muted: true, volume: 0 });
+  });
+
+  it("omits crossOrigin on Tauri asset-protocol audio URLs and keeps anonymous for HTTP media", () => {
+    expect(resolveAudioElementCrossOrigin("asset://localhost/%2FUsers%2Fdemo%2Fbgm.mp3")).toBeUndefined();
+    expect(resolveAudioElementCrossOrigin("http://asset.localhost/C%3A%5Cbgm.mp3")).toBeUndefined();
+    expect(resolveAudioElementCrossOrigin("/api/media?path=%2Ftmp%2Fbgm.mp3")).toBe("anonymous");
   });
 });

@@ -704,6 +704,92 @@ export function resolvePosterTimeline(proj: Project): Timeline | null {
   return proj.pending_diff ? materializeDiff(baseTl, proj.pending_diff, true) : baseTl;
 }
 
+export type NativeDropZone = "stage" | "mediabin" | "timeline" | "agent";
+
+export interface NativeDragOverState {
+  zone: NativeDropZone;
+  count: number;
+}
+
+export interface NativeDragDropTracker {
+  fileCount: number;
+  overlay: NativeDragOverState | null;
+}
+
+export type NativeDragDropEventInput =
+  | { type: "enter"; paths: string[]; zone: NativeDropZone }
+  | { type: "over"; zone: NativeDropZone }
+  | { type: "leave" }
+  | { type: "drop"; paths: string[]; zone: NativeDropZone };
+
+/**
+ * Pure state machine for Tauri native OS file drag-and-drop events.
+ *
+ * macOS WKWebView dispatches `enter` / `over` native drag events with an empty `paths`
+ * array during in-app HTML5 drags (e.g. reordering timeline clips or dragging Media Bin
+ * cards). Suppressing `paths.length === 0` and any event while an internal HTML5 drag is
+ * active ensures the full-screen OS upload overlay only appears for real OS file drags.
+ */
+export function reduceNativeDragDropState(
+  prev: NativeDragDropTracker,
+  event: NativeDragDropEventInput,
+  internalHtmlDragActive: boolean
+): { next: NativeDragDropTracker; dropPaths: string[] | null; dropZone?: NativeDropZone } {
+  if (internalHtmlDragActive) {
+    return {
+      next: { fileCount: 0, overlay: null },
+      dropPaths: null,
+    };
+  }
+  if (event.type === "enter") {
+    const count = Array.isArray(event.paths) ? event.paths.length : 0;
+    if (count <= 0) {
+      return {
+        next: { fileCount: 0, overlay: null },
+        dropPaths: null,
+      };
+    }
+    return {
+      next: {
+        fileCount: count,
+        overlay: { zone: event.zone, count },
+      },
+      dropPaths: null,
+    };
+  }
+  if (event.type === "over") {
+    if (prev.fileCount <= 0) {
+      return {
+        next: { fileCount: 0, overlay: null },
+        dropPaths: null,
+      };
+    }
+    const nextOverlay =
+      prev.overlay && prev.overlay.zone === event.zone && prev.overlay.count === prev.fileCount
+        ? prev.overlay
+        : { zone: event.zone, count: prev.fileCount };
+    return {
+      next: {
+        fileCount: prev.fileCount,
+        overlay: nextOverlay,
+      },
+      dropPaths: null,
+    };
+  }
+  if (event.type === "leave") {
+    return {
+      next: { fileCount: 0, overlay: null },
+      dropPaths: null,
+    };
+  }
+  const paths = Array.isArray(event.paths) ? event.paths : [];
+  return {
+    next: { fileCount: 0, overlay: null },
+    dropPaths: paths.length > 0 ? paths : null,
+    dropZone: event.zone,
+  };
+}
+
 export interface PosterBackfillTracker {
   shouldAttempt: (projectDir: string) => boolean;
   begin: (projectDir: string) => boolean;
@@ -2323,10 +2409,16 @@ export default function App() {
         playbackRateRef.current = 1;
         setPlaybackRate(1);
         const nextPlaying = !isPlayingRef.current;
+        if (nextPlaying) {
+          previewCanvasRef.current?.startPlayback(1);
+        } else {
+          previewCanvasRef.current?.pausePlayback();
+        }
         isPlayingRef.current = nextPlaying;
         setIsPlaying(nextPlaying);
       } else if (!mod && !e.altKey && key === "k") {
         e.preventDefault();
+        previewCanvasRef.current?.pausePlayback();
         playbackRateRef.current = 1;
         isPlayingRef.current = false;
         setPlaybackRate(1);
@@ -2340,6 +2432,7 @@ export default function App() {
         if (isPlayingRef.current && curRate > 1) {
           const nextR = curRate >= 4 ? 2 : 1;
           playbackRateRef.current = nextR;
+          previewCanvasRef.current?.startPlayback(nextR);
           setPlaybackRate(nextR);
           flashToast(`Shuttle ${nextR}× (J)`);
         } else {
@@ -2349,6 +2442,7 @@ export default function App() {
               : curRate === -1
               ? -2
               : -4;
+          previewCanvasRef.current?.pausePlayback();
           playbackRateRef.current = nextR;
           isPlayingRef.current = true;
           setPlaybackRate(nextR);
@@ -2363,6 +2457,7 @@ export default function App() {
         const curRate = playbackRateRef.current;
         if (!isPlayingRef.current || curRate < 0) {
           playbackRateRef.current = 1;
+          previewCanvasRef.current?.startPlayback(1);
           isPlayingRef.current = true;
           setPlaybackRate(1);
           setIsPlaying(true);
@@ -2370,6 +2465,7 @@ export default function App() {
         } else {
           const nextR = curRate < 2 ? 2 : 4;
           playbackRateRef.current = nextR;
+          previewCanvasRef.current?.startPlayback(nextR);
           setPlaybackRate(nextR);
           flashToast(`Shuttle ${nextR}× (L)`);
         }
@@ -4887,11 +4983,23 @@ export default function App() {
     if (!isDesktopApp()) return;
     let alive = true;
     let unlisten: (() => void) | null = null;
+    let internalHtmlDragActive = false;
+    let tracker: NativeDragDropTracker = { fileCount: 0, overlay: null };
 
-    const detectZone = (pos?: {
-      x: number;
-      y: number;
-    }): "stage" | "mediabin" | "timeline" | "agent" => {
+    const onInternalDragStart = () => {
+      internalHtmlDragActive = true;
+      tracker = { fileCount: 0, overlay: null };
+      nativeDragCountRef.current = 0;
+      setNativeDragOver(null);
+    };
+    const onInternalDragEnd = () => {
+      internalHtmlDragActive = false;
+    };
+    window.addEventListener("dragstart", onInternalDragStart, true);
+    window.addEventListener("dragend", onInternalDragEnd, true);
+    window.addEventListener("drop", onInternalDragEnd, true);
+
+    const detectZone = (pos?: { x: number; y: number }): NativeDropZone => {
       if (!pos) return "stage";
       const dpr = window.devicePixelRatio || 1;
       const cssX = pos.x / dpr;
@@ -4907,29 +5015,33 @@ export default function App() {
       .onDragDropEvent((event) => {
         if (!alive) return;
         const payload = event.payload;
+        let input: NativeDragDropEventInput;
         if (payload.type === "enter") {
-          nativeDragCountRef.current = payload.paths.length;
-          setNativeDragOver({
+          input = {
+            type: "enter",
+            paths: payload.paths,
             zone: detectZone(payload.position),
-            count: payload.paths.length,
-          });
+          };
         } else if (payload.type === "over") {
-          const zone = detectZone(payload.position);
-          setNativeDragOver((prev) =>
-            prev && prev.zone === zone
-              ? prev
-              : { zone, count: nativeDragCountRef.current || 1 }
-          );
+          input = {
+            type: "over",
+            zone: detectZone(payload.position),
+          };
         } else if (payload.type === "leave") {
-          nativeDragCountRef.current = 0;
-          setNativeDragOver(null);
-        } else if (payload.type === "drop") {
-          const zone = detectZone(payload.position);
-          nativeDragCountRef.current = 0;
-          setNativeDragOver(null);
-          if (payload.paths.length > 0) {
-            void handleNativeDropRef.current(payload.paths, zone);
-          }
+          input = { type: "leave" };
+        } else {
+          input = {
+            type: "drop",
+            paths: payload.paths,
+            zone: detectZone(payload.position),
+          };
+        }
+        const reduced = reduceNativeDragDropState(tracker, input, internalHtmlDragActive);
+        tracker = reduced.next;
+        nativeDragCountRef.current = tracker.fileCount;
+        setNativeDragOver(tracker.overlay);
+        if (reduced.dropPaths && reduced.dropPaths.length > 0 && reduced.dropZone) {
+          void handleNativeDropRef.current(reduced.dropPaths, reduced.dropZone);
         }
       })
       .then((fn) => {
@@ -4940,6 +5052,9 @@ export default function App() {
 
     return () => {
       alive = false;
+      window.removeEventListener("dragstart", onInternalDragStart, true);
+      window.removeEventListener("dragend", onInternalDragEnd, true);
+      window.removeEventListener("drop", onInternalDragEnd, true);
       if (unlisten) unlisten();
     };
   }, []);
@@ -4947,16 +5062,22 @@ export default function App() {
   // Browser dev-mode safeguard: prevent dropping OS files outside inner dropzones from navigating away
   useEffect(() => {
     if (isDesktopApp()) return;
-    const onWinDragOver = (e: DragEvent) => {
+    const isExternalOsFileDrag = (e: DragEvent) => {
       const types = Array.from(e.dataTransfer?.types || []);
-      if (types.includes("Files")) {
+      return (
+        types.includes("Files") &&
+        !types.includes("application/x-cutgraph-clip") &&
+        !types.includes("application/x-cutgraph-asset")
+      );
+    };
+    const onWinDragOver = (e: DragEvent) => {
+      if (isExternalOsFileDrag(e)) {
         e.preventDefault();
       }
     };
     const onWinDrop = (e: DragEvent) => {
       if (e.defaultPrevented) return;
-      const types = Array.from(e.dataTransfer?.types || []);
-      if (!types.includes("Files")) return;
+      if (!isExternalOsFileDrag(e)) return;
       e.preventDefault();
       const files = Array.from(e.dataTransfer?.files || []);
       if (files.length === 0) return;
@@ -7964,7 +8085,7 @@ export default function App() {
           onClose={() => setShowExportModal(false)}
         />
       )}
-      {nativeDragOver && (
+      {nativeDragOver && nativeDragOver.count > 0 && (
         <div className="native-drop-overlay" aria-live="polite" data-testid="native-drop-overlay">
           <div className="native-drop-card">
             <Upload size={22} color="var(--accent)" />

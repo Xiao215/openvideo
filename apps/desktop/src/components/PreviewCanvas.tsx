@@ -46,7 +46,7 @@ import {
   renderOverlayOnCanvas,
 } from "../scene3d/renderOverlayOnCanvas";
 import { getCachedWaveform } from "../utils/audioWaveformCache";
-import { webAudioPreviewBus } from "../utils/webAudioPreviewBus";
+import { shouldRouteThroughWebAudio, webAudioPreviewBus } from "../utils/webAudioPreviewBus";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 
 export interface CapturedStripResult {
@@ -61,6 +61,9 @@ export interface PreviewCanvasHandle {
   ) => Promise<CapturedStripResult>;
   capturePosterDataUrl: (targetTimeline?: Timeline) => string | null;
   toggleMute: () => boolean;
+  startPlayback: (rate?: number) => void;
+  pausePlayback: () => void;
+  togglePlay: () => void;
 }
 
 export interface PinnedTarget extends SpatialPin {
@@ -213,6 +216,44 @@ export function selectAudioClipForLane(
   return nextUpcoming ?? lastPreceding ?? clips[0] ?? null;
 }
 
+export function resolveAudioElementCrossOrigin(
+  url: string | null | undefined
+): "anonymous" | undefined {
+  return shouldRouteThroughWebAudio(url) ? "anonymous" : undefined;
+}
+
+export function computeVideoClipAudioState(params: {
+  clipVolume: number | undefined;
+  trackMuted: boolean;
+  globalMuted: boolean;
+  masterVol: number;
+  isPlaying: boolean;
+  isScrubbing: boolean;
+  freezeFrame?: boolean;
+  reverse?: boolean;
+  playbackRate?: number;
+}): { shouldPlay: boolean; muted: boolean; volume: number } {
+  const rawClipVol =
+    typeof params.clipVolume === "number" && Number.isFinite(params.clipVolume)
+      ? Math.max(0, Math.min(1.5, params.clipVolume))
+      : 1;
+  const clampedMaster =
+    typeof params.masterVol === "number" && Number.isFinite(params.masterVol)
+      ? Math.max(0, Math.min(1, params.masterVol))
+      : 0.85;
+  const isReverse = Boolean(params.reverse) || (params.playbackRate ?? 1) < 0;
+  const shouldPlay =
+    params.isPlaying && !params.isScrubbing && !params.freezeFrame && !isReverse;
+  const audible =
+    shouldPlay && !params.globalMuted && !params.trackMuted && rawClipVol > 0.05;
+  const volume = Math.min(1, Math.max(0, rawClipVol * clampedMaster));
+  return {
+    shouldPlay,
+    muted: !audible,
+    volume,
+  };
+}
+
 export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>(function PreviewCanvas(
   {
     projectKey,
@@ -246,11 +287,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   ref
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoPoolRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const extraAudioRefs = useRef<Map<number, HTMLAudioElement>>(new Map());
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const unlockedMediaRef = useRef<WeakSet<HTMLMediaElement>>(new WeakSet());
+  const primingMediaRef = useRef<WeakSet<HTMLMediaElement>>(new WeakSet());
+  const playBlockedRef = useRef(false);
   const mediaErrorRef = useRef<Map<string, { attempts: number; failed: boolean }>>(new Map());
   const mediaRetryTimersRef = useRef<Map<string, number>>(new Map());
   const lastFrameCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -328,6 +373,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
   mutedRef.current = muted;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
   const playbackRateRef = useRef(playbackRate);
@@ -339,6 +386,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const lastHandledSeekSeqRef = useRef(seekSeq);
   const lastTickTimeRef = useRef(currentTime);
   const [masterVol, setMasterVol] = useState(0.85);
+  const masterVolRef = useRef(masterVol);
+  masterVolRef.current = masterVol;
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+  const duckMultiplierRef = useRef(duckMultiplier);
+  duckMultiplierRef.current = duckMultiplier;
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
   const [inlineEditOverlayId, setInlineEditOverlayId] = useState<string | null>(null);
   const inlineEditOverlayIdRef = useRef<string | null>(null);
@@ -545,6 +598,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   // Helper to release an HTMLVideoElement decoder & backing buffers cleanly
   const releaseVideoEl = (vid: HTMLVideoElement) => {
     try {
+      primingMediaRef.current.delete(vid);
       vid.pause();
       vid.onloadeddata = null;
       vid.oncanplay = null;
@@ -552,6 +606,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       vid.onseeked = null;
       vid.removeAttribute("src");
       vid.load();
+      vid.remove();
     } catch {
       // ignore teardown errors
     }
@@ -583,18 +638,29 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   // onloadeddata/oncanplay/onerror/onseeked (and pendingSeekRef cleanup) are ALWAYS wired!
   const getOrCreateVideoEl = (vSrc: string): HTMLVideoElement => {
     const existing = videoCacheRef.current.get(vSrc);
-    if (existing) return existing;
+    if (existing) {
+      if (videoPoolRef.current && !existing.isConnected) {
+        videoPoolRef.current.appendChild(existing);
+      }
+      return existing;
+    }
     const vid = document.createElement("video");
     vid.crossOrigin = "anonymous";
     vid.muted = true;
     vid.playsInline = true;
     vid.preload = "auto";
+    vid.setAttribute("playsinline", "");
+    vid.setAttribute("webkit-playsinline", "");
     const markReady = () => {
       mediaErrorRef.current.delete(vSrc);
       if (!vid.seeking && vid.readyState >= 2) {
         snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
       }
       setImgLoadTick((n) => n + 1);
+      // If playback already started while this clip was loading, immediately redraw & start audio/video sync
+      if (isPlayingRef.current && !isScrubbingRef.current && canvasRef.current && timelineRef.current) {
+        renderSceneRef.current?.(canvasRef.current, timelineRef.current, lastTickTimeRef.current, false);
+      }
     };
     vid.onloadeddata = markReady;
     vid.oncanplay = markReady;
@@ -621,6 +687,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         }
       }
     };
+    if (videoPoolRef.current) {
+      videoPoolRef.current.appendChild(vid);
+    }
     vid.src = vSrc;
     videoCacheRef.current.set(vSrc, vid);
     return vid;
@@ -780,8 +849,90 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     pruneUnusedMedia();
   }, [timeline, assets, mediaRetryTick]);
 
+  const syncAudioTracksAtRef = useRef<
+    ((t: number, playing: boolean, rate: number, scrubbing: boolean) => void) | null
+  >(null);
+
+  const safePlayMedia = (el: HTMLMediaElement) => {
+    primingMediaRef.current.delete(el);
+    try {
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        void p
+          .then(() => {
+            unlockedMediaRef.current.add(el);
+            playBlockedRef.current = false;
+          })
+          .catch((err: unknown) => {
+            const name =
+              err && typeof err === "object" && "name" in err
+                ? String((err as { name?: unknown }).name)
+                : "";
+            if (name === "NotAllowedError") {
+              playBlockedRef.current = true;
+            }
+          });
+      } else {
+        unlockedMediaRef.current.add(el);
+        playBlockedRef.current = false;
+      }
+    } catch {
+      // ignore synchronous play rejection
+    }
+  };
+
+  // WebKit/WKWebView enforces per-element user-gesture unlock for audible playback.
+  // Silently prime any inactive timeline media elements during the Play gesture so
+  // upcoming cuts (Clip 2+, V2+, A1/A2/A3 cues) play with full sound inside RAF!
+  const primeInactiveMediaElement = (
+    el: HTMLMediaElement,
+    isNowActive: () => boolean
+  ) => {
+    if (unlockedMediaRef.current.has(el) || !el.paused) return;
+    if (primingMediaRef.current.has(el)) return;
+    primingMediaRef.current.add(el);
+    const prevVol = el.volume;
+    el.volume = 0;
+    el.muted = false;
+    try {
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        void p
+          .then(() => {
+            unlockedMediaRef.current.add(el);
+            primingMediaRef.current.delete(el);
+            if (!isNowActive()) {
+              el.pause();
+              el.muted = true;
+              el.volume = prevVol;
+            }
+          })
+          .catch(() => {
+            primingMediaRef.current.delete(el);
+            if (!isNowActive()) {
+              el.muted = true;
+              el.volume = prevVol;
+            }
+          });
+      } else {
+        unlockedMediaRef.current.add(el);
+        primingMediaRef.current.delete(el);
+        if (!isNowActive()) {
+          el.pause();
+          el.muted = true;
+          el.volume = prevVol;
+        }
+      }
+    } catch {
+      primingMediaRef.current.delete(el);
+      el.muted = true;
+      el.volume = prevVol;
+    }
+  };
+
   // Decoupled 60fps Playback Engine:
   //  - Renders live `<canvas>` AND moves the timeline playhead on the GPU compositor at full 60fps
+  //  - Syncs audio tracks at 60fps so short SFX/VO cues and cut transitions never lag or drop
   //  - Commits React state (`onTimeChange`) at ~12.5Hz (every 80ms) during continuous playback
   //    (and immediately on pause/wrap/seek), preventing 60Hz full-tree React reconciliation drops!
   useEffect(() => {
@@ -852,10 +1003,11 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       }
       lastTickTimeRef.current = localTime;
 
-      // Direct 60fps canvas composite + GPU playhead update (0 React renders, 0 layout reflows!)
+      // Direct 60fps canvas composite + audio sync + GPU playhead update (0 React renders, 0 layout reflows!)
       if (canvasRef.current && renderSceneRef.current) {
         renderSceneRef.current(canvasRef.current, timeline, localTime, false);
       }
+      syncAudioTracksAtRef.current?.(localTime, true, rate, false);
       window.dispatchEvent(new CustomEvent("openvideo:playhead", { detail: localTime }));
 
       if (now - lastCommitAt >= 80) {
@@ -915,6 +1067,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   useEffect(() => {
     const resetAudioEl = (el: HTMLAudioElement | null | undefined) => {
       if (!el) return;
+      primingMediaRef.current.delete(el);
       el.pause();
       try {
         el.currentTime = 0;
@@ -928,10 +1081,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       resetAudioEl(eel);
     }
     for (const vid of videoCacheRef.current.values()) {
+      primingMediaRef.current.delete(vid);
       vid.pause();
       vid.muted = true;
     }
     pendingSeekRef.current.clear();
+    playBlockedRef.current = false;
   }, [projectKey, timeline?.id]);
 
   // Sync soundtrack HTML5 <audio> cleanly without 60fps thrashing (also handles V1 speech ducking!)
@@ -939,7 +1094,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const activeClipAsset = activeClipNow
     ? assetById(assets, activeClipNow.asset_id)
     : undefined;
-  const isTrackMuted = (key: string): boolean => Boolean(timeline?.track_states?.[key]?.muted);
+  const isTrackMuted = (key: string): boolean => Boolean(timelineRef.current?.track_states?.[key]?.muted);
   const v1Muted = isTrackMuted("V1");
   const a1Muted = isTrackMuted("A1");
   const a2Muted = isTrackMuted("A2");
@@ -953,7 +1108,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   );
 
   const computeVoiceActive = (t: number): boolean => {
-    if (a1Muted || !voiceAudio || !voiceAudioAsset) return false;
+    if (isTrackMuted("A1") || !voiceAudio || !voiceAudioAsset) return false;
     const rel = t - voiceAudio.timeline_start;
     return rel >= 0 && rel <= voiceAudio.duration;
   };
@@ -974,17 +1129,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       env *= Math.max(0, rem / clip.fade_out);
     }
     const baseGain = evaluateKeyframeTrack(clip.volume_keyframes, rel, clip.volume);
-    return Math.min(1, Math.max(0, baseGain * masterVol * duckFactor * env));
+    return Math.min(1, Math.max(0, baseGain * masterVolRef.current * duckFactor * env));
   };
 
   // Smooth deterministic 0.32s attack/release speech ducking ramp matching Rust export
   const computeSmoothDuckFactor = (t: number): number => {
     if (!primaryAudio || !primaryAudio.duck_under_speech) return 1.0;
+    const tl = timelineRef.current;
+    const curAssets = assetsRef.current;
     const ramp = 0.32;
     let duckDepth = 0;
 
     // 1. Voiceover track A1
-    if (!a1Muted && voiceAudio && voiceAudioAsset) {
+    if (!isTrackMuted("A1") && voiceAudio && voiceAudioAsset) {
       const s = voiceAudio.timeline_start;
       const e = s + voiceAudio.duration;
       if (t >= s - ramp && t <= e + ramp) {
@@ -995,10 +1152,10 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     }
 
     // 2. Spoken V1 video clips with unmuted embedded audio
-    if (!v1Muted && timeline) {
-      for (const vc of timeline.video_clips) {
+    if (!isTrackMuted("V1") && tl) {
+      for (const vc of tl.video_clips) {
         if (vc.track !== 1 || vc.volume <= 0.05) continue;
-        const va = assetById(assets, vc.asset_id);
+        const va = assetById(curAssets, vc.asset_id);
         if (!va || va.kind !== "video" || !va.has_audio) continue;
         const s = vc.timeline_start;
         const e = s + vc.duration;
@@ -1012,48 +1169,41 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
     if (duckDepth <= 0.001) return 1.0;
     const smooth = 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, duckDepth));
-    return 1.0 - (1.0 - duckMultiplier) * smooth;
+    return 1.0 - (1.0 - duckMultiplierRef.current) * smooth;
   };
 
   const computeLiveAudioGain = (t: number): number => {
-    if (!primaryAudio || a2Muted) return 0;
+    if (!primaryAudio || isTrackMuted("A2")) return 0;
     const duckFactor = computeSmoothDuckFactor(t);
     return computeEnvelopeGain(primaryAudio, t, duckFactor);
   };
 
-  useEffect(() => {
-    const el = audioRef.current;
-    if (el && primaryAudio && primaryAudioAsset) {
-      el.muted = muted || a2Muted;
-      el.volume = computeLiveAudioGain(currentTime);
-    }
-    const vel = voiceAudioRef.current;
-    if (vel && voiceAudio && voiceAudioAsset) {
-      vel.muted = muted || a1Muted;
-      vel.volume = a1Muted ? 0 : computeEnvelopeGain(voiceAudio, currentTime, 1.0);
-    }
-    for (const lp of extraLanePlayers) {
-      const eel = extraAudioRefs.current.get(lp.track);
-      if (eel && lp.clip && lp.asset) {
-        const laneMuted = isTrackMuted(`A${lp.track}`);
-        eel.muted = muted || laneMuted;
-        eel.volume = laneMuted ? 0 : computeEnvelopeGain(lp.clip, currentTime, 1.0);
-      }
-    }
-  }, [muted, a1Muted, a2Muted, masterVol, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, timeline?.track_states, v1HasLiveSpeech, currentTime, duckMultiplier]);
-
-  useEffect(() => {
+  const syncAudioTracksAt = (
+    t: number,
+    playing: boolean,
+    rate: number,
+    scrubbing: boolean
+  ) => {
     const syncTrackEl = (
       el: HTMLAudioElement | null,
       clip: NonNullable<typeof primaryAudio> | null,
-      asset: NonNullable<typeof primaryAudioAsset> | null | undefined
+      asset: NonNullable<typeof primaryAudioAsset> | null | undefined,
+      trackMuted: boolean,
+      gain: number
     ) => {
       if (!el || !clip || !asset) return;
-      const relTime = currentTime - clip.timeline_start;
+      if (primingMediaRef.current.has(el)) return;
+      const relTime = t - clip.timeline_start;
       const inWindow = relTime >= 0 && relTime <= clip.duration;
       const targetT = Math.max(0, relTime + clip.source_in);
-      if (isPlaying && playbackRate > 0 && !isScrubbing && inWindow) {
-        const clampedRate = Math.max(0.5, Math.min(4, playbackRate));
+      const nextMuted = mutedRef.current || trackMuted;
+      if (el.muted !== nextMuted) el.muted = nextMuted;
+      const clampedGain = trackMuted ? 0 : Math.min(1, Math.max(0, gain));
+      if (Math.abs(el.volume - clampedGain) > 0.005) {
+        el.volume = clampedGain;
+      }
+      if (playing && rate > 0 && !scrubbing && inWindow) {
+        const clampedRate = Math.max(0.5, Math.min(4, rate));
         if (Math.abs(el.playbackRate - clampedRate) > 0.01) {
           try {
             el.playbackRate = clampedRate;
@@ -1061,17 +1211,17 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             // ignore
           }
         }
-        if (Math.abs(el.currentTime - targetT) > 0.25 * clampedRate) {
+        if (el.readyState >= 1 && Math.abs(el.currentTime - targetT) > 0.25 * clampedRate) {
           try {
             el.currentTime = targetT;
           } catch {
             // ignore before metadata load
           }
         }
-        if (el.paused) void el.play().catch(() => {});
+        if (el.paused) safePlayMedia(el);
       } else {
         if (!el.paused) el.pause();
-        if (inWindow && Math.abs(el.currentTime - targetT) > 0.2) {
+        if (el.readyState >= 1 && inWindow && Math.abs(el.currentTime - targetT) > 0.2) {
           try {
             el.currentTime = targetT;
           } catch {
@@ -1080,112 +1230,294 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         }
       }
     };
-    syncTrackEl(audioRef.current, primaryAudio, primaryAudioAsset);
-    syncTrackEl(voiceAudioRef.current, voiceAudio, voiceAudioAsset);
-    for (const lp of extraLanePlayers) {
-      syncTrackEl(extraAudioRefs.current.get(lp.track) ?? null, lp.clip, lp.asset);
-    }
 
-    // Pause any non-active cached <video> elements so audio never bleeds across cuts
-    const activeVideoSrcs = new Set<string>();
-    if (!v1Muted && activeClipAsset?.kind === "video") {
-      const s = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);
-      if (s) activeVideoSrcs.add(s);
+    const curA2Muted = isTrackMuted("A2");
+    const curA1Muted = isTrackMuted("A1");
+    syncTrackEl(
+      audioRef.current,
+      primaryAudio,
+      primaryAudioAsset,
+      curA2Muted,
+      computeLiveAudioGain(t)
+    );
+    syncTrackEl(
+      voiceAudioRef.current,
+      voiceAudio,
+      voiceAudioAsset,
+      curA1Muted,
+      voiceAudio ? computeEnvelopeGain(voiceAudio, t, 1.0) : 0
+    );
+    for (const lp of extraLanePlayers) {
+      const laneMuted = isTrackMuted(`A${lp.track}`);
+      syncTrackEl(
+        extraAudioRefs.current.get(lp.track) ?? null,
+        lp.clip,
+        lp.asset,
+        laneMuted,
+        lp.clip ? computeEnvelopeGain(lp.clip, t, 1.0) : 0
+      );
     }
-    if (timeline) {
-      for (const ovClip of findActiveOverlayClipsAt(timeline, currentTime)) {
-        if (timeline.track_states?.[`V${ovClip.track}`]?.muted) continue;
-        const a = assetById(assets, ovClip.asset_id);
-        if (a?.kind === "video") {
-          const s = mediaUrl(a.proxy_path || a.path);
-          if (s) activeVideoSrcs.add(s);
-        }
-      }
-    }
-    for (const [src, vid] of videoCacheRef.current.entries()) {
-      if (!isPlaying || !activeVideoSrcs.has(src)) {
+  };
+  syncAudioTracksAtRef.current = syncAudioTracksAt;
+
+  useEffect(() => {
+    const syncTime = isPlaying ? lastTickTimeRef.current : currentTime;
+    syncAudioTracksAt(syncTime, isPlaying, playbackRate, isScrubbing);
+
+    // Pause & mute all cached <video> elements immediately when paused or scrubbing.
+    // During active playback, renderSceneOnCanvas controls per-clip play/pause/mute at exact 60fps localTime
+    // (avoiding the 80ms React-commit lag race that used to re-mute newly entered video clips across cuts).
+    if (!isPlaying || isScrubbing) {
+      for (const vid of videoCacheRef.current.values()) {
+        if (primingMediaRef.current.has(vid)) continue;
         if (!vid.paused) vid.pause();
         vid.muted = true;
       }
     }
-  }, [isPlaying, playbackRate, isScrubbing, currentTime, v1Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, activeClipAsset]);
+  }, [isPlaying, playbackRate, isScrubbing, currentTime, muted, masterVol, v1Muted, a1Muted, a2Muted, timeline, assets, primaryAudio, primaryAudioAsset, voiceAudio, voiceAudioAsset, extraLanePlayers, duckMultiplier]);
 
-  // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
-  const handlePlayButtonClick = () => {
-    if (trueDur <= 0 && !isPlaying) return;
-    const nextPlaying = !isPlaying;
-    if (nextPlaying) {
-      webAudioPreviewBus.unlock();
-      webAudioPreviewBus.attachElement(audioRef.current, "music");
-      webAudioPreviewBus.attachElement(voiceAudioRef.current, "voice");
-      for (const eel of extraAudioRefs.current.values()) {
-        webAudioPreviewBus.attachElement(eel, "sfx");
-      }
-      if (playbackRate !== 1) onPlaybackRateChange?.(1);
-      const tPlay = currentTime >= totalDur ? 0 : currentTime;
-      const el = audioRef.current;
-      if (el && primaryAudio && primaryAudioAsset) {
-        const target = Math.max(0, tPlay - primaryAudio.timeline_start + primaryAudio.source_in);
+  const pauseAllMedia = () => {
+    playBlockedRef.current = false;
+    audioRef.current?.pause();
+    voiceAudioRef.current?.pause();
+    for (const eel of extraAudioRefs.current.values()) {
+      eel.pause();
+    }
+    for (const vid of videoCacheRef.current.values()) {
+      primingMediaRef.current.delete(vid);
+      if (!vid.paused) vid.pause();
+      vid.muted = true;
+    }
+  };
+
+  // Synchronous playback starter invoked directly inside user gestures (Play button, Canvas click, Space, L)
+  // so WKWebView / Safari / Chromium autoplay policies ALWAYS unlock audio across every timeline clip!
+  const startPlaybackFromGesture = (startRate = 1) => {
+    const tl = timelineRef.current;
+    const curAssets = assetsRef.current;
+    if (!tl) return;
+    const rawDur = Math.max(0, timelineDuration(tl));
+    if (rawDur <= 0) return;
+    const effTotal = Math.max(rawDur, 0.1);
+
+    webAudioPreviewBus.unlock();
+    webAudioPreviewBus.attachElement(audioRef.current, "music");
+    webAudioPreviewBus.attachElement(voiceAudioRef.current, "voice");
+    for (const eel of extraAudioRefs.current.values()) {
+      webAudioPreviewBus.attachElement(eel, "sfx");
+    }
+
+    const tPlay =
+      startRate > 0 && currentTimeRef.current >= effTotal - 0.08
+        ? 0
+        : currentTimeRef.current;
+    if (tPlay !== currentTimeRef.current) {
+      currentTimeRef.current = tPlay;
+      lastTickTimeRef.current = tPlay;
+      onTimeChange(tPlay);
+    }
+
+    // 1. Start active `<audio>` tracks and silently prime inactive ones for future cues in this gesture
+    const startOrPrimeAudio = (
+      el: HTMLAudioElement | null,
+      clip: AudioClip | null,
+      asset: MediaAsset | undefined,
+      trackMuted: boolean,
+      gain: number
+    ) => {
+      if (!el || !clip || !asset) return;
+      const inWindow =
+        startRate > 0 &&
+        tPlay >= clip.timeline_start &&
+        tPlay <= clip.timeline_start + clip.duration;
+      const target = Math.max(0, tPlay - clip.timeline_start + clip.source_in);
+      if (el.readyState >= 1) {
         try {
           el.currentTime = target;
         } catch {
           // ignore
         }
-        el.muted = muted || a2Muted;
-        el.volume = computeLiveAudioGain(tPlay);
-        if (!a2Muted && tPlay >= primaryAudio.timeline_start && tPlay <= primaryAudio.timeline_start + primaryAudio.duration) {
-          void el.play().catch(() => {});
-        }
       }
-      const vel = voiceAudioRef.current;
-      if (vel && voiceAudio && voiceAudioAsset) {
-        const vTarget = Math.max(0, tPlay - voiceAudio.timeline_start + voiceAudio.source_in);
+      if (inWindow) {
+        const clampedRate = Math.max(0.5, Math.min(4, startRate));
         try {
-          vel.currentTime = vTarget;
+          el.playbackRate = clampedRate;
         } catch {
           // ignore
         }
-        vel.muted = muted || a1Muted;
-        vel.volume = a1Muted ? 0 : computeEnvelopeGain(voiceAudio, tPlay, 1.0);
-        if (!a1Muted && tPlay >= voiceAudio.timeline_start && tPlay <= voiceAudio.timeline_start + voiceAudio.duration) {
-          void vel.play().catch(() => {});
-        }
+        el.muted = mutedRef.current || trackMuted;
+        el.volume = trackMuted ? 0 : Math.min(1, Math.max(0, gain));
+        safePlayMedia(el);
+      } else {
+        primeInactiveMediaElement(el, () => {
+          const curT = lastTickTimeRef.current;
+          return (
+            isPlayingRef.current &&
+            !isScrubbingRef.current &&
+            (playbackRateRef.current || 1) > 0 &&
+            curT >= clip.timeline_start &&
+            curT <= clip.timeline_start + clip.duration
+          );
+        });
       }
-      for (const lp of extraLanePlayers) {
-        const eel = extraAudioRefs.current.get(lp.track);
-        if (eel && lp.clip && lp.asset) {
-          const laneMuted = isTrackMuted(`A${lp.track}`);
-          const eTarget = Math.max(0, tPlay - lp.clip.timeline_start + lp.clip.source_in);
+    };
+
+    const lanes = resolveAudioTrackLanes(tl.audio_clips ?? [], curAssets);
+    const a2ClipAtStart =
+      selectAudioClipForLane(lanes.a2, tPlay) ??
+      (lanes.a1.length > 0 || lanes.extra.some((l) => l.clips.length > 0)
+        ? null
+        : tl.audio_clips[0] ?? null);
+    const a2AssetAtStart = a2ClipAtStart ? assetById(curAssets, a2ClipAtStart.asset_id) : undefined;
+    const a1ClipAtStart = selectAudioClipForLane(lanes.a1, tPlay);
+    const a1AssetAtStart = a1ClipAtStart ? assetById(curAssets, a1ClipAtStart.asset_id) : undefined;
+
+    startOrPrimeAudio(
+      audioRef.current,
+      a2ClipAtStart,
+      a2AssetAtStart,
+      Boolean(tl.track_states?.A2?.muted),
+      a2ClipAtStart && !tl.track_states?.A2?.muted
+        ? computeEnvelopeGain(a2ClipAtStart, tPlay, computeSmoothDuckFactor(tPlay))
+        : 0
+    );
+    startOrPrimeAudio(
+      voiceAudioRef.current,
+      a1ClipAtStart,
+      a1AssetAtStart,
+      Boolean(tl.track_states?.A1?.muted),
+      a1ClipAtStart && !tl.track_states?.A1?.muted
+        ? computeEnvelopeGain(a1ClipAtStart, tPlay, 1.0)
+        : 0
+    );
+    for (const lane of lanes.extra) {
+      const laneClip = selectAudioClipForLane(lane.clips, tPlay);
+      const laneAsset = laneClip ? assetById(curAssets, laneClip.asset_id) : undefined;
+      const laneMuted = Boolean(tl.track_states?.[`A${lane.track}`]?.muted);
+      startOrPrimeAudio(
+        extraAudioRefs.current.get(lane.track) ?? null,
+        laneClip,
+        laneAsset,
+        laneMuted,
+        laneClip && !laneMuted ? computeEnvelopeGain(laneClip, tPlay, 1.0) : 0
+      );
+    }
+
+    // 2. Start active V1 & V2..Vn `<video>` clips at `tPlay` and prime all other cached `<video>` elements
+    const startedVideoSrcs = new Set<string>();
+    const activeClipsAtPlay: Timeline["video_clips"] = [];
+    if (!tl.track_states?.V1?.muted) {
+      const v1Clip = findActiveClipAt(tl, tPlay, 1);
+      if (v1Clip) activeClipsAtPlay.push(v1Clip);
+    }
+    for (const ovClip of findActiveOverlayClipsAt(tl, tPlay)) {
+      if (ovClip.is_adjustment_layer) continue;
+      if (tl.track_states?.[`V${ovClip.track}`]?.muted) continue;
+      activeClipsAtPlay.push(ovClip);
+    }
+
+    for (const vc of activeClipsAtPlay) {
+      const va = assetById(curAssets, vc.asset_id);
+      if (!va || va.kind !== "video") continue;
+      const vSrc = mediaUrl(va.proxy_path || va.path);
+      if (!vSrc || startedVideoSrcs.has(vSrc)) continue;
+      const vid = getOrCreateVideoEl(vSrc);
+      const audioState = computeVideoClipAudioState({
+        clipVolume: vc.volume,
+        trackMuted: Boolean(tl.track_states?.[`V${vc.track}`]?.muted),
+        globalMuted: mutedRef.current,
+        masterVol: masterVolRef.current,
+        isPlaying: true,
+        isScrubbing: false,
+        freezeFrame: vc.freeze_frame,
+        reverse: vc.reverse,
+        playbackRate: startRate,
+      });
+      if (!audioState.shouldPlay) continue;
+      const localElapsed = Math.max(0, tPlay - vc.timeline_start);
+      const spd = vc.speed || 1;
+      const targetT =
+        vc.source_in + evaluateSpeedRampSourceOffset(vc.speed_ramp, localElapsed, spd);
+      const instSpeed = Math.max(
+        0.25,
+        Math.min(
+          4.0,
+          (vc.speed_ramp?.points?.length
+            ? evaluateKeyframeTrack(vc.speed_ramp.points, localElapsed, spd)
+            : spd) * Math.abs(startRate)
+        )
+      );
+      if (vid.readyState >= 1) {
+        const safeDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : targetT + 1;
+        const clampedT = Math.max(0, Math.min(Math.max(0, safeDur - 0.02), targetT));
+        if (Math.abs(vid.currentTime - clampedT) > 0.06 || vid.ended) {
           try {
-            eel.currentTime = eTarget;
+            vid.currentTime = clampedT;
           } catch {
             // ignore
           }
-          eel.muted = muted || laneMuted;
-          eel.volume = laneMuted ? 0 : computeEnvelopeGain(lp.clip, tPlay, 1.0);
-          if (!laneMuted && tPlay >= lp.clip.timeline_start && tPlay <= lp.clip.timeline_start + lp.clip.duration) {
-            void eel.play().catch(() => {});
-          }
         }
       }
-      if (!v1Muted && activeClipNow && activeClipAsset?.kind === "video") {
-        const vSrc = mediaUrl(activeClipAsset.proxy_path || activeClipAsset.path);
-        const vid = videoCacheRef.current.get(vSrc);
-        if (vid) {
-          vid.muted = muted || activeClipNow.volume <= 0.05;
-          vid.volume = Math.min(1, Math.max(0, activeClipNow.volume * masterVol));
-          void vid.play().catch(() => {});
-        }
+      try {
+        vid.playbackRate = instSpeed;
+      } catch {
+        // ignore
       }
+      vid.muted = audioState.muted;
+      vid.volume = audioState.volume;
+      safePlayMedia(vid);
+      startedVideoSrcs.add(vSrc);
+    }
+
+    for (const [src, vid] of videoCacheRef.current.entries()) {
+      if (startedVideoSrcs.has(src)) continue;
+      if (!vid.paused) vid.pause();
+      vid.muted = true;
+      primeInactiveMediaElement(vid, () => {
+        if (!isPlayingRef.current || isScrubbingRef.current || !timelineRef.current) return false;
+        const curTl = timelineRef.current;
+        const curT = lastTickTimeRef.current;
+        const v1 = curTl.track_states?.V1?.muted ? null : findActiveClipAt(curTl, curT, 1);
+        if (v1) {
+          const a = assetById(assetsRef.current, v1.asset_id);
+          if (a?.kind === "video" && mediaUrl(a.proxy_path || a.path) === src) return true;
+        }
+        for (const ov of findActiveOverlayClipsAt(curTl, curT)) {
+          if (ov.is_adjustment_layer || curTl.track_states?.[`V${ov.track}`]?.muted) continue;
+          const a = assetById(assetsRef.current, ov.asset_id);
+          if (a?.kind === "video" && mediaUrl(a.proxy_path || a.path) === src) return true;
+        }
+        return false;
+      });
+    }
+  };
+
+  // Automatic autoplay-policy recovery: if any media play() was rejected before a user gesture,
+  // re-unlock immediately on the very next click or keypress while playing.
+  useEffect(() => {
+    if (!isPlaying) return;
+    const recoverAudioOnGesture = () => {
+      if (!playBlockedRef.current || !isPlayingRef.current) return;
+      playBlockedRef.current = false;
+      startPlaybackFromGesture(playbackRateRef.current || 1);
+    };
+    window.addEventListener("pointerdown", recoverAudioOnGesture, { capture: true, passive: true });
+    window.addEventListener("keydown", recoverAudioOnGesture, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", recoverAudioOnGesture, true);
+      window.removeEventListener("keydown", recoverAudioOnGesture, true);
+    };
+  }, [isPlaying]);
+
+  // Synchronous play toggle inside user gesture so browser autoplay ALWAYS unlocks sound!
+  const handlePlayButtonClick = () => {
+    if (trueDur <= 0 && !isPlayingRef.current) return;
+    const nextPlaying = !isPlayingRef.current;
+    if (nextPlaying) {
+      if (playbackRateRef.current !== 1) onPlaybackRateChange?.(1);
+      startPlaybackFromGesture(1);
     } else {
-      audioRef.current?.pause();
-      voiceAudioRef.current?.pause();
-      for (const eel of extraAudioRefs.current.values()) {
-        eel.pause();
-      }
-      for (const vid of videoCacheRef.current.values()) {
-        vid.pause();
-      }
+      pauseAllMedia();
     }
     onTogglePlay();
   };
@@ -1203,6 +1535,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     const currentTime = renderTime;
     const totalDur = Math.max(timelineDuration(timeline), 0.1);
     const allowLive = !captureMode;
+    const liveActiveVideoSrcs = new Set<string>();
 
     const cw = canvas.width;
     const ch = canvas.height;
@@ -1307,7 +1640,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         const vSrc = mediaUrl(asset.proxy_path || asset.path);
         const vid = vSrc ? videoCacheRef.current.get(vSrc) : undefined;
         if (vid) {
+          if (allowLiveVideoControl && allowLive) {
+            liveActiveVideoSrcs.add(vSrc);
+          }
           if (allowLiveVideoControl && allowLive && vid.readyState >= 1) {
+            const livePlaying = isPlayingRef.current;
+            const liveScrubbing = isScrubbingRef.current;
             const localElapsed = Math.max(0, atTime - targetClip.timeline_start);
             const speed = targetClip.speed || 1;
             const rampedOffset = evaluateSpeedRampSourceOffset(
@@ -1321,7 +1659,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               ? Math.max(0, targetClip.source_in + (targetClip.duration - localElapsed) * speed)
               : targetClip.source_in + rampedOffset;
             const shuttleRate = playbackRateRef.current || 1;
-            const isReverseShuttle = isPlaying && shuttleRate < 0;
+            const isReverseShuttle = livePlaying && shuttleRate < 0;
             const liveInstSpeed = Math.max(
               0.25,
               Math.min(
@@ -1331,29 +1669,40 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                   : speed) * Math.abs(shuttleRate)
               )
             );
+            const audioState = computeVideoClipAudioState({
+              clipVolume: targetClip.volume,
+              trackMuted: Boolean(timeline.track_states?.[`V${targetClip.track}`]?.muted),
+              globalMuted: mutedRef.current,
+              masterVol: masterVolRef.current,
+              isPlaying: livePlaying,
+              isScrubbing: liveScrubbing,
+              freezeFrame: targetClip.freeze_frame,
+              reverse: targetClip.reverse,
+              playbackRate: shuttleRate,
+            });
             // Frame-accurate (~1 frame) seek when paused/scrubbing; gentle tolerance during smooth playback
-            const seekTol = !isPlaying
+            const seekTol = !livePlaying || liveScrubbing
               ? 0.03
               : targetClip.reverse || targetClip.freeze_frame || isReverseShuttle
               ? 0.08
               : 0.28 * Math.max(1, Math.abs(shuttleRate));
             scheduleVideoSeek(vSrc, vid, targetT, seekTol);
-            if (targetClip.freeze_frame || targetClip.reverse || isReverseShuttle) {
+            if (!audioState.shouldPlay) {
               if (!vid.paused) vid.pause();
               vid.muted = true;
-            } else if (isPlaying && vid.paused) {
-              vid.playbackRate = liveInstSpeed;
-              vid.muted = muted || targetClip.volume <= 0.05;
-              vid.volume = Math.min(1, Math.max(0, targetClip.volume * masterVol));
-              void vid.play().catch(() => {});
-            } else if (isPlaying) {
+            } else {
               if (Math.abs(vid.playbackRate - liveInstSpeed) > 0.08) {
-                vid.playbackRate = liveInstSpeed;
+                try {
+                  vid.playbackRate = liveInstSpeed;
+                } catch {
+                  // ignore
+                }
               }
-              vid.muted = muted || targetClip.volume <= 0.05;
-              vid.volume = Math.min(1, Math.max(0, targetClip.volume * masterVol));
-            } else if (!isPlaying && !vid.paused) {
-              vid.pause();
+              vid.muted = audioState.muted;
+              vid.volume = audioState.volume;
+              if (vid.paused) {
+                safePlayMedia(vid);
+              }
             }
           }
 
@@ -1929,7 +2278,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         if (vid) {
           const v1Asset = clip ? assetById(assets, clip.asset_id) : undefined;
           const v1Src = v1Asset?.kind === "video" ? mediaUrl(v1Asset.proxy_path || v1Asset.path) : "";
+          const v2TrackMuted = Boolean(timeline.track_states?.[`V${v2Clip.track}`]?.muted);
+          if (allowLive && vSrc !== v1Src && !v2TrackMuted) {
+            liveActiveVideoSrcs.add(vSrc);
+          }
           if (allowLive && vSrc !== v1Src && vid.readyState >= 1) {
+            const livePlaying = isPlayingRef.current;
+            const liveScrubbing = isScrubbingRef.current;
             const v2Spd = v2Clip.speed || 1;
             const v2RampedOffset = evaluateSpeedRampSourceOffset(v2Clip.speed_ramp, localT, v2Spd);
             const v2Target = v2Clip.freeze_frame
@@ -1938,17 +2293,28 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
               ? Math.max(0, v2Clip.source_in + (v2Clip.duration - localT) * v2Spd)
               : v2Clip.source_in + v2RampedOffset;
             const shuttleRate = playbackRateRef.current || 1;
-            const isReverseShuttle = isPlaying && shuttleRate < 0;
+            const isReverseShuttle = livePlaying && shuttleRate < 0;
+            const v2AudioState = computeVideoClipAudioState({
+              clipVolume: v2Clip.volume,
+              trackMuted: v2TrackMuted,
+              globalMuted: mutedRef.current,
+              masterVol: masterVolRef.current,
+              isPlaying: livePlaying,
+              isScrubbing: liveScrubbing,
+              freezeFrame: v2Clip.freeze_frame,
+              reverse: v2Clip.reverse,
+              playbackRate: shuttleRate,
+            });
             scheduleVideoSeek(
               vSrc,
               vid,
               v2Target,
-              !isPlaying ? 0.04 : isReverseShuttle ? 0.08 : 0.28 * Math.max(1, Math.abs(shuttleRate))
+              !livePlaying || liveScrubbing ? 0.04 : isReverseShuttle ? 0.08 : 0.28 * Math.max(1, Math.abs(shuttleRate))
             );
-            if (v2Clip.freeze_frame || v2Clip.reverse || isReverseShuttle) {
+            if (!v2AudioState.shouldPlay || v2TrackMuted) {
               if (!vid.paused) vid.pause();
               vid.muted = true;
-            } else if (isPlaying) {
+            } else {
               const v2InstSpeed = Math.max(
                 0.25,
                 Math.min(
@@ -1959,13 +2325,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 )
               );
               if (Math.abs(vid.playbackRate - v2InstSpeed) > 0.08) {
-                vid.playbackRate = v2InstSpeed;
+                try {
+                  vid.playbackRate = v2InstSpeed;
+                } catch {
+                  // ignore
+                }
               }
-              vid.muted = muted || v2Clip.volume <= 0.05;
-              vid.volume = Math.min(1, Math.max(0, v2Clip.volume * masterVol));
-              if (vid.paused) void vid.play().catch(() => {});
-            } else if (!vid.paused) {
-              vid.pause();
+              vid.muted = v2AudioState.muted;
+              vid.volume = v2AudioState.volume;
+              if (vid.paused) safePlayMedia(vid);
             }
           }
           if (vid.readyState >= 2 && vid.videoWidth > 0 && !vid.seeking) {
@@ -2387,6 +2755,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       ctx.fillText("AFTER", cw - 48, 24);
       ctx.restore();
     }
+
+    // Pause & mute any cached <video> elements that are not active at this exact frame so
+    // audio cuts cleanly on frame boundaries without lagging behind React's 80ms state commits!
+    if (allowLive) {
+      const livePlaying = isPlayingRef.current && !isScrubbingRef.current;
+      for (const [src, vid] of videoCacheRef.current.entries()) {
+        if (primingMediaRef.current.has(vid)) continue;
+        if (!livePlaying || !liveActiveVideoSrcs.has(src)) {
+          if (!vid.paused) vid.pause();
+          vid.muted = true;
+        }
+      }
+    }
   };
 
   renderSceneRef.current = renderSceneOnCanvas;
@@ -2395,7 +2776,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !timeline) return;
-    renderSceneOnCanvas(canvas, timeline, currentTime, false);
+    const explicitSeekPending = seekSeqRef.current !== lastHandledSeekSeqRef.current;
+    const renderAt =
+      isPlaying && !isScrubbingRef.current && !explicitSeekPending
+        ? lastTickTimeRef.current
+        : currentTime;
+    renderSceneOnCanvas(canvas, timeline, renderAt, false);
   }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePipPos, livePipScale]);
 
   // Expose real-pixel composited strip capture for OpenVideo's Closed-Loop VLM Visual Critic!
@@ -2752,6 +3138,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         setMuted(nextMuted);
         return nextMuted;
       },
+      startPlayback: (rate = 1) => {
+        startPlaybackFromGesture(rate);
+      },
+      pausePlayback: () => {
+        pauseAllMedia();
+      },
+      togglePlay: () => {
+        handlePlayButtonClick();
+      },
     }),
     [assets, timeline, currentTime, hasPendingDiff, diffPreviewMode]
   );
@@ -3024,27 +3419,78 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       aria-label="Live Video Preview"
       data-fullpage={fullPage ? "true" : "false"}
     >
-      {primaryAudioAsset && (
-        <audio
-          ref={setPrimaryAudioRef}
-          crossOrigin="anonymous"
-          src={mediaUrl(primaryAudioAsset.path)}
-          preload="auto"
-        />
-      )}
-      {voiceAudioAsset && (
-        <audio
-          ref={setVoiceAudioRef}
-          crossOrigin="anonymous"
-          src={mediaUrl(voiceAudioAsset.path)}
-          preload="auto"
-        />
-      )}
-      {extraLanePlayers.map((lp) =>
-        lp.asset ? (
+      <div
+        ref={videoPoolRef}
+        aria-hidden="true"
+        style={{
+          position: "fixed",
+          left: 0,
+          top: 0,
+          width: 1,
+          height: 1,
+          opacity: 0.001,
+          pointerEvents: "none",
+          overflow: "hidden",
+          zIndex: -1,
+        }}
+      />
+      {primaryAudioAsset && (() => {
+        const src = mediaUrl(primaryAudioAsset.path);
+        const onAudioReady = () => {
+          syncAudioTracksAtRef.current?.(
+            isPlayingRef.current ? lastTickTimeRef.current : currentTimeRef.current,
+            isPlayingRef.current,
+            playbackRateRef.current || 1,
+            isScrubbingRef.current
+          );
+        };
+        return (
+          <audio
+            ref={setPrimaryAudioRef}
+            crossOrigin={resolveAudioElementCrossOrigin(src)}
+            src={src}
+            preload="auto"
+            onLoadedMetadata={onAudioReady}
+            onCanPlay={onAudioReady}
+          />
+        );
+      })()}
+      {voiceAudioAsset && (() => {
+        const src = mediaUrl(voiceAudioAsset.path);
+        const onAudioReady = () => {
+          syncAudioTracksAtRef.current?.(
+            isPlayingRef.current ? lastTickTimeRef.current : currentTimeRef.current,
+            isPlayingRef.current,
+            playbackRateRef.current || 1,
+            isScrubbingRef.current
+          );
+        };
+        return (
+          <audio
+            ref={setVoiceAudioRef}
+            crossOrigin={resolveAudioElementCrossOrigin(src)}
+            src={src}
+            preload="auto"
+            onLoadedMetadata={onAudioReady}
+            onCanPlay={onAudioReady}
+          />
+        );
+      })()}
+      {extraLanePlayers.map((lp) => {
+        if (!lp.asset) return null;
+        const src = mediaUrl(lp.asset.path);
+        const onAudioReady = () => {
+          syncAudioTracksAtRef.current?.(
+            isPlayingRef.current ? lastTickTimeRef.current : currentTimeRef.current,
+            isPlayingRef.current,
+            playbackRateRef.current || 1,
+            isScrubbingRef.current
+          );
+        };
+        return (
           <audio
             key={`extra-audio-lane-${lp.track}`}
-            crossOrigin="anonymous"
+            crossOrigin={resolveAudioElementCrossOrigin(src)}
             ref={(el) => {
               const prev = extraAudioRefs.current.get(lp.track);
               if (prev && prev !== el) {
@@ -3057,11 +3503,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 extraAudioRefs.current.delete(lp.track);
               }
             }}
-            src={mediaUrl(lp.asset.path)}
+            src={src}
             preload="auto"
+            onLoadedMetadata={onAudioReady}
+            onCanPlay={onAudioReady}
           />
-        ) : null
-      )}
+        );
+      })}
 
       <div
         className="canvas-stage"

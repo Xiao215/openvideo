@@ -13,6 +13,7 @@ import {
   mergeKeyframeCaptionsIntoProject,
   mergeVisualDailiesIntoProject,
   placeSynthesizedVoiceoverOnProject,
+  reduceNativeDragDropState,
   removeAssetFromProject,
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
@@ -24,6 +25,7 @@ import {
   shouldReleaseBusyOp,
   swapAssetReferencesInTimeline,
   swapAssetReferencesInProject,
+  type NativeDragDropTracker,
 } from "./App";
 
 function makeAudioClip(overrides: Partial<AudioClip> & { id: string; track: number }): AudioClip {
@@ -776,3 +778,113 @@ describe("Busy-op ownership tracker & connector import routing", () => {
     expect(shouldClearActiveRunSnapshot(active2, op2, tracker)).toBe(false);
   });
 });
+
+describe("reduceNativeDragDropState", () => {
+  const initial: NativeDragDropTracker = { fileCount: 0, overlay: null };
+
+  it("suppresses the upload overlay when macOS WKWebView emits empty-path enter/over events for in-app drags", () => {
+    const enterRes = reduceNativeDragDropState(
+      initial,
+      { type: "enter", paths: [], zone: "timeline" },
+      false
+    );
+    expect(enterRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(enterRes.dropPaths).toBeNull();
+
+    // Subsequent over events with fileCount === 0 must never fabricate count: 1
+    const overRes = reduceNativeDragDropState(
+      enterRes.next,
+      { type: "over", zone: "mediabin" },
+      false
+    );
+    expect(overRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(overRes.dropPaths).toBeNull();
+
+    const dropRes = reduceNativeDragDropState(
+      overRes.next,
+      { type: "drop", paths: [], zone: "timeline" },
+      false
+    );
+    expect(dropRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(dropRes.dropPaths).toBeNull();
+  });
+
+  it("suppresses all native drag-drop events and drops while an internal HTML5 drag is active", () => {
+    const activeOverlay: NativeDragDropTracker = {
+      fileCount: 2,
+      overlay: { zone: "mediabin", count: 2 },
+    };
+
+    const enterRes = reduceNativeDragDropState(
+      initial,
+      { type: "enter", paths: ["/tmp/clip.mp4"], zone: "timeline" },
+      true
+    );
+    expect(enterRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(enterRes.dropPaths).toBeNull();
+
+    const overRes = reduceNativeDragDropState(
+      activeOverlay,
+      { type: "over", zone: "stage" },
+      true
+    );
+    expect(overRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(overRes.dropPaths).toBeNull();
+
+    const dropRes = reduceNativeDragDropState(
+      activeOverlay,
+      { type: "drop", paths: ["/tmp/clip.mp4"], zone: "timeline" },
+      true
+    );
+    expect(dropRes.next).toEqual({ fileCount: 0, overlay: null });
+    expect(dropRes.dropPaths).toBeNull();
+  });
+
+  it("tracks real external OS file drag enter -> over -> leave/drop transitions accurately", () => {
+    const entered = reduceNativeDragDropState(
+      initial,
+      { type: "enter", paths: ["/Users/a/shot1.mp4", "/Users/a/shot2.mp4"], zone: "mediabin" },
+      false
+    );
+    expect(entered.next).toEqual({
+      fileCount: 2,
+      overlay: { zone: "mediabin", count: 2 },
+    });
+    expect(entered.dropPaths).toBeNull();
+
+    // Moving over the same zone preserves overlay object identity to avoid redundant re-renders
+    const overSame = reduceNativeDragDropState(
+      entered.next,
+      { type: "over", zone: "mediabin" },
+      false
+    );
+    expect(overSame.next.overlay).toBe(entered.next.overlay);
+
+    // Moving to another zone updates zone while preserving count
+    const overTimeline = reduceNativeDragDropState(
+      overSame.next,
+      { type: "over", zone: "timeline" },
+      false
+    );
+    expect(overTimeline.next).toEqual({
+      fileCount: 2,
+      overlay: { zone: "timeline", count: 2 },
+    });
+
+    // Leaving clears overlay and resets fileCount
+    const left = reduceNativeDragDropState(overTimeline.next, { type: "leave" }, false);
+    expect(left.next).toEqual({ fileCount: 0, overlay: null });
+    expect(left.dropPaths).toBeNull();
+
+    // Dropping real files clears overlay and returns paths + zone
+    const dropped = reduceNativeDragDropState(
+      overTimeline.next,
+      { type: "drop", paths: ["/Users/a/shot1.mp4", "/Users/a/shot2.mp4"], zone: "timeline" },
+      false
+    );
+    expect(dropped.next).toEqual({ fileCount: 0, overlay: null });
+    expect(dropped.dropPaths).toEqual(["/Users/a/shot1.mp4", "/Users/a/shot2.mp4"]);
+    expect(dropped.dropZone).toBe("timeline");
+  });
+});
+
