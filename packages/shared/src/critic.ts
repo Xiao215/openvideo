@@ -60,9 +60,7 @@ export function pickInspectionTimestamps(
   // If the timeline has multiple custom_canvas overlays, prioritize distinct HERO graphic scenes
   // evenly across the FULL timeline (NEVER waste inspection slots on subtitle bars, credits, or scrims!).
   if (customOverlays.length >= 2) {
-    const isSubtitleOnly = (o: Timeline["overlays"][number]) =>
-      /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
-      !HERO_FX_PATTERN.test(o.render_code ?? "");
+    const isSubtitleOnly = (o: Timeline["overlays"][number]) => isSubtitleOverlay(o);
     const isCreditOrScrim = (o: Timeline["overlays"][number]) =>
       (/fx\.sourceCredit\s*\(/.test(o.render_code ?? "") &&
         !HERO_FX_PATTERN.test(o.render_code ?? "")) ||
@@ -160,9 +158,9 @@ export function pickInspectionTimestamps(
   }
 
   const focusOverlay =
-    timeline.overlays.find((o) => changedOverlayIds.has(o.id) && o.kind === "custom_canvas") ??
-    timeline.overlays.find((o) => changedOverlayIds.has(o.id)) ??
-    customOverlays[customOverlays.length - 1];
+    timeline.overlays.find((o) => changedOverlayIds.has(o.id) && o.kind === "custom_canvas" && !isSubtitleOverlay(o)) ??
+    timeline.overlays.find((o) => changedOverlayIds.has(o.id) && !isSubtitleOverlay(o)) ??
+    customOverlays.filter((o) => !isSubtitleOverlay(o)).slice(-1)[0];
 
   if (focusOverlay && focusOverlay.duration >= 0.8) {
     const s = focusOverlay.timeline_start;
@@ -258,7 +256,7 @@ export function isSubtitleOverlay(o: Timeline["overlays"][number]): boolean {
   return (
     o.kind === "subtitle" ||
     (o.kind === "custom_canvas" &&
-      /fx\.subtitleBar\s*\(/.test(o.render_code ?? "") &&
+      /(?:fx\.subtitleBar|fx\.wordCaption)\s*\(/.test(o.render_code ?? "") &&
       !HERO_FX_PATTERN.test(o.render_code ?? ""))
   );
 }
@@ -458,7 +456,8 @@ export function auditEditorialPacingAndOverlays(
   // 1. Reading-speed legibility check on text/title/lower_third overlays
   for (const ov of timeline.overlays) {
     if (isSubtitleOverlay(ov) || ov.kind === "stinger_wipe" || ov.kind === "viewfinder") continue;
-    const rawText = `${ov.text || ""} ${ov.subtext || ""}`.trim();
+    const subClean = (ov.subtext || "").startsWith("caption:") ? "" : (ov.subtext || "");
+    const rawText = `${ov.text || ""} ${subClean}`.trim();
     if (!rawText) continue;
     const cjkChars = (rawText.match(/[\u4e00-\u9fff]/g) ?? []).length;
     const latinWords = rawText
@@ -1059,7 +1058,7 @@ export async function critiqueRenderedFrames(
   const activeSubtitleAt = (ts: number): string => {
     const sub = timeline.overlays.find(
       (o) =>
-        (o.kind === "subtitle" || /fx\.subtitleBar\s*\(/.test(o.render_code ?? "")) &&
+        isSubtitleOverlay(o) &&
         ts >= o.timeline_start &&
         ts <= o.timeline_start + o.duration
     );

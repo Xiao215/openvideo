@@ -218,16 +218,22 @@ EXISTING MEDIA BIN: ${existingSummary || "(empty)"}${
             : kind.startsWith("url_") && urlsInPrompt[0]
             ? urlsInPrompt[0]
             : undefined;
-        const startSec = Number.isFinite(Number(t.startSec))
-          ? Math.max(0, Number(t.startSec))
-          : kind.startsWith("url_")
-          ? timeHint.startSec
-          : undefined;
-        const endSec = Number.isFinite(Number(t.endSec))
-          ? Math.max(0, Number(t.endSec))
-          : kind.startsWith("url_")
-          ? timeHint.endSec
-          : undefined;
+        const hasStartSec =
+          t.startSec !== null && t.startSec !== undefined && (t.startSec as unknown) !== "";
+        const startSec =
+          hasStartSec && Number.isFinite(Number(t.startSec))
+            ? Math.max(0, Number(t.startSec))
+            : kind.startsWith("url_")
+            ? timeHint.startSec
+            : undefined;
+        const hasEndSec =
+          t.endSec !== null && t.endSec !== undefined && (t.endSec as unknown) !== "";
+        const endSec =
+          hasEndSec && Number.isFinite(Number(t.endSec))
+            ? Math.max(0, Number(t.endSec))
+            : kind.startsWith("url_")
+            ? timeHint.endSec
+            : undefined;
         const fallbackSlot: ResourceScoutTask["targetSlot"] =
           kind === "audio_bgm" || kind === "url_audio"
             ? "soundtrack"
@@ -245,7 +251,10 @@ EXISTING MEDIA BIN: ${existingSummary || "(empty)"}${
           targetSlot: validSlots.has(t.targetSlot as ResourceScoutTask["targetSlot"])
             ? (t.targetSlot as ResourceScoutTask["targetSlot"])
             : fallbackSlot,
-          orientation: t.orientation === "portrait" ? "portrait" : defaultOrient,
+          orientation:
+            t.orientation === "portrait" || t.orientation === "landscape"
+              ? t.orientation
+              : defaultOrient,
           url: rawUrl,
           startSec:
             startSec !== undefined && endSec !== undefined && endSec > startSec

@@ -46,6 +46,7 @@ import {
   removeFillerWordsFromTimeline,
   repackV1Timeline,
   resolveActiveModelName,
+  resolveAllHunks,
   resolveAudioTrackLanes,
   selectMessagesForCompaction,
   subscribeObservedModel,
@@ -419,8 +420,9 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
       chapter_bar: true,
     };
     const diff = computeTimelineDiff("d-style", "Noir vertical reel", base, proposed);
-    expect(diff.hunks.length).toBe(1);
-    expect(diff.hunks[0]!.kind).toBe("modify_style");
+    expect(diff.hunks.length).toBe(2);
+    expect(diff.hunks.map((h) => h.target_id)).toEqual(["style:canvas", "style:look"]);
+    expect(diff.hunks.every((h) => h.kind === "modify_style")).toBe(true);
 
     const applied = materializeDiff(base, diff, true);
     expect(applied.width).toBe(1080);
@@ -431,7 +433,15 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     expect(applied.film_grain).toBeCloseTo(0.3, 2);
     expect(applied.chapter_bar).toBe(true);
 
-    const rejected = materializeDiff(base, setHunkStatus(diff, diff.hunks[0]!.id, "rejected"), false);
+    // Reject only the canvas hunk while accepting look -> width stays 1920, noir_bw applies independently!
+    let partial = setHunkStatus(diff, diff.hunks[0]!.id, "rejected");
+    partial = setHunkStatus(partial, diff.hunks[1]!.id, "accepted");
+    const partialApplied = materializeDiff(base, partial, false);
+    expect(partialApplied.width).toBe(1920);
+    expect(partialApplied.color_look).toBe("noir_bw");
+
+    const allRejected = resolveAllHunks(diff, "rejected");
+    const rejected = materializeDiff(base, allRejected, false);
     expect(rejected.width).toBe(1920);
     expect(rejected.color_look).toBeUndefined();
   });
@@ -848,6 +858,7 @@ describe("deterministic story plan, diff, branching & spatial pins", () => {
     baseTl.video_clips[0]!.asset_id = "p01";
     baseTl.video_clips[0]!.source_in = 0;
     baseTl.video_clips[0]!.duration = 6;
+    baseTl.video_clips[0]!.volume = 1;
 
     const segs = buildTimelineTranscript(baseTl, proj.assets);
     expect(segs.length).toBeGreaterThan(0);

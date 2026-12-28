@@ -537,6 +537,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         }
         if (res.terminateLoop) {
           shouldStop = true;
+          break;
         }
       }
 
@@ -765,7 +766,10 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
         }
         resultsText.push(`Tool ${tc.function.name} -> ${capToolResultContent(JSON.stringify(res.data))}`);
         if (res.frames && res.frames.length > 0) stepFrames.push(...res.frames);
-        if (res.terminateLoop) shouldStop = true;
+        if (res.terminateLoop) {
+          shouldStop = true;
+          break;
+        }
       }
 
       if (stepFrames.length > 0 && !shouldStop && visionSupportCache.get(cacheKey) !== false) {
@@ -830,13 +834,15 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
 
   const usageSummary = totalUsage.total_tokens > 0 ? totalUsage : undefined;
 
-  // Handle Clarify / Propose returns cleanly
+  // Handle Clarify / Propose returns cleanly (preserving any existing pending_diff)
   if (ctx.clarify && ctx.clarify.length > 0) {
     return {
       mode: "clarify",
       project: ctx.project,
       proposed: workingBase,
-      diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
+      diff:
+        project.pending_diff ??
+        computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
       reply: ctx.clarifyReply || "Before I build this, quick confirmation on the direction:",
       thought: reasoningParts.join("\n\n").trim() || undefined,
       clarify: ctx.clarify,
@@ -851,7 +857,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       mode: "propose",
       project: ctx.project,
       proposed: workingBase,
-      diff: computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
+      diff:
+        project.pending_diff ??
+        computeTimelineDiff(`diff-noop-${Date.now()}`, instruction, committedBase, workingBase),
       reply: ctx.proposalReply || "Here is the visual & animation plan — approve to build:",
       thought: reasoningParts.join("\n\n").trim() || undefined,
       proposal: ctx.proposal,
@@ -861,15 +869,11 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     };
   }
 
-  // If the model failed to execute ANY mutating tool in edit mode (e.g., an exotic proxy returned plain chat text),
-  // seamlessly fall back once to legacy single-shot applyInlineRangeEdit so the user ALWAYS gets a working edit!
-  const diffBase = ctx.branchForked
-    ? ctx.project.branches[ctx.branchForked] ?? committedBase
-    : committedBase;
-  let diff = computeTimelineDiff(`diff-${Date.now()}`, instruction, diffBase, ctx.timeline);
+  const turnDiff = computeTimelineDiff(`turn-${Date.now()}`, instruction, workingBase, ctx.timeline);
 
   // Handle clean read-only answers natively in the unified loop:
-  // Zero timeline mutations + only read-only/inspection tools (or no tools) + a non-empty reply -> mode: "answer"
+  // Zero timeline mutations in THIS turn + only read-only/inspection tools (or no tools) + non-empty reply -> mode: "answer"
+  // Preserves any pre-existing `project.pending_diff` and its hunk statuses without clobbering!
   const READ_ONLY_TOOL_NAMES = new Set([
     "get_timeline_overview",
     "inspect_preview_frames",
@@ -885,7 +889,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
   const onlyReadOnlyToolsUsed =
     ctx.toolLog.length === 0 || ctx.toolLog.every((entry) => READ_ONLY_TOOL_NAMES.has(entry.name));
   if (
-    diff.hunks.length === 0 &&
+    turnDiff.hunks.length === 0 &&
     !ctx.branchForked &&
     !ctx.highlights?.length &&
     finalReply.trim().length > 0 &&
@@ -895,7 +899,7 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       mode: "answer",
       project: ctx.project,
       proposed: workingBase,
-      diff,
+      diff: project.pending_diff ?? turnDiff,
       reply: finalReply.trim(),
       thought: reasoningParts.join("\n\n").trim() || undefined,
       toolLog: ctx.toolLog,
@@ -903,6 +907,11 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
       usage: usageSummary,
     };
   }
+
+  const diffBase = ctx.branchForked
+    ? ctx.project.branches[ctx.branchForked] ?? committedBase
+    : committedBase;
+  const diff = computeTimelineDiff(`diff-${Date.now()}`, instruction, diffBase, ctx.timeline);
 
   const completedToolLabels = Array.from(
     new Set(

@@ -16,6 +16,7 @@ import {
 } from "./motionTemplates";
 import {
   assetById,
+  computeTimelineDiff,
   createTimelineBranch,
   detachAudioFromClip,
   duplicateClipInTimeline,
@@ -690,6 +691,22 @@ export async function executeDirectorTool(
       }
 
       case "remove_filler_words": {
+        const lockedTracks: string[] = [];
+        if (isTrackLocked(ctx.timeline, "V", 1)) lockedTracks.push("V1");
+        if (ctx.timeline.audio_clips.some((a) => a.track === 1) && isTrackLocked(ctx.timeline, "A", 1)) {
+          lockedTracks.push("A1");
+        }
+        if (lockedTracks.length > 0) {
+          return finish({
+            ok: false,
+            label: `Track ${lockedTracks.join("/")} is locked`,
+            summary: `Cannot remove filler words while ${lockedTracks.join("/")} is locked`,
+            data: {
+              ok: false,
+              error: `Track ${lockedTracks.join("/")} is locked; unlock it via edit_audio_and_style before removing filler words.`,
+            },
+          });
+        }
         const res = removeFillerWordsFromTimeline(ctx.timeline, ctx.project.assets);
         ctx.timeline = res.timeline;
         return finish({
@@ -710,13 +727,33 @@ export async function executeDirectorTool(
 
       case "cut_transcript_or_silences": {
         const mode = rawArgs.mode === "delete_range" ? "delete_range" : "remove_silences";
+        const lockedTracks: string[] = [];
+        if (isTrackLocked(ctx.timeline, "V", 1)) lockedTracks.push("V1");
+        if (
+          mode === "delete_range" &&
+          ctx.timeline.audio_clips.some((a) => a.track === 1) &&
+          isTrackLocked(ctx.timeline, "A", 1)
+        ) {
+          lockedTracks.push("A1");
+        }
+        if (lockedTracks.length > 0) {
+          return finish({
+            ok: false,
+            label: `Track ${lockedTracks.join("/")} is locked`,
+            summary: `Cannot cut timeline while ${lockedTracks.join("/")} is locked`,
+            data: {
+              ok: false,
+              error: `Track ${lockedTracks.join("/")} is locked; unlock it via edit_audio_and_style before cutting speech or silences.`,
+            },
+          });
+        }
         if (mode === "remove_silences") {
           const res = tightenSpeechTimeline(ctx.timeline, ctx.project.assets);
           ctx.timeline = res.timeline;
           return finish({
             ok: true,
             label: `Tightened speech (-${res.removedSec}s)`,
-            summary: `Removed ${res.removedSec}s of silence across ${res.cutsCreated} cuts + Voice EQ on`,
+            summary: `Removed ${res.removedSec}s of silence across ${res.cutsCreated} cuts${res.cutsCreated > 0 || res.removedSec > 0 ? " + Voice EQ on" : ""}`,
             data: {
               ok: true,
               removed_sec: res.removedSec,
@@ -781,6 +818,20 @@ export async function executeDirectorTool(
       }
 
       case "smart_auto_reframe": {
+        const lockedV = Array.from(new Set(ctx.timeline.video_clips.map((c) => c.track)))
+          .filter((t) => isTrackLocked(ctx.timeline, "V", t))
+          .map((t) => `V${t}`);
+        if (lockedV.length > 0) {
+          return finish({
+            ok: false,
+            label: `Track ${lockedV.join(", ")} is locked`,
+            summary: `Cannot auto-reframe while ${lockedV.join(", ")} is locked`,
+            data: {
+              ok: false,
+              error: `Track ${lockedV.join(", ")} is locked; unlock it via edit_audio_and_style before reframing.`,
+            },
+          });
+        }
         const ar =
           rawArgs.aspect_ratio === "9:16" || rawArgs.aspect_ratio === "1:1"
             ? rawArgs.aspect_ratio
@@ -807,6 +858,20 @@ export async function executeDirectorTool(
       }
 
       case "auto_color_match": {
+        const lockedV = Array.from(new Set(ctx.timeline.video_clips.map((c) => c.track)))
+          .filter((t) => isTrackLocked(ctx.timeline, "V", t))
+          .map((t) => `V${t}`);
+        if (lockedV.length > 0) {
+          return finish({
+            ok: false,
+            label: `Track ${lockedV.join(", ")} is locked`,
+            summary: `Cannot color-match while ${lockedV.join(", ")} is locked`,
+            data: {
+              ok: false,
+              error: `Track ${lockedV.join(", ")} is locked; unlock it via edit_audio_and_style before auto color matching.`,
+            },
+          });
+        }
         const refId = typeof rawArgs.reference_clip_id === "string" ? rawArgs.reference_clip_id : undefined;
         const res = autoColorMatchTimeline(ctx.timeline, ctx.project.assets, refId);
         ctx.timeline = res.timeline;
@@ -823,6 +888,17 @@ export async function executeDirectorTool(
       }
 
       case "auto_match_broll": {
+        if (isTrackLocked(ctx.timeline, "V", 2)) {
+          return finish({
+            ok: false,
+            label: "Track V2 is locked",
+            summary: "Cannot place B-roll cutaways on locked track V2",
+            data: {
+              ok: false,
+              error: "Track V2 is locked; unlock it via edit_audio_and_style before auto-matching B-roll.",
+            },
+          });
+        }
         const layout = rawArgs.layout === "pip" ? "pip" : "full";
         const maxCutaways = clamp(Math.round(Number(rawArgs.max_cutaways) || 5), 1, 8);
         const res = autoMatchBRollCutaways(ctx.timeline, ctx.project.assets, {
@@ -853,11 +929,19 @@ export async function executeDirectorTool(
         let forkedBranch: string | undefined;
         if (rawArgs.fork_top_as_short && cands.length > 0) {
           const vertical = rawArgs.vertical_9x16 !== false;
-          const forkedProj = forkHighlightBranch(ctx.project, cands[0]!, vertical);
+          const forkedProj = forkHighlightBranch(
+            ctx.project,
+            cands[0]!,
+            vertical,
+            undefined,
+            ctx.timeline
+          );
           ctx.project = forkedProj;
           forkedBranch = forkedProj.active_branch;
           ctx.branchForked = forkedBranch;
-          ctx.timeline = forkedProj.branches[forkedBranch] ?? ctx.timeline;
+          ctx.timeline = forkedProj.branches[forkedBranch]
+            ? (JSON.parse(JSON.stringify(forkedProj.branches[forkedBranch]!)) as Timeline)
+            : ctx.timeline;
         }
         return finish({
           ok: true,
@@ -876,6 +960,17 @@ export async function executeDirectorTool(
       }
 
       case "polish_pacing": {
+        if (isTrackLocked(ctx.timeline, "V", 1)) {
+          return finish({
+            ok: false,
+            label: "Track V1 is locked",
+            summary: "Cannot polish pacing while V1 is locked",
+            data: {
+              ok: false,
+              error: "Track V1 is locked; unlock it via edit_audio_and_style before polishing pacing.",
+            },
+          });
+        }
         const paced = polishPacingWithDropsAndJLCuts(ctx.timeline, ctx.project.assets);
         let nextTl = paced.timeline;
         if (rawArgs.snap_to_beats !== false) {
@@ -903,6 +998,17 @@ export async function executeDirectorTool(
       }
 
       case "synthesize_voiceover": {
+        if (isTrackLocked(ctx.timeline, "A", 1)) {
+          return finish({
+            ok: false,
+            label: "Track A1 is locked",
+            summary: "Cannot synthesize voiceover onto locked track A1",
+            data: {
+              ok: false,
+              error: "Track A1 is locked; unlock it via edit_audio_and_style before synthesizing voiceover.",
+            },
+          });
+        }
         if (!ctx.hosts?.synthesizeVoiceover) {
           return finish({
             ok: false,
@@ -983,7 +1089,8 @@ export async function executeDirectorTool(
           withVo,
           tts.cues,
           tts.total_duration_sec,
-          segments.map((s) => s.start_sec)
+          segments.map((s) => s.start_sec),
+          ctx.project.assets
         );
         return finish({
           ok: true,
@@ -1003,6 +1110,17 @@ export async function executeDirectorTool(
       }
 
       case "synthesize_sfx": {
+        if (isTrackLocked(ctx.timeline, "A", 3)) {
+          return finish({
+            ok: false,
+            label: "Track A3 is locked",
+            summary: "Cannot place synthesized SFX onto locked track A3",
+            data: {
+              ok: false,
+              error: "Track A3 is locked; unlock it via edit_audio_and_style before synthesizing SFX.",
+            },
+          });
+        }
         if (!ctx.hosts?.synthesizeSfx) {
           return finish({
             ok: false,
@@ -1285,7 +1403,12 @@ export async function executeDirectorTool(
               continue;
             }
             tl.video_clips[idx] = updated;
-            if (cur.track === 1 || updated.track === 1) {
+            const v1LayoutChanged =
+              (cur.track === 1 || updated.track === 1) &&
+              (cur.track !== updated.track ||
+                Math.abs(cur.timeline_start - updated.timeline_start) > 0.01 ||
+                Math.abs(cur.duration - updated.duration) > 0.01);
+            if (v1LayoutChanged) {
               v1Touched = true;
               preserveV1Order = true;
             }
@@ -1341,7 +1464,11 @@ export async function executeDirectorTool(
               if (!updated) return cur;
               matchedCount++;
               changedIds.push(updated.id);
-              if (cur.track === 1) {
+              const v1LayoutChanged =
+                cur.track === 1 &&
+                (Math.abs(cur.timeline_start - updated.timeline_start) > 0.01 ||
+                  Math.abs(cur.duration - updated.duration) > 0.01);
+              if (v1LayoutChanged) {
                 v1Touched = true;
                 preserveV1Order = true;
               }
@@ -1536,6 +1663,7 @@ export async function executeDirectorTool(
             const idx = overlays.findIndex((o) => o.id === id);
             if (idx >= 0) {
               overlays.splice(idx, 1);
+              ids.delete(id);
               changedIds.push(id);
             } else {
               warnings.push(`Overlay '${id}' not found.`);
@@ -2262,10 +2390,7 @@ export async function executeDirectorTool(
               const nextAu: AudioClip = {
                 id,
                 asset_id: assetId,
-                track:
-                  rawOp.track !== undefined
-                    ? clamp(Math.round(Number(rawOp.track) || 2), 1, 6)
-                    : cur?.track ?? 2,
+                track: targetTrack,
                 timeline_start: Math.max(
                   0,
                   round2(Number(rawOp.timeline_start ?? cur?.timeline_start ?? 0) || 0)
@@ -2332,7 +2457,13 @@ export async function executeDirectorTool(
             const op = normalizeCrudOp(rawM.op);
             if (op === "remove") {
               const id = String(rawM.id || "");
-              tl.markers = tl.markers.filter((m) => m.id !== id);
+              const idx = tl.markers.findIndex((m) => m.id === id);
+              if (idx < 0) {
+                warnings.push(`Marker '${id}' not found to remove.`);
+                continue;
+              }
+              tl.markers.splice(idx, 1);
+              mIds.delete(id);
               changes.push(`-marker:${id}`);
             } else if (op === "update") {
               const id = String(rawM.id || "");
@@ -2355,6 +2486,7 @@ export async function executeDirectorTool(
                 typeof rawM.id === "string" && rawM.id.trim() && !mIds.has(rawM.id.trim())
                   ? rawM.id.trim()
                   : nextUniqueId(mIds, "mk");
+              mIds.add(id);
               const mk: TimelineMarker = {
                 id,
                 time: Math.max(0, round2(Number(rawM.time) || 0)),
@@ -2408,7 +2540,7 @@ export async function executeDirectorTool(
           });
         }
         const rawName = String(rawArgs.branch_name || "").trim();
-        const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 40);
+        const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase().slice(0, 40);
         if (!safeName) {
           return finish({
             ok: false,
@@ -2417,24 +2549,51 @@ export async function executeDirectorTool(
             data: { ok: false, error: "Provide a valid branch_name (letters, numbers, -, _)." },
           });
         }
+        const findBranchKey = (name: string): string | undefined =>
+          ctx.project.branches[name]
+            ? name
+            : branchNames.find((b) => b.toLowerCase() === name.toLowerCase());
+
         if (action === "create") {
-          const baseProj = {
-            ...ctx.project,
-            branches: { ...ctx.project.branches, [ctx.project.active_branch]: ctx.timeline },
-          };
-          const created = createTimelineBranch(baseProj, safeName);
+          const existingKey = findBranchKey(safeName);
+          if (existingKey) {
+            return finish({
+              ok: false,
+              label: `Branch '${safeName}' already exists`,
+              summary: "Branch already exists",
+              data: {
+                ok: false,
+                error: "Branch already exists; use action='switch' or pick a new name.",
+                branches: branchNames,
+              },
+            });
+          }
+          // Clone ctx.timeline directly into the new branch WITHOUT mutating the committed active branch
+          const created = createTimelineBranch(ctx.project, safeName, undefined, ctx.timeline);
+          const createdBranch = created.active_branch;
+          const createdTl = created.branches[createdBranch];
+          if (createdBranch !== safeName || !createdTl) {
+            return finish({
+              ok: false,
+              label: `Failed to create branch '${safeName}'`,
+              summary: "Could not clone timeline into new branch",
+              data: { ok: false, error: `Could not create branch '${safeName}'.` },
+            });
+          }
+          const clonedTimeline = JSON.parse(JSON.stringify(createdTl)) as Timeline;
           ctx.project = created;
-          ctx.timeline = JSON.parse(JSON.stringify(created.branches[safeName]!)) as Timeline;
-          ctx.branchForked = safeName;
+          ctx.timeline = clonedTimeline;
+          ctx.branchForked = createdBranch;
           return finish({
             ok: true,
-            label: `Created branch '${safeName}'`,
-            summary: `Switched active branch to ${safeName}`,
-            data: { ok: true, active_branch: safeName, branches: Object.keys(created.branches) },
+            label: `Created branch '${createdBranch}'`,
+            summary: `Switched active branch to ${createdBranch}`,
+            data: { ok: true, active_branch: createdBranch, branches: Object.keys(created.branches) },
           });
         }
         if (action === "switch") {
-          if (!ctx.project.branches[safeName]) {
+          const targetKey = findBranchKey(safeName);
+          if (!targetKey || !ctx.project.branches[targetKey]) {
             return finish({
               ok: false,
               label: `Branch '${safeName}' not found`,
@@ -2442,14 +2601,27 @@ export async function executeDirectorTool(
               data: { ok: false, error: `Branch '${safeName}' does not exist.`, branches: branchNames },
             });
           }
-          ctx.project = { ...ctx.project, active_branch: safeName };
-          ctx.timeline = JSON.parse(JSON.stringify(ctx.project.branches[safeName]!)) as Timeline;
-          ctx.branchForked = safeName;
+          const currentCommitted = ctx.project.branches[ctx.project.active_branch];
+          const unsavedDiff = currentCommitted
+            ? computeTimelineDiff("check-unsaved", "", currentCommitted, ctx.timeline)
+            : null;
+          const unsavedWarning =
+            unsavedDiff && unsavedDiff.hunks.length > 0
+              ? `Switched branches; ${unsavedDiff.hunks.length} unsaved edit(s) on '${ctx.project.active_branch}' were discarded.`
+              : undefined;
+          const clonedTarget = JSON.parse(JSON.stringify(ctx.project.branches[targetKey]!)) as Timeline;
+          ctx.project = { ...ctx.project, active_branch: targetKey };
+          ctx.timeline = clonedTarget;
+          ctx.branchForked = targetKey;
           return finish({
             ok: true,
-            label: `Switched to branch '${safeName}'`,
+            label: `Switched to branch '${targetKey}'`,
             summary: `${round2(timelineDuration(ctx.timeline))}s timeline`,
-            data: { ok: true, active_branch: safeName },
+            data: {
+              ok: true,
+              active_branch: targetKey,
+              ...(unsavedWarning ? { warning: unsavedWarning } : {}),
+            },
           });
         }
         return finish({

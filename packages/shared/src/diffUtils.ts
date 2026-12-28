@@ -141,6 +141,12 @@ export function describeClipChanges(oldClip: VideoClip, nextClip: VideoClip): st
   if (Boolean(oldClip.stabilize) !== Boolean(nextClip.stabilize)) {
     changes.push(nextClip.stabilize ? "+stabilize" : "-stabilize");
   }
+  if ((oldClip.label || "") !== (nextClip.label || "")) {
+    changes.push(`label: "${nextClip.label || ""}"`);
+  }
+  if (JSON.stringify(oldClip.alternatives ?? []) !== JSON.stringify(nextClip.alternatives ?? [])) {
+    changes.push(`alternatives (${(nextClip.alternatives ?? []).length})`);
+  }
   if (changes.length === 0 && !approxEq(oldClip.timeline_start, nextClip.timeline_start, 0.04)) {
     changes.push(`shift to ${nextClip.timeline_start.toFixed(1)}s`);
   }
@@ -320,84 +326,105 @@ export function computeTimelineDiff(
     }
   }
 
-  // Detect timeline-level style / aspect / track-state / marker changes
-  const trackStatesChanged =
-    JSON.stringify(base.track_states ?? {}) !== JSON.stringify(proposed.track_states ?? {});
-  const markersChanged =
-    JSON.stringify(base.markers ?? []) !== JSON.stringify(proposed.markers ?? []);
-  const styleChanged =
-    base.width !== proposed.width ||
-    base.height !== proposed.height ||
-    (base.color_look ?? "natural") !== (proposed.color_look ?? "natural") ||
-    (base.lut_preset ?? "none") !== (proposed.lut_preset ?? "none") ||
-    (base.lut_path ?? "") !== (proposed.lut_path ?? "") ||
-    Boolean(base.letterbox) !== Boolean(proposed.letterbox) ||
-    Boolean(base.vignette) !== Boolean(proposed.vignette) ||
-    Math.abs((base.film_grain ?? 0) - (proposed.film_grain ?? 0)) > 0.02 ||
-    Boolean(base.chapter_bar) !== Boolean(proposed.chapter_bar) ||
-    Boolean(base.sound_fx) !== Boolean(proposed.sound_fx) ||
-    Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance) ||
-    trackStatesChanged ||
-    markersChanged;
+  // Detect granular timeline-level canvas, look, track-state, and marker changes
+  const fullRange = { start: 0, end: Math.max(1, timelineDuration(proposed)) };
 
-  if (styleChanged) {
-    const notes: string[] = [];
-    if (base.width !== proposed.width || base.height !== proposed.height) {
-      notes.push(`${proposed.width}×${proposed.height}`);
-    }
-    if ((base.color_look ?? "natural") !== (proposed.color_look ?? "natural")) {
-      notes.push(`Look: ${proposed.color_look}`);
-    }
-    if ((base.lut_preset ?? "none") !== (proposed.lut_preset ?? "none")) {
-      notes.push(`LUT: ${proposed.lut_preset}`);
-    }
-    if ((base.lut_path ?? "") !== (proposed.lut_path ?? "")) {
-      notes.push(proposed.lut_path ? "Custom .cube LUT" : "Clear .cube LUT");
-    }
-    if (Boolean(base.letterbox) !== Boolean(proposed.letterbox)) {
-      notes.push(`2.39:1=${proposed.letterbox ? "on" : "off"}`);
-    }
-    if (Boolean(base.vignette) !== Boolean(proposed.vignette)) {
-      notes.push(`vignette=${proposed.vignette ? "on" : "off"}`);
-    }
-    if (Boolean(base.chapter_bar) !== Boolean(proposed.chapter_bar)) {
-      notes.push(`chapter_bar=${proposed.chapter_bar ? "on" : "off"}`);
-    }
-    if (Boolean(base.sound_fx) !== Boolean(proposed.sound_fx)) {
-      notes.push(`SFX=${proposed.sound_fx ? "on" : "off"}`);
-    }
-    if (Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance)) {
-      notes.push(`voice_EQ=${proposed.voice_enhance ? "on" : "off"}`);
-    }
-    if (trackStatesChanged) {
-      notes.push("track mute/lock");
-    }
-    if (markersChanged) {
-      notes.push(`markers (${(proposed.markers ?? []).length})`);
-    }
+  const widthChanged = base.width !== proposed.width;
+  const heightChanged = base.height !== proposed.height;
+  if (widthChanged || heightChanged) {
+    const canvasStyle: NonNullable<DiffHunk["after_style"]> = {};
+    if (widthChanged) canvasStyle.width = proposed.width;
+    if (heightChanged) canvasStyle.height = proposed.height;
     hunks.push({
       id: `hunk-${String(seq++).padStart(2, "0")}`,
       kind: "modify_style",
-      summary: `Style: ${notes.join(", ") || "Finishing update"}`,
-      reason: "Timeline look / aspect / finishing update",
-      time_range: { start: 0, end: Math.max(1, timelineDuration(proposed)) },
+      summary: `Canvas: ${proposed.width}×${proposed.height}`,
+      reason: "Timeline aspect ratio / resolution update",
+      time_range: fullRange,
       status: "pending",
-      target_id: "timeline-style",
-      after_style: {
-        width: proposed.width,
-        height: proposed.height,
-        color_look: proposed.color_look,
-        lut_preset: proposed.lut_preset,
-        lut_path: proposed.lut_path,
-        letterbox: proposed.letterbox,
-        vignette: proposed.vignette,
-        film_grain: proposed.film_grain,
-        chapter_bar: proposed.chapter_bar,
-        sound_fx: proposed.sound_fx,
-        voice_enhance: proposed.voice_enhance,
-        ...(trackStatesChanged ? { track_states: proposed.track_states ?? {} } : {}),
-        ...(markersChanged ? { markers: proposed.markers ?? [] } : {}),
-      },
+      target_id: "style:canvas",
+      after_style: canvasStyle,
+    });
+  }
+
+  const lookStyle: NonNullable<DiffHunk["after_style"]> = {};
+  const lookNotes: string[] = [];
+  if ((base.color_look ?? "natural") !== (proposed.color_look ?? "natural")) {
+    lookStyle.color_look = proposed.color_look;
+    lookNotes.push(`Look: ${proposed.color_look ?? "natural"}`);
+  }
+  if ((base.lut_preset ?? "none") !== (proposed.lut_preset ?? "none")) {
+    lookStyle.lut_preset = proposed.lut_preset;
+    lookNotes.push(`LUT: ${proposed.lut_preset ?? "none"}`);
+  }
+  if ((base.lut_path ?? "") !== (proposed.lut_path ?? "")) {
+    lookStyle.lut_path = proposed.lut_path ?? null;
+    lookNotes.push(proposed.lut_path ? "Custom .cube LUT" : "Clear .cube LUT");
+  }
+  if (Boolean(base.letterbox) !== Boolean(proposed.letterbox)) {
+    lookStyle.letterbox = Boolean(proposed.letterbox);
+    lookNotes.push(`2.39:1=${proposed.letterbox ? "on" : "off"}`);
+  }
+  if (Boolean(base.vignette) !== Boolean(proposed.vignette)) {
+    lookStyle.vignette = Boolean(proposed.vignette);
+    lookNotes.push(`vignette=${proposed.vignette ? "on" : "off"}`);
+  }
+  if (Math.abs((base.film_grain ?? 0) - (proposed.film_grain ?? 0)) > 0.02) {
+    lookStyle.film_grain = proposed.film_grain ?? 0;
+    lookNotes.push(`grain=${(proposed.film_grain ?? 0).toFixed(2)}`);
+  }
+  if (Boolean(base.chapter_bar) !== Boolean(proposed.chapter_bar)) {
+    lookStyle.chapter_bar = Boolean(proposed.chapter_bar);
+    lookNotes.push(`chapter_bar=${proposed.chapter_bar ? "on" : "off"}`);
+  }
+  if (Boolean(base.sound_fx) !== Boolean(proposed.sound_fx)) {
+    lookStyle.sound_fx = Boolean(proposed.sound_fx);
+    lookNotes.push(`SFX=${proposed.sound_fx ? "on" : "off"}`);
+  }
+  if (Boolean(base.voice_enhance) !== Boolean(proposed.voice_enhance)) {
+    lookStyle.voice_enhance = Boolean(proposed.voice_enhance);
+    lookNotes.push(`voice_EQ=${proposed.voice_enhance ? "on" : "off"}`);
+  }
+  if (Object.keys(lookStyle).length > 0) {
+    hunks.push({
+      id: `hunk-${String(seq++).padStart(2, "0")}`,
+      kind: "modify_style",
+      summary: `Style: ${lookNotes.join(", ") || "Finishing update"}`,
+      reason: "Timeline look / finishing update",
+      time_range: fullRange,
+      status: "pending",
+      target_id: "style:look",
+      after_style: lookStyle,
+    });
+  }
+
+  const trackStatesChanged =
+    JSON.stringify(base.track_states ?? {}) !== JSON.stringify(proposed.track_states ?? {});
+  if (trackStatesChanged) {
+    hunks.push({
+      id: `hunk-${String(seq++).padStart(2, "0")}`,
+      kind: "modify_style",
+      summary: "Tracks: mute/lock state update",
+      reason: "Timeline track state update",
+      time_range: fullRange,
+      status: "pending",
+      target_id: "style:tracks",
+      after_style: { track_states: proposed.track_states ?? {} },
+    });
+  }
+
+  const markersChanged =
+    JSON.stringify(base.markers ?? []) !== JSON.stringify(proposed.markers ?? []);
+  if (markersChanged) {
+    hunks.push({
+      id: `hunk-${String(seq++).padStart(2, "0")}`,
+      kind: "modify_style",
+      summary: `Markers: ${(proposed.markers ?? []).length} marker${(proposed.markers ?? []).length === 1 ? "" : "s"}`,
+      reason: "Timeline markers update",
+      time_range: fullRange,
+      status: "pending",
+      target_id: "style:markers",
+      after_style: { markers: proposed.markers ?? [] },
     });
   }
 
@@ -407,6 +434,27 @@ export function computeTimelineDiff(
     base_branch: base.name,
     hunks,
   };
+}
+
+function resolveV1CollisionsPreservingGaps(videoClips: VideoClip[]): VideoClip[] {
+  const v1 = videoClips
+    .filter((c) => c.track === 1)
+    .sort((a, b) => a.timeline_start - b.timeline_start);
+  const other = videoClips
+    .filter((c) => c.track !== 1)
+    .sort((a, b) => a.track - b.track || a.timeline_start - b.timeline_start);
+
+  let prevEnd = 0;
+  const resolvedV1 = v1.map((c) => {
+    const rawStart = Math.round(Math.max(0, c.timeline_start) * 100) / 100;
+    const dur = Math.max(0.5, Math.round(c.duration * 100) / 100);
+    const start = rawStart < prevEnd - 0.01 ? Math.round(prevEnd * 100) / 100 : rawStart;
+    prevEnd = start + dur;
+    if (start === c.timeline_start && dur === c.duration) return c;
+    return { ...c, timeline_start: start, duration: dur };
+  });
+
+  return [...resolvedV1, ...other];
 }
 
 export function materializeDiff(
@@ -475,14 +523,14 @@ export function materializeDiff(
     }
   }
 
-  videoClips.sort((a, b) => a.track - b.track || a.timeline_start - b.timeline_start);
+  const resolvedVideoClips = resolveV1CollisionsPreservingGaps(videoClips);
   overlays.sort((a, b) => a.timeline_start - b.timeline_start);
   audioClips.sort((a, b) => a.timeline_start - b.timeline_start);
 
   return {
     ...base,
     ...styleOverrides,
-    video_clips: videoClips,
+    video_clips: resolvedVideoClips,
     overlays,
     audio_clips: audioClips,
   };
@@ -515,12 +563,11 @@ export function commitDiffToProject(project: Project): Project {
   const base = project.branches[project.active_branch];
   if (!base || !project.pending_diff) return project;
   const committed = materializeDiff(base, project.pending_diff, false);
-  const packed = repackV1Timeline(committed);
   return {
     ...project,
     branches: {
       ...project.branches,
-      [project.active_branch]: packed,
+      [project.active_branch]: committed,
     },
     pending_diff: null,
   };
@@ -567,11 +614,15 @@ export function swapClipAlternative(tl: Timeline, clipId: string): Timeline {
 export function createTimelineBranch(
   project: Project,
   branchName: string,
-  dims?: { width: number; height: number }
+  dims?: { width: number; height: number },
+  sourceTimeline?: Timeline
 ): Project {
   const cleanName = branchName.trim().replace(/\s+/g, "-").toLowerCase();
-  if (!cleanName || project.branches[cleanName]) return project;
-  const active = project.branches[project.active_branch];
+  const alreadyExists = Object.keys(project.branches).some(
+    (k) => k.toLowerCase() === cleanName
+  );
+  if (!cleanName || alreadyExists) return project;
+  const active = sourceTimeline ?? project.branches[project.active_branch];
   if (!active) return project;
 
   const cloned: Timeline = {
@@ -668,10 +719,17 @@ export function assetById(assets: MediaAsset[], id: string): MediaAsset | undefi
  * with detected beats is present, keeping clip durations natural (>= 1.0s).
  */
 export function snapTimelineToBeats(tl: Timeline, assets: MediaAsset[]): Timeline {
-  const primaryAudio = tl.audio_clips[0];
+  const primaryAudio = tl.audio_clips.find((a) => a.track === 2) ?? tl.audio_clips[0];
   if (!primaryAudio) return tl;
   const audioAsset = assetById(assets, primaryAudio.asset_id);
-  const beats = audioAsset?.signals.beats ?? [];
+  const rawBeats = audioAsset?.signals.beats ?? [];
+  if (rawBeats.length < 2) return tl;
+
+  const audioStart = primaryAudio.timeline_start;
+  const audioEnd = primaryAudio.timeline_start + primaryAudio.duration;
+  const beats = rawBeats
+    .map((b) => audioStart + (b - primaryAudio.source_in))
+    .filter((t) => t >= audioStart - 0.05 && t <= audioEnd + 0.05);
   if (beats.length < 2) return tl;
 
   const bpm = Math.max(65, Math.min(160, audioAsset?.signals.bpm ?? 110));
@@ -700,8 +758,14 @@ export function snapTimelineToBeats(tl: Timeline, assets: MediaAsset[]): Timelin
       }
       if (bestBeat !== null) {
         const cand = bestBeat - start;
-        if (cand >= 1.0 && Math.abs(cand - dur) <= snapTol) {
-          dur = Math.round(cand * 100) / 100;
+        const clipAsset = assetById(assets, clip.asset_id);
+        const speed = Math.max(0.25, clip.speed || 1);
+        const maxDur =
+          clipAsset?.kind === "video" && clipAsset.duration_sec > 0.5 && !clip.freeze_frame
+            ? Math.max(0.6, (clipAsset.duration_sec - clip.source_in) / speed)
+            : Infinity;
+        if (cand >= 1.0 && cand <= maxDur + 0.01 && Math.abs(cand - dur) <= snapTol) {
+          dur = Math.round(Math.min(cand, maxDur) * 100) / 100;
         }
       }
     }
@@ -808,22 +872,44 @@ export function tightenSpeechTimeline(
     .sort((a, b) => a.timeline_start - b.timeline_start);
   const other = tl.video_clips.filter((c) => c.track !== 1);
 
+  const existingIds = new Set(tl.video_clips.map((c) => c.id));
+  const allocClipId = (baseId: string): string => {
+    let suffix = 1;
+    let cand = `${baseId}_s${suffix}`;
+    while (existingIds.has(cand)) {
+      suffix += 1;
+      cand = `${baseId}_s${suffix}`;
+    }
+    existingIds.add(cand);
+    return cand;
+  };
+
   const nextV1: VideoClip[] = [];
+  const keptMaps: Array<{ oldStart: number; oldEnd: number; newStart: number; newEnd: number }> = [];
   let removedSec = 0;
   let cutsCreated = 0;
-  let seq = 1;
   let punchToggle = false;
+  let newCursor = 0;
 
   for (const clip of v1) {
     const asset = assetById(assets, clip.asset_id);
     const segs = asset?.signals.speech_segments ?? [];
     if (!asset || asset.kind !== "video" || segs.length === 0 || clip.freeze_frame) {
+      const keptDur = Math.max(0.5, Math.round(clip.duration * 100) / 100);
+      keptMaps.push({
+        oldStart: clip.timeline_start,
+        oldEnd: clip.timeline_start + clip.duration,
+        newStart: newCursor,
+        newEnd: newCursor + keptDur,
+      });
+      newCursor = Math.round((newCursor + keptDur) * 100) / 100;
       nextV1.push(clip);
       continue;
     }
-    const speed = clip.speed || 1;
+    const speed = Math.max(0.25, clip.speed || 1);
     const winStart = clip.source_in;
-    const winEnd = clip.source_in + clip.duration * speed;
+    const rawWinEnd = clip.source_in + clip.duration * speed;
+    const winEnd = asset.duration_sec > 0 ? Math.min(rawWinEnd, asset.duration_sec) : rawWinEnd;
 
     // Intersect speech segments with this clip's source window using generous natural phrase padding
     const rawHits = segs
@@ -835,6 +921,14 @@ export function tightenSpeechTimeline(
       .sort((a, b) => a.start - b.start);
 
     if (rawHits.length === 0) {
+      const keptDur = Math.max(0.5, Math.round(clip.duration * 100) / 100);
+      keptMaps.push({
+        oldStart: clip.timeline_start,
+        oldEnd: clip.timeline_start + clip.duration,
+        newStart: newCursor,
+        newEnd: newCursor + keptDur,
+      });
+      newCursor = Math.round((newCursor + keptDur) * 100) / 100;
       nextV1.push(clip);
       continue;
     }
@@ -849,9 +943,22 @@ export function tightenSpeechTimeline(
       }
     }
 
-    const keptSourceDur = merged.reduce((s, m) => s + (m.end - m.start), 0);
-    const saved = Math.max(0, (winEnd - winStart - keptSourceDur) / speed);
+    const plannedDurs = merged.map((seg) => {
+      const rawDur = (seg.end - seg.start) / speed;
+      const maxAvail = Math.max(0.5, (winEnd - seg.start) / speed);
+      return Math.round(Math.min(maxAvail, Math.max(1.1, rawDur)) * 100) / 100;
+    });
+    const keptTimelineDur = plannedDurs.reduce((s, d) => s + Math.max(0.5, d), 0);
+    const saved = Math.max(0, clip.duration - keptTimelineDur);
     if (merged.length === 1 && saved < 0.4) {
+      const keptDur = Math.max(0.5, Math.round(clip.duration * 100) / 100);
+      keptMaps.push({
+        oldStart: clip.timeline_start,
+        oldEnd: clip.timeline_start + clip.duration,
+        newStart: newCursor,
+        newEnd: newCursor + keptDur,
+      });
+      newCursor = Math.round((newCursor + keptDur) * 100) / 100;
       nextV1.push(clip);
       continue;
     }
@@ -860,12 +967,23 @@ export function tightenSpeechTimeline(
     cutsCreated += Math.max(0, merged.length - 1);
     for (let i = 0; i < merged.length; i++) {
       const seg = merged[i]!;
-      const dur = Math.max(1.1, Math.round(((seg.end - seg.start) / speed) * 100) / 100);
+      const dur = plannedDurs[i]!;
+      const packedDur = Math.max(0.5, dur);
+      const oldSegStart = clip.timeline_start + (seg.start - clip.source_in) / speed;
+      const oldSegEnd = Math.min(clip.timeline_start + clip.duration, oldSegStart + packedDur);
+      keptMaps.push({
+        oldStart: oldSegStart,
+        oldEnd: Math.max(oldSegStart, oldSegEnd),
+        newStart: newCursor,
+        newEnd: newCursor + packedDur,
+      });
+      newCursor = Math.round((newCursor + packedDur) * 100) / 100;
+
       const punch = punchToggle ? 1.12 : 1.0;
       punchToggle = !punchToggle;
       nextV1.push({
         ...clip,
-        id: i === 0 ? clip.id : `${clip.id}_s${seq++}`,
+        id: i === 0 ? clip.id : allocClipId(clip.id),
         source_in: Math.round(seg.start * 100) / 100,
         duration: dur,
         transition_in: i === 0 ? clip.transition_in : "cut",
@@ -887,9 +1005,97 @@ export function tightenSpeechTimeline(
     }
   }
 
+  if (cutsCreated === 0 && removedSec <= 0.01) {
+    return { timeline: tl, removedSec: 0, cutsCreated: 0 };
+  }
+
+  // Piecewise monotonic old->new V1 timeline mapper to keep overlays, V2 clips, detached audio & markers in sync
+  const mapOldTimeToNew = (t: number): number => {
+    if (keptMaps.length === 0) return t;
+    if (t <= keptMaps[0]!.oldStart) return Math.round(keptMaps[0]!.newStart * 100) / 100;
+    for (const m of keptMaps) {
+      if (t >= m.oldStart && t <= m.oldEnd) {
+        const span = m.oldEnd - m.oldStart;
+        const frac = span > 0.001 ? (t - m.oldStart) / span : 0;
+        return Math.round((m.newStart + frac * (m.newEnd - m.newStart)) * 100) / 100;
+      }
+      if (t < m.oldStart) {
+        return Math.round(m.newStart * 100) / 100;
+      }
+    }
+    const last = keptMaps[keptMaps.length - 1]!;
+    return Math.round((last.newEnd + (t - last.oldEnd)) * 100) / 100;
+  };
+
+  const remappedOther: VideoClip[] = [];
+  for (const c of other) {
+    const newStart = mapOldTimeToNew(c.timeline_start);
+    const newEnd = mapOldTimeToNew(c.timeline_start + c.duration);
+    const newDur = Math.round((newEnd - newStart) * 100) / 100;
+    if (newDur < 0.15) continue;
+    const asset = assetById(assets, c.asset_id);
+    const trimmedHead = Math.max(0, c.duration - newDur);
+    // Advance source_in if clip started inside a cut silence gap
+    const startedInCut = !keptMaps.some((m) => c.timeline_start >= m.oldStart - 0.02 && c.timeline_start <= m.oldEnd + 0.02);
+    const nextSourceIn =
+      startedInCut && asset?.kind === "video"
+        ? Math.round((c.source_in + trimmedHead * (c.speed || 1)) * 100) / 100
+        : c.source_in;
+    remappedOther.push({
+      ...c,
+      timeline_start: newStart,
+      duration: Math.max(0.5, newDur),
+      source_in: nextSourceIn,
+    });
+  }
+
+  const remappedOverlays: OverlayClip[] = [];
+  for (const ov of tl.overlays) {
+    const newStart = mapOldTimeToNew(ov.timeline_start);
+    const newEnd = mapOldTimeToNew(ov.timeline_start + ov.duration);
+    const newDur = Math.round((newEnd - newStart) * 100) / 100;
+    if (newDur < 0.15) continue;
+    remappedOverlays.push({
+      ...ov,
+      timeline_start: newStart,
+      duration: Math.max(0.35, newDur),
+    });
+  }
+
+  const remappedAudio: AudioClip[] = [];
+  for (const au of tl.audio_clips) {
+    const aAsset = assetById(assets, au.asset_id);
+    const isDetachedOrSpeech = au.track >= 3 || aAsset?.kind === "video";
+    if (!isDetachedOrSpeech) {
+      remappedAudio.push(au);
+      continue;
+    }
+    const newStart = mapOldTimeToNew(au.timeline_start);
+    const newEnd = mapOldTimeToNew(au.timeline_start + au.duration);
+    const newDur = Math.round((newEnd - newStart) * 100) / 100;
+    if (newDur < 0.15) continue;
+    remappedAudio.push({
+      ...au,
+      timeline_start: newStart,
+      duration: newDur,
+    });
+  }
+
+  const remappedMarkers = (tl.markers ?? []).map((mk) => ({
+    ...mk,
+    time: mapOldTimeToNew(mk.time),
+  }));
+
   return {
     timeline: repackV1Timeline(
-      { ...tl, voice_enhance: true, video_clips: [...nextV1, ...other] },
+      {
+        ...tl,
+        voice_enhance: true,
+        video_clips: [...nextV1, ...remappedOther],
+        overlays: remappedOverlays,
+        audio_clips: remappedAudio,
+        markers: remappedMarkers,
+      },
       true
     ),
     removedSec: Math.round(removedSec * 10) / 10,

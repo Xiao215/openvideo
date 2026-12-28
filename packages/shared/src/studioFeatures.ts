@@ -1,3 +1,4 @@
+import { isSubtitleOverlay } from "./critic";
 import {
   assetById,
   createTimelineBranch,
@@ -49,6 +50,17 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function allocUniqueId(existing: Set<string>, prefix: string): string {
+  let seq = existing.size + 1;
+  let cand = `${prefix}${String(seq).padStart(2, "0")}`;
+  while (existing.has(cand)) {
+    seq += 1;
+    cand = `${prefix}${String(seq).padStart(2, "0")}`;
+  }
+  existing.add(cand);
+  return cand;
+}
+
 export function isFillerWord(raw: string): boolean {
   const cleaned = raw
     .toLowerCase()
@@ -94,12 +106,22 @@ export function alignScriptToSpeechSegments(
   const tokens = tokenizeSpokenWords(text);
   if (tokens.length === 0) return [];
 
+  const validSegments = (speechSegments ?? [])
+    .filter(
+      (s) =>
+        s &&
+        Number.isFinite(s.start) &&
+        Number.isFinite(s.end) &&
+        s.end > s.start + 0.04
+    )
+    .sort((a, b) => a.start - b.start);
+
+  const safeBase = Number.isFinite(baseOffset) ? baseOffset : 0;
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1;
   const windows: TimeRange[] =
-    speechSegments.length > 0
-      ? speechSegments
-          .filter((s) => s.end > s.start + 0.04)
-          .sort((a, b) => a.start - b.start)
-      : [{ start: baseOffset, end: baseOffset + Math.max(0.6, durationSec) }];
+    validSegments.length > 0
+      ? validSegments
+      : [{ start: safeBase, end: safeBase + Math.max(0.6, safeDur) }];
 
   const totalSpeech = windows.reduce((sum, w) => sum + Math.max(0.05, w.end - w.start), 0);
   const weights = tokens.map((w) => Math.max(1.5, w.replace(/[^a-z0-9\u4e00-\u9fff]/gi, "").length));
@@ -147,10 +169,12 @@ export function buildTimelineTranscript(
 ): TimelineTranscriptSegment[] {
   const segments: TimelineTranscriptSegment[] = [];
 
-  // 1. Voiceover A1 track (track === 1)
-  const voClips = tl.audio_clips
-    .filter((a) => a.track === 1)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
+  // 1. Voiceover A1 track (track === 1) — skip when track A1 or clip is muted
+  const voClips = tl.track_states?.A1?.muted
+    ? []
+    : tl.audio_clips
+        .filter((a) => a.track === 1 && (a.volume ?? 1) > 0.05)
+        .sort((a, b) => a.timeline_start - b.timeline_start);
 
   for (const au of voClips) {
     const asset = assetById(assets, au.asset_id);
@@ -220,10 +244,12 @@ export function buildTimelineTranscript(
     }
   }
 
-  // 2. V1 video clips with transcripts
-  const v1 = tl.video_clips
-    .filter((c) => c.track === 1)
-    .sort((a, b) => a.timeline_start - b.timeline_start);
+  // 2. V1 video clips with transcripts — skip when track V1 or clip is muted
+  const v1 = tl.track_states?.V1?.muted
+    ? []
+    : tl.video_clips
+        .filter((c) => c.track === 1 && (c.volume ?? 1) > 0.05)
+        .sort((a, b) => a.timeline_start - b.timeline_start);
 
   for (const clip of v1) {
     const asset = assetById(assets, clip.asset_id);
@@ -303,8 +329,13 @@ export function deleteTranscriptRange(
     .sort((a, b) => a.timeline_start - b.timeline_start);
   const other = tl.video_clips.filter((c) => c.track !== 1);
 
+  const usedVideoIds = new Set(tl.video_clips.map((c) => c.id));
+  const usedAudioIds = new Set(tl.audio_clips.map((a) => a.id));
+
   const nextV1: VideoClip[] = [];
-  let seq = tl.video_clips.length + 1;
+  let affectedV1Count = 0;
+  let affectedBeforeDur = 0;
+  let affectedAfterDur = 0;
 
   for (const clip of v1) {
     const cStart = clip.timeline_start;
@@ -314,6 +345,9 @@ export function deleteTranscriptRange(
       nextV1.push(clip);
       continue;
     }
+    affectedV1Count += 1;
+    affectedBeforeDur += clip.duration;
+
     // Completely inside cut -> remove clip
     if (cStart >= start - 0.02 && cEnd <= end + 0.02) {
       continue;
@@ -322,29 +356,92 @@ export function deleteTranscriptRange(
     const asset = assetById(assets, clip.asset_id);
     const isVideo = asset?.kind === "video";
     const speed = clip.speed || 1;
+    const keepLeft = start > cStart + 0.12;
+    const keepRight = cEnd > end + 0.12;
 
     // Left kept piece
-    if (start > cStart + 0.12) {
+    if (keepLeft) {
       const leftDur = round2(start - cStart);
+      affectedAfterDur += Math.max(0.5, leftDur);
       nextV1.push({
         ...clip,
         duration: leftDur,
       });
     }
     // Right kept piece
-    if (cEnd > end + 0.12) {
+    if (keepRight) {
       const offsetIntoClip = end - cStart;
       const rightDur = round2(cEnd - end);
       const nextSourceIn = isVideo
         ? round2(clip.source_in + offsetIntoClip * speed)
         : clip.source_in;
+      affectedAfterDur += Math.max(0.5, rightDur);
       nextV1.push({
         ...clip,
-        id: start > cStart + 0.12 ? `c${String(seq++).padStart(2, "0")}_t` : clip.id,
+        id: keepLeft ? allocUniqueId(usedVideoIds, `${clip.id}_t`) : clip.id,
         duration: rightDur,
         source_in: nextSourceIn,
         transition_in: "cut",
         transition_sec: 0,
+      });
+    }
+  }
+
+  // Align downstream shift with actual post-repack V1 delta so A1, V2, overlays & markers stay 100% locked
+  const effectiveRemoved =
+    affectedV1Count > 0
+      ? round2(Math.max(0, affectedBeforeDur - affectedAfterDur))
+      : round2(end - start);
+  const seamStart = round2(Math.max(0, end - effectiveRemoved));
+
+  // Keep V2+ clips in sync with the deleted transcript range
+  const nextOther: VideoClip[] = [];
+  for (const clip of other) {
+    const cStart = clip.timeline_start;
+    const cEnd = clip.timeline_start + clip.duration;
+    if (cEnd <= start + 0.02) {
+      nextOther.push(clip);
+      continue;
+    }
+    if (cStart >= end - 0.02) {
+      nextOther.push({
+        ...clip,
+        timeline_start: round2(Math.max(0, cStart - effectiveRemoved)),
+      });
+      continue;
+    }
+    if (cStart >= start - 0.02 && cEnd <= end + 0.02) {
+      continue;
+    }
+    const asset = assetById(assets, clip.asset_id);
+    const isVideo = asset?.kind === "video";
+    const speed = clip.speed || 1;
+    const keepLeft = start > cStart + 0.12;
+    const keepRight = cEnd > end + 0.12;
+    if (keepLeft && keepRight && isVideo) {
+      nextOther.push({ ...clip, duration: round2(start - cStart) });
+      nextOther.push({
+        ...clip,
+        id: allocUniqueId(usedVideoIds, `${clip.id}_t`),
+        timeline_start: seamStart,
+        duration: round2(cEnd - end),
+        source_in: round2(clip.source_in + (end - cStart) * speed),
+        transition_in: "cut",
+        transition_sec: 0,
+      });
+    } else if (keepLeft && keepRight) {
+      const overlap = Math.min(cEnd, end) - Math.max(cStart, start);
+      const trimmedDur = round2(Math.max(0.25, clip.duration - overlap));
+      nextOther.push({ ...clip, duration: trimmedDur });
+    } else if (keepLeft) {
+      nextOther.push({ ...clip, duration: round2(start - cStart) });
+    } else if (keepRight) {
+      const deltaIn = end - cStart;
+      nextOther.push({
+        ...clip,
+        timeline_start: seamStart,
+        duration: round2(cEnd - end),
+        source_in: isVideo ? round2(clip.source_in + deltaIn * speed) : clip.source_in,
       });
     }
   }
@@ -356,18 +453,20 @@ export function deleteTranscriptRange(
     const aEnd = au.timeline_start + au.duration;
     if (aEnd <= start + 0.02) return [au];
     if (aStart >= end - 0.02) {
-      return [{ ...au, timeline_start: round2(Math.max(0, au.timeline_start - (end - start))) }];
+      return [{ ...au, timeline_start: round2(Math.max(0, aStart - effectiveRemoved)) }];
     }
     const out = [];
-    if (start > aStart + 0.08) {
+    const keepLeft = start > aStart + 0.08;
+    const keepRight = aEnd > end + 0.08;
+    if (keepLeft) {
       out.push({ ...au, duration: round2(start - aStart) });
     }
-    if (aEnd > end + 0.08) {
+    if (keepRight) {
       const cutDelta = end - aStart;
       out.push({
         ...au,
-        id: `${au.id}_r${seq++}`,
-        timeline_start: round2(start),
+        id: keepLeft ? allocUniqueId(usedAudioIds, `${au.id}_r`) : au.id,
+        timeline_start: seamStart,
         duration: round2(aEnd - end),
         source_in: round2(au.source_in + cutDelta),
       });
@@ -375,27 +474,43 @@ export function deleteTranscriptRange(
     return out;
   });
 
-  // Shift overlays after the cut
-  const removedLen = end - start;
+  // Shift/trim overlays accurately across the cut
   const nextOverlays = tl.overlays
     .map((ov) => {
-      const oEnd = ov.timeline_start + ov.duration;
-      if (oEnd <= start) return ov;
-      if (ov.timeline_start >= end) {
-        return { ...ov, timeline_start: round2(Math.max(0, ov.timeline_start - removedLen)) };
+      const oStart = ov.timeline_start;
+      const oEnd = oStart + ov.duration;
+      if (oEnd <= start + 0.02) return ov;
+      if (oStart >= end - 0.02) {
+        return { ...ov, timeline_start: round2(Math.max(0, oStart - effectiveRemoved)) };
       }
-      if (ov.timeline_start >= start && oEnd <= end) return null;
-      const trimmedDur = round2(Math.max(0.4, ov.duration - removedLen));
-      return { ...ov, duration: trimmedDur };
+      if (oStart >= start - 0.02 && oEnd <= end + 0.02) return null;
+      const overlap = Math.max(0, Math.min(oEnd, end) - Math.max(oStart, start));
+      const remainingDur = ov.duration - overlap;
+      if (remainingDur < 0.12) return null;
+      const newStart = oStart >= start ? seamStart : oStart;
+      return {
+        ...ov,
+        timeline_start: round2(newStart),
+        duration: round2(Math.max(0.25, remainingDur)),
+      };
     })
     .filter((o): o is OverlayClip => o !== null);
+
+  const nextMarkers = (tl.markers ?? [])
+    .filter((m) => !(m.time > start + 0.02 && m.time < end - 0.02))
+    .map((m) =>
+      m.time >= end - 0.02
+        ? { ...m, time: round2(Math.max(0, m.time - effectiveRemoved)) }
+        : m
+    );
 
   return repackV1Timeline(
     {
       ...tl,
-      video_clips: [...nextV1, ...other],
+      video_clips: [...nextV1, ...nextOther],
       audio_clips: nextAudio,
       overlays: nextOverlays,
+      markers: nextMarkers,
     },
     true
   );
@@ -409,28 +524,43 @@ export function removeFillerWordsFromTimeline(
   assets: MediaAsset[]
 ): { timeline: Timeline; removedCount: number; removedSec: number } {
   const segments = buildTimelineTranscript(tl, assets);
-  const fillerRanges = segments
+  const fillerWords = segments
     .flatMap((s) => s.words)
-    .filter((w) => w.filler && w.timeline_end - w.timeline_start >= 0.08)
+    .filter((w) => w.filler && w.timeline_end - w.timeline_start >= 0.08);
+
+  if (fillerWords.length === 0) {
+    return { timeline: tl, removedCount: 0, removedSec: 0 };
+  }
+
+  const padded = fillerWords
     .map((w) => ({
       start: Math.max(0, round2(w.timeline_start - 0.02)),
       end: round2(w.timeline_end + 0.02),
     }))
-    .sort((a, b) => b.start - a.start); // Reverse chronological so earlier timestamps stay valid
+    .sort((a, b) => a.start - b.start);
 
-  if (fillerRanges.length === 0) {
-    return { timeline: tl, removedCount: 0, removedSec: 0 };
+  // Merge overlapping or adjacent padded intervals so consecutive fillers never double-cut
+  const mergedRanges: Array<{ start: number; end: number }> = [];
+  for (const r of padded) {
+    const prev = mergedRanges[mergedRanges.length - 1];
+    if (prev && r.start <= prev.end + 0.04) {
+      prev.end = Math.max(prev.end, r.end);
+    } else {
+      mergedRanges.push({ ...r });
+    }
   }
 
   let current = tl;
   let removedSec = 0;
-  for (const r of fillerRanges) {
+  // Cut in reverse chronological order so earlier timestamps stay valid
+  for (let i = mergedRanges.length - 1; i >= 0; i--) {
+    const r = mergedRanges[i]!;
     current = deleteTranscriptRange(current, assets, r.start, r.end);
     removedSec += r.end - r.start;
   }
   return {
     timeline: current,
-    removedCount: fillerRanges.length,
+    removedCount: fillerWords.length,
     removedSec: round2(removedSec),
   };
 }
@@ -495,14 +625,20 @@ export function generateWordCaptions(
   const captionOverlays: OverlayClip[] = groups.map((grp, idx) => {
     const start = grp[0]!.timeline_start;
     const rawEnd = grp[grp.length - 1]!.timeline_end;
-    const nextStart = groups[idx + 1]?.[0]?.timeline_start ?? rawEnd + 0.5;
-    const end = Math.min(nextStart - 0.03, Math.max(start + 0.45, rawEnd + 0.14));
-    const dur = round2(Math.max(0.35, end - start));
-    const phraseWords = grp.map((w) => ({
-      word: w.word,
-      relStart: round2(Math.max(0, w.timeline_start - start)),
-      relEnd: round2(Math.max(0.08, w.timeline_end - start)),
-    }));
+    const hasNext = idx + 1 < groups.length;
+    const nextStart = hasNext ? groups[idx + 1]![0]!.timeline_start : rawEnd + 0.5;
+    const desiredEnd = Math.max(start + 0.45, rawEnd + 0.14);
+    const maxAllowedEnd = hasNext ? Math.max(start + 0.08, nextStart - 0.03) : desiredEnd;
+    const end = Math.min(maxAllowedEnd, desiredEnd);
+    const rawDur = hasNext
+      ? Math.min(Math.max(0.08, nextStart - start - 0.03), Math.max(0.35, end - start))
+      : Math.max(0.35, end - start);
+    const dur = round2(Math.max(0.08, rawDur));
+    const phraseWords = grp.map((w) => {
+      const relStart = round2(Math.max(0, w.timeline_start - start));
+      const relEnd = round2(Math.max(relStart + 0.08, w.timeline_end - start));
+      return { word: w.word, relStart, relEnd };
+    });
     const fullText = grp.map((w) => w.word).join(" ");
 
     return {
@@ -610,8 +746,20 @@ export function smartAutoReframeTimeline(
   focalOverrides?: Record<string, FocalPoint>,
   focalTracks?: Record<string, SubjectTrackPoint[]>
 ): Timeline {
+  const wasVertical = tl.height > tl.width;
   const isVertical = targetHeight > targetWidth;
   const isSquare = Math.abs(targetWidth - targetHeight) < 40;
+  const orientationChanged = wasVertical !== isVertical;
+
+  const dedupKeyframes = (
+    pts: Array<{ time_sec: number; value: number; easing: "ease_in_out" }>
+  ) => {
+    const byTime = new Map<number, { time_sec: number; value: number; easing: "ease_in_out" }>();
+    for (const pt of pts) {
+      byTime.set(pt.time_sec, pt);
+    }
+    return Array.from(byTime.values()).sort((a, b) => a.time_sec - b.time_sec);
+  };
 
   const reframedClips: VideoClip[] = tl.video_clips.map((clip) => {
     const asset = assetById(assets, clip.asset_id);
@@ -639,6 +787,14 @@ export function smartAutoReframeTimeline(
       };
     }
 
+    const isUpper = clip.track >= 2;
+    const nextStartScale = isUpper
+      ? clip.motion.start_scale || 1.0
+      : Math.max(1.0, clip.motion.start_scale || 1.0);
+    const nextEndScale = isUpper
+      ? clip.motion.end_scale || nextStartScale
+      : clamp(clip.motion.end_scale || 1.08, 1.04, 1.16);
+
     // Dynamic multi-point subject tracking when timestamped focal points exist for this asset
     const rawTrack = focalTracks?.[clip.asset_id];
     const clipStartSrc = clip.source_in || 0;
@@ -650,16 +806,20 @@ export function smartAutoReframeTimeline(
       : [];
 
     if (inWindowPts.length >= 2) {
-      const kfX = inWindowPts.map((pt) => ({
-        time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
-        value: round2(clamp(pt.x, 0.16, 0.84)),
-        easing: "ease_in_out" as const,
-      }));
-      const kfY = inWindowPts.map((pt) => ({
-        time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
-        value: round2(clamp(pt.y, 0.16, 0.84)),
-        easing: "ease_in_out" as const,
-      }));
+      const kfX = dedupKeyframes(
+        inWindowPts.map((pt) => ({
+          time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
+          value: round2(clamp(pt.x, 0.16, 0.84)),
+          easing: "ease_in_out" as const,
+        }))
+      );
+      const kfY = dedupKeyframes(
+        inWindowPts.map((pt) => ({
+          time_sec: round2(clamp((pt.t - clipStartSrc) / Math.max(0.25, clip.speed || 1), 0, clip.duration)),
+          value: round2(clamp(pt.y, 0.16, 0.84)),
+          easing: "ease_in_out" as const,
+        }))
+      );
       const firstPt = kfX[0]!;
       const lastPt = kfX[kfX.length - 1]!;
       const firstY = kfY[0]!;
@@ -668,8 +828,8 @@ export function smartAutoReframeTimeline(
         ...clip,
         motion: {
           ...clip.motion,
-          start_scale: Math.max(1.0, clip.motion.start_scale || 1.0),
-          end_scale: clamp(clip.motion.end_scale || 1.08, 1.04, 1.16),
+          start_scale: nextStartScale,
+          end_scale: nextEndScale,
           start_x: firstPt.value,
           end_x: lastPt.value,
           start_y: firstY.value,
@@ -697,30 +857,44 @@ export function smartAutoReframeTimeline(
       clip.duration >= 4.0 &&
       (asset?.signals.orientation === "landscape" || (asset?.width ?? 0) > (asset?.height ?? 0));
 
-    return {
+    // Clear stale reframing x/y keyframes while preserving any non-positional keyframes (scale/opacity/blur/rotation)
+    const preservedKfs = clip.keyframes
+      ? Object.fromEntries(
+          Object.entries(clip.keyframes).filter(([k]) => k !== "x" && k !== "y")
+        )
+      : {};
+    const hasPreservedKfs = Object.keys(preservedKfs).length > 0;
+    const nextKeyframes = addSmoothMidTrack
+      ? {
+          ...preservedKfs,
+          x: dedupKeyframes([
+            { time_sec: 0, value: sx, easing: "ease_in_out" as const },
+            { time_sec: round2(clip.duration * 0.5), value: round2(clamp(focal.x, 0.18, 0.82)), easing: "ease_in_out" as const },
+            { time_sec: round2(clip.duration), value: ex, easing: "ease_in_out" as const },
+          ]),
+        }
+      : hasPreservedKfs
+      ? preservedKfs
+      : undefined;
+
+    const updatedClip: VideoClip = {
       ...clip,
       motion: {
         ...clip.motion,
-        start_scale: Math.max(1.0, clip.motion.start_scale || 1.0),
-        end_scale: clamp(clip.motion.end_scale || 1.08, 1.04, 1.16),
+        start_scale: nextStartScale,
+        end_scale: nextEndScale,
         start_x: sx,
         end_x: ex,
         start_y: sy,
         end_y: ey,
       },
-      ...(addSmoothMidTrack
-        ? {
-            keyframes: {
-              ...(clip.keyframes ?? {}),
-              x: [
-                { time_sec: 0, value: sx, easing: "ease_in_out" as const },
-                { time_sec: round2(clip.duration * 0.5), value: round2(clamp(focal.x, 0.18, 0.82)), easing: "ease_in_out" as const },
-                { time_sec: round2(clip.duration), value: ex, easing: "ease_in_out" as const },
-              ],
-            },
-          }
-        : {}),
     };
+    if (nextKeyframes) {
+      updatedClip.keyframes = nextKeyframes;
+    } else {
+      delete updatedClip.keyframes;
+    }
+    return updatedClip;
   });
 
   // Adapt overlays into vertical/square safe zones (avoid top 13% status bar & bottom 22% social UI)
@@ -731,14 +905,27 @@ export function smartAutoReframeTimeline(
       ? clamp(ov.y, 0.12, 0.84)
       : clamp(ov.y, 0.08, 0.88);
     const safeX = isVertical ? clamp(ov.x, 0.14, 0.86) : ov.x;
-    const nextFont = isVertical
-      ? Math.round(clamp((ov.font_size || 42) * 0.88, 24, 58))
+    const nextFont = orientationChanged
+      ? isVertical
+        ? Math.round(clamp((ov.font_size || 42) * 0.88, 24, 58))
+        : Math.round(clamp((ov.font_size || 42) / 0.88, 24, 72))
       : ov.font_size;
+    let nextRenderCode = ov.render_code;
+    if (typeof nextRenderCode === "string" && /fx\.wordCaption\s*\(/.test(nextRenderCode)) {
+      const targetYNorm = isVertical ? 0.76 : isSquare ? 0.82 : 0.87;
+      if (/yNorm\s*:\s*[-+]?\d*\.?\d+/.test(nextRenderCode)) {
+        nextRenderCode = nextRenderCode.replace(
+          /yNorm\s*:\s*[-+]?\d*\.?\d+/g,
+          `yNorm: ${targetYNorm}`
+        );
+      }
+    }
     return {
       ...ov,
       x: round2(safeX),
       y: round2(safeY),
       font_size: nextFont,
+      ...(nextRenderCode !== ov.render_code ? { render_code: nextRenderCode } : {}),
     };
   });
 
@@ -788,36 +975,41 @@ export function autoColorMatchTimeline(
     })[0]!;
   }
 
+  const finiteOr = (v: number | undefined | null, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+
   const refAsset = assetById(assets, refClip.asset_id)!;
-  const targetB = clamp(refAsset.signals.brightness || 0.48, 0.25, 0.72);
-  const targetC = clamp(refAsset.signals.contrast || 0.45, 0.22, 0.75);
-  const targetS = clamp(refAsset.signals.saturation || 0.42, 0.18, 0.75);
+  const targetB = clamp(finiteOr(refAsset.signals.brightness, 0.48), 0.25, 0.72);
+  const targetC = clamp(finiteOr(refAsset.signals.contrast, 0.45), 0.22, 0.75);
+  const targetS = clamp(finiteOr(refAsset.signals.saturation, 0.42), 0.18, 0.75);
 
   let matchedCount = 0;
   const nextClips = tl.video_clips.map((clip) => {
     if (clip.id === refClip!.id) {
-      return {
-        ...clip,
-        color: { brightness: 0, contrast: 1, saturation: 1 },
-      };
+      // Leave reference clip's intentional grade/LUT intact
+      return clip;
     }
     const asset = assetById(assets, clip.asset_id);
     if (!asset || (asset.kind !== "photo" && asset.kind !== "video")) return clip;
 
-    // Gentle damped correction (65% strength) so night scenes stay atmospheric while matching cohesion
-    const bDelta = clamp((targetB - (asset.signals.brightness || 0.48)) * 0.55, -0.16, 0.16);
+    // Gentle damped correction so night/monochrome scenes stay atmospheric while matching cohesion
+    const srcB = finiteOr(asset.signals.brightness, 0.48);
+    const srcC = finiteOr(asset.signals.contrast, 0.45);
+    const srcS = finiteOr(asset.signals.saturation, 0.42);
+    const bDelta = clamp((targetB - srcB) * 0.55, -0.16, 0.16);
     const cRatio = clamp(
-      1 + ((targetC - (asset.signals.contrast || 0.45)) / Math.max(0.25, targetC)) * 0.35,
+      1 + ((targetC - srcC) / Math.max(0.25, targetC)) * 0.35,
       0.86,
       1.22
     );
     const sRatio = clamp(
-      1 + ((targetS - (asset.signals.saturation || 0.42)) / Math.max(0.22, targetS)) * 0.4,
+      1 + ((targetS - srcS) / Math.max(0.22, targetS)) * 0.4,
       0.82,
       1.24
     );
 
     const nextColor = {
+      ...clip.color,
       brightness: round2(bDelta),
       contrast: round2(cRatio),
       saturation: round2(sRatio),
@@ -850,11 +1042,25 @@ const STOPWORDS = new Set([
 ]);
 
 function extractKeywords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+  const cleaned = text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff\s]/g, " ");
+  const tokens = new Set<string>();
+  for (const chunk of cleaned.split(/\s+/)) {
+    if (!chunk) continue;
+    const latinMatches = chunk.match(/[a-z0-9]{2,}/g) ?? [];
+    for (const w of latinMatches) {
+      if (!STOPWORDS.has(w)) tokens.add(w);
+    }
+    const cjkRuns = chunk.match(/[\u4e00-\u9fff]+/g) ?? [];
+    for (const run of cjkRuns) {
+      if (run.length >= 2) {
+        if (run.length <= 4) tokens.add(run);
+        for (let i = 0; i < run.length - 1; i++) {
+          tokens.add(run.slice(i, i + 2));
+        }
+      }
+    }
+  }
+  return Array.from(tokens);
 }
 
 /**
@@ -915,6 +1121,7 @@ export function autoMatchBRollCutaways(
   }
 
   const existingV2 = tl.video_clips.filter((c) => c.track === 2);
+  const usedClipIds = new Set(tl.video_clips.map((c) => c.id));
   const usedBRoll = new Set<string>(existingV2.map((c) => c.asset_id));
   const addedClips: VideoClip[] = [];
   const matches: Array<{ time: number; assetName: string; cue: string }> = [];
@@ -943,6 +1150,7 @@ export function autoMatchBRollCutaways(
 
     for (const a of pool) {
       if (usedBRoll.has(a.id)) continue;
+      if (a.kind === "video" && (!Number.isFinite(a.duration_sec) || a.duration_sec < 0.5)) continue;
       if (activeV1 && activeV1.asset_id === a.id && pool.length > 1) continue;
 
       const hay = `${a.filename} ${a.signals.visual_caption ?? ""} ${a.signals.tags.join(" ")}`.toLowerCase();
@@ -962,13 +1170,17 @@ export function autoMatchBRollCutaways(
 
     if (!bestAsset) continue;
     usedBRoll.add(bestAsset.id);
-    const clipId = `v2_broll_${addedClips.length + 1}_${Date.now().toString(36).slice(-3)}`;
+    const clipId = allocUniqueId(usedClipIds, "v2_broll_");
+    const placedDur =
+      bestAsset.kind === "video"
+        ? round2(Math.min(dur, bestAsset.duration_sec))
+        : dur;
     addedClips.push({
       id: clipId,
       asset_id: bestAsset.id,
       track: 2,
       timeline_start: start,
-      duration: bestAsset.kind === "video" ? Math.min(dur, Math.max(1.5, bestAsset.duration_sec)) : dur,
+      duration: placedDur,
       source_in: 0,
       motion:
         layout === "pip"
@@ -988,7 +1200,7 @@ export function autoMatchBRollCutaways(
       assetName: bestAsset.filename,
       cue: cue.text.slice(0, 48),
     });
-    lastPlacedEnd = start + dur;
+    lastPlacedEnd = start + placedDur;
   }
 
   return {
@@ -1055,25 +1267,34 @@ export function findHighlightMoments(
     const avgQual = overlappingClips.length > 0 ? qualSum / overlappingClips.length : 60;
     const diversityBonus = Math.min(18, scenes.size * 5);
 
-    // 2. Audio energy peak score
+    // 2. Audio energy peak score (projected cleanly into primaryAudio source coordinates)
     let energyScore = 10;
-    if (energyCurve.length > 4 && audioAsset && audioAsset.duration_sec > 0) {
-      const idx0 = Math.floor((snappedStart / audioAsset.duration_sec) * energyCurve.length);
-      const idx1 = Math.min(
-        energyCurve.length,
-        Math.ceil((snappedEnd / audioAsset.duration_sec) * energyCurve.length)
-      );
-      let maxE = 0;
-      let sumE = 0;
-      let n = 0;
-      for (let i = Math.max(0, idx0); i < idx1; i++) {
-        const e = energyCurve[i] ?? 0;
-        if (e > maxE) maxE = e;
-        sumE += e;
-        n++;
+    if (energyCurve.length > 4 && audioAsset && audioAsset.duration_sec > 0 && primaryAudio) {
+      const ovStart = Math.max(snappedStart, primaryAudio.timeline_start);
+      const ovEnd = Math.min(snappedEnd, primaryAudio.timeline_start + primaryAudio.duration);
+      if (ovEnd > ovStart) {
+        const srcStart = Math.max(0, primaryAudio.source_in + (ovStart - primaryAudio.timeline_start));
+        const srcEnd = Math.min(
+          audioAsset.duration_sec,
+          primaryAudio.source_in + (ovEnd - primaryAudio.timeline_start)
+        );
+        const idx0 = Math.floor((srcStart / audioAsset.duration_sec) * energyCurve.length);
+        const idx1 = Math.min(
+          energyCurve.length,
+          Math.ceil((srcEnd / audioAsset.duration_sec) * energyCurve.length)
+        );
+        let maxE = 0;
+        let sumE = 0;
+        let n = 0;
+        for (let i = Math.max(0, idx0); i < idx1; i++) {
+          const e = energyCurve[i] ?? 0;
+          if (e > maxE) maxE = e;
+          sumE += e;
+          n++;
+        }
+        const avgE = n > 0 ? sumE / n : 0.4;
+        energyScore = clamp(Math.round((maxE * 0.6 + avgE * 0.4) * 28), 4, 26);
       }
-      const avgE = n > 0 ? sumE / n : 0.4;
-      energyScore = clamp(Math.round((maxE * 0.6 + avgE * 0.4) * 28), 4, 26);
     }
 
     // 3. Speech / hook strength score
@@ -1138,7 +1359,8 @@ export function forkHighlightBranch(
   project: Project,
   candidate: HighlightCandidate,
   vertical9x16 = true,
-  focalOverrides?: Record<string, FocalPoint>
+  focalOverrides?: Record<string, FocalPoint>,
+  sourceTimeline?: Timeline
 ): Project {
   const baseBranchName = `highlight-${Math.round(candidate.start_sec)}s${vertical9x16 ? "-9x16" : ""}`;
   let branchName = baseBranchName;
@@ -1150,7 +1372,8 @@ export function forkHighlightBranch(
   const branched = createTimelineBranch(
     project,
     branchName,
-    vertical9x16 ? { width: 1080, height: 1920 } : undefined
+    vertical9x16 ? { width: 1080, height: 1920 } : undefined,
+    sourceTimeline
   );
   const tl = branched.branches[branchName]!;
   const { start_sec: s, end_sec: e } = candidate;
@@ -1173,30 +1396,68 @@ export function forkHighlightBranch(
     });
   }
 
-  const trimmedV2 = tl.video_clips
-    .filter((x) => x.track !== 1 && x.timeline_start + x.duration > s && x.timeline_start < e)
-    .map((c) => ({
+  const trimmedV2: VideoClip[] = [];
+  for (const c of tl.video_clips.filter((x) => x.track !== 1)) {
+    const cEnd = c.timeline_start + c.duration;
+    if (cEnd <= s + 0.05 || c.timeline_start >= e - 0.05) continue;
+    const ovStart = Math.max(s, c.timeline_start);
+    const ovEnd = Math.min(e, cEnd);
+    const dur = round2(ovEnd - ovStart);
+    if (dur < 0.1) continue;
+    const asset = assetById(project.assets, c.asset_id);
+    const deltaIn = ovStart - c.timeline_start;
+    trimmedV2.push({
       ...c,
-      timeline_start: round2(Math.max(0, c.timeline_start - s)),
-      duration: round2(Math.min(e, c.timeline_start + c.duration) - Math.max(s, c.timeline_start)),
-    }));
+      timeline_start: round2(ovStart - s),
+      duration: dur,
+      source_in:
+        asset?.kind === "video"
+          ? round2(c.source_in + deltaIn * (c.speed || 1))
+          : c.source_in,
+    });
+  }
 
-  const trimmedOverlays = tl.overlays
-    .filter((o) => o.timeline_start + o.duration > s && o.timeline_start < e)
-    .map((o) => ({
+  const trimmedOverlays: OverlayClip[] = [];
+  for (const o of tl.overlays) {
+    const oEnd = o.timeline_start + o.duration;
+    if (oEnd <= s + 0.05 || o.timeline_start >= e - 0.05) continue;
+    const ovStart = Math.max(s, o.timeline_start);
+    const ovEnd = Math.min(e, oEnd);
+    const dur = round2(ovEnd - ovStart);
+    if (dur < 0.1) continue;
+    trimmedOverlays.push({
       ...o,
-      timeline_start: round2(Math.max(0, o.timeline_start - s)),
-      duration: round2(Math.min(e, o.timeline_start + o.duration) - Math.max(s, o.timeline_start)),
-    }));
+      timeline_start: round2(ovStart - s),
+      duration: dur,
+    });
+  }
 
-  const trimmedAudio = tl.audio_clips.map((a) => ({
-    ...a,
-    timeline_start: 0,
-    source_in: round2(a.source_in + s),
-    duration: round2(e - s),
-    fade_in: Math.min(0.6, a.fade_in),
-    fade_out: Math.min(1.2, a.fade_out),
-  }));
+  const trimmedAudio = tl.audio_clips
+    .map((a) => {
+      const aStart = a.timeline_start;
+      const aEnd = a.timeline_start + a.duration;
+      if (aEnd <= s + 0.05 || aStart >= e - 0.05) return null;
+      const ovStart = Math.max(s, aStart);
+      const ovEnd = Math.min(e, aEnd);
+      let dur = round2(ovEnd - ovStart);
+      if (dur < 0.1) return null;
+      const audioAsset = assetById(project.assets, a.asset_id);
+      let srcIn = round2(a.source_in + (ovStart - aStart));
+      if (audioAsset && audioAsset.duration_sec > 0) {
+        if (srcIn >= audioAsset.duration_sec - 0.05) return null;
+        srcIn = Math.max(0, Math.min(srcIn, audioAsset.duration_sec));
+        dur = round2(Math.min(dur, Math.max(0.1, audioAsset.duration_sec - srcIn)));
+      }
+      return {
+        ...a,
+        timeline_start: round2(ovStart - s),
+        source_in: srcIn,
+        duration: dur,
+        fade_in: Math.min(0.6, a.fade_in),
+        fade_out: Math.min(1.2, a.fade_out),
+      };
+    })
+    .filter((a): a is NonNullable<typeof a> => a !== null);
 
   let sliced = repackV1Timeline(
     {
@@ -1276,7 +1537,16 @@ export function polishPacingWithDropsAndJLCuts(
 ): { timeline: Timeline; dropsAligned: number; jCutsApplied: number } {
   const primaryAudio = tl.audio_clips.find((a) => a.track === 2) ?? tl.audio_clips[0];
   const audioAsset = primaryAudio ? assetById(assets, primaryAudio.asset_id) : undefined;
-  const drops = detectMusicDrops(audioAsset);
+  const rawDrops = detectMusicDrops(audioAsset);
+  const drops = primaryAudio
+    ? rawDrops
+        .map((d) => round2(primaryAudio.timeline_start + (d - primaryAudio.source_in)))
+        .filter(
+          (t) =>
+            t >= primaryAudio.timeline_start - 0.05 &&
+            t <= primaryAudio.timeline_start + primaryAudio.duration + 0.05
+        )
+    : [];
 
   const v1 = tl.video_clips
     .filter((c) => c.track === 1)
@@ -1291,8 +1561,14 @@ export function polishPacingWithDropsAndJLCuts(
     const start = round2(cursor);
     let dur = Math.max(0.6, clip.duration);
     let jCut = clip.j_cut_sec ?? 0;
+    const asset = assetById(assets, clip.asset_id);
+    const speed = Math.max(0.25, clip.speed || 1);
+    const maxDur =
+      asset?.kind === "video" && asset.duration_sec > 0.5 && !clip.freeze_frame
+        ? Math.max(0.6, (asset.duration_sec - clip.source_in) / speed)
+        : Infinity;
 
-    // 1. Align cut boundary to musical energy drop if within ±0.65s
+    // 1. Align cut boundary to musical energy drop if within ±0.65s (capped to asset EOF)
     if (idx + 1 < v1.length && drops.length > 0) {
       const desiredEnd = start + dur;
       let nearestDrop: number | null = null;
@@ -1306,23 +1582,23 @@ export function polishPacingWithDropsAndJLCuts(
       }
       if (nearestDrop !== null) {
         const candDur = nearestDrop - start;
-        if (candDur >= 1.1) {
-          dur = round2(candDur);
+        if (candDur >= 1.1 && candDur <= maxDur + 0.01) {
+          dur = round2(Math.min(candDur, maxDur));
           dropsAligned += 1;
         }
       }
     }
 
-    // 2. Add subtle 0.35s J-cut audio lead on dialogue video clips (after clip 0)
-    const asset = assetById(assets, clip.asset_id);
+    // 2. Add subtle J-cut audio lead on dialogue video clips ONLY when sufficient head handle exists
     if (
       idx > 0 &&
       asset?.kind === "video" &&
       asset.has_audio &&
       clip.volume > 0.1 &&
+      clip.source_in >= 0.15 * speed &&
       (asset.signals.speech_segments.length > 0 || Boolean(asset.signals.transcript))
     ) {
-      jCut = 0.35;
+      jCut = round2(Math.min(0.35, clip.source_in / speed));
       jCutsApplied += 1;
     }
 
@@ -1485,17 +1761,7 @@ export interface MeasuredVoiceoverCue {
 }
 
 function isSubtitleLikeOverlay(ov: OverlayClip): boolean {
-  if (ov.kind === "subtitle") return true;
-  if (ov.kind === "custom_canvas" && typeof ov.render_code === "string") {
-    const code = ov.render_code.trim();
-    return (
-      /fx\.subtitleBar\s*\(/.test(code) &&
-      !/fx\.(chapterCard|comparisonBars|processFlow|tacticalMap|mapRoute|dataChart|diagonalSplit|photoStack|kineticTitle|metricCallout)\s*\(/.test(
-        code
-      )
-    );
-  }
-  return false;
+  return isSubtitleOverlay(ov);
 }
 
 function hasInlineSubtitleBar(ov: OverlayClip): boolean {
@@ -1624,11 +1890,27 @@ export function syncTimelineAndSubtitlesToVoiceover(
   tl: Timeline,
   cues: MeasuredVoiceoverCue[],
   totalVoiceoverSec: number,
-  plannedStarts?: number[]
+  plannedStarts?: number[],
+  assets?: MediaAsset[]
 ): Timeline {
-  const validCues = cues.filter(
-    (c) => c && c.text.trim().length > 0 && Number.isFinite(c.start_sec) && Number.isFinite(c.end_sec) && c.end_sec > c.start_sec
-  );
+  const validCues: MeasuredVoiceoverCue[] = [];
+  const filteredPlannedStarts: number[] = [];
+  const hasPlanned = Array.isArray(plannedStarts) && plannedStarts.length > 0;
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (
+      c &&
+      c.text.trim().length > 0 &&
+      Number.isFinite(c.start_sec) &&
+      Number.isFinite(c.end_sec) &&
+      c.end_sec > c.start_sec
+    ) {
+      validCues.push(c);
+      if (hasPlanned && i < plannedStarts!.length) {
+        filteredPlannedStarts.push(plannedStarts![i]!);
+      }
+    }
+  }
   if (validCues.length === 0) return tl;
 
   // Compute pre-extension visual end strictly from V1 clips & non-subtitle overlays
@@ -1665,10 +1947,10 @@ export function syncTimelineAndSubtitlesToVoiceover(
   // Ensure V1 clips, closing scene overlays & A2 BGM cover the full spoken voiceover!
   const targetMinDur = round2(Math.max(totalVoiceoverSec + 0.35, oldVisualEnd));
 
-  // Build piecewise time-warp if Director's pre-TTS plannedStarts were supplied
+  // Build piecewise time-warp using lockstep-filtered plannedStarts & validCues
   const warp =
-    Array.isArray(plannedStarts) && plannedStarts.length > 0
-      ? buildVoiceoverTimeWarp(plannedStarts, validCues, oldVisualEnd, targetMinDur)
+    filteredPlannedStarts.length > 0
+      ? buildVoiceoverTimeWarp(filteredPlannedStarts, validCues, oldVisualEnd, targetMinDur)
       : null;
 
   let syncedNonSubOverlays: OverlayClip[];
@@ -1741,14 +2023,26 @@ export function syncTimelineAndSubtitlesToVoiceover(
     syncedOverlays = [...syncedNonSubOverlays, ...alignedSubs];
   }
 
-  // Warp V1 clips contiguously (preserving zero gaps) or extend last V1 clip to targetMinDur
+  const capVideoDur = (clip: VideoClip, desiredDur: number): number => {
+    const safeDesired = Math.max(0.5, desiredDur);
+    if (!assets || clip.is_adjustment_layer || clip.freeze_frame) return round2(safeDesired);
+    const asset = assetById(assets, clip.asset_id);
+    if (!asset || asset.kind !== "video" || asset.duration_sec <= 0.5) return round2(safeDesired);
+    const speed = Math.max(0.25, clip.speed || 1);
+    const maxDur = Math.max(0.5, (asset.duration_sec - clip.source_in) / speed);
+    return round2(Math.min(safeDesired, maxDur));
+  };
+
+  // Warp V1 & V2+ clips (respecting locked tracks & capping video durations to asset EOF)
   let nextVideoClips = tl.video_clips;
   const v1 = tl.video_clips
     .filter((c) => c.track === 1)
     .sort((a, b) => a.timeline_start - b.timeline_start);
-  if (v1.length > 0) {
-    if (warp) {
-      const warpedV1ById = new Map<string, { timeline_start: number; duration: number }>();
+  const v1Locked = Boolean(tl.track_states?.V1?.locked);
+
+  if (warp) {
+    const warpedV1ById = new Map<string, { timeline_start: number; duration: number }>();
+    if (v1.length > 0 && !v1Locked) {
       let cursor = 0;
       for (let i = 0; i < v1.length; i++) {
         const clip = v1[i]!;
@@ -1756,33 +2050,54 @@ export function syncTimelineAndSubtitlesToVoiceover(
         const targetEnd = isLast
           ? Math.max(warp(clip.timeline_start + clip.duration), targetMinDur)
           : Math.max(cursor + 0.5, warp(clip.timeline_start + clip.duration));
+        const dur = capVideoDur(clip, targetEnd - cursor);
         warpedV1ById.set(clip.id, {
           timeline_start: round2(cursor),
-          duration: round2(Math.max(0.5, targetEnd - cursor)),
+          duration: dur,
         });
-        cursor = targetEnd;
+        cursor = round2(cursor + dur);
       }
-      nextVideoClips = tl.video_clips.map((c) => {
+    }
+    nextVideoClips = tl.video_clips.map((c) => {
+      if (c.track === 1) {
         const wv = warpedV1ById.get(c.id);
         return wv ? { ...c, ...wv } : c;
-      });
-    } else {
-      const lastV1 = v1[v1.length - 1]!;
-      const v1End = lastV1.timeline_start + lastV1.duration;
-      if (v1End < targetMinDur - 0.05) {
-        const extra = round2(targetMinDur - v1End);
-        nextVideoClips = tl.video_clips.map((c) =>
-          c.id === lastV1.id ? { ...c, duration: round2(c.duration + extra) } : c
-        );
       }
+      if (tl.track_states?.[`V${c.track}`]?.locked) return c;
+      const newStart = warp(c.timeline_start);
+      const newEnd = warp(c.timeline_start + c.duration);
+      return {
+        ...c,
+        timeline_start: round2(newStart),
+        duration: capVideoDur(c, newEnd - newStart),
+      };
+    });
+  } else if (v1.length > 0 && !v1Locked) {
+    const lastV1 = v1[v1.length - 1]!;
+    const v1End = lastV1.timeline_start + lastV1.duration;
+    if (v1End < targetMinDur - 0.05) {
+      const extra = round2(targetMinDur - v1End);
+      nextVideoClips = tl.video_clips.map((c) =>
+        c.id === lastV1.id ? { ...c, duration: capVideoDur(c, c.duration + extra) } : c
+      );
     }
   }
 
   const nextAudioClips = tl.audio_clips.map((ac) => {
-    if (ac.track === 2 && ac.timeline_start + ac.duration < targetMinDur - 0.05) {
+    if (
+      ac.track === 2 &&
+      !tl.track_states?.A2?.locked &&
+      ac.timeline_start + ac.duration < targetMinDur - 0.05
+    ) {
+      let nextDur = Math.max(ac.duration, targetMinDur - ac.timeline_start);
+      const audioAsset = assets ? assetById(assets, ac.asset_id) : undefined;
+      if (audioAsset && audioAsset.duration_sec > 0.5) {
+        const maxAuDur = Math.max(0.5, audioAsset.duration_sec - ac.source_in);
+        nextDur = Math.min(nextDur, maxAuDur);
+      }
       return {
         ...ac,
-        duration: round2(Math.max(ac.duration, targetMinDur - ac.timeline_start)),
+        duration: round2(nextDur),
         duck_under_speech: true,
       };
     }

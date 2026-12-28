@@ -770,12 +770,14 @@ describe("Phase 1 — Multi-Step Tool-Calling Director Loop & BYO-AI Fallback", 
     const overview = buildCompactTimelineOverview(ctx.timeline, proj.assets) as Record<string, unknown>;
     expect(overview.track_states).toEqual({ A2: { muted: true, locked: false } });
 
-    // computeTimelineDiff + materializeDiff preserve markers AND track_states cleanly
+    // computeTimelineDiff + materializeDiff preserve markers AND track_states cleanly as granular style hunks
     const diff = computeTimelineDiff("diff-mk", "add marker & mute A2", baseTl, ctx.timeline);
-    const styleHunk = diff.hunks.find((h) => h.kind === "modify_style");
-    expect(styleHunk).toBeDefined();
-    expect(styleHunk?.after_style?.markers?.length).toBe(1);
-    expect(styleHunk?.after_style?.track_states?.A2?.muted).toBe(true);
+    const tracksHunk = diff.hunks.find((h) => h.kind === "modify_style" && h.target_id === "style:tracks");
+    const markersHunk = diff.hunks.find((h) => h.kind === "modify_style" && h.target_id === "style:markers");
+    expect(tracksHunk).toBeDefined();
+    expect(markersHunk).toBeDefined();
+    expect(markersHunk?.after_style?.markers?.length).toBe(1);
+    expect(tracksHunk?.after_style?.track_states?.A2?.muted).toBe(true);
 
     const materialized = materializeDiff(baseTl, diff, true);
     expect(materialized.markers[0]?.label).toBe("Act 2 Drop");

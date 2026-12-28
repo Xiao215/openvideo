@@ -13,6 +13,8 @@ export interface SessionMemory {
   updated_at: number;
   /** ID of the last AgentMessage already folded into this memory (exact watermark). */
   compacted_through_id: string | null;
+  /** Timestamp fallback watermark in case compacted_through_id is pruned/missing from messages. */
+  compacted_through_timestamp?: number | null;
   /** Total number of historical messages folded into memory across compactions. */
   compacted_count: number;
   /** Core video concept, target duration, aspect ratio, audience, language. */
@@ -38,6 +40,7 @@ export function createEmptySessionMemory(): SessionMemory {
     version: 1,
     updated_at: 0,
     compacted_through_id: null,
+    compacted_through_timestamp: null,
     compacted_count: 0,
     creative_goal: "",
     visual_style: [],
@@ -77,6 +80,10 @@ export function sanitizeSessionMemory(raw: unknown): SessionMemory {
     compacted_through_id:
       typeof r.compacted_through_id === "string" && r.compacted_through_id.trim()
         ? r.compacted_through_id.trim()
+        : null,
+    compacted_through_timestamp:
+      Number.isFinite(Number(r.compacted_through_timestamp)) && Number(r.compacted_through_timestamp) > 0
+        ? Number(r.compacted_through_timestamp)
         : null,
     compacted_count:
       Number.isFinite(Number(r.compacted_count)) && Number(r.compacted_count) >= 0
@@ -128,10 +135,15 @@ export function getUncompactedTurns(
 ): AgentMessage[] {
   const turns = getConversationTurns(messages);
   const watermark = memory?.compacted_through_id;
-  if (!watermark) return turns;
-  const idx = turns.findIndex((m) => m.id === watermark);
-  if (idx < 0) return turns;
-  return turns.slice(idx + 1);
+  if (watermark) {
+    const idx = turns.findIndex((m) => m.id === watermark);
+    if (idx >= 0) return turns.slice(idx + 1);
+  }
+  const tsWatermark = memory?.compacted_through_timestamp;
+  if (typeof tsWatermark === "number" && Number.isFinite(tsWatermark) && tsWatermark > 0) {
+    return turns.filter((m) => Number.isFinite(m.timestamp) && m.timestamp > tsWatermark);
+  }
+  return turns;
 }
 
 function serializeTurnForBudget(m: AgentMessage): string {
@@ -261,18 +273,39 @@ export function mergeSessionMemoryDeterministic(
     );
   }
 
+  const mergeDedupLatest = (prev: string[], incoming: string[], maxItems: number): string[] => {
+    const combined = [...prev, ...incoming];
+    const seen = new Set<string>();
+    const dedupedReversed: string[] = [];
+    for (let i = combined.length - 1; i >= 0; i--) {
+      const s = String(combined[i] ?? "")
+        .replace(/^[-•*]\s*/, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 160);
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      dedupedReversed.push(s);
+    }
+    return dedupedReversed.reverse().slice(-maxItems);
+  };
+
   const lastFolded = toFold[toFold.length - 1]!;
   return sanitizeSessionMemory({
     version: 1,
     updated_at: Date.now(),
     compacted_through_id: lastFolded.id,
+    compacted_through_timestamp:
+      Number.isFinite(lastFolded.timestamp) && lastFolded.timestamp > 0 ? lastFolded.timestamp : null,
     compacted_count: base.compacted_count + toFold.length,
     creative_goal: nextGoal,
-    visual_style: [...base.visual_style, ...newStyle].slice(-7),
-    audio_and_pacing: [...base.audio_and_pacing, ...newAudio].slice(-6),
-    key_decisions: [...base.key_decisions, ...newDecisions].slice(-8),
-    user_corrections: [...base.user_corrections, ...newCorrections].slice(-8),
-    open_threads: newOpen.length > 0 ? newOpen.slice(-5) : base.open_threads,
+    visual_style: mergeDedupLatest(base.visual_style, newStyle, 7),
+    audio_and_pacing: mergeDedupLatest(base.audio_and_pacing, newAudio, 6),
+    key_decisions: mergeDedupLatest(base.key_decisions, newDecisions, 8),
+    user_corrections: mergeDedupLatest(base.user_corrections, newCorrections, 8),
+    open_threads: newOpen.length > 0 ? mergeDedupLatest([], newOpen, 5) : base.open_threads,
   });
 }
 
@@ -288,18 +321,37 @@ export async function compactSessionMemory(
   timeline?: Timeline | null,
   signal?: AbortSignal
 ): Promise<SessionMemory> {
-  if (toFold.length === 0) return sanitizeSessionMemory(existing);
+  const base = sanitizeSessionMemory(existing);
+  if (toFold.length === 0) return base;
 
-  const transcript = toFold
-    .map((m, i) => {
-      const full = serializeTurnForBudget(m);
-      const bounded =
-        full.length <= 2400
-          ? full
-          : `${full.slice(0, 1100)}\n…[middle truncated]…\n${full.slice(-1300)}`;
-      return `[${i + 1}] ${m.role.toUpperCase()}: ${bounded}`;
-    })
-    .join("\n\n");
+  const MAX_TRANSCRIPT_CHARS = 28_000;
+  const perMsgCap = Math.max(
+    320,
+    Math.min(2400, Math.floor(MAX_TRANSCRIPT_CHARS / Math.max(1, toFold.length)))
+  );
+  const transcriptParts: string[] = [];
+  let usedChars = 0;
+  for (let i = 0; i < toFold.length; i++) {
+    const m = toFold[i]!;
+    const full = serializeTurnForBudget(m);
+    const halfHead = Math.floor(perMsgCap * 0.45);
+    const halfTail = Math.max(80, perMsgCap - halfHead);
+    const bounded =
+      full.length <= perMsgCap
+        ? full
+        : `${full.slice(0, halfHead)}\n…[middle truncated]…\n${full.slice(-halfTail)}`;
+    const entry = `[${i + 1}] ${m.role.toUpperCase()}: ${bounded}`;
+    if (usedChars + entry.length > MAX_TRANSCRIPT_CHARS) {
+      const remaining = MAX_TRANSCRIPT_CHARS - usedChars;
+      if (remaining > 120) {
+        transcriptParts.push(`${entry.slice(0, remaining - 30)}\n…[transcript budget reached]…`);
+      }
+      break;
+    }
+    transcriptParts.push(entry);
+    usedChars += entry.length + 2;
+  }
+  const transcript = transcriptParts.join("\n\n");
 
   const tlLine = timeline
     ? `${timeline.width}×${timeline.height} @ ${timeline.fps}fps, ${timelineDuration(timeline).toFixed(1)}s, ${timeline.video_clips.length} video clips, ${timeline.overlays.length} overlays, ${timeline.audio_clips.length} audio clips, look=${timeline.color_look || "natural"}`
@@ -312,12 +364,12 @@ CURRENT TIMELINE SNAPSHOT: ${tlLine}
 
 EXISTING SESSION MEMORY (JSON):
 ${JSON.stringify({
-  creative_goal: existing.creative_goal,
-  visual_style: existing.visual_style,
-  audio_and_pacing: existing.audio_and_pacing,
-  key_decisions: existing.key_decisions,
-  user_corrections: existing.user_corrections,
-  open_threads: existing.open_threads,
+  creative_goal: base.creative_goal,
+  visual_style: base.visual_style,
+  audio_and_pacing: base.audio_and_pacing,
+  key_decisions: base.key_decisions,
+  user_corrections: base.user_corrections,
+  open_threads: base.open_threads,
 })}
 
 CONVERSATION TURNS TO FOLD (${toFold.length} messages):
@@ -334,28 +386,34 @@ RULES (STRICT):
   try {
     const compactCfg: OpenAiConfig = {
       ...cfg,
-      model: cfg.visionModel || cfg.model,
+      model: cfg.model,
     };
     const raw = await chatCompletionJson<Partial<SessionMemory>>(
       compactCfg,
       [{ role: "user", content: prompt }],
       { maxTokens: 1200, signal }
     );
+    const pickNonEmptyList = (incoming: unknown, fallback: string[], maxItems: number): string[] => {
+      const cleaned = cleanBulletList(incoming, maxItems);
+      return cleaned.length > 0 ? cleaned : fallback;
+    };
     const lastFolded = toFold[toFold.length - 1]!;
     return sanitizeSessionMemory({
       version: 1,
       updated_at: Date.now(),
       compacted_through_id: lastFolded.id,
-      compacted_count: existing.compacted_count + toFold.length,
-      creative_goal: raw.creative_goal || existing.creative_goal,
-      visual_style: raw.visual_style ?? existing.visual_style,
-      audio_and_pacing: raw.audio_and_pacing ?? existing.audio_and_pacing,
-      key_decisions: raw.key_decisions ?? existing.key_decisions,
-      user_corrections: raw.user_corrections ?? existing.user_corrections,
+      compacted_through_timestamp:
+        Number.isFinite(lastFolded.timestamp) && lastFolded.timestamp > 0 ? lastFolded.timestamp : null,
+      compacted_count: base.compacted_count + toFold.length,
+      creative_goal: (typeof raw.creative_goal === "string" && raw.creative_goal.trim()) || base.creative_goal,
+      visual_style: pickNonEmptyList(raw.visual_style, base.visual_style, 7),
+      audio_and_pacing: pickNonEmptyList(raw.audio_and_pacing, base.audio_and_pacing, 6),
+      key_decisions: pickNonEmptyList(raw.key_decisions, base.key_decisions, 8),
+      user_corrections: pickNonEmptyList(raw.user_corrections, base.user_corrections, 8),
       open_threads: raw.open_threads ?? [],
     });
   } catch {
-    return mergeSessionMemoryDeterministic(existing, toFold, project, timeline);
+    return mergeSessionMemoryDeterministic(base, toFold, project, timeline);
   }
 }
 
