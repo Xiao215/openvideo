@@ -8,6 +8,8 @@ import {
   Play,
   SkipBack,
   SkipForward,
+  Sparkles,
+  Upload,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -88,6 +90,7 @@ interface PreviewCanvasProps {
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
   onDropAssetOnStage?: (assetId: string) => void;
   onQuickPrompt?: (prompt: string) => void;
+  onImportMedia?: () => void;
   duckMultiplier?: number;
 }
 
@@ -174,6 +177,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onQuickUploadFiles,
     onDropAssetOnStage,
     onQuickPrompt,
+    onImportMedia,
     duckMultiplier = 0.26,
   },
   ref
@@ -288,9 +292,22 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     ((canvas: HTMLCanvasElement, tl: Timeline, atTime: number, captureMode: boolean) => void) | null
   >(null);
 
-  const totalDur = useMemo(
-    () => (timeline ? Math.max(timelineDuration(timeline), 0.1) : 0),
+  const trueDur = useMemo(
+    () => (timeline ? Math.max(0, timelineDuration(timeline)) : 0),
     [timeline]
+  );
+  const totalDur = useMemo(
+    () => (timeline ? Math.max(trueDur, 0.1) : 0),
+    [timeline, trueDur]
+  );
+  const hasUsableMedia = useMemo(
+    () =>
+      assets.some(
+        (a) =>
+          (a.kind === "video" || a.kind === "photo" || a.kind === "audio") &&
+          !a.signals?.culled
+      ),
+    [assets]
   );
   const resolvedAudioLanes = useMemo(
     () => resolveAudioTrackLanes(timeline?.audio_clips ?? [], assets),
@@ -2607,7 +2624,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       onTimeChange(prev ? prev.timeline_start : 0);
     } else {
       const next = v1.find((c) => c.timeline_start > currentTime + 0.15);
-      onTimeChange(next ? next.timeline_start : totalDur);
+      onTimeChange(next ? next.timeline_start : trueDur);
     }
   };
 
@@ -2846,21 +2863,39 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 <div className="stage-empty-sub">
                   Drop media here or describe a cut
                 </div>
-                {onQuickPrompt && assets.length > 0 && (
-                  <div className="stage-starter-prompts">
+                <div className="stage-starter-prompts">
+                  {onQuickPrompt && hasUsableMedia ? (
                     <button
                       type="button"
-                      className="quick-chip"
+                      className="btn btn-sm stage-empty-cta"
+                      data-testid="stage-auto-assemble-btn"
                       onClick={() =>
                         onQuickPrompt(
                           "Assemble a 20s highlight cut from my media with beat-synced cuts and a clean opening title."
                         )
                       }
                     >
-                      Auto-Assemble Highlight Cut
+                      <Sparkles size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>Auto-Assemble Highlight Cut</span>
                     </button>
-                  </div>
-                )}
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm stage-empty-cta"
+                      data-testid="stage-import-media-btn"
+                      onClick={() => {
+                        if (onImportMedia) {
+                          onImportMedia();
+                        } else {
+                          window.dispatchEvent(new CustomEvent("cutgraph:import-media"));
+                        }
+                      }}
+                    >
+                      <Upload size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>Import Media</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -2889,7 +2924,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         </div>
       </div>
 
-      {fullPage && totalDur > 0 && (
+      {fullPage && trueDur > 0 && (
         <div
           className="fullpage-scrub-wrap"
           data-testid="fullpage-scrub-bar"
@@ -3112,8 +3147,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             })()}
           </div>
           <div className="transport-time-group">
-            <div className="timecode">
-              {formatTc(currentTime)} / {formatTc(totalDur)}
+            <div className="timecode" data-testid="transport-timecode">
+              {formatTc(currentTime)} / {formatTc(trueDur)}
             </div>
             <button
               type="button"

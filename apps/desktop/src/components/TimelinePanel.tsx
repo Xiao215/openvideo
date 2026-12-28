@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
+  EyeOff,
   FileText,
   FlipHorizontal,
   Layers,
@@ -28,6 +30,7 @@ import {
   Square,
   Type,
   Unlink,
+  Unlock,
   Volume2,
   VolumeX,
   X,
@@ -75,6 +78,10 @@ import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 import { TranscriptView } from "./TranscriptView";
+import {
+  readStorageWithLegacyFallback,
+  writeStorageKey,
+} from "../utils/settingsStorage";
 
 function fxCategoryIcon(category: FxCategory) {
   switch (category) {
@@ -261,14 +268,10 @@ export function TimelinePanel({
   const MIN_PX_PER_SEC = 4;
   const MAX_PX_PER_SEC = 160;
   const [pxPerSec, setPxPerSec] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem("cutgraph.pxPerSec"));
-      return Number.isFinite(saved) && saved >= MIN_PX_PER_SEC && saved <= MAX_PX_PER_SEC
-        ? saved
-        : 34;
-    } catch {
-      return 34;
-    }
+    const saved = Number(readStorageWithLegacyFallback("pxPerSec"));
+    return Number.isFinite(saved) && saved >= MIN_PX_PER_SEC && saved <= MAX_PX_PER_SEC
+      ? saved
+      : 34;
   });
   const pxPerSecRef = useRef(pxPerSec);
   pxPerSecRef.current = pxPerSec;
@@ -326,11 +329,7 @@ export function TimelinePanel({
     [currentTime]
   );
   useEffect(() => {
-    try {
-      localStorage.setItem("cutgraph.pxPerSec", String(pxPerSec));
-    } catch {
-      // ignore storage errors
-    }
+    writeStorageKey("pxPerSec", String(pxPerSec));
   }, [pxPerSec]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   useEffect(() => {
@@ -494,12 +493,8 @@ export function TimelinePanel({
     return () => ro.disconnect();
   }, []);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem("cutgraph.snapEnabled");
-      return saved === null ? defaultSnapEnabled : saved !== "0";
-    } catch {
-      return defaultSnapEnabled;
-    }
+    const saved = readStorageWithLegacyFallback("snapEnabled");
+    return saved === null ? defaultSnapEnabled : saved !== "0";
   });
   const prevDefaultSnapRef = useRef(defaultSnapEnabled);
   useEffect(() => {
@@ -509,11 +504,7 @@ export function TimelinePanel({
     }
   }, [defaultSnapEnabled]);
   useEffect(() => {
-    try {
-      localStorage.setItem("cutgraph.snapEnabled", snapEnabled ? "1" : "0");
-    } catch {
-      // ignore storage errors
-    }
+    writeStorageKey("snapEnabled", snapEnabled ? "1" : "0");
   }, [snapEnabled]);
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null);
   const [ctxMenu, setCtxMenu] = useState<
@@ -1226,7 +1217,7 @@ export function TimelinePanel({
     if (!isTrackLocked(trackKey)) return false;
     window.dispatchEvent(
       new CustomEvent("cutgraph:toast", {
-        detail: `Track ${trackKey} is locked — right-click ${trackKey} header to unlock`,
+        detail: `Track ${trackKey} is locked — click lock icon or right-click ${trackKey} header to unlock`,
       })
     );
     return true;
@@ -1247,11 +1238,118 @@ export function TimelinePanel({
     onToggleTrackLock(trackKey);
   };
 
-  const trackHeaderTooltip = (label: string, muted: boolean, locked: boolean): string => {
+  const trackHeaderTooltip = (
+    label: string,
+    muted: boolean,
+    locked: boolean,
+    kind: "video" | "audio" = "audio"
+  ): string => {
     const parts: string[] = [];
-    if (onToggleTrackMute) parts.push(`Click to ${muted ? "unmute" : "mute"} ${label}`);
+    if (onToggleTrackMute) {
+      const action = kind === "video" ? (muted ? "show" : "hide") : muted ? "unmute" : "mute";
+      parts.push(`Click to ${action} ${label}`);
+    }
     if (onToggleTrackLock) parts.push(`Right-click to ${locked ? "unlock" : "lock"}`);
     return parts.length > 0 ? parts.join(" · ") : label;
+  };
+
+  const renderTrackHeader = (opts: {
+    trackKey: string;
+    label: string;
+    tooltipName: string;
+    kind: "video" | "audio";
+    accentClass: string;
+    color?: string;
+    icon?: "mic" | "music";
+    muted: boolean;
+    locked: boolean;
+  }) => {
+    const { trackKey, label, tooltipName, kind, accentClass, color, icon, muted, locked } = opts;
+    const toggleAriaLabel = kind === "video" ? `Hide ${trackKey}` : `Mute ${trackKey}`;
+    const toggleTitle =
+      kind === "video"
+        ? muted
+          ? `Show ${tooltipName} (currently hidden)`
+          : `Hide ${tooltipName}`
+        : muted
+        ? `Unmute ${tooltipName} (currently muted)`
+        : `Mute ${tooltipName}`;
+    const lockTitle = locked
+      ? `Unlock ${tooltipName} (currently locked)`
+      : `Lock ${tooltipName}`;
+    return (
+      <div
+        className={`track-label has-track-controls ${accentClass}${muted ? " track-muted" : ""}${locked ? " track-locked" : ""}`}
+        style={{
+          color,
+          cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined,
+        }}
+        title={trackHeaderTooltip(tooltipName, muted, locked, kind)}
+        data-testid={`track-header-${trackKey}`}
+        onClick={(e) => handleTrackHeaderClick(trackKey, e)}
+        onContextMenu={(e) => handleTrackHeaderContextMenu(trackKey, e)}
+      >
+        <span className="track-label-title">
+          <span className="track-label-code">{label}</span>
+          {icon === "mic" && (
+            <Mic size={9} strokeWidth={2.2} className="track-kind-icon" aria-hidden="true" />
+          )}
+          {icon === "music" && (
+            <Music size={9} strokeWidth={2.2} className="track-kind-icon" aria-hidden="true" />
+          )}
+        </span>
+        {(onToggleTrackMute || onToggleTrackLock) && (
+          <span className="track-header-controls">
+            {onToggleTrackMute && (
+              <button
+                type="button"
+                className={`track-ctrl-btn${muted ? " is-active is-muted" : ""}`}
+                aria-label={toggleAriaLabel}
+                aria-pressed={muted}
+                title={toggleTitle}
+                data-testid={`track-mute-${trackKey}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleTrackMute(trackKey);
+                }}
+              >
+                {kind === "video" ? (
+                  muted ? (
+                    <EyeOff size={10} strokeWidth={2.2} aria-hidden="true" />
+                  ) : (
+                    <Eye size={10} strokeWidth={2.2} aria-hidden="true" />
+                  )
+                ) : muted ? (
+                  <VolumeX size={10} strokeWidth={2.2} aria-hidden="true" />
+                ) : (
+                  <Volume2 size={10} strokeWidth={2.2} aria-hidden="true" />
+                )}
+              </button>
+            )}
+            {onToggleTrackLock && (
+              <button
+                type="button"
+                className={`track-ctrl-btn${locked ? " is-active is-locked" : ""}`}
+                aria-label={`Lock ${trackKey}`}
+                aria-pressed={locked}
+                title={lockTitle}
+                data-testid={`track-lock-${trackKey}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleTrackLock(trackKey);
+                }}
+              >
+                {locked ? (
+                  <Lock size={10} strokeWidth={2.3} aria-hidden="true" />
+                ) : (
+                  <Unlock size={10} strokeWidth={2.1} aria-hidden="true" />
+                )}
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+    );
   };
 
   const primaryAudio = useMemo(
@@ -3440,29 +3538,15 @@ export function TimelinePanel({
               const isLocked = Boolean(timeline?.track_states?.[tKey]?.locked);
               return (
                 <div className="track-row" key={tKey} style={{ height: 28, opacity: isMuted ? 0.45 : 1 }}>
-                  <div
-                    className={`track-label track-accent-v2${isMuted ? " track-muted" : ""}${isLocked ? " track-locked" : ""}`}
-                    style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                    title={trackHeaderTooltip(tKey, isMuted, isLocked)}
-                    onClick={(e) => handleTrackHeaderClick(tKey, e)}
-                    onContextMenu={(e) => handleTrackHeaderContextMenu(tKey, e)}
-                  >
-                    <span>{tKey}{isMuted ? " ×" : ""}</span>
-                    {isLocked && (
-                      <button
-                        type="button"
-                        className="track-lock-icon-btn"
-                        title={`Track ${tKey} is locked — click to unlock`}
-                        aria-label={`Unlock ${tKey}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleTrackLock?.(tKey);
-                        }}
-                      >
-                        <Lock size={10} strokeWidth={2.3} />
-                      </button>
-                    )}
-                  </div>
+                  {renderTrackHeader({
+                    trackKey: tKey,
+                    label: tKey,
+                    tooltipName: tKey,
+                    kind: "video",
+                    accentClass: "track-accent-v2",
+                    muted: isMuted,
+                    locked: isLocked,
+                  })}
                   <div
                     className="track-lane"
                     style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -3608,29 +3692,15 @@ export function TimelinePanel({
               const v2Locked = Boolean(timeline?.track_states?.V2?.locked);
               return (
             <div className="track-row" style={{ height: v2.length > 0 ? 34 : 22, opacity: v2Muted ? 0.45 : 1 }}>
-              <div
-                className={`track-label track-accent-v2${v2Muted ? " track-muted" : ""}${v2Locked ? " track-locked" : ""}`}
-                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                title={trackHeaderTooltip("V2", v2Muted, v2Locked)}
-                onClick={(e) => handleTrackHeaderClick("V2", e)}
-                onContextMenu={(e) => handleTrackHeaderContextMenu("V2", e)}
-              >
-                <span>V2{v2Muted ? " ×" : ""}</span>
-                {v2Locked && (
-                  <button
-                    type="button"
-                    className="track-lock-icon-btn"
-                    title="Track V2 is locked — click to unlock"
-                    aria-label="Unlock V2"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleTrackLock?.("V2");
-                    }}
-                  >
-                    <Lock size={10} strokeWidth={2.3} />
-                  </button>
-                )}
-              </div>
+              {renderTrackHeader({
+                trackKey: "V2",
+                label: "V2",
+                tooltipName: "V2",
+                kind: "video",
+                accentClass: "track-accent-v2",
+                muted: v2Muted,
+                locked: v2Locked,
+              })}
               <div
                 className={`track-lane ${binDropTarget?.track === "v2" ? "drop-target-active" : ""}`}
                 style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -3853,29 +3923,15 @@ export function TimelinePanel({
               const v1Locked = Boolean(timeline?.track_states?.V1?.locked);
               return (
             <div className="track-row" style={{ height: 52, opacity: v1Muted ? 0.45 : 1 }}>
-              <div
-                className={`track-label track-accent-v1${v1Muted ? " track-muted" : ""}${v1Locked ? " track-locked" : ""}`}
-                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                title={trackHeaderTooltip("V1", v1Muted, v1Locked)}
-                onClick={(e) => handleTrackHeaderClick("V1", e)}
-                onContextMenu={(e) => handleTrackHeaderContextMenu("V1", e)}
-              >
-                <span>V1{v1Muted ? " ×" : ""}</span>
-                {v1Locked && (
-                  <button
-                    type="button"
-                    className="track-lock-icon-btn"
-                    title="Track V1 is locked — click to unlock"
-                    aria-label="Unlock V1"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleTrackLock?.("V1");
-                    }}
-                  >
-                    <Lock size={10} strokeWidth={2.3} />
-                  </button>
-                )}
-              </div>
+              {renderTrackHeader({
+                trackKey: "V1",
+                label: "V1",
+                tooltipName: "V1",
+                kind: "video",
+                accentClass: "track-accent-v1",
+                muted: v1Muted,
+                locked: v1Locked,
+              })}
               <div
                 ref={v1LaneRef}
                 className={`track-lane v1-filmstrip-lane ${binDropTarget?.track === "v1" ? "drop-target-active" : ""}`}
@@ -4475,29 +4531,17 @@ export function TimelinePanel({
               const a1Locked = Boolean(timeline?.track_states?.A1?.locked);
               return (
               <div className="track-row" style={{ height: 34, opacity: a1Muted ? 0.45 : 1 }}>
-                <div
-                  className={`track-label track-accent-a1${a1Muted ? " track-muted" : ""}${a1Locked ? " track-locked" : ""}`}
-                  style={{ color: "#38bdf8", cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                  title={trackHeaderTooltip("A1 VO", a1Muted, a1Locked)}
-                  onClick={(e) => handleTrackHeaderClick("A1", e)}
-                  onContextMenu={(e) => handleTrackHeaderContextMenu("A1", e)}
-                >
-                  <span>A1 VO{a1Muted ? " ×" : ""}</span>
-                  {a1Locked && (
-                    <button
-                      type="button"
-                      className="track-lock-icon-btn"
-                      title="Track A1 is locked — click to unlock"
-                      aria-label="Unlock A1"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleTrackLock?.("A1");
-                      }}
-                    >
-                      <Lock size={10} strokeWidth={2.3} />
-                    </button>
-                  )}
-                </div>
+                {renderTrackHeader({
+                  trackKey: "A1",
+                  label: "A1",
+                  tooltipName: "A1 VO",
+                  kind: "audio",
+                  accentClass: "track-accent-a1",
+                  color: "#38bdf8",
+                  icon: "mic",
+                  muted: a1Muted,
+                  locked: a1Locked,
+                })}
                 <div
                   className="track-lane"
                   style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -4654,33 +4698,16 @@ export function TimelinePanel({
               const a2Locked = Boolean(timeline?.track_states?.A2?.locked);
               return (
             <div className="track-row" style={{ height: 40, opacity: a2Muted ? 0.45 : 1 }}>
-              <div
-                className={`track-label track-accent-a2${a2Muted ? " track-muted" : ""}${a2Locked ? " track-locked" : ""}`}
-                style={{ cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                title={trackHeaderTooltip("A2 Music", a2Muted, a2Locked)}
-                onClick={(e) => handleTrackHeaderClick("A2", e)}
-                onContextMenu={(e) => handleTrackHeaderContextMenu("A2", e)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                  A2
-                  <Music size={10} strokeWidth={2.2} aria-hidden="true" />
-                  {a2Muted ? " ×" : ""}
-                </span>
-                {a2Locked && (
-                  <button
-                    type="button"
-                    className="track-lock-icon-btn"
-                    title="Track A2 is locked — click to unlock"
-                    aria-label="Unlock A2"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleTrackLock?.("A2");
-                    }}
-                  >
-                    <Lock size={10} strokeWidth={2.3} />
-                  </button>
-                )}
-              </div>
+              {renderTrackHeader({
+                trackKey: "A2",
+                label: "A2",
+                tooltipName: "A2 Music",
+                kind: "audio",
+                accentClass: "track-accent-a2",
+                icon: "music",
+                muted: a2Muted,
+                locked: a2Locked,
+              })}
               <div
                 className={`track-lane ${binDropTarget?.track === "a2" ? "drop-target-active drop-target-audio" : ""}`}
                 style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}
@@ -5108,29 +5135,16 @@ export function TimelinePanel({
               const aLocked = Boolean(timeline?.track_states?.[tKey]?.locked);
               return (
               <div key={`a-track-${aTrack}`} className="track-row" style={{ height: 42, opacity: aMuted ? 0.45 : 1 }}>
-                <div
-                  className={`track-label track-accent-a2${aMuted ? " track-muted" : ""}${aLocked ? " track-locked" : ""}`}
-                  style={{ color: "#34d399", cursor: onToggleTrackMute || onToggleTrackLock ? "pointer" : undefined }}
-                  title={trackHeaderTooltip(tKey, aMuted, aLocked)}
-                  onClick={(e) => handleTrackHeaderClick(tKey, e)}
-                  onContextMenu={(e) => handleTrackHeaderContextMenu(tKey, e)}
-                >
-                  <span>{tKey}{aMuted ? " ×" : ""}</span>
-                  {aLocked && (
-                    <button
-                      type="button"
-                      className="track-lock-icon-btn"
-                      title={`Track ${tKey} is locked — click to unlock`}
-                      aria-label={`Unlock ${tKey}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleTrackLock?.(tKey);
-                      }}
-                    >
-                      <Lock size={10} strokeWidth={2.3} />
-                    </button>
-                  )}
-                </div>
+                {renderTrackHeader({
+                  trackKey: tKey,
+                  label: tKey,
+                  tooltipName: tKey,
+                  kind: "audio",
+                  accentClass: "track-accent-a2",
+                  color: "#34d399",
+                  muted: aMuted,
+                  locked: aLocked,
+                })}
                 <div
                   className="track-lane"
                   style={{ minWidth: laneWidth, cursor: "ew-resize", ...trackGridStyle }}

@@ -170,7 +170,10 @@ import {
 import { stampPinsOnImageDataUrl } from "./utils/pinStamp";
 import {
   loadInitialSettingsFromStorage,
+  readStorageWithLegacyFallback,
+  removeStorageKey,
   syncSettingsToLocalStorage,
+  writeStorageKey,
 } from "./utils/settingsStorage";
 
 const EMPTY_ASSETS: MediaAsset[] = [];
@@ -198,11 +201,7 @@ export default function App() {
   const [galleryLoading, setGalleryLoading] = useState(true);
   const [openingProjectDir, setOpeningProjectDir] = useState<string | null>(null);
   const [lastActiveProjectDir, setLastActiveProjectDir] = useState<string>(() => {
-    try {
-      return localStorage.getItem("cutgraph.lastProjectDir") || "";
-    } catch {
-      return "";
-    }
+    return readStorageWithLegacyFallback("lastProjectDir") || "";
   });
   const projectHistory = useProjectHistory(project?.project_dir);
   const clipAttrs = useClipAttributes();
@@ -550,23 +549,15 @@ export default function App() {
     typeof window !== "undefined" ? window.innerWidth : 1440
   );
   const [timelineHeight, setTimelineHeight] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem("cutgraph.timelineHeight"));
-      if (Number.isFinite(saved) && saved >= 190 && saved <= 440) {
-        return saved === 266 || saved === 298 ? 328 : saved;
-      }
-      return 328;
-    } catch {
-      return 328;
+    const saved = Number(readStorageWithLegacyFallback("timelineHeight"));
+    if (Number.isFinite(saved) && saved >= 190 && saved <= 440) {
+      return saved === 266 || saved === 298 ? 328 : saved;
     }
+    return 328;
   });
 
   useEffect(() => {
-    try {
-      localStorage.setItem("cutgraph.timelineHeight", String(timelineHeight));
-    } catch {
-      // ignore
-    }
+    writeStorageKey("timelineHeight", String(timelineHeight));
   }, [timelineHeight]);
 
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
@@ -818,13 +809,7 @@ export default function App() {
         const requestedProject = params.get("project");
         const openEditorDirect = params.get("view") === "editor" || Boolean(requestedProject);
         if (openEditorDirect) {
-          const lastDir = (() => {
-            try {
-              return localStorage.getItem("cutgraph.lastProjectDir") || "";
-            } catch {
-              return "";
-            }
-          })();
+          const lastDir = readStorageWithLegacyFallback("lastProjectDir") || "";
           const listedDirs = new Set((h.projects ?? []).map((p) => p.projectDir));
           const initialDir =
             (requestedProject && listedDirs.has(requestedProject) ? requestedProject : null) ??
@@ -1610,11 +1595,7 @@ export default function App() {
       projectRef.current = proj;
       setProject(proj);
       setLastActiveProjectDir(proj.project_dir);
-      try {
-        localStorage.setItem("cutgraph.lastProjectDir", proj.project_dir);
-      } catch {
-        // ignore
-      }
+      writeStorageKey("lastProjectDir", proj.project_dir);
       setStudioView("editor");
       setAvailableProjects((prev) => [
         {
@@ -1664,11 +1645,7 @@ export default function App() {
       projectRef.current = proj;
       setProject(proj);
       setLastActiveProjectDir(proj.project_dir);
-      try {
-        localStorage.setItem("cutgraph.lastProjectDir", proj.project_dir);
-      } catch {
-        // ignore
-      }
+      writeStorageKey("lastProjectDir", proj.project_dir);
       setStudioView("editor");
       refreshAvailableProjects();
       const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
@@ -4401,11 +4378,7 @@ export default function App() {
       projectRef.current = normalized;
       setProject(normalized);
       setLastActiveProjectDir(dir);
-      try {
-        localStorage.setItem("cutgraph.lastProjectDir", dir);
-      } catch {
-        // ignore
-      }
+      writeStorageKey("lastProjectDir", dir);
       setIsPlaying(false);
       setCurrentTime(0);
       setStudioView("editor");
@@ -4469,11 +4442,7 @@ export default function App() {
       }
       if (lastActiveProjectDir === dir) {
         setLastActiveProjectDir("");
-        try {
-          localStorage.removeItem("cutgraph.lastProjectDir");
-        } catch {
-          // ignore
-        }
+        removeStorageKey("lastProjectDir");
       }
       refreshAvailableProjects();
       flashToast("Project deleted");
@@ -5231,6 +5200,13 @@ export default function App() {
       onQuickPrompt={(p) => {
         selectMediumRightTab("agent");
         setComposerDraft({ id: Date.now(), text: p });
+      }}
+      onImportMedia={() => {
+        if (layoutMode === "medium") selectMediumRightTab("media");
+        else if (layoutMode === "compact") selectCompactTab("media");
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent("cutgraph:import-media"));
+        });
       }}
       duckMultiplier={duckingMultiplierForStrength(effectiveSettings.audio.duckingStrength)}
     />

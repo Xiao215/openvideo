@@ -2007,6 +2007,102 @@ input[type="range"]::-webkit-slider-thumb:hover {
   color: var(--text-1);
 }
 
+.track-label.has-track-controls {
+  padding: 0 3px 0 6px;
+  justify-content: space-between;
+  gap: 2px;
+  overflow: hidden;
+}
+
+.track-label-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 9.5px;
+  letter-spacing: 0.01em;
+}
+
+.track-label-code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-kind-icon {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.track-header-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.track-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  line-height: 1;
+  opacity: 0.24;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.track-label:hover .track-ctrl-btn,
+.track-label:focus-within .track-ctrl-btn {
+  opacity: 0.85;
+}
+
+.track-ctrl-btn:hover,
+.track-ctrl-btn:focus-visible {
+  opacity: 1 !important;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-1);
+}
+
+.track-ctrl-btn:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.track-ctrl-btn.is-active,
+.track-label:hover .track-ctrl-btn.is-active,
+.track-label:focus-within .track-ctrl-btn.is-active {
+  opacity: 1;
+}
+
+.track-ctrl-btn.is-muted {
+  color: var(--red);
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.track-ctrl-btn.is-muted:hover {
+  background: rgba(248, 113, 113, 0.24);
+  color: #fca5a5;
+}
+
+.track-ctrl-btn.is-locked {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.15);
+}
+
+.track-ctrl-btn.is-locked:hover {
+  background: rgba(251, 191, 36, 0.25);
+  color: #fde68a;
+}
+
 .track-label.track-muted {
   color: var(--red) !important;
   opacity: 0.92;
@@ -2014,25 +2110,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .track-label.track-locked {
   background: rgba(251, 191, 36, 0.08);
-  gap: 5px;
-}
-
-.track-lock-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: rgba(251, 191, 36, 0.85);
-  cursor: pointer;
-  line-height: 1;
-}
-
-.track-lock-icon-btn:hover {
-  background: rgba(251, 191, 36, 0.16);
-  color: #fbbf24;
 }
 
 .track-collapse-btn {
@@ -4771,6 +4848,30 @@ input[type="range"]::-webkit-slider-thumb:hover {
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
+}
+
+.stage-empty-cta {
+  border-radius: 999px;
+  padding: 5px 12px;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+
+.stage-empty-cta:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.stage-empty-cta:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .shortcut-toast {

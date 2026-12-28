@@ -7,10 +7,94 @@ import {
 } from "@video-editor/shared";
 import { APP_VERSION, defaultUpdateChannelForVersion } from "./appUpdater";
 
-export function loadInitialSettingsFromStorage(): AppSettings {
-  const defaultChannel = defaultUpdateChannelForVersion(APP_VERSION);
+export const STORAGE_KEYS = {
+  lastProjectDir: { current: "openvideo.lastProjectDir", legacy: "cutgraph.lastProjectDir" },
+  timelineHeight: { current: "openvideo.timelineHeight", legacy: "cutgraph.timelineHeight" },
+  pxPerSec: { current: "openvideo.pxPerSec", legacy: "cutgraph.pxPerSec" },
+  snapEnabled: { current: "openvideo.snapEnabled", legacy: "cutgraph.snapEnabled" },
+  aiConfig: { current: "openvideo.aiConfig", legacy: "cutgraph.aiConfig" },
+  autoReview: { current: "openvideo.autoReview", legacy: "cutgraph.autoReview" },
+} as const;
+
+export type ManagedStorageKey = keyof typeof STORAGE_KEYS;
+
+/**
+ * Read a clean `openvideo.*` localStorage key, transparently falling back to
+ * and migrating from the legacy `cutgraph.*` key on first read.
+ */
+export function readStorageWithLegacyFallback(
+  key: ManagedStorageKey,
+  storage: Pick<Storage, "getItem" | "setItem"> | null =
+    typeof localStorage !== "undefined" ? localStorage : null
+): string | null {
+  if (!storage) return null;
+  const { current, legacy } = STORAGE_KEYS[key];
   try {
-    const unifiedRaw = localStorage.getItem("openvideo.settings");
+    const val = storage.getItem(current);
+    if (val !== null) return val;
+    const legacyVal = storage.getItem(legacy);
+    if (legacyVal !== null) {
+      try {
+        storage.setItem(current, legacyVal);
+      } catch {
+        // ignore migration write errors
+      }
+      return legacyVal;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write to the clean `openvideo.*` localStorage key.
+ */
+export function writeStorageKey(
+  key: ManagedStorageKey,
+  value: string,
+  storage: Pick<Storage, "setItem"> | null =
+    typeof localStorage !== "undefined" ? localStorage : null
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS[key].current, value);
+  } catch {
+    // ignore storage write errors
+  }
+}
+
+/**
+ * Remove both the clean `openvideo.*` key and its legacy `cutgraph.*` key so
+ * deleted values are never resurrected by the one-time legacy fallback.
+ */
+export function removeStorageKey(
+  key: ManagedStorageKey,
+  storage: Pick<Storage, "removeItem"> | null =
+    typeof localStorage !== "undefined" ? localStorage : null
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(STORAGE_KEYS[key].current);
+    storage.removeItem(STORAGE_KEYS[key].legacy);
+  } catch {
+    // ignore storage remove errors
+  }
+}
+
+export function loadInitialSettingsFromStorage(
+  storage: Pick<Storage, "getItem" | "setItem"> | null =
+    typeof localStorage !== "undefined" ? localStorage : null
+): AppSettings {
+  const defaultChannel = defaultUpdateChannelForVersion(APP_VERSION);
+  if (!storage) {
+    return {
+      ...DEFAULT_APP_SETTINGS,
+      updates: { ...DEFAULT_APP_SETTINGS.updates, channel: defaultChannel },
+    };
+  }
+  try {
+    const unifiedRaw = storage.getItem("openvideo.settings");
     if (unifiedRaw) {
       const parsed = JSON.parse(unifiedRaw) as Record<string, unknown>;
       const hasExplicitChannel =
@@ -24,14 +108,14 @@ export function loadInitialSettingsFromStorage(): AppSettings {
         ? clean
         : { ...clean, updates: { ...clean.updates, channel: defaultChannel } };
     }
-    // One-time migration from legacy individual localStorage keys
-    const legacyAiRaw = localStorage.getItem("cutgraph.aiConfig");
+    // One-time migration from individual openvideo.* / legacy cutgraph.* localStorage keys
+    const legacyAiRaw = readStorageWithLegacyFallback("aiConfig", storage);
     const legacyAi = legacyAiRaw ? (JSON.parse(legacyAiRaw) as Partial<OpenAiConfig>) : {};
-    const legacyRules = localStorage.getItem("openvideo.styleRules") ?? "";
-    const legacyAutoReview = localStorage.getItem("cutgraph.autoReview");
-    const legacyPexels = localStorage.getItem("openvideo.pexelsKey") ?? "";
-    const legacyPixabay = localStorage.getItem("openvideo.pixabayKey") ?? "";
-    const legacySnap = localStorage.getItem("cutgraph.snapEnabled");
+    const legacyRules = storage.getItem("openvideo.styleRules") ?? "";
+    const legacyAutoReview = readStorageWithLegacyFallback("autoReview", storage);
+    const legacyPexels = storage.getItem("openvideo.pexelsKey") ?? "";
+    const legacyPixabay = storage.getItem("openvideo.pixabayKey") ?? "";
+    const legacySnap = readStorageWithLegacyFallback("snapEnabled", storage);
     return sanitizeAppSettings({
       ...DEFAULT_APP_SETTINGS,
       ai: {
@@ -67,21 +151,26 @@ export function loadInitialSettingsFromStorage(): AppSettings {
   }
 }
 
-export function syncSettingsToLocalStorage(next: AppSettings): void {
+export function syncSettingsToLocalStorage(
+  next: AppSettings,
+  storage: Pick<Storage, "setItem" | "removeItem"> | null =
+    typeof localStorage !== "undefined" ? localStorage : null
+): void {
+  if (!storage) return;
   try {
-    localStorage.setItem("openvideo.settings", JSON.stringify(next));
-    localStorage.setItem("cutgraph.aiConfig", JSON.stringify(settingsToOpenAiConfig(next)));
-    localStorage.setItem("openvideo.styleRules", next.director.globalStyleRules);
-    localStorage.setItem("cutgraph.autoReview", next.director.autoReview === "off" ? "0" : "1");
+    storage.setItem("openvideo.settings", JSON.stringify(next));
+    writeStorageKey("aiConfig", JSON.stringify(settingsToOpenAiConfig(next)), storage);
+    storage.setItem("openvideo.styleRules", next.director.globalStyleRules);
+    writeStorageKey("autoReview", next.director.autoReview === "off" ? "0" : "1", storage);
     if (next.integrations.pexelsApiKey) {
-      localStorage.setItem("openvideo.pexelsKey", next.integrations.pexelsApiKey);
+      storage.setItem("openvideo.pexelsKey", next.integrations.pexelsApiKey);
     } else {
-      localStorage.removeItem("openvideo.pexelsKey");
+      storage.removeItem("openvideo.pexelsKey");
     }
     if (next.integrations.pixabayApiKey) {
-      localStorage.setItem("openvideo.pixabayKey", next.integrations.pixabayApiKey);
+      storage.setItem("openvideo.pixabayKey", next.integrations.pixabayApiKey);
     } else {
-      localStorage.removeItem("openvideo.pixabayKey");
+      storage.removeItem("openvideo.pixabayKey");
     }
   } catch {
     // ignore storage errors
