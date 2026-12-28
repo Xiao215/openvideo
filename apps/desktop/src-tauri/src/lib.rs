@@ -8,8 +8,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
+#[cfg(all(desktop, target_os = "macos"))]
+use tauri::menu::AboutMetadata;
 #[cfg(desktop)]
-use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(desktop)]
 use tauri_plugin_updater::UpdaterExt;
 use video_core::linter::{auto_fix_timeline, lint_timeline};

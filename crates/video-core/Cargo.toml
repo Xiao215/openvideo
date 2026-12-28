@@ -7,7 +7,6 @@ description = "Deterministic local video signal engine, OTIO timeline/diff store
 
 [dependencies]
 anyhow = "1.0"
-base64 = "0.22"
 fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"

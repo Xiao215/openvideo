@@ -246,6 +246,7 @@ async function run() {
             const el = document.querySelector('[data-testid="export-mp4-btn"]');
             return Boolean(el && !el.hasAttribute("disabled"));
           },
+          undefined,
           { timeout: 10_000 }
         );
       }

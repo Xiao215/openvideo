@@ -1352,7 +1352,7 @@ export default function App() {
           },
         });
         flashToast(`Trimmed clip ${delta > 0 ? "+0.2s" : "−0.2s"}`);
-      } else if (!mod && key === "t" && project && activeBaseTimeline && activeBaseTimeline.video_clips.length > 0) {
+      } else if (!mod && key === "t" && project && activeBaseTimeline) {
         e.preventDefault();
         const id = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const tStart = Math.round(currentTimeRef.current * 10) / 10;
