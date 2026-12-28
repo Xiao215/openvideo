@@ -941,6 +941,11 @@ export const MediaBin = memo(function MediaBin({
                             }}
                             onClick={() => toggleAudioPreview(cand)}
                             title={playingPreviewId === cand.id ? "Stop preview" : "Preview audio"}
+                            aria-label={
+                              playingPreviewId === cand.id
+                                ? `Stop preview of ${cand.title}`
+                                : `Preview ${cand.title}`
+                            }
                             data-testid={`online-preview-${cand.id}`}
                           >
                             {playingPreviewId === cand.id ? (
@@ -1000,6 +1005,11 @@ export const MediaBin = memo(function MediaBin({
                           style={{ flexShrink: 0, fontSize: 10.5, padding: "3px 7px" }}
                           disabled={importingId !== null || busyAudio}
                           onClick={() => void handleImportCandidate(cand)}
+                          aria-label={
+                            importingId === cand.id
+                              ? `Importing ${cand.title}`
+                              : `Add ${cand.title} to project`
+                          }
                           data-testid={`online-import-${cand.id}`}
                         >
                           {importingId === cand.id ? (
@@ -1253,17 +1263,47 @@ export const MediaBin = memo(function MediaBin({
                           <div
                             className={`audio-card-scrubber ${isVoiceover ? "voice" : ""} ${isPlayingThis || isScrubbingThis ? "active" : ""}`}
                             role="slider"
+                            tabIndex={0}
                             aria-label={`Scrub ${a.filename}`}
                             aria-valuemin={0}
                             aria-valuemax={Math.round(prog?.dur || a.duration_sec || 0)}
                             aria-valuenow={Math.round(prog?.cur || 0)}
-                            title="Click or drag along bar to scrub audio"
+                            aria-valuetext={`${fmtSec(prog?.cur || 0)} of ${fmtSec(prog?.dur || a.duration_sec || 0)}`}
+                            title="Click, drag, or use arrow keys to scrub audio"
                             draggable={false}
                             onDragStart={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
                             }}
                             onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                              const totalDur = Math.max(0.1, prog?.dur || a.duration_sec || 1);
+                              const curPos = prog?.cur || 0;
+                              const stepSec = e.shiftKey
+                                ? Math.max(5, totalDur * 0.1)
+                                : Math.min(2, Math.max(0.5, totalDur * 0.05));
+                              if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a, Math.max(0, (curPos - stepSec) / totalDur));
+                              } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a, Math.min(1, (curPos + stepSec) / totalDur));
+                              } else if (e.key === "Home") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a, 0);
+                              } else if (e.key === "End") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a, 1);
+                              } else if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                toggleLocalAudioPreview(a);
+                              }
+                            }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
                               e.preventDefault();
@@ -1389,8 +1429,13 @@ export const MediaBin = memo(function MediaBin({
                         key={a.id}
                         className="artifact-card"
                         draggable
-                        title={`${a.filename} — drag into chat to reference this file`}
+                        title={`${a.filename} — drag into chat to reference · right-click for actions`}
                         data-testid={`media-card-${a.id}`}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCardCtxMenu({ asset: a, x: e.clientX, y: e.clientY });
+                        }}
                         onDragStart={(e) => {
                           e.dataTransfer.setData(
                             "application/x-cutgraph-asset",

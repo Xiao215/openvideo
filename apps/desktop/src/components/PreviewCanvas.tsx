@@ -194,6 +194,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const chromaScratchRef = useRef<HTMLCanvasElement | null>(null);
   const adjScratchRef = useRef<HTMLCanvasElement | null>(null);
   const blurBackdropScratchRef = useRef<HTMLCanvasElement | null>(null);
+  const pixelizeScratchRef = useRef<HTMLCanvasElement | null>(null);
+  const maskScratchRef = useRef<HTMLCanvasElement | null>(null);
   const overlayHitsRef = useRef<OverlayHitBox[]>([]);
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{
@@ -1545,6 +1547,39 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ctx.translate(-cw / 2, -ch / 2);
           drawClipVisual(clip, currentTime, true);
           ctx.restore();
+        } else if (clip.transition_in === "pixelize") {
+          // Matches Rust FFmpeg xfade=transition=pixelize: smoothly pixelate blocks peaking at midpoint
+          drawClipVisual(prevClip, prevEndTime, false);
+          ctx.save();
+          ctx.globalAlpha = tp;
+          drawClipVisual(clip, currentTime, true);
+          ctx.restore();
+          const blockPeak = Math.sin(Math.PI * rawTp);
+          const blockSize = Math.max(1, Math.round(1 + blockPeak * Math.max(18, cw / 32)));
+          if (blockSize > 1) {
+            const sw = Math.max(4, Math.round(cw / blockSize));
+            const sh = Math.max(4, Math.round(ch / blockSize));
+            let small = pixelizeScratchRef.current;
+            if (!small) {
+              small = document.createElement("canvas");
+              pixelizeScratchRef.current = small;
+            }
+            if (small.width !== sw || small.height !== sh) {
+              small.width = sw;
+              small.height = sh;
+            }
+            const pctx = small.getContext("2d");
+            if (pctx) {
+              pctx.imageSmoothingEnabled = true;
+              pctx.clearRect(0, 0, sw, sh);
+              pctx.drawImage(canvas, 0, 0, cw, ch, 0, 0, sw, sh);
+              ctx.save();
+              ctx.imageSmoothingEnabled = false;
+              ctx.clearRect(0, 0, cw, ch);
+              ctx.drawImage(small, 0, 0, sw, sh, 0, 0, cw, ch);
+              ctx.restore();
+            }
+          }
         } else {
           // crossfade
           drawClipVisual(prevClip, prevEndTime, false);
@@ -1725,7 +1760,80 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }
         };
 
+        const drawSplitFeatheredInto = (
+          x: number,
+          y: number,
+          rw: number,
+          rh: number,
+          defaultRadius = 0,
+          withShadow = false
+        ): boolean => {
+          const mw = Math.max(1, Math.round(rw));
+          const mh = Math.max(1, Math.round(rh));
+          let mScratch = maskScratchRef.current;
+          if (!mScratch) {
+            mScratch = document.createElement("canvas");
+            maskScratchRef.current = mScratch;
+          }
+          if (mScratch.width !== mw || mScratch.height !== mh) {
+            mScratch.width = mw;
+            mScratch.height = mh;
+          }
+          const mctx = mScratch.getContext("2d");
+          if (!mctx) return false;
+          mctx.save();
+          mctx.clearRect(0, 0, mw, mh);
+          if (defaultRadius > 0) {
+            mctx.beginPath();
+            mctx.roundRect(0, 0, mw, mh, defaultRadius);
+            mctx.clip();
+          }
+          if (v2Clip.flip_h) {
+            mctx.translate(mw, 0);
+            mctx.scale(-1, 1);
+          }
+          mctx.filter = v2Filter;
+          const sc = Math.max(mw / v2W, mh / v2H);
+          const dw = v2W * sc;
+          const dh = v2H * sc;
+          mctx.drawImage(v2Source!, (mw - dw) / 2, (mh - dh) / 2, dw, dh);
+          mctx.restore();
+
+          // Soft feathered edge wipe matching Rust geq: alpha * clip(1 - (X/W - 0.5) * 4, 0, 1)
+          const featherSpan = Math.max(0.05, Math.min(0.5, v2Clip.mask?.feather ?? 0.25));
+          const fadeEnd = Math.min(1, 0.5 + featherSpan);
+          mctx.save();
+          mctx.globalCompositeOperation = "destination-in";
+          const grad = mctx.createLinearGradient(0, 0, mw, 0);
+          grad.addColorStop(0, "rgba(0,0,0,1)");
+          grad.addColorStop(0.5, "rgba(0,0,0,1)");
+          grad.addColorStop(fadeEnd, "rgba(0,0,0,0)");
+          grad.addColorStop(1, "rgba(0,0,0,0)");
+          mctx.fillStyle = grad;
+          mctx.fillRect(0, 0, mw, mh);
+          mctx.restore();
+
+          ctx.save();
+          ctx.globalAlpha = effOp;
+          ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
+          if (Math.abs(v2RotDeg) > 0.1) {
+            ctx.translate(x + rw / 2, y + rh / 2);
+            ctx.rotate((v2RotDeg * Math.PI) / 180);
+            ctx.translate(-(x + rw / 2), -(y + rh / 2));
+          }
+          if (withShadow) {
+            ctx.shadowColor = "rgba(0,0,0,0.45)";
+            ctx.shadowBlur = 14;
+          }
+          ctx.drawImage(mScratch, 0, 0, mw, mh, x, y, rw, rh);
+          ctx.restore();
+          return true;
+        };
+
         const drawCoverInto = (x: number, y: number, rw: number, rh: number) => {
+          if (maskShape === "split_feather" && drawSplitFeatheredInto(x, y, rw, rh, 0, false)) {
+            return;
+          }
           ctx.save();
           ctx.globalAlpha = effOp;
           ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
@@ -1796,32 +1904,36 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 y1: (pipY + pipH) / ch,
               };
             }
-            ctx.save();
-            ctx.globalAlpha = effOp;
-            ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
-            if (Math.abs(v2RotDeg) > 0.1) {
-              ctx.translate(pipX + pipW / 2, pipY + pipH / 2);
-              ctx.rotate((v2RotDeg * Math.PI) / 180);
-              ctx.translate(-(pipX + pipW / 2), -(pipY + pipH / 2));
-            }
-            ctx.shadowColor = "rgba(0,0,0,0.55)";
-            ctx.shadowBlur = 18;
-            applyMaskPath(pipX, pipY, pipW, pipH, 10);
-            ctx.clip();
-            ctx.filter = v2Filter;
-            const sc = Math.max(pipW / v2W, pipH / v2H);
-            const dw = v2W * sc;
-            const dh = v2H * sc;
-            ctx.drawImage(v2Source, pipX + (pipW - dw) / 2, pipY + (pipH - dh) / 2, dw, dh);
-            ctx.restore();
-            if (!v2Clip.chroma_key?.enabled) {
+            if (maskShape === "split_feather" && drawSplitFeatheredInto(pipX, pipY, pipW, pipH, 10, true)) {
+              // Feathered PiP rendered cleanly via offscreen gradient mask (no hard outer box border)
+            } else {
               ctx.save();
               ctx.globalAlpha = effOp;
-              ctx.strokeStyle = "rgba(255,255,255,0.32)";
-              ctx.lineWidth = 2;
+              ctx.globalCompositeOperation = mapBlendMode(v2Clip.blend_mode);
+              if (Math.abs(v2RotDeg) > 0.1) {
+                ctx.translate(pipX + pipW / 2, pipY + pipH / 2);
+                ctx.rotate((v2RotDeg * Math.PI) / 180);
+                ctx.translate(-(pipX + pipW / 2), -(pipY + pipH / 2));
+              }
+              ctx.shadowColor = "rgba(0,0,0,0.55)";
+              ctx.shadowBlur = 18;
               applyMaskPath(pipX, pipY, pipW, pipH, 10);
-              ctx.stroke();
+              ctx.clip();
+              ctx.filter = v2Filter;
+              const sc = Math.max(pipW / v2W, pipH / v2H);
+              const dw = v2W * sc;
+              const dh = v2H * sc;
+              ctx.drawImage(v2Source, pipX + (pipW - dw) / 2, pipY + (pipH - dh) / 2, dw, dh);
               ctx.restore();
+              if (!v2Clip.chroma_key?.enabled) {
+                ctx.save();
+                ctx.globalAlpha = effOp;
+                ctx.strokeStyle = "rgba(255,255,255,0.32)";
+                ctx.lineWidth = 2;
+                applyMaskPath(pipX, pipY, pipW, pipH, 10);
+                ctx.stroke();
+                ctx.restore();
+              }
             }
           } else {
             drawCoverInto(0, 0, cw, ch);
@@ -2721,6 +2833,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 top: `${pin.y * 100}%`,
               }}
               title={`Pin ${pin.index} · ${formatTc(pin.time)} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%) — click to remove`}
+              aria-label={`Remove spatial pin ${pin.index} at ${formatTc(pin.time)}`}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();

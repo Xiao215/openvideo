@@ -66,6 +66,7 @@ import {
 } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import type { AppUpdateState } from "../utils/appUpdater";
 
 function formatBytes(bytes: number): string {
@@ -636,7 +637,9 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
   const [tabDir, setTabDir] = useState<"fade" | "up" | "down">("fade");
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
   const [draft, setDraft] = useState<AppSettings>(() => sanitizeAppSettings(settings));
   const [projDraft, setProjDraft] = useState<ProjectSettingsOverride>(() =>
     sanitizeProjectSettingsOverride(projectOverride)
@@ -1070,9 +1073,15 @@ export function SettingsModal({
     []
   );
 
+  const displaySettingsPath = settingsPath
+    ? settingsPath.replace(/^(?:\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/, "~")
+    : "~/.openvideo/settings.json";
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card settings-modal-card"
         role="dialog"
         aria-modal="true"
@@ -1086,7 +1095,7 @@ export function SettingsModal({
             <Settings size={15} color="var(--accent)" />
             <span style={{ fontSize: 15, fontWeight: 600 }}>Settings</span>
             <span className="settings-path-chip" title={settingsPath}>
-              {settingsPath.replace(/^\/Users\/[^/]+/, "~")}
+              {displaySettingsPath}
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1121,7 +1130,7 @@ export function SettingsModal({
                   className={jsonScope === "user" ? "active" : ""}
                   onClick={() => handleSwitchJsonScope("user")}
                 >
-                  User (~/.cutgraph/settings.json)
+                  User ({displaySettingsPath})
                 </button>
                 {projectDir && (
                   <button
@@ -1139,6 +1148,7 @@ export function SettingsModal({
             </div>
             <textarea
               className="settings-json-editor"
+              aria-label="Settings JSON editor"
               value={jsonText}
               onChange={(e) => {
                 setJsonText(e.target.value);
@@ -1535,6 +1545,7 @@ export function SettingsModal({
                       </div>
                       <input
                         type="range"
+                        aria-label="Auto-Refine Quality Threshold"
                         min={55}
                         max={92}
                         step={1}
@@ -1717,6 +1728,7 @@ export function SettingsModal({
                             />
                             <input
                               type="text"
+                              aria-label="Brand accent hex color"
                               value={draft.brandKit.accentColor}
                               onChange={(e) =>
                                 setDraft((d) => ({
@@ -1943,6 +1955,7 @@ export function SettingsModal({
                     </div>
                     <input
                       type="range"
+                      aria-label="Narration Speed"
                       min={0.85}
                       max={1.25}
                       step={0.05}
@@ -2228,6 +2241,7 @@ export function SettingsModal({
                     </div>
                     <input
                       type="range"
+                      aria-label="Default Photo Clip Duration"
                       min={1.5}
                       max={8.0}
                       step={0.5}

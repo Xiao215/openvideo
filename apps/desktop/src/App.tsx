@@ -5,6 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyVisualDailiesToAsset,
   assembleTimelineFromPlan,
+  auditAudioMix,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
   buildCreditsTextBlock,
@@ -77,6 +78,7 @@ import {
   type ChatAttachment,
   type ColorLook,
   type ConnectorConfig,
+  type DiffHunk,
   type DirectorHostHooks,
   type DuelCard,
   type FocalPoint,
@@ -95,7 +97,6 @@ import {
   type SourcedResourceSummary,
   type SpatialPin,
   type Timeline,
-  type TimeRange,
   type TransitionKind,
   type UpdateChannel,
   type VideoClip,
@@ -140,6 +141,7 @@ import {
   type ProjectSummary,
 } from "./api/studioApi";
 import { AgentPanel } from "./components/AgentPanel";
+import { formatMentionTime } from "./components/composerCommands";
 import { ConnectorsModal } from "./components/ConnectorsModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
@@ -317,7 +319,10 @@ export default function App() {
   const handleRemovePinnedTarget = useCallback((id: string) => {
     setPinnedTargets((prev) => prev.filter((p) => p.id !== id));
   }, []);
-  const [cmdKOpen, setCmdKOpen] = useState(false);
+  const selectedOverlayIdRef = useRef<string | null>(null);
+  const handleSelectOverlayId = useCallback((id: string | null) => {
+    selectedOverlayIdRef.current = id;
+  }, []);
   const [vlmCritique, setVlmCritique] = useState<VlmCritiqueResult | null>(null);
 
   const {
@@ -996,10 +1001,6 @@ export default function App() {
         if (domModalOpen) {
           return;
         }
-        if (cmdKOpen) {
-          setCmdKOpen(false);
-          return;
-        }
         if (pinnedTargetsRef.current.length > 0) {
           setPinnedTargets([]);
           return;
@@ -1119,14 +1120,42 @@ export default function App() {
         return;
       }
 
-      // Cmd/Ctrl+K: Focus the Video Agent chat composer
+      // Cmd/Ctrl+K: Focus the Video Agent chat composer with selected clip/overlay/playhead context
       if (mod && key === "k") {
         e.preventDefault();
         if (layoutMode === "medium") selectMediumRightTab("agent");
         else if (layoutMode === "compact") selectCompactTab("agent");
+        let mention: string | undefined;
+        let toastLabel = "Focused AI Agent (⌘K)";
+        const tl = activeBaseTimeline;
+        const selClip =
+          selectedClipId && tl
+            ? tl.video_clips.find((c) => c.id === selectedClipId) ?? null
+            : null;
+        const selOverlay =
+          !selClip && selectedOverlayIdRef.current && tl
+            ? tl.overlays.find((o) => o.id === selectedOverlayIdRef.current) ?? null
+            : null;
+        if (selClip) {
+          mention = `@${selClip.id}`;
+          toastLabel = `Editing ${selClip.label || selClip.id} (${formatMentionTime(selClip.timeline_start)}–${formatMentionTime(selClip.timeline_start + selClip.duration)}) in AI Agent (⌘K)`;
+        } else if (selOverlay) {
+          mention = `@${selOverlay.id}`;
+          const ovLabel = selOverlay.text?.trim() || selOverlay.kind.replace(/_/g, " ");
+          toastLabel = `Editing ${ovLabel} (${formatMentionTime(selOverlay.timeline_start)}) in AI Agent (⌘K)`;
+        } else if (tl && (tl.video_clips.length > 0 || tl.overlays.length > 0)) {
+          const tStr = formatMentionTime(currentTimeRef.current);
+          mention = `@${tStr}`;
+          toastLabel = `Editing at ${tStr} in AI Agent (⌘K)`;
+        }
         requestAnimationFrame(() => {
-          window.dispatchEvent(new CustomEvent("openvideo:focus-composer"));
+          window.dispatchEvent(
+            new CustomEvent("openvideo:focus-composer", {
+              detail: mention ? { mention, dedupe: true } : undefined,
+            })
+          );
         });
+        flashToast(toastLabel);
         return;
       }
 
@@ -1400,9 +1429,11 @@ export default function App() {
     settingsModalTab,
     showOpenModal,
     connectorsModalTab,
-    cmdKOpen,
     activePin,
     flashToast,
+    layoutMode,
+    selectMediumRightTab,
+    selectCompactTab,
   ]);
 
   // Materialized timeline for preview: shows either Before (base) or After (with pending diff hunks)
@@ -2814,16 +2845,64 @@ export default function App() {
               };
             };
             let cumulativeUsage = finalRes.usage;
+            const isVisualClipChange = (h: DiffHunk): boolean => {
+              if (!h.before_clip || !h.after_clip) return true;
+              const { volume: _bVol, ...bVis } = h.before_clip;
+              const { volume: _aVol, ...aVis } = h.after_clip;
+              return JSON.stringify(bVis) !== JSON.stringify(aVis);
+            };
+            const isVisualStyleChange = (h: DiffHunk): boolean => {
+              const s = h.after_style;
+              if (!s) return false;
+              return (
+                (s.width !== undefined && s.width !== effectiveBaseTl.width) ||
+                (s.height !== undefined && s.height !== effectiveBaseTl.height) ||
+                (s.color_look !== undefined && s.color_look !== effectiveBaseTl.color_look) ||
+                (s.lut_preset !== undefined &&
+                  (s.lut_preset || "none") !== (effectiveBaseTl.lut_preset || "none")) ||
+                (s.lut_path !== undefined &&
+                  (s.lut_path || "") !== (effectiveBaseTl.lut_path || "")) ||
+                (s.letterbox !== undefined &&
+                  Boolean(s.letterbox) !== Boolean(effectiveBaseTl.letterbox)) ||
+                (s.vignette !== undefined &&
+                  Boolean(s.vignette) !== Boolean(effectiveBaseTl.vignette)) ||
+                (s.film_grain !== undefined &&
+                  Math.abs((s.film_grain || 0) - (effectiveBaseTl.film_grain || 0)) > 0.01) ||
+                (s.chapter_bar !== undefined &&
+                  Boolean(s.chapter_bar) !== Boolean(effectiveBaseTl.chapter_bar))
+              );
+            };
+            const hasVisualDiffChange = finalRes.diff.hunks.some((h) => {
+              if (
+                h.kind === "add_clip" ||
+                h.kind === "remove_clip" ||
+                h.kind === "add_overlay" ||
+                h.kind === "remove_overlay"
+              ) {
+                return true;
+              }
+              if (h.kind === "modify_clip") return isVisualClipChange(h);
+              if (h.kind === "modify_style") return isVisualStyleChange(h);
+              return false;
+            });
+            const afterTl1 =
+              finalRes.diff.hunks.length > 0
+                ? materializeDiff(effectiveBaseTl, finalRes.diff, true)
+                : effectiveBaseTl;
+            const hasAudioMixAlert =
+              finalRes.diff.hunks.length > 0 &&
+              !hasVisualDiffChange &&
+              auditAudioMix(afterTl1, finalProj.assets).length > 0;
             if (
               aiConnected &&
               effectiveReviewMode !== "off" &&
               finalRes.diff.hunks.length > 0 &&
+              (hasVisualDiffChange || hasAudioMixAlert) &&
               previewCanvasRef.current &&
               !controller.signal.aborted
             ) {
               try {
                 stepThinking("Rendering & reviewing preview frames...", `${finalRes.diff.hunks.length} edits`);
-                const afterTl1 = materializeDiff(effectiveBaseTl, finalRes.diff, true);
                 const moments1 = pickInspectionTimestamps(afterTl1, finalProj, finalRes.diff);
                 const cap1 = await previewCanvasRef.current.captureCompositedStrip(afterTl1, moments1);
                 if (cap1.frames.length > 0 && !controller.signal.aborted) {
@@ -3362,58 +3441,6 @@ export default function App() {
         "assistant",
         `Assembly error: ${e instanceof Error ? e.message : String(e)}`
       );
-    } finally {
-      setBusy(false);
-      setBusyLabel("");
-    }
-  };
-
-  const handleSubmitInlineEdit = async (instruction: string, range: TimeRange) => {
-    if (!project) return;
-    if (!aiConnected) {
-      pushMsg("assistant", "Connect an OpenAI-compatible API in AI Settings to run inline Cmd+K edits.");
-      return;
-    }
-    setBusy(true);
-    setBusyLabel(`Inline edit ${range.start.toFixed(1)}s–${range.end.toFixed(1)}s...`);
-    try {
-      const recentHistory = messages
-        .filter((m) => m.id !== "welcome" && (m.role === "user" || m.role === "assistant"))
-        .slice(-4)
-        .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
-      const res = await runDirectorAgentLoop(
-        aiConfig,
-        project,
-        instruction,
-        range,
-        activePin,
-        {
-          skillId: skill,
-          styleRules,
-          history: recentHistory,
-          forceExecute: true,
-          maxSteps: 6,
-          hosts: {
-            mcpConnectors: connectors,
-            callMcpTool: async (conn, toolName, args) => {
-              const out = await callMcpToolApi({
-                mcpUrl: conn.mcpUrl,
-                toolName,
-                args,
-                authToken: conn.authToken,
-              });
-              if (!out.ok) throw new Error(out.error || `MCP tool ${toolName} failed`);
-              return out.result;
-            },
-          },
-        }
-      );
-      setDiffPreviewMode("after");
-      setPinnedTargets([]);
-      await persistProject({ ...(res.project ?? project), pending_diff: res.diff });
-      pushMsg("assistant", res.reply);
-    } catch (e) {
-      pushMsg("assistant", `Inline edit failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
       setBusyLabel("");
@@ -5774,9 +5801,7 @@ export default function App() {
           }
         });
       }}
-      cmdKOpen={cmdKOpen}
-      onToggleCmdK={setCmdKOpen}
-      onSubmitInlineEdit={handleSubmitInlineEdit}
+      onSelectOverlayId={handleSelectOverlayId}
       busyAgent={busy}
       onResizeHeight={(deltaY, maxH) => {
         const cap = maxH ?? 440;

@@ -174,6 +174,8 @@ export const TranscriptView = memo(function TranscriptView({
                     key={s}
                     type="button"
                     className={`pill-btn ${captionStyle === s ? "active" : ""}`}
+                    aria-label={`Caption style: ${s}`}
+                    aria-pressed={captionStyle === s}
                     style={{ padding: "2px 7px", fontSize: 10.5, textTransform: "capitalize" }}
                     onClick={() => {
                       setCaptionStyle(s);
@@ -276,6 +278,7 @@ export const TranscriptView = memo(function TranscriptView({
         <div className="transcript-script-box" data-testid="transcript-script-box">
           <textarea
             rows={2}
+            aria-label={hasSpeechSource ? "Spoken script to align" : "Narration script to synthesize"}
             value={scriptDraft}
             onChange={(e) => setScriptDraft(e.target.value)}
             placeholder={
@@ -324,6 +327,7 @@ export const TranscriptView = memo(function TranscriptView({
                 <button
                   type="button"
                   className="transcript-time-btn"
+                  aria-label={`Jump playhead to ${fmtMmSs(seg.timeline_start)}`}
                   onClick={() => onSeek(seg.timeline_start)}
                 >
                   {fmtMmSs(seg.timeline_start)}

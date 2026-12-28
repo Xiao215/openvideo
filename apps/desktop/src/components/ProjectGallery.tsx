@@ -21,6 +21,7 @@ import {
 import { mediaUrl, type ProjectSummary } from "../api/studioApi";
 import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 interface ProjectGalleryProps {
   projects: ProjectSummary[];
@@ -106,6 +107,8 @@ export const ProjectGallery = memo(function ProjectGallery({
   const [renameDraft, setRenameDraft] = useState("");
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const deleteDialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(deleteTarget), deleteDialogRef);
 
   useEffect(() => {
     setBrokenThumbs({});
@@ -363,20 +366,20 @@ export const ProjectGallery = memo(function ProjectGallery({
                     className={`pg-card${isLastActive ? " is-recent-active" : ""}${isMenuOpen ? " menu-open" : ""}`}
                     data-testid="project-gallery-card"
                     data-project-name={p.name}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      if (isRenaming || isMenuOpen) return;
-                      onOpenProject(p.projectDir);
-                    }}
-                    onKeyDown={(e) => {
-                      if (isRenaming || isMenuOpen) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenProject(p.projectDir);
-                      }
-                    }}
                   >
+                    {!isRenaming && (
+                      <button
+                        type="button"
+                        className="pg-card-open-btn"
+                        aria-label={`Open project ${p.name}`}
+                        title={p.name}
+                        onClick={() => {
+                          if (isMenuOpen) return;
+                          onOpenProject(p.projectDir);
+                        }}
+                      />
+                    )}
+
                     <div className="pg-poster">
                       {showThumb ? (
                         <img
@@ -411,70 +414,73 @@ export const ProjectGallery = memo(function ProjectGallery({
                         )}
                         <span>{isOpening ? "Opening…" : "Open"}</span>
                       </div>
-
-                      <button
-                        type="button"
-                        className="pg-card-more-btn"
-                        aria-label={`Project actions for ${p.name}`}
-                        title="Project actions"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setMenuDir((cur) => (cur === p.projectDir ? null : p.projectDir));
-                        }}
-                      >
-                        <MoreHorizontal size={14} />
-                      </button>
-
-                      {isMenuOpen && (
-                        <div
-                          className="pg-card-menu"
-                          role="menu"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="pg-menu-item"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuDir(null);
-                              setRenameDraft(p.name);
-                              setRenamingDir(p.projectDir);
-                            }}
-                          >
-                            <Pencil size={12} />
-                            <span>Rename</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className="pg-menu-item"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuDir(null);
-                              void onDuplicateProject(p.projectDir);
-                            }}
-                          >
-                            <Copy size={12} />
-                            <span>Duplicate</span>
-                          </button>
-
-                          <div className="pg-menu-sep" />
-
-                          <button
-                            type="button"
-                            className="pg-menu-item danger"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuDir(null);
-                              setDeleteTarget(p);
-                            }}
-                          >
-                            <Trash2 size={12} />
-                            <span>Delete</span>
-                          </button>
-                        </div>
-                      )}
                     </div>
+
+                    <button
+                      type="button"
+                      className="pg-card-more-btn"
+                      aria-label={`Project actions for ${p.name}`}
+                      aria-haspopup="menu"
+                      aria-expanded={isMenuOpen}
+                      title="Project actions"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuDir((cur) => (cur === p.projectDir ? null : p.projectDir));
+                      }}
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+
+                    {isMenuOpen && (
+                      <div
+                        className="pg-card-menu"
+                        role="menu"
+                        aria-label={`Actions for ${p.name}`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          className="pg-menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuDir(null);
+                            setRenameDraft(p.name);
+                            setRenamingDir(p.projectDir);
+                          }}
+                        >
+                          <Pencil size={12} />
+                          <span>Rename</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="pg-menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuDir(null);
+                            void onDuplicateProject(p.projectDir);
+                          }}
+                        >
+                          <Copy size={12} />
+                          <span>Duplicate</span>
+                        </button>
+
+                        <div className="pg-menu-sep" />
+
+                        <button
+                          type="button"
+                          className="pg-menu-item danger"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuDir(null);
+                            setDeleteTarget(p);
+                          }}
+                        >
+                          <Trash2 size={12} />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    )}
 
                     <div className="pg-card-body">
                       {isRenaming ? (
@@ -556,6 +562,8 @@ export const ProjectGallery = memo(function ProjectGallery({
           }}
         >
           <div
+            ref={deleteDialogRef}
+            tabIndex={-1}
             className="modal-card pg-delete-dialog"
             role="alertdialog"
             aria-modal="true"
@@ -573,6 +581,7 @@ export const ProjectGallery = memo(function ProjectGallery({
             <div className="pg-delete-actions">
               <button
                 type="button"
+                data-autofocus
                 className="btn"
                 disabled={deleting}
                 autoFocus

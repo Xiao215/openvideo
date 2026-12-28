@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
   type RenderProgressEvent,
 } from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 export function OpenFolderModal({
   onClose,
@@ -44,6 +45,8 @@ export function OpenFolderModal({
   const [minName, setMinName] = useState("");
   const [maxFiles, setMaxFiles] = useState("30");
   const [err, setErr] = useState("");
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
 
   const submit = async () => {
     setErr("");
@@ -66,7 +69,15 @@ export function OpenFolderModal({
 
   return (
     <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Open Media Folder" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Open Media Folder"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="artifact-title" style={{ fontSize: 15, marginBottom: 14 }}>
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <FolderOpen size={16} color="var(--accent)" /> Open Media Folder
@@ -80,6 +91,7 @@ export function OpenFolderModal({
           <label className="field-label">Media Folder Path (Videos, HEIC/JPG Photos, Audio)</label>
           <div style={{ display: "flex", gap: 6 }}>
             <input
+              data-autofocus
               style={{ flex: 1 }}
               placeholder="/path/to/your/media-folder"
               value={rootDir}
@@ -252,6 +264,8 @@ export function ExportModal({
   const audioMasterLoudnorm = job.audioMasterLoudnorm;
   const { busy, startedAt, liveProgress, renderedPath, xmlPath, downloaded, err } = job;
   const [copiedCredits, setCopiedCredits] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
   const [elapsedSec, setElapsedSec] = useState(() =>
     busy && startedAt ? Math.max(0, (Date.now() - startedAt) / 1000) : 0
   );
@@ -307,6 +321,8 @@ export function ExportModal({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card export-modal-card"
         role="dialog"
         aria-modal="true"
@@ -377,6 +393,7 @@ export function ExportModal({
               <div className="export-filename-wrap">
                 <input
                   id="export-file-stem"
+                  data-autofocus
                   type="text"
                   className="export-filename-input"
                   value={job.fileStem}
@@ -668,6 +685,8 @@ export function ExportModal({
 }
 
 export function ShortcutsModal({ onClose }: { onClose: () => void }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
   const sections: Array<{ title: string; rows: Array<[string, string]> }> = [
     {
       title: "Playback & Navigation",
@@ -721,6 +740,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card"
         style={{
           width: 960,
@@ -731,6 +752,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
         }}
         role="dialog"
         aria-modal="true"
+        aria-label="Keyboard Shortcuts"
         onClick={(e) => e.stopPropagation()}
         data-testid="shortcuts-modal"
       >

@@ -491,10 +491,11 @@ export const AgentPanel = memo(function AgentPanel({
 
   useEffect(() => {
     const onFocusComposer = (e: Event) => {
-      const detail = (e as CustomEvent<{ mention?: string } | null>).detail;
+      const detail = (e as CustomEvent<{ mention?: string; dedupe?: boolean } | null>).detail;
       const mention = detail?.mention?.trim();
       if (mention) {
         setPrompt((prev) => {
+          if (detail?.dedupe && prev.includes(mention)) return prev;
           const sep = prev && !prev.endsWith(" ") ? " " : "";
           return `${prev}${sep}${mention} `;
         });
@@ -1105,6 +1106,7 @@ export const AgentPanel = memo(function AgentPanel({
                         style={{ padding: "3px 5px" }}
                         onClick={() => onRemoveStoryBeat(b.id)}
                         title="Drop beat from plan"
+                        aria-label={`Drop beat ${b.title} from plan`}
                       >
                         <Trash2 size={11} />
                       </button>
@@ -1839,6 +1841,11 @@ export const AgentPanel = memo(function AgentPanel({
                                   }}
                                   onClick={() => togglePreviewAudio(alt.id, alt.previewUrl)}
                                   title={playingAudioId === alt.id ? "Stop preview" : "Preview audio"}
+                                  aria-label={
+                                    playingAudioId === alt.id
+                                      ? `Stop preview of ${alt.title}`
+                                      : `Preview ${alt.title}`
+                                  }
                                   data-testid={`scout-alt-play-${alt.id}`}
                                 >
                                   {playingAudioId === alt.id ? (
@@ -2027,6 +2034,11 @@ export const AgentPanel = memo(function AgentPanel({
                                           e.stopPropagation();
                                           togglePreviewAudio(cand.id, cand.previewUrl);
                                         }}
+                                        aria-label={
+                                          playingAudioId === cand.id
+                                            ? `Stop preview of ${cand.title}`
+                                            : `Preview ${cand.title}`
+                                        }
                                         title={
                                           playingAudioId === cand.id
                                             ? "Stop preview"
@@ -2494,6 +2506,7 @@ export const AgentPanel = memo(function AgentPanel({
                               style={{ padding: "2px 4px" }}
                               onClick={() => onResolveHunk(h.id, "accepted")}
                               title="Accept change"
+                              aria-label={`Accept change: ${h.summary}`}
                             >
                               <Check size={10} />
                             </button>
@@ -2503,6 +2516,7 @@ export const AgentPanel = memo(function AgentPanel({
                               style={{ padding: "2px 4px" }}
                               onClick={() => onResolveHunk(h.id, "rejected")}
                               title="Reject change"
+                              aria-label={`Reject change: ${h.summary}`}
                             >
                               <X size={10} />
                             </button>

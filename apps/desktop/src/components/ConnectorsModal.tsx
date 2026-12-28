@@ -28,6 +28,7 @@ import {
   testMcpConnection,
   type GoogleOAuthStatus,
 } from "../api/studioApi";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 interface ConnectorsModalProps {
   connectors: ConnectorConfig[];
@@ -93,6 +94,8 @@ export function ConnectorsModal({
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const credFileRef = useRef<HTMLInputElement | null>(null);
   const popupPollRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(true, dialogRef);
 
   const clearPopupPoll = () => {
     if (popupPollRef.current !== null) {
@@ -339,6 +342,8 @@ export function ConnectorsModal({
   return (
     <div className="modal-backdrop" onClick={onClose} data-testid="connectors-modal">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card"
         role="dialog"
         aria-modal="true"
@@ -358,7 +363,7 @@ export function ConnectorsModal({
             <Plug size={15} color="var(--accent)" />
             Connectors & MCP Servers
           </div>
-          <button className="btn btn-sm" onClick={onClose} aria-label="Close">
+          <button className="btn btn-sm" onClick={onClose} aria-label="Close connectors modal">
             <X size={13} />
           </button>
         </div>
@@ -647,6 +652,7 @@ export function ConnectorsModal({
                       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 6, minWidth: 0 }}>
                         <input
                           type="text"
+                          aria-label="Google OAuth Client ID"
                           style={{ width: "100%", minWidth: 0 }}
                           placeholder="Google OAuth Client ID (...apps.googleusercontent.com)"
                           value={clientIdInput}
@@ -654,6 +660,7 @@ export function ConnectorsModal({
                         />
                         <input
                           type="password"
+                          aria-label="Google OAuth Client Secret"
                           style={{ width: "100%", minWidth: 0 }}
                           placeholder="Client Secret (optional for Desktop app)"
                           value={clientSecretInput}

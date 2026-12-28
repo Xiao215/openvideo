@@ -119,6 +119,7 @@ export function AudioInspectorBar({
         <button
           className="pill-btn"
           style={{ padding: "2px 6px" }}
+          aria-label="Shift audio start earlier by 5 seconds"
           onClick={() =>
             onUpdateAudio({
               ...primaryAudio,
@@ -134,6 +135,7 @@ export function AudioInspectorBar({
         <button
           className="pill-btn"
           style={{ padding: "2px 6px" }}
+          aria-label="Shift audio start later by 5 seconds"
           onClick={() =>
             onUpdateAudio({
               ...primaryAudio,

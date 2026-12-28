@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   ArrowUpCircle,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import type { AppUpdateState } from "../utils/appUpdater";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -41,6 +43,8 @@ export function UpdateModal({
   onClose,
 }: UpdateModalProps) {
   const { phase, update, downloadProgress, downloadedBytes, totalBytes, error } = updateState;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(update), dialogRef);
   if (!update) return null;
 
   const isDownloading = phase === "downloading";
@@ -59,6 +63,8 @@ export function UpdateModal({
   return (
     <div className="modal-backdrop" onClick={isInstalling ? undefined : onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card update-modal-card"
         role="dialog"
         aria-modal="true"

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Film, Image as ImageIcon, Plus, Sparkles, Star, X } from "lucide-react";
 import type { MediaAsset } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 interface MediaPreviewModalProps {
   asset: MediaAsset;
@@ -28,7 +29,9 @@ export function MediaPreviewModal({
   testId = "media-preview-modal",
 }: MediaPreviewModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [activeMomentIdx, setActiveMomentIdx] = useState<number | null>(null);
+  useModalFocusTrap(true, dialogRef);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -83,6 +86,8 @@ export function MediaPreviewModal({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="media-preview-dialog"
         role="dialog"
         aria-modal="true"
@@ -108,6 +113,7 @@ export function MediaPreviewModal({
           </div>
           <button
             type="button"
+            data-autofocus
             className="btn btn-ghost btn-sm"
             onClick={onClose}
             aria-label="Close preview"

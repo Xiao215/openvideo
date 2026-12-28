@@ -62,7 +62,6 @@ import {
   type SpeedRampPreset,
   type Timeline,
   type TimelineDiff,
-  type TimeRange,
   type TransitionKind,
   type VideoClip,
 } from "@video-editor/shared";
@@ -163,9 +162,7 @@ interface TimelinePanelProps {
   onAcceptAllDiff: () => void;
   onRejectAllDiff: () => void;
   onAutoFixLint: () => void;
-  cmdKOpen: boolean;
-  onToggleCmdK: (open: boolean) => void;
-  onSubmitInlineEdit: (instruction: string, range: TimeRange) => Promise<void>;
+  onSelectOverlayId?: (overlayId: string | null) => void;
   busyAgent: boolean;
   onResizeHeight?: (deltaY: number, maxHeight?: number) => void;
   onClampMaxHeight?: (maxHeight: number) => void;
@@ -243,6 +240,7 @@ export function TimelinePanel({
   onAcceptAllDiff,
   onRejectAllDiff,
   onAutoFixLint,
+  onSelectOverlayId,
   busyAgent,
   onResizeHeight,
   onClampMaxHeight,
@@ -335,6 +333,9 @@ export function TimelinePanel({
     }
   }, [pxPerSec]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
+  useEffect(() => {
+    onSelectOverlayId?.(selectedOverlayId);
+  }, [selectedOverlayId, onSelectOverlayId]);
   const [multiSelectedClipIds, setMultiSelectedClipIds] = useState<string[]>([]);
   const [marqueeRange, setMarqueeRange] = useState<{ startSec: number; endSec: number } | null>(null);
   const marqueeRef = useRef<{ anchorSec: number; curSec: number } | null>(null);
@@ -1535,6 +1536,7 @@ export function TimelinePanel({
                   ? "Stop voiceover recording and attach to timeline"
                   : "Record live microphone voiceover onto the audio track"
               }
+              aria-label={recordingVo ? "Stop voiceover recording" : "Record live voiceover"}
               data-testid="record-vo-btn"
             >
               {recordingVo ? (
@@ -2078,6 +2080,7 @@ export function TimelinePanel({
               )
             }
             title="Toggle clip audio mute/unmute (M)"
+            aria-label={selectedClip.volume > 0.05 ? "Mute clip audio" : "Unmute clip audio"}
           >
             {selectedClip.volume > 0.05 ? (
               <>
@@ -2272,6 +2275,7 @@ export function TimelinePanel({
                       setClipMoreOpen(false);
                     }}
                     title="Add or edit keyframe animation points"
+                    aria-label={kfCount > 0 ? `Keyframes (${kfCount} active)` : "Add or edit keyframes"}
                     data-testid="clip-keyframes-btn"
                   >
                     ◆{kfCount > 0 ? ` ${kfCount}` : ""}
@@ -2501,6 +2505,7 @@ export function TimelinePanel({
                     <button
                       className="pill-btn"
                       style={{ padding: "2px 6px" }}
+                      aria-label="Decrease clip exposure"
                       onClick={() => onNudgeClipBrightness(selectedClip.id, -0.05)}
                     >
                       −
@@ -2512,6 +2517,7 @@ export function TimelinePanel({
                     <button
                       className="pill-btn"
                       style={{ padding: "2px 6px" }}
+                      aria-label="Increase clip exposure"
                       onClick={() => onNudgeClipBrightness(selectedClip.id, 0.05)}
                     >
                       +
@@ -2576,6 +2582,7 @@ export function TimelinePanel({
                         <button
                           className="pill-btn"
                           style={{ padding: "2px 5px" }}
+                          aria-label="Slip clip in-point earlier by 2 seconds"
                           onClick={() =>
                             onUpdateClip({
                               ...selectedClip,
@@ -2591,6 +2598,7 @@ export function TimelinePanel({
                         <button
                           className="pill-btn"
                           style={{ padding: "2px 5px" }}
+                          aria-label="Slip clip in-point later by 2 seconds"
                           onClick={() =>
                             onUpdateClip({
                               ...selectedClip,
@@ -4224,6 +4232,7 @@ export function TimelinePanel({
                             className="btn btn-green btn-sm"
                             style={{ padding: "2px 4px" }}
                             title="Apply change"
+                            aria-label={`Apply change: ${hunk.summary}`}
                             onClick={() => onResolveHunk(hunk.id, "accepted")}
                           >
                             <Check size={10} />
@@ -4232,6 +4241,7 @@ export function TimelinePanel({
                             className="btn btn-red btn-sm"
                             style={{ padding: "2px 4px" }}
                             title="Discard change"
+                            aria-label={`Discard change: ${hunk.summary}`}
                             onClick={() => onResolveHunk(hunk.id, "rejected")}
                           >
                             <X size={10} />
@@ -4286,6 +4296,8 @@ export function TimelinePanel({
                           <button
                             className="btn btn-green btn-sm"
                             style={{ padding: "2px 4px" }}
+                            title="Apply removal"
+                            aria-label={`Apply removal of ${bc.label || bc.asset_id}`}
                             onClick={() => onResolveHunk(h.id, "accepted")}
                           >
                             <Check size={10} />
@@ -4293,6 +4305,8 @@ export function TimelinePanel({
                           <button
                             className="btn btn-red btn-sm"
                             style={{ padding: "2px 4px" }}
+                            title="Discard removal"
+                            aria-label={`Discard removal of ${bc.label || bc.asset_id}`}
                             onClick={() => onResolveHunk(h.id, "rejected")}
                           >
                             <X size={10} />
