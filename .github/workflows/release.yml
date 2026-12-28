@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
         type: string
 
 permissions:
@@ -38,32 +38,46 @@ jobs:
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Create staging draft release
+      - name: Create or reuse staging draft release
         id: draft
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          HAS_APPLE_NOTARIZATION: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' }}
         run: |
-          RELEASE_BODY="$(cat <<'EOF'
+          if [ "$HAS_APPLE_NOTARIZATION" = "true" ]; then
+            MAC_NOTE="macOS installers are signed with an Apple Developer ID certificate and notarized by Apple."
+          else
+            MAC_NOTE="> **Note (unsigned open-source build):** On macOS, if Gatekeeper blocks first launch, run \`xattr -cr /Applications/OpenVideo.app && open /Applications/OpenVideo.app\`."
+          fi
+
+          RELEASE_BODY="$(cat <<EOF
           ## OpenVideo Desktop Installers
 
           Download the installer for your platform from the **Assets** section below:
 
-          - **macOS (Apple Silicon — M1/M2/M3/M4):** `*_aarch64.dmg`
-          - **macOS (Intel):** `*_x64.dmg`
-          - **Windows (64-bit):** `*_x64-setup.exe` (recommended) or `*_x64_en-US.msi`
-          - **Linux (x86_64):** `*_amd64.AppImage` or `*_amd64.deb`
+          - **macOS (Apple Silicon — M1/M2/M3/M4):** \`*_aarch64.dmg\`
+          - **macOS (Intel):** \`*_x64.dmg\`
+          - **Windows (64-bit):** \`*_x64-setup.exe\` (recommended) or \`*_x64_en-US.msi\`
+          - **Linux (x86_64):** \`*_amd64.AppImage\` or \`*_amd64.deb\`
 
           ### Requirements
           OpenVideo uses local **FFmpeg** for media indexing and 1080p MP4 export:
-          - **macOS:** `brew install ffmpeg`
-          - **Windows:** `winget install Gyan.FFmpeg`
-          - **Ubuntu / Debian:** `sudo apt install ffmpeg`
+          - **macOS:** \`brew install ffmpeg\`
+          - **Windows:** \`winget install Gyan.FFmpeg\`
+          - **Ubuntu / Debian:** \`sudo apt install ffmpeg\`
 
-          > **Note (unsigned open-source build):** On macOS, if Gatekeeper warns that the app is from an unidentified developer, right-click **OpenVideo.app** → **Open** (or run `xattr -cr /Applications/OpenVideo.app`).
+          ${MAC_NOTE}
           EOF
           )"
+
+          # Remove any stale previous drafts for this same tag so every fresh run starts clean
+          STALE_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq ".[] | select(.draft == true and .tag_name == \"${RELEASE_TAG}\") | .id")"
+          for id in $STALE_IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" || true
+          done
 
           RELEASE_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
             -f tag_name="${RELEASE_TAG}" \
@@ -84,25 +98,27 @@ jobs:
   publish-tauri:
     name: Build (${{ matrix.label }})
     needs: prepare
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: macOS (Apple Silicon + Intel)
-            platform: macos-latest
-            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+          - label: macOS Apple Silicon
+            platform: macos-15-intel
+            rust_target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin --bundles app,dmg"
-            secondary_args: "--target x86_64-apple-darwin --bundles app,dmg"
+          - label: macOS Intel
+            platform: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin --bundles app,dmg"
           - label: Windows x64
             platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
             args: "--bundles nsis,msi"
-            secondary_args: ""
           - label: Linux x64
             platform: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
             args: "--bundles appimage,deb"
-            secondary_args: ""
 
     runs-on: ${{ matrix.platform }}
 
@@ -110,115 +126,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux Tauri system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev \
-            libxdo-dev \
-            build-essential \
-            curl \
-            wget \
-            file
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Setup Tauri build environment
+        id: tauri-env
+        uses: ./.github/actions/setup-tauri-build
         with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install JS dependencies
-        run: pnpm install --frozen-lockfile
+          rust_target: ${{ matrix.rust_target }}
+          tauri_signing_private_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          apple_certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple_certificate_password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple_signing_identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple_id: ${{ secrets.APPLE_ID }}
+          apple_password: ${{ secrets.APPLE_PASSWORD }}
+          apple_team_id: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Stamp release version from git tag
         shell: bash
         env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          echo "Stamping release version: $RELEASE_VERSION (from tag $RELEASE_TAG)"
           node -e '
             const fs = require("node:fs");
             const v = process.env.RELEASE_VERSION;
-
             for (const p of ["apps/desktop/package.json", "apps/desktop/src-tauri/tauri.conf.json"]) {
               const json = JSON.parse(fs.readFileSync(p, "utf8"));
               json.version = v;
               fs.writeFileSync(p, JSON.stringify(json, null, 2) + "\n");
             }
-
-            const rootCargoPath = "Cargo.toml";
-            const rootCargo = fs.readFileSync(rootCargoPath, "utf8");
-            const updatedRootCargo = rootCargo.replace(
+            const cargo = fs.readFileSync("Cargo.toml", "utf8").replace(
               /(\[workspace\.package\][\s\S]*?version\s*=\s*")[^"]+(")/,
               `$1${v}$2`
             );
-            fs.writeFileSync(rootCargoPath, updatedRootCargo);
-
-            const tauriCargoPath = "apps/desktop/src-tauri/Cargo.toml";
-            const tauriCargo = fs.readFileSync(tauriCargoPath, "utf8");
-            const updatedTauriCargo = tauriCargo.replace(
-              /(\[package\][\s\S]*?)(?:version\.workspace\s*=\s*true|version\s*=\s*"[^"]+")/,
-              `$1version = "${v}"`
-            );
-            fs.writeFileSync(tauriCargoPath, updatedTauriCargo);
+            fs.writeFileSync("Cargo.toml", cargo);
           '
-
-      - name: Configure updater build arguments
-        id: updater-cfg
-        shell: bash
-        env:
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          if [ "$HAS_SIGNING_KEY" = "true" ]; then
-            echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
-            echo "include_updater_json=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "extra_args=" >> "$GITHUB_OUTPUT"
-            echo "include_updater_json=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Configure Apple code signing & notarization (if configured)
-        if: matrix.platform == 'macos-latest'
-        shell: bash
-        env:
-          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          _APPLE_ID: ${{ secrets.APPLE_ID }}
-          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -n "$_APPLE_CERTIFICATE" ]; then
-            {
-              echo "APPLE_CERTIFICATE=$_APPLE_CERTIFICATE"
-              echo "APPLE_CERTIFICATE_PASSWORD=$_APPLE_CERTIFICATE_PASSWORD"
-              echo "APPLE_SIGNING_IDENTITY=$_APPLE_SIGNING_IDENTITY"
-            } >> "$GITHUB_ENV"
-            if [ -n "$_APPLE_ID" ] && [ -n "$_APPLE_PASSWORD" ] && [ -n "$_APPLE_TEAM_ID" ]; then
-              {
-                echo "APPLE_ID=$_APPLE_ID"
-                echo "APPLE_PASSWORD=$_APPLE_PASSWORD"
-                echo "APPLE_TEAM_ID=$_APPLE_TEAM_ID"
-              } >> "$GITHUB_ENV"
-            fi
-          fi
 
       - name: Build and upload Tauri installer to staging draft
         uses: tauri-apps/tauri-action@v0
@@ -231,27 +170,10 @@ jobs:
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
+          includeUpdaterJson: ${{ steps.tauri-env.outputs.include_updater_json == 'true' }}
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }} ${{ steps.updater-cfg.outputs.extra_args }}
-
-      - name: Build and upload secondary macOS Intel installer to staging draft
-        if: matrix.secondary_args != ''
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OPENVIDEO_BUILD_COMMIT: ${{ github.sha }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
-        with:
-          projectPath: apps/desktop
-          releaseId: ${{ needs.prepare.outputs.release_id }}
-          includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.secondary_args }} ${{ steps.updater-cfg.outputs.extra_args }}
+          args: ${{ matrix.args }} ${{ steps.tauri-env.outputs.updater_extra_args }}
 
   finalize:
     name: Atomically Publish Release
@@ -265,24 +187,9 @@ jobs:
           DRAFT_ID: ${{ needs.prepare.outputs.release_id }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          # Publish the fully populated draft release with all 4 OS installers & signed latest.json
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
             -F draft=false \
             -F prerelease=false \
             -f tag_name="${RELEASE_TAG}" \
             -f target_commitish="${GITHUB_SHA}" \
             --jq '"Published " + .name + " (" + .html_url + ")"'
-
-  cleanup-draft:
-    name: Cleanup Failed Release Draft
-    needs: [prepare, publish-tauri]
-    if: ${{ always() && needs.prepare.outputs.release_id != '' && needs.publish-tauri.result != 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Delete unpublished staging draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DRAFT_ID: ${{ needs.prepare.outputs.release_id }}
-        run: |
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" 2>/dev/null || true

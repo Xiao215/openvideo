@@ -1,0 +1,124 @@
+name: Setup Tauri Build Environment
+description: Installs Linux deps, pnpm, Node 22, Rust targets + cache, JS deps, and configures conditional Tauri updater & Apple signing/notarization env vars.
+
+inputs:
+  rust_target:
+    description: Comma-separated Rust target triples to install
+    required: true
+  tauri_signing_private_key:
+    description: Tauri updater signing private key (optional)
+    required: false
+    default: ""
+  apple_certificate:
+    description: Base64-encoded Apple Developer ID .p12 certificate (optional)
+    required: false
+    default: ""
+  apple_certificate_password:
+    description: Password for the .p12 certificate (optional)
+    required: false
+    default: ""
+  apple_signing_identity:
+    description: Apple Developer ID Application signing identity (optional)
+    required: false
+    default: ""
+  apple_id:
+    description: Apple ID email for notarization (optional)
+    required: false
+    default: ""
+  apple_password:
+    description: App-Specific Password for notarization (optional)
+    required: false
+    default: ""
+  apple_team_id:
+    description: Apple Developer Team ID for notarization (optional)
+    required: false
+    default: ""
+
+outputs:
+  updater_extra_args:
+    description: Extra Tauri build flags for signed updater artifacts
+    value: ${{ steps.updater-cfg.outputs.extra_args }}
+  include_updater_json:
+    description: Whether tauri-action should generate/update latest.json
+    value: ${{ steps.updater-cfg.outputs.include_updater_json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux Tauri system dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libwebkit2gtk-4.1-dev \
+          libappindicator3-dev \
+          librsvg2-dev \
+          patchelf \
+          libssl-dev \
+          libxdo-dev \
+          build-essential \
+          curl \
+          wget \
+          file
+
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v6
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 22
+        cache: pnpm
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.rust_target }}
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@v2
+
+    - name: Install JS dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Configure Tauri updater build flags
+      id: updater-cfg
+      shell: bash
+      env:
+        _TAURI_KEY: ${{ inputs.tauri_signing_private_key }}
+      run: |
+        if [ -n "$_TAURI_KEY" ]; then
+          echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+          echo "include_updater_json=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "extra_args=" >> "$GITHUB_OUTPUT"
+          echo "include_updater_json=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Configure Apple code signing & notarization (if configured)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        _APPLE_CERTIFICATE: ${{ inputs.apple_certificate }}
+        _APPLE_CERTIFICATE_PASSWORD: ${{ inputs.apple_certificate_password }}
+        _APPLE_SIGNING_IDENTITY: ${{ inputs.apple_signing_identity }}
+        _APPLE_ID: ${{ inputs.apple_id }}
+        _APPLE_PASSWORD: ${{ inputs.apple_password }}
+        _APPLE_TEAM_ID: ${{ inputs.apple_team_id }}
+      run: |
+        if [ -n "$_APPLE_CERTIFICATE" ]; then
+          {
+            echo "APPLE_CERTIFICATE=$_APPLE_CERTIFICATE"
+            echo "APPLE_CERTIFICATE_PASSWORD=$_APPLE_CERTIFICATE_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=$_APPLE_SIGNING_IDENTITY"
+          } >> "$GITHUB_ENV"
+          if [ -n "$_APPLE_ID" ] && [ -n "$_APPLE_PASSWORD" ] && [ -n "$_APPLE_TEAM_ID" ]; then
+            {
+              echo "APPLE_ID=$_APPLE_ID"
+              echo "APPLE_PASSWORD=$_APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$_APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+          fi
+        fi
