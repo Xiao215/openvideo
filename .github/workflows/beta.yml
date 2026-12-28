@@ -94,22 +94,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon
+          - label: macOS (Apple Silicon + Intel)
             platform: macos-latest
-            rust_target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             args: "--target aarch64-apple-darwin --bundles app,dmg"
-          - label: macOS Intel
-            platform: macos-latest
-            rust_target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
+            secondary_args: "--target x86_64-apple-darwin --bundles app,dmg"
           - label: Windows x64
             platform: windows-latest
             rust_target: x86_64-pc-windows-msvc
             args: "--bundles nsis"
+            secondary_args: ""
           - label: Linux x64
             platform: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
             args: "--bundles appimage,deb"
+            secondary_args: ""
 
     runs-on: ${{ matrix.platform }}
 
@@ -232,6 +231,23 @@ jobs:
           releaseDraft: true
           prerelease: true
           args: ${{ matrix.args }} ${{ steps.updater-cfg.outputs.extra_args }}
+
+      - name: Build and upload secondary macOS Intel Beta assets to staging draft
+        if: matrix.secondary_args != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENVIDEO_BUILD_COMMIT: ${{ github.sha }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          projectPath: apps/desktop
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: ${{ steps.updater-cfg.outputs.include_updater_json == 'true' }}
+          releaseDraft: true
+          prerelease: true
+          args: ${{ matrix.secondary_args }} ${{ steps.updater-cfg.outputs.extra_args }}
 
   finalize:
     name: Atomically Publish Rolling Beta
