@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { selectBestResourceCandidate } from "./resourceScout";
+import { inspectSourcedAssetQuality, selectBestResourceCandidate } from "./resourceScout";
 import type { OpenAiConfig, ResourceCandidate } from "./types";
 
 const DUMMY_CFG: OpenAiConfig = {
@@ -100,6 +100,81 @@ describe("Entity-Aware Resource Scout Ranker", () => {
       );
       expect(res?.rejectedAll).toBe(true);
       expect(res?.best).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("attaches candidate thumbnails to Vision Ranker and enforces strict >=7/10 + clutter QC bar", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body || "{}"));
+      const msgs = (capturedBody?.messages as Array<{ content: unknown }>) || [];
+      const hasThumb = JSON.stringify(msgs).includes("data:image/jpeg;base64,THUMB0");
+      if (hasThumb) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ bestIndex: 0, reason: "Crisp official cinematography" }) } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  hasWatermark: false,
+                  hasHeavyBars: false,
+                  hasClutter: true,
+                  matchesBrief: true,
+                  qualityScore: 6,
+                  reason: "Burnt-in captions and noisy HUD clutter",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    });
+
+    try {
+      const cand: ResourceCandidate = {
+        id: "yt_hq",
+        kind: "video",
+        title: "Official 4K Showcase",
+        source: "youtube",
+        license: "YouTube",
+        viewCount: 1_500_000,
+        channelVerified: true,
+        thumbnailUrl: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+        downloadUrl: "https://www.youtube.com/watch?v=abc",
+      };
+      const picked = await selectBestResourceCandidate(
+        DUMMY_CFG,
+        { kind: "video", query: "Official 4K Showcase", role: "Hero shot", targetSlot: "v1_broll", searchMode: "named_subject" },
+        [cand],
+        undefined,
+        "Hero showcase",
+        { "https://i.ytimg.com/vi/abc/hqdefault.jpg": "data:image/jpeg;base64,THUMB0" }
+      );
+      expect(picked?.best?.id).toBe("yt_hq");
+      expect(JSON.stringify(capturedBody)).toContain("data:image/jpeg;base64,THUMB0");
+
+      // Strict QC must fail cluttered 6/10 footage
+      const qc = await inspectSourcedAssetQuality(
+        DUMMY_CFG,
+        { id: "v01", filename: "test.mp4", kind: "video" },
+        ["FRAME_B64"],
+        "Clean scenic landscape",
+        undefined,
+        "Cinematic landscape montage"
+      );
+      expect(qc.passed).toBe(false);
+      expect(qc.hasClutter).toBe(true);
+      expect(qc.qualityScore).toBe(6);
     } finally {
       fetchSpy.mockRestore();
     }

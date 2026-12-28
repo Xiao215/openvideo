@@ -715,23 +715,153 @@ export function inferResourceSearchMode(query, kind = "video", explicitMode = "a
   return "stock_broll";
 }
 
+/**
+ * Choose the highest-impact 16s visual clip window from YouTube metadata:
+ * 1. Exact chapter match against the requested role/query (skips 2s chapter fade-in).
+ * 2. YouTube "Most Replayed" heatmap peak (excluding first 8% logo/intro and last 10% outro/end-screen).
+ * 3. Golden-third fallback (~22% into the video, safely past studio intros & black fade-ins).
+ */
+export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = 16) {
+  const dur = Number(info?.duration) || 0;
+  if (dur <= 22) return { startSec: 0, endSec: dur > 0 ? dur : undefined, reason: "short_full" };
+  const clipLen = Math.min(targetLenSec, Math.max(10, dur * 0.45));
+
+  // 1. Chapter title match against roleHint tokens
+  const chapters = Array.isArray(info?.chapters) ? info.chapters : [];
+  const hintTokens = String(roleHint || "")
+    .toLowerCase()
+    .split(/[^a-z0-9\u4e00-\u9fff]+/)
+    .filter(
+      (t) =>
+        t.length >= 3 &&
+        ![
+          "the",
+          "and",
+          "for",
+          "with",
+          "from",
+          "video",
+          "clip",
+          "shot",
+          "scene",
+          "scenery",
+          "footage",
+          "cinematic",
+          "broll",
+          "intro",
+          "outro",
+          "establishing",
+          "overview",
+        ].includes(t)
+    );
+  if (chapters.length > 0 && hintTokens.length > 0) {
+    let bestChap = null;
+    let bestHits = 0;
+    for (const ch of chapters) {
+      const title = String(ch?.title || "").toLowerCase();
+      const chStart = Number(ch?.start_time);
+      const chEnd = Number(ch?.end_time);
+      if (!title || !Number.isFinite(chStart)) continue;
+      if (/\b(intro|logo|credits|outro|subscribe|sponsor|disclaimer)\b/i.test(title)) continue;
+      const hits = hintTokens.filter((tok) => title.includes(tok)).length;
+      if (hits > bestHits && (!Number.isFinite(chEnd) || chEnd - chStart >= 6)) {
+        bestHits = hits;
+        bestChap = ch;
+      }
+    }
+    if (bestChap && bestHits > 0) {
+      const chStart = Number(bestChap.start_time) || 0;
+      const chEnd = Number(bestChap.end_time) || dur;
+      const st = Math.min(Math.max(0, chStart + 2), Math.max(0, dur - clipLen));
+      const en = Math.min(dur, Math.max(st + 6, Math.min(chEnd, st + clipLen)));
+      return { startSec: Math.round(st * 10) / 10, endSec: Math.round(en * 10) / 10, reason: `chapter:${bestChap.title}` };
+    }
+  }
+
+  // 2. YouTube Most Replayed heatmap peak (skips opening 8% intro and closing 10% end-screen)
+  const heatmap = Array.isArray(info?.heatmap) ? info.heatmap : [];
+  if (heatmap.length >= 4) {
+    const safeMin = Math.max(6, dur * 0.08);
+    const safeMax = Math.max(safeMin + 6, dur * 0.88);
+    let bestSeg = null;
+    let bestVal = -1;
+    for (const seg of heatmap) {
+      const st = Number(seg?.start_time);
+      const val = Number(seg?.value);
+      if (!Number.isFinite(st) || !Number.isFinite(val)) continue;
+      if (st < safeMin || st > safeMax) continue;
+      if (val > bestVal) {
+        bestVal = val;
+        bestSeg = seg;
+      }
+    }
+    if (bestSeg && bestVal >= 0.35) {
+      const peakMid = ((Number(bestSeg.start_time) || 0) + (Number(bestSeg.end_time) || Number(bestSeg.start_time) || 0)) / 2;
+      const st = Math.max(safeMin, Math.min(dur - clipLen, peakMid - clipLen * 0.35));
+      const en = Math.min(dur, st + clipLen);
+      return { startSec: Math.round(st * 10) / 10, endSec: Math.round(en * 10) / 10, reason: "heatmap_peak" };
+    }
+  }
+
+  // 3. Golden-third fallback (~22% into video, cleanly past intros/logos/black fades)
+  const st = dur > 45 ? Math.min(Math.max(12, dur * 0.22), Math.max(0, dur - clipLen)) : Math.min(6, Math.max(0, dur - clipLen));
+  const en = Math.min(dur, st + clipLen);
+  return { startSec: Math.round(st * 10) / 10, endSec: Math.round(en * 10) / 10, reason: "golden_third" };
+}
+
+/**
+ * Fetch up to 6 remote candidate thumbnails server-side (SSRF-safe, capped bytes/timeout)
+ * so the Vision Ranker can visually inspect lighting, framing & cleanliness before downloading.
+ */
+export async function fetchCandidateThumbnailsDataUrls(urls = []) {
+  const unique = Array.from(
+    new Set(
+      (Array.isArray(urls) ? urls : [])
+        .map((u) => String(u || "").trim())
+        .filter((u) => /^https?:\/\//i.test(u))
+    )
+  ).slice(0, 6);
+  const out = {};
+  await Promise.all(
+    unique.map(async (u) => {
+      try {
+        const res = await safeFetch(
+          u,
+          { headers: { "User-Agent": USER_AGENT } },
+          { allowLocalhost: false, timeoutMs: 4500, maxBytes: 600 * 1024 }
+        );
+        if (!res.ok) return;
+        const ct = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+        if (!/^image\/(jpeg|jpg|png|webp)$/i.test(ct)) return;
+        const buf = await readResponseBytes(res, 600 * 1024);
+        if (buf.byteLength < 512) return;
+        out[u] = `data:${ct};base64,${buf.toString("base64")}`;
+      } catch {
+        // skip single thumbnail error cleanly
+      }
+    })
+  );
+  return out;
+}
+
 async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stock_broll") {
   const isNamedSubject = searchMode === "named_subject";
   const runSearch = async (qStr) => {
     let suffix = "";
     if (kind === "audio_bgm") {
-      // Never inject "no copyright music" into named soundtrack/OST queries
+      // Prioritize high-craft soundtracks & instrumental scores rather than forcing low-craft "no copyright music"
       suffix =
-        isNamedSubject || /\b(ost|soundtrack|theme|score|orchestra|symphony)\b/i.test(qStr)
+        isNamedSubject || /\b(ost|soundtrack|theme|score|orchestra|symphony|instrumental|music|piano|ambient)\b/i.test(qStr)
           ? ""
-          : "no copyright music";
+          : "instrumental soundtrack";
     } else if (kind === "audio_sfx") {
       suffix = "sound effect";
     } else if (!isNamedSubject) {
-      suffix = "4k cinematic b roll";
+      // "4k cinematic" avoids low-effort "FREE STOCK B-ROLL" drone spam while surfacing high-craft cinematography
+      suffix = /\b(4k|8k|cinematic|hdr|timelapse|aerial)\b/i.test(qStr) ? "" : "4k cinematic";
     }
     const finalQuery = suffix ? `${qStr} ${suffix}` : qStr;
-    const searchExpr = `ytsearch${Math.min(14, limit + 8)}:${finalQuery}`;
+    const searchExpr = `ytsearch${Math.min(16, limit + 10)}:${finalQuery}`;
     const { stdout } = await execFileAsync(
       "yt-dlp",
       ["--dump-single-json", "--flat-playlist", "--no-warnings", "--", searchExpr],
@@ -739,7 +869,7 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
     );
     const parsed = JSON.parse(stdout);
     const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
-    const maxDur = kind === "audio_sfx" ? 90 : isNamedSubject ? 2400 : 1200;
+    const maxDur = kind === "audio_sfx" ? 90 : 3600;
     const minDur = kind === "audio_sfx" ? 1 : kind === "audio_bgm" ? 20 : 4;
     const watermarkedRe =
       /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|criticalpast|british\s*path[eé]|ap\s*archive|reuters\s*archive|periscopefilm|motionelements|footage\s*island|\bb[\s-]?roll\s*[-:]|watermark\s*preview|preview\s*only|promo\s*video/i;
@@ -784,12 +914,12 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
             "instrumental",
           ].includes(t)
       );
-    const listicleNoiseRe =
-      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|shorts?\b/i;
+    const lowCraftNoiseRe =
+      /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated|shorts?\b/i;
     const pureBrollRe =
-      /\b(?:drone|aerial|b[\s-]?roll|ambient|timelapse|time[\s-]?lapse|scenic|flyover|flying\s+over|4k|8k|cinematic|stock\s+video|relaxing)\b/i;
+      /\b(?:4k|8k|uhd|hdr|60fps|cinematic|timelapse|time[\s-]?lapse|scenic|aerial|drone|ambient|film|relaxing)\b/i;
     const cleanSubjectMediaRe =
-      /\b(?:cutscene|trailer|teaser|showcase|gameplay|scenery|cinematic|no\s*commentary|official|ost|theme|4k|60fps|hd|movie|all\s*cutscenes)\b/i;
+      /\b(?:cutscene|trailer|teaser|showcase|scenery|cinematic|no\s*commentary|official|ost|theme|4k|8k|uhd|60fps|hdr|all\s*cutscenes)\b/i;
 
     const filtered = entries.filter((e) => {
       if (!e || !e.id) return false;
@@ -808,33 +938,44 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
       return true;
     });
 
-    if (kind === "video" || isNamedSubject) {
+    if (kind === "video" || kind === "audio_bgm" || isNamedSubject) {
       filtered.sort((a, b) => {
         const scoreEntry = (e) => {
           const title = String(e.title || "").toLowerCase();
-          const meta = `${title} ${String(e.uploader || e.channel || "").toLowerCase()}`;
+          const uploader = String(e.uploader || e.channel || "").toLowerCase();
+          const meta = `${title} ${uploader}`;
           let sc = 0;
           let matchedTokens = 0;
           for (const tok of qTokens) {
             if (meta.includes(tok)) {
-              sc += isNamedSubject ? 45 : 30;
+              sc += isNamedSubject ? 44 : 28;
               matchedTokens++;
             }
           }
           if (isNamedSubject && qTokens.length >= 2 && matchedTokens >= Math.min(2, qTokens.length)) {
-            sc += 35;
+            sc += 34;
+          }
+          // High-craft production signals: view popularity & verified/official channels
+          const views = Number(e.view_count) || 0;
+          if (views >= 10_000) {
+            sc += Math.min(36, Math.log10(views) * 5.2);
+          } else if (views > 0 && views < 1_000) {
+            sc -= 18;
+          }
+          if (e.channel_is_verified || /\bofficial\b/i.test(uploader)) {
+            sc += 22;
           }
           if (isNamedSubject) {
             if (cleanSubjectMediaRe.test(title)) sc += 20;
             // Penalize unrelated real-world stock/drone clips on named-subject queries
             if (/\b(stock\s*footage|royalty\s*free|dji\s*phantom|mavic)\b/i.test(title)) sc -= 35;
           } else {
-            if (pureBrollRe.test(title)) sc += 22;
+            if (pureBrollRe.test(title)) sc += 20;
           }
-          if (listicleNoiseRe.test(title)) sc -= 45;
+          if (lowCraftNoiseRe.test(title)) sc -= 46;
           const dur = Number(e.duration) || 0;
-          if (dur >= 12 && dur <= 300) sc += 12;
-          else if (dur > 900) sc -= 14;
+          if (dur >= 15 && dur <= 360) sc += 12;
+          else if (dur > 1200) sc -= 12;
           return sc;
         };
         return scoreEntry(b) - scoreEntry(a);
@@ -850,36 +991,26 @@ async function searchYouTubeWithYtDlp(query, kind, limit = 6, searchMode = "stoc
           (Array.isArray(e.thumbnails) && e.thumbnails[e.thumbnails.length - 1]?.url) ||
           `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`;
         const isAudio = kind === "audio_bgm" || kind === "audio_sfx";
-        const clipStartSec = isAudio
-          ? 0
-          : isNamedSubject && dur > 50
-          ? Math.min(14, Math.floor(dur * 0.12))
-          : dur > 30
-          ? 5
-          : dur > 20
-          ? 2
-          : 0;
-        const clipEndSec = isAudio
-          ? dur > 90
-            ? 60
-            : undefined
-          : dur > 18
-          ? Math.min(dur, clipStartSec + 14)
-          : undefined;
+        const views = Number(e.view_count) || undefined;
+        const verified = Boolean(e.channel_is_verified);
         return {
           id: `yt_${e.id}`,
           kind: isAudio ? "audio" : "video",
           title: safeSlice(String(e.title || query).trim(), 90),
           source: "youtube",
-          license: "YouTube (check creator terms)",
+          license: "YouTube",
           creator: safeSlice(String(e.uploader || e.channel || "").trim(), 60),
           durationSec: dur,
           downloadUrl: ytUrl,
           thumbnailUrl: thumb,
           pageUrl: ytUrl,
-          clipStartSec,
-          clipEndSec,
-          tags: [isAudio ? "bgm" : isNamedSubject ? "subject" : "broll", "youtube"],
+          // Leave clipStartSec/clipEndSec undefined for auto-scouted videos so importOnlineResource
+          // picks the exact best chapter / Most-Replayed heatmap moment instead of blind 4s..18s!
+          clipStartSec: isAudio ? 0 : undefined,
+          clipEndSec: isAudio && dur > 90 ? 75 : undefined,
+          viewCount: views,
+          channelVerified: verified || undefined,
+          tags: [isAudio ? "bgm" : isNamedSubject ? "subject" : "cinematic", "youtube"],
         };
       });
   };
@@ -922,16 +1053,11 @@ export async function searchOnlineResources({
 
   let batches = [];
   if (kind === "audio_bgm" || kind === "audio") {
-    batches =
-      resolvedMode === "named_subject"
-        ? await Promise.all([
-            searchYouTubeWithYtDlp(q, "audio_bgm", cap, "named_subject"),
-            searchOpenverseAudio(q, false, Math.max(2, Math.floor(cap * 0.4))),
-          ])
-        : await Promise.all([
-            searchOpenverseAudio(q, false, Math.ceil(cap * 0.6)),
-            searchYouTubeWithYtDlp(q, "audio_bgm", Math.ceil(cap * 0.6), "stock_broll"),
-          ]);
+    // Lead with high-craft YouTube soundtracks/scores ahead of Openverse hobby audio
+    batches = await Promise.all([
+      searchYouTubeWithYtDlp(q, "audio_bgm", cap, resolvedMode),
+      searchOpenverseAudio(q, false, Math.max(2, Math.floor(cap * 0.35))),
+    ]);
   } else if (kind === "audio_sfx") {
     batches = await Promise.all([
       searchOpenverseAudio(q, true, cap),
@@ -1099,6 +1225,7 @@ export async function importOnlineResource({
   pageUrl = "",
   startSec,
   endSec,
+  roleHint = "",
   runCli,
 }) {
   const checked = await assertSafeOutboundUrl(url, { allowLocalhost: false });
@@ -1441,10 +1568,11 @@ export async function importOnlineResource({
         const info = JSON.parse(infoRaw);
         if (!finalTitle && info.title) finalTitle = String(info.title);
         const dur = Number(info.duration) || 0;
-        if (dur > 35) {
-          // Auto-clip a clean 14s representative window so long videos download in seconds
-          effStart = 2;
-          effEnd = Math.min(dur, 16);
+        if (dur > 24) {
+          // Pick the highest-craft 16s visual window using chapter matching -> Most-Replayed heatmap -> golden third
+          const win = chooseSmartClipWindow(info, roleHint || title, 16);
+          effStart = win.startSec;
+          effEnd = win.endSec ?? Math.min(dur, win.startSec + 16);
         }
       } catch {
         // proceed with default
@@ -1454,8 +1582,9 @@ export async function importOnlineResource({
     const args = [
       "--no-playlist",
       "--no-warnings",
+      // Prefer sharp 1080p60/1080p VP9 or H.264 (never downgrade to blurry 720p legacy MP4 when crisp 1080p VP9 exists)
       "-f",
-      "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+      "bestvideo[height<=1080][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
       "--merge-output-format",
       "mp4",
       "-o",
@@ -1484,11 +1613,69 @@ export async function importOnlineResource({
         /412|567|403|cookie|login|vip|no video formats|unable to extract/i.test(msg)
       ) {
         throw new Error(
-          "Bilibili blocked anonymous video download for this URL (requires login/region access). OpenVideo can still use it as a style reference or scout royalty-free stock footage instead."
+          "Bilibili blocked anonymous video download for this URL (requires login/region access). OpenVideo can still use it as a style reference or scout online footage instead."
         );
       }
       const cleanMsg = String(msg).split("; please report this issue")[0].trim();
       throw new Error(`Video download failed: ${cleanMsg.slice(0, 220)}`);
+    }
+
+    // Normalize VP9/AV1 downloads to crisp high-bitrate H.264 BT.709 MP4 so WebView & FFmpeg playback is 100% native
+    if (fs.existsSync(localVideoPath)) {
+      try {
+        const { stdout: codecOut } = await execFileAsync("ffprobe", [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "stream=codec_name,pix_fmt",
+          "-of",
+          "csv=p=0",
+          localVideoPath,
+        ]);
+        const [vCodec = "", pixFmt = ""] = codecOut.trim().split(",");
+        if (vCodec && (vCodec !== "h264" || (pixFmt && pixFmt !== "yuv420p"))) {
+          const normPath = localVideoPath.replace(/\.mp4$/i, "_h264.mp4");
+          await execFileAsync("ffmpeg", [
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            localVideoPath,
+            "-vf",
+            "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            normPath,
+          ]);
+          if (fs.existsSync(normPath) && fs.statSync(normPath).size > 1024) {
+            fs.renameSync(normPath, localVideoPath);
+          }
+        }
+      } catch {
+        // keep original mp4 if normalization fails
+      }
     }
   } else {
     const rawTmp = path.join(uploadDir, `v_${slug}_${stamp}_raw.mp4`);

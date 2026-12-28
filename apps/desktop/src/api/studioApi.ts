@@ -818,6 +818,22 @@ export async function searchOnlineResources(params: {
   return postJson("/api/resources/search", params);
 }
 
+export async function fetchCandidateThumbnails(
+  urls: string[]
+): Promise<Record<string, string>> {
+  const clean = urls.filter((u) => typeof u === "string" && /^https?:\/\//i.test(u)).slice(0, 6);
+  if (clean.length === 0) return {};
+  try {
+    const res = await postJson<{ ok: boolean; thumbnails?: Record<string, string> }>(
+      "/api/resources/thumbnails",
+      { urls: clean }
+    );
+    return res?.thumbnails ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export async function importOnlineResource(params: {
   projectDir: string;
   url: string;
@@ -829,6 +845,7 @@ export async function importOnlineResource(params: {
   pageUrl?: string;
   startSec?: number;
   endSec?: number;
+  roleHint?: string;
 }): Promise<{ ok: boolean; asset: MediaAsset; project: Project }> {
   return postJson("/api/resources/import", params);
 }

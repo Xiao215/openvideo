@@ -114,6 +114,7 @@ import {
   discardEmptyProject,
   duplicateProject,
   exportFcpxml,
+  fetchCandidateThumbnails,
   getHealth,
   getStudioSettings,
   importLocalMediaPaths,
@@ -3788,12 +3789,22 @@ export default function App() {
                           searchRes.searchMode === "named_subject" || searchRes.searchMode === "stock_broll"
                             ? searchRes.searchMode
                             : t.search_mode;
+                        const isVisualTask = t.kind === "video" || t.kind === "photo";
+                        const thumbs1 =
+                          isVisualTask && aiConnected
+                            ? await fetchCandidateThumbnails(
+                                searchRes.candidates
+                                  .slice(0, 6)
+                                  .map((c) => c.thumbnailUrl || "")
+                              )
+                            : undefined;
                         let picked = await selectBestResourceCandidate(
                           aiConfig,
                           buildRankTask(activeQuery, resolvedMode1),
                           searchRes.candidates,
                           controller.signal,
-                          prompt
+                          prompt,
+                          thumbs1
                         );
 
                         // Auto-retry ONCE with refined subject-preserving query when initial candidates were all off-topic
@@ -3819,12 +3830,21 @@ export default function App() {
                             pixabayKey,
                           });
                           if (searchRes.candidates.length > 0) {
+                            const thumbs2 =
+                              isVisualTask && aiConnected
+                                ? await fetchCandidateThumbnails(
+                                    searchRes.candidates
+                                      .slice(0, 6)
+                                      .map((c) => c.thumbnailUrl || "")
+                                  )
+                                : undefined;
                             picked = await selectBestResourceCandidate(
                               aiConfig,
                               buildRankTask(activeQuery, "named_subject"),
                               searchRes.candidates,
                               controller.signal,
-                              prompt
+                              prompt,
+                              thumbs2
                             );
                           }
                         }
@@ -3863,6 +3883,7 @@ export default function App() {
                               pageUrl: cand.pageUrl,
                               startSec: cand.clipStartSec,
                               endSec: cand.clipEndSec,
+                              roleHint: `${t.role} ${activeQuery}`,
                             });
 
                             // VLM Watermark & Subject-Relevance Gatekeeper (skips near-black fade-in frames!)
@@ -3902,10 +3923,14 @@ export default function App() {
                                 prompt
                               );
                               const hardFail =
-                                qc.hasWatermark || !qc.matchesBrief || qc.qualityScore <= 4;
+                                qc.hasWatermark ||
+                                qc.hasHeavyBars ||
+                                qc.hasClutter ||
+                                !qc.matchesBrief ||
+                                qc.qualityScore <= 5;
                               if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
                                 opThinking.reasoning(
-                                  `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark detected: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
+                                  `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark: " : qc.hasClutter ? "clutter/HUD: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
                                 );
                                 rejectedIds.add(cand.id);
                                 try {

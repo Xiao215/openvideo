@@ -370,13 +370,14 @@ export async function selectBestResourceCandidate(
   task: ResourceScoutTask,
   candidates: ResourceCandidate[],
   signal?: AbortSignal,
-  userContext?: string
+  userContext?: string,
+  thumbnailDataUrls?: Record<string, string>
 ): Promise<ResourceSelectionResult | null> {
   if (candidates.length === 0) return null;
 
   const queryEntityTokens = extractEntityTokens(task.query);
 
-  // Deterministic fallback scorer: strongly prioritizes entity-token overlap so unrelated stock clips never win
+  // Deterministic fallback scorer: prioritizes entity-token overlap + production craft signals
   const scoreFallback = (c: ResourceCandidate): number => {
     let sc = 40;
     const hay = `${c.title || ""} ${c.creator || ""} ${(c.tags ?? []).join(" ")}`.toLowerCase();
@@ -390,9 +391,13 @@ export async function selectBestResourceCandidate(
     if (task.searchMode === "named_subject" && queryEntityTokens.length > 0 && matchedTokens === 0) {
       sc -= 60;
     }
+    if (c.viewCount && c.viewCount >= 10_000) {
+      sc += Math.min(26, Math.log10(c.viewCount) * 3.8);
+    }
+    if (c.channelVerified) sc += 14;
     if (task.searchMode !== "named_subject") {
-      if (/pexels|pixabay|nasa/i.test(c.source)) sc += 18;
-      else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 14;
+      if (/pexels|pixabay|nasa/i.test(c.source)) sc += 12;
+      else if (/openverse|wikimedia|wikipedia/i.test(c.source)) sc += 8;
     } else if (/youtube|wikipedia|wikimedia|nasa/i.test(c.source)) {
       sc += 10;
     }
@@ -406,22 +411,49 @@ export async function selectBestResourceCandidate(
       if (task.kind === "audio_sfx" && c.durationSec >= 1 && c.durationSec <= 15) sc += 14;
     }
     if (c.kind === "video" && c.durationSec) {
-      if (c.durationSec >= 6 && c.durationSec <= 360) sc += 12;
+      if (c.durationSec >= 10 && c.durationSec <= 420) sc += 12;
     }
     return sc;
   };
 
   try {
-    const compact = candidates.slice(0, 8).map((c, idx) => ({
+    const shortlist = candidates.slice(0, 6);
+    const compact = shortlist.map((c, idx) => ({
       index: idx,
       title: c.title,
       source: c.source,
       creator: c.creator || undefined,
-      license: c.license,
+      verified: c.channelVerified || undefined,
+      views: c.viewCount ?? undefined,
       dur: c.durationSec ?? undefined,
       res: c.width && c.height ? `${c.width}x${c.height}` : undefined,
       tags: c.tags?.slice(0, 4),
     }));
+
+    const attachedThumbs = shortlist
+      .map((c, idx) => ({
+        idx,
+        title: c.title,
+        dataUrl: c.thumbnailUrl && thumbnailDataUrls ? thumbnailDataUrls[c.thumbnailUrl] : undefined,
+      }))
+      .filter((t) => Boolean(t.dataUrl));
+
+    const userText = `${userContext ? `USER BRIEF: ${userContext.slice(0, 260)}\n` : ""}ROLE: ${task.role}\nQUERY: ${task.query}\nSEARCH MODE: ${task.searchMode || "auto"}\nKIND: ${task.kind}\nORIENTATION: ${task.orientation || "landscape"}\nCANDIDATES:\n${JSON.stringify(compact)}`;
+
+    const userContent: string | ChatContentPart[] =
+      attachedThumbs.length > 0
+        ? [
+            { type: "text", text: userText },
+            ...attachedThumbs.flatMap((t): ChatContentPart[] => [
+              { type: "text", text: `Thumbnail for candidate index ${t.idx} ("${t.title.slice(0, 50)}"):` },
+              {
+                type: "image_url",
+                image_url: { url: t.dataUrl!, detail: cfg.visionDetail ?? "low" },
+              },
+            ]),
+          ]
+        : userText;
+
     const raw = await chatCompletionJson<{
       bestIndex?: number;
       retryQuery?: string;
@@ -431,21 +463,26 @@ export async function selectBestResourceCandidate(
       [
         {
           role: "system",
-          content: `You are OpenVideo's strict Resource Scout Ranker. Pick the SINGLE best candidate index for the user's actual subject and editing role — OR REJECT the entire batch if none genuinely match!
+          content: `You are OpenVideo's High-Craft Resource Scout Ranker. Pick the SINGLE highest-quality, best-matching candidate index for the user's actual subject and editing role — OR REJECT the entire batch if none genuinely match!
 RULES:
-- Exact subject match is #1 priority: compare every candidate's title/creator/tags against BOTH the USER BRIEF and the ROLE/QUERY.
-- If the user asks for a specific named subject (a specific video game, film, anime, show, product, landmark, person, or event), NEVER pick unrelated real-world stock footage from a different place/topic or generic proxies!
-- When NONE of the candidates genuinely match the requested subject (all off-topic, wrong place/franchise, clickbait/reaction/podcast spam, or unrelated stock), return:
+- Visual & audio craft + exact subject match are #1 priority: ALWAYS prefer the highest production value (official trailers, studio showcases, crisp 4K cinematography, verified/high-view creators, clean composition) over low-craft amateur recordings or generic "royalty-free" stock filler.
+- Do NOT reject high-quality YouTube/official footage merely over copyright/license labels unless the user explicitly requested commercial royalty-free only.
+- When candidate thumbnails are attached, INSPECT THEM VISUALLY: penalize giant clickbait text, ugly arrows/borders, heavy UI/HUD clutter, blurry captures, or off-topic visuals; pick the cleanest, most cinematic frame.
+- If the user asks for a specific named subject (a game, film, anime, show, product, landmark, person, or event), NEVER pick unrelated real-world stock footage from a different place/topic!
+- When NONE of the candidates genuinely match the requested subject (all off-topic, wrong place/franchise, clickbait/reaction/podcast spam, or too low-craft), return:
   {"bestIndex": -1, "retryQuery": "3-6 word refined query keeping the exact subject name", "reason": "Short reason why none matched"}
-- When multiple candidates genuinely match the subject, prefer clean footage/official trailers/showcases/royalty-free sources, matching orientation, and sane duration (avoid 1-hour livestreams or promo spam).
 Return ONLY valid JSON: {"bestIndex": 0, "reason": "Short 8-word reason"}`,
         },
         {
           role: "user",
-          content: `${userContext ? `USER BRIEF: ${userContext.slice(0, 260)}\n` : ""}ROLE: ${task.role}\nQUERY: ${task.query}\nSEARCH MODE: ${task.searchMode || "auto"}\nKIND: ${task.kind}\nORIENTATION: ${task.orientation || "landscape"}\nCANDIDATES:\n${JSON.stringify(compact)}`,
+          content: userContent,
         },
       ],
-      { maxTokens: 280, signal }
+      {
+        modelOverride: attachedThumbs.length > 0 ? cfg.visionModel || cfg.model : undefined,
+        maxTokens: 280,
+        signal,
+      }
     );
     if (typeof raw.bestIndex === "number" && raw.bestIndex < 0) {
       return {
@@ -497,16 +534,17 @@ export interface SourcedQualityCheck {
   passed: boolean;
   hasWatermark: boolean;
   hasHeavyBars: boolean;
+  hasClutter?: boolean;
   matchesBrief: boolean;
   qualityScore: number;
   reason: string;
 }
 
 /**
- * Resource Scout Agent — Pass 3 (VLM Visual Watermark & Quality Gatekeeper):
+ * Resource Scout Agent — Pass 3 (Strict High-Craft VLM Quality Gatekeeper):
  * Inspects actual downloaded keyframe(s) / thumbnail pixels BEFORE accepting a sourced video or photo.
- * Automatically rejects stock watermarks (MotionPlaces, Shutterstock, Getty, Pond5, Vecteezy,
- * TikTok/Bilibili logos), severe blur, or ugly pillarbox bars so only clean broadcast-ready media lands in the cut!
+ * Rejects stock watermarks, heavy letterbox/pillarbox bars, burnt-in subtitles, messy HUD/UI clutter,
+ * blurry/over-compressed captures, or off-topic clips so only cinema-grade footage lands in the cut!
  */
 export async function inspectSourcedAssetQuality(
   cfg: OpenAiConfig,
@@ -521,6 +559,7 @@ export async function inspectSourcedAssetQuality(
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      hasClutter: false,
       matchesBrief: true,
       qualityScore: 7,
       reason: "No preview frame available.",
@@ -533,21 +572,23 @@ export async function inspectSourcedAssetQuality(
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a strict Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".${briefLine}
-Check EVERY frame carefully for disqualifying defects:
-1. "hasWatermark": true if ANY stock agency watermark/logo/slate appears ANYWHERE (including VideoHive, Envato, CriticalPast, MotionPlaces, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Videezy, 123RF, Adobe Stock, Alamy, iStock, Depositphotos, British Pathé, AP Archive, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, OR black production/B-roll slates with countdowns/timecodes/text like "Broll" or vintage newsreel title cards).
+      text: `You are a demanding Cinema Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".${briefLine}
+Hold a HIGH broadcast/cinema bar — reject mediocre, blurry, cluttered, or off-topic takes!
+Check EVERY frame carefully:
+1. "hasWatermark": true if ANY stock agency watermark/logo/slate/ID appears ANYWHERE (VideoHive, Envato, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Alamy, iStock, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, or black production slates).
 2. "hasHeavyBars": true if thick black letterbox/pillarbox bars waste >20% of the frame.
-3. "qualityScore": 1-10 (10 = crisp cinema photography/footage matching the brief; <=5 = blurry, pixelated, near-black blank frame, irrelevant, or amateur).
-4. "matchesBrief": true ONLY if the visual genuinely depicts "${expectedRole}" AND fits the OVERALL USER BRIEF. If the user asked for a specific named game, film, anime, product, or specific place and this clip is clearly unrelated real-world stock footage from somewhere else (e.g. a real-life marina or random stock mountain instead of game/animated/actual subject footage), you MUST set "matchesBrief": false!
+3. "hasClutter": true if large burnt-in subtitles/captions, distracting YouTube/clickbait text overlays, OR cluttered game HUD/minimap/health-bars/menus ruin the frame when clean scenic/cinematic visuals are needed (dialogue/cutscene subtitles at bottom of an official cutscene are fine only if a story cutscene was explicitly requested).
+4. "qualityScore": 1-10 (9-10 = crisp cinema-grade composition, lighting & sharpness; 7-8 = clean solid HD footage; <=6 = blurry, pixelated, heavy compression, dark/blank frame, awkward amateur framing, or dull).
+5. "matchesBrief": true ONLY if the visual genuinely depicts "${expectedRole}" AND fits the OVERALL USER BRIEF. If the user asked for a specific named game, film, anime, product, or place and this clip is clearly unrelated real-world stock footage from somewhere else, you MUST set "matchesBrief": false!
 
 Return ONLY valid JSON:
-{"hasWatermark": false, "hasHeavyBars": false, "matchesBrief": true, "qualityScore": 8, "reason": "Crisp watermark-free footage matching brief"}`,
+{"hasWatermark": false, "hasHeavyBars": false, "hasClutter": false, "matchesBrief": true, "qualityScore": 8, "reason": "Crisp high-craft footage matching brief"}`,
     },
   ];
   for (const b64 of framesBase64.slice(0, 2)) {
     parts.push({
       type: "image_url",
-      image_url: { url: `data:image/jpeg;base64,${b64}`, detail: cfg.visionDetail ?? "low" },
+      image_url: { url: `data:image/jpeg;base64,${b64}`, detail: cfg.visionDetail ?? "auto" },
     });
   }
 
@@ -555,34 +596,41 @@ Return ONLY valid JSON:
     const raw = await chatCompletionJson<{
       hasWatermark?: boolean;
       hasHeavyBars?: boolean;
+      hasClutter?: boolean;
       matchesBrief?: boolean;
       qualityScore?: number;
       reason?: string;
     }>(cfg, [{ role: "user", content: parts }], {
       modelOverride: cfg.visionModel || cfg.model,
-      maxTokens: 240,
+      maxTokens: 260,
       signal,
     });
     const hasWatermark = Boolean(raw.hasWatermark);
     const hasHeavyBars = Boolean(raw.hasHeavyBars);
+    const hasClutter = Boolean(raw.hasClutter);
     const matchesBrief = raw.matchesBrief !== false;
     const qualityScore = Math.max(1, Math.min(10, Math.round(Number(raw.qualityScore) || 7)));
-    const passed = !hasWatermark && !hasHeavyBars && matchesBrief && qualityScore >= 6;
+    const passed = !hasWatermark && !hasHeavyBars && !hasClutter && matchesBrief && qualityScore >= 7;
     return {
       passed,
       hasWatermark,
       hasHeavyBars,
+      hasClutter,
       matchesBrief,
       qualityScore,
       reason: String(
         raw.reason ||
           (hasWatermark
-            ? "Detected stock watermark overlay"
+            ? "Detected watermark/logo overlay"
             : hasHeavyBars
             ? "Heavy black letterbox/pillarbox bars"
+            : hasClutter
+            ? "Cluttered HUD, burnt-in text, or caption overlay"
             : !matchesBrief
-            ? "Visual does not match requested scene"
-            : "Clean quality verified")
+            ? "Visual does not match requested subject"
+            : qualityScore < 7
+            ? `Below quality bar (${qualityScore}/10)`
+            : "High-craft quality verified")
       ).slice(0, 140),
     };
   } catch {
@@ -590,6 +638,7 @@ Return ONLY valid JSON:
       passed: true,
       hasWatermark: false,
       hasHeavyBars: false,
+      hasClutter: false,
       matchesBrief: true,
       qualityScore: 7,
       reason: "QC skipped (vision call unavailable).",

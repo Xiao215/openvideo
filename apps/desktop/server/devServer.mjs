@@ -36,7 +36,11 @@ import {
 } from "./ttsSynth.mjs";
 import { alignWordsToWindows, transcribeMediaAsset } from "./transcribeAudio.mjs";
 import { getMapSnapshotPng } from "./mapSnapshot.mjs";
-import { importOnlineResource, searchOnlineResources } from "./resourceScout.mjs";
+import {
+  fetchCandidateThumbnailsDataUrls,
+  importOnlineResource,
+  searchOnlineResources,
+} from "./resourceScout.mjs";
 import {
   USER_SETTINGS_FILE,
   clearRenderCache,
@@ -2836,6 +2840,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...resSearch }, req);
     }
 
+    if (req.method === "POST" && pathname === "/api/resources/thumbnails") {
+      const body = await readJsonBody(req);
+      const thumbnails = await fetchCandidateThumbnailsDataUrls(body.urls || []);
+      return sendJson(res, 200, { ok: true, thumbnails }, req);
+    }
+
     if (
       await handleLocalMediaRoutes(req, res, pathname, {
         readJsonBody,
@@ -2871,6 +2881,7 @@ const server = http.createServer(async (req, res) => {
         pageUrl: String(body.pageUrl || ""),
         startSec: body.startSec,
         endSec: body.endSec,
+        roleHint: String(body.roleHint || ""),
         runCli,
       });
       return sendJson(res, 200, imported, req);

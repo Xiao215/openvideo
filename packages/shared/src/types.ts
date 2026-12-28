@@ -698,6 +698,8 @@ export interface ResourceCandidate {
   clipStartSec?: number;
   clipEndSec?: number;
   tags?: string[];
+  viewCount?: number;
+  channelVerified?: boolean;
 }
 
 export interface SourcedResourceSummary {
