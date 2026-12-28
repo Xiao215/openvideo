@@ -24,6 +24,7 @@ import {
 } from "./googleOAuth.mjs";
 import { renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
+import { synthesizeSfxTrack } from "./sfxSynth.mjs";
 import {
   synthesizeVoiceoverTrack,
   synthesizeVoicePreviewBase64,
@@ -1749,6 +1750,78 @@ const server = http.createServer(async (req, res) => {
         total_duration_sec: tts.totalDurationSec,
         cues: tts.cues,
       });
+    }
+
+    if (req.method === "POST" && pathname === "/api/audio/sfx") {
+      const body = await readJsonBody(req);
+      const rawProjectDir = String(body.projectDir || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      const pfile = path.join(projectDir, "project.json");
+      if (!fs.existsSync(pfile)) {
+        return sendJson(res, 404, { error: "project.json not found" }, req);
+      }
+      const sfx = synthesizeSfxTrack({
+        projectDir,
+        name: body.name,
+        durationSec: body.durationSec,
+        cues: body.cues,
+      });
+      const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
+      const audioCount = (proj.assets || []).filter((a) => a.kind === "audio").length + 1;
+      const assetId = `a_sfx_${String(audioCount).padStart(2, "0")}_${Date.now().toString(36).slice(-4)}`;
+      const asset = {
+        id: assetId,
+        path: sfx.path,
+        filename: sfx.filename,
+        kind: "audio",
+        width: 0,
+        height: 0,
+        duration_sec: sfx.duration_sec,
+        fps: 0,
+        has_audio: true,
+        proxy_path: "",
+        thumb_path: "",
+        keyframes: [],
+        captured_at: null,
+        data_preview: null,
+        scene_config: null,
+        signals: {
+          sharpness: 100,
+          brightness: 0.5,
+          contrast: 0.5,
+          saturation: 0.5,
+          quality_score: 100,
+          orientation: "landscape",
+          scene_group: 0,
+          culled: false,
+          cull_reason: null,
+          dominant_hex: "#a855f7",
+          beats: Array.isArray(body.cues)
+            ? body.cues
+                .map((c) => Number(c?.time_sec))
+                .filter((t) => Number.isFinite(t) && t >= 0)
+            : [],
+          bpm: null,
+          energy_curve: [],
+          speech_segments: [],
+          transcript: null,
+          transcript_words: [],
+          visual_caption: `Procedural Motion SFX (${sfx.cue_count} synced cues, ${sfx.duration_sec.toFixed(1)}s)`,
+          tags: ["audio", "sfx", "motion_sfx", "foley"],
+        },
+      };
+      proj.assets = [...(proj.assets || []), asset];
+      fs.writeFileSync(pfile, safeJsonStringify(proj, 2));
+      return sendJson(res, 200, {
+        ok: true,
+        asset,
+        project: proj,
+        duration_sec: sfx.duration_sec,
+        cue_count: sfx.cue_count,
+      }, req);
     }
 
     if (req.method === "POST" && pathname === "/api/audio/transcribe") {

@@ -582,6 +582,55 @@ export interface VoiceoverCue {
   duration_sec: number;
 }
 
+export interface ProceduralSfxCue {
+  time_sec: number;
+  kind:
+    | "bounce"
+    | "boing"
+    | "thump"
+    | "sub_hit"
+    | "pop"
+    | "morph"
+    | "tick"
+    | "click"
+    | "key_tap"
+    | "ui_click"
+    | "whoosh"
+    | "wipe"
+    | "riser"
+    | "swell"
+    | "chime"
+    | "resolve"
+    | "glitch";
+  pitch?: number;
+  gain?: number;
+  duration_sec?: number;
+  pan?: number;
+}
+
+export async function synthesizeSfx(params: {
+  projectDir: string;
+  name?: string;
+  durationSec?: number;
+  cues: ProceduralSfxCue[];
+}): Promise<{
+  ok: boolean;
+  asset: MediaAsset;
+  project: Project;
+  duration_sec: number;
+  cue_count: number;
+}> {
+  if (isTauri()) {
+    return invoke("synthesize_sfx", {
+      projectDir: params.projectDir,
+      name: params.name ?? null,
+      durationSec: params.durationSec ?? null,
+      cues: params.cues,
+    });
+  }
+  return postJson("/api/audio/sfx", params);
+}
+
 export async function synthesizeVoiceover(params: {
   projectDir: string;
   segments: Array<{ text: string; start_sec?: number; voice?: string }>;

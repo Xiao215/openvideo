@@ -21,6 +21,7 @@ import {
   type ToolCall,
   type ToolDefinition,
 } from "./openaiClient";
+import { FX_TOOLKIT_GUIDE } from "./fxGuide";
 import { BUILTIN_SKILLS } from "./skills";
 import type {
   AudioClip,
@@ -79,14 +80,7 @@ export interface DirectorLoopResult {
   replyIsFallback?: boolean;
 }
 
-const COMPACT_FX_GUIDE = `PROGRAMMATIC MOTION GRAPHICS (for edit_overlays with kind="custom_canvas", pure JS body receiving (ctx,w,h,t,dur,p,accent,fx)):
-- Keep render_code 1–4 lines using built-in fx.* helpers (NEVER use Math.random(), NEVER leave ctx.shadowColor/shadowOffsetY leaked — isolate in ctx.save()/ctx.restore(), NEVER smother real V1 footage under opaque backgrounds unless 0-footage project):
-  * Chapters & Editorial: fx.chapterCard(num, title, eyebrow, t, dur, {backdropDim:0.72, accentColor, showRadar:true}), fx.galleryFrame(p, {topLabel, bottomLabel}), fx.editorialNotes(title, [{label, items}], p, {backdropDim:0.42, typewriter:true}), fx.docHeader(date, subtitle, pill), fx.sourceCredit(text, {position})
-  * Comparisons & Data: fx.diagonalSplit(leftObj, rightObj, p, {angleDeg:14, centerBadge:"VS"}), fx.comparisonBars(items, x, y, cw, ch, p, {title, source, backdropDim:0.74}), fx.processFlow(steps, p, {title, backdropDim:0.74}), fx.dataChart(x, y, cw, ch, {title, kind:"bar"|"line", items, series, progress:p, theme:"dark"|"paper"}), fx.metricCallout(val, label, x, y, p), fx.bentoGrid(x, y, cw, ch, cards, p, {cols, theme})
-  * Maps & Photos: fx.mapRoute(pts, x, y, cw, ch, p, {theme, accentColor, title, geo:{lat,lon,zoom,style:"dark"|"voyager"|"light"|"terrain"}}), fx.tacticalMap(spec, x, y, cw, ch, p, {style, geo}), fx.photoStack(cards, cx, cy, p, {cardW, cardH, spread}), fx.photoCard(cx, cy, cw, ch, {assetId, title, subtitle, angleDeg, progress:p}), fx.image(assetId, x, y, cw, ch, {radius, fit})
-  * UI & Typography: fx.browserWindow(x, y, cw, ch, {url, title, assetId, theme, progress:p}), fx.terminalCard(x, y, cw, ch, lines, t, {title, progress:p}), fx.cursor(x0, y0, x1, y1, p, {clickProgress}), fx.kineticTitle(lines, x, y, t, {align, accentRule, accentColor}), fx.wordPop(words, x, y, t, {wordDur, fontSize}), fx.subtitleBar(primary, secondary, {style:"clean"|"capsule"|"bilingual"|"broadcast"})
-  * Stingers & VFX: fx.stinger("whip_pan"|"film_burn"|"paper_tear"|"shutter_wipe"|"glitch_slice"|"iris_portal"|"ink_sweep", p, {color, label}), fx.vfx("light_leak"|"particles"|"film_gate"|"crt_scan"|"speed_lines", t, {intensity, color, mode:"dust"|"embers"|"snow"|"bokeh"|"sparks"})
-  * Helpers: fx.s, fx.clamp, fx.lerp, fx.easeOut, fx.easeInOut, fx.easeBack, fx.stage(t, start, dur), fx.paperBg(theme), fx.auroraBg(theme, t).`;
+const COMPACT_FX_GUIDE = FX_TOOLKIT_GUIDE;
 
 function buildDirectorSystemPrompt(params: {
   skillDirectives: string;
@@ -168,12 +162,14 @@ TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
 7. Find best highlight clips or fork a 9:16 Short -> call \`find_and_fork_highlights\`.
 8. Align cuts to musical drops/beats & add J-cuts -> call \`polish_pacing\`.
 9. Spoken narration / voiceover / 配音 / 旁白 -> call \`synthesize_voiceover\` (automatically synthesizes A1 VO, ducks music, and syncs cuts/subtitles!).
+9b. Procedural motion SFX & synced foley (bouncing physics impacts, shape morphs, stepped wipes, UI clicks, keyboard taps, rhythm ticks, particle vortex risers & resolve chords) -> call \`synthesize_sfx\` with exact cue timestamps in seconds matched to your \`custom_canvas\` animations (e.g., \`bounce\` impacts matching \`fx.bouncePhysics\` \`impactTimes\`, \`morph\` pops, \`whoosh\` on \`fx.steppedWipe\`, \`key_tap\`/\`ui_click\` on \`fx.keycap\`/\`fx.cursor\`, \`tick\` on rhythm beats, \`riser\` + \`chime\` on \`fx.drawParticleText\` resolve). Always pair zero-footage motion promos & physics studies with \`synthesize_sfx\` on Track A3!
+9c. Zero-footage motion design, kinetic animation studies, or app promos (0 clips in Media Bin): DO NOT complain about missing footage — design bold multi-scene \`custom_canvas\` choreography with color-blocked palettes, \`fx.appMockup\`, \`fx.spring\`, \`fx.bouncePhysics\`, \`fx.morphShape\`, \`fx.steppedWipe\`, \`fx.circleReveal\`, \`fx.keycap\`, \`fx.drawParticleText\`, and synced \`synthesize_sfx\`!
 10. Missing stock video/photo/BGM/SFX requested by user -> call \`scout_online_media\` first to get real asset IDs, then place them with \`edit_video_clips\` / \`edit_audio_and_style\`.
 11. Surgical clip edits (trim, split, reorder, swap asset, speed, stabilize handheld video, transition, motion, VFX, PiP/split layout, J-cut, opacity, rotation, blend_mode, crop, circle/rounded mask, green-screen chroma_key, color temp/tint/exposure/LUT on V1..V8) -> call \`edit_video_clips\` ONLY for the clips you need to change (keep untouched clips intact!).
 12. Smooth variable Speed Ramping (fast-into-slow-mo on beat drops, hero slow-mo) -> call \`apply_speed_ramp\`.
 13. Multi-point keyframe animation (multi-stop screen-demo zooms, fade-ins, floating PiP paths, or music volume swells) -> call \`set_keyframes\`.
 14. Act-wide mood/flashback/color grade over multiple clips -> call \`add_adjustment_layer\` (creates a clean Pr/Ae Adjustment Layer on V3 without mutating every V1 clip!).
-15. Broadcast Motion Graphic Templates (chapter_card, diagonal_split, comparison_bars, process_flow, map_route, bento_grid, browser_window, terminal_card, photo_stack, kinetic_title, or svg_draw_on vector Trim-Path logo/icon reveal) -> ALWAYS prefer \`add_or_update_motion_template\` first (supports batch \`ops: [...]\` to create multiple chapter/chart cards in ONE call, zero JS syntax bugs, 5x faster, human-editable in Inspector!). Use \`edit_overlays\` for built-in titles/lower_thirds/stingers/VFX, importing timed cues from an attached \`.srt\`/\`.vtt\` file (\`op: "import_subtitles"\`), or bespoke custom_canvas animations.
+15. Motion Graphics & Overlays: For structured cards, charts, maps, UI mockups, or vector Trim-Path reveals, prefer \`add_or_update_motion_template\` (supports batch \`ops: [...]\` in one call, human-editable in Inspector). For bespoke motion design, expressive kinetic typography, custom geometry/physics, built-in titles/lower_thirds/stingers/VFX, or importing timed cues from an attached \`.srt\`/\`.vtt\` file (\`op: "import_subtitles"\`), use \`edit_overlays\` with clean, original \`custom_canvas\` code tailored to the user's desired aesthetic!
 16. Music/audio tracks (A1 VO, A2 BGM, A3+ SFX), global look, Film LUT (\`kodak_2383\`, \`fuji_eternal\`, \`cine_teal\`, \`muted_doc\`, \`pastel_film\`, \`high_contrast_bw\`), letterbox, vignette, grain, SFX, Voice EQ, or markers -> call \`edit_audio_and_style\`. Avoid vocal-heavy BGM (\`bgm_has_vocals: true\`) at high volume under narration; enable \`stabilize: true\` on handheld clips with low \`stability\` (<45).
 17. Attached documents & local files: call \`read_data_asset\` to search, paginate, or parse \`.srt\`/\`.vtt\` cues from any attached CSV, JSON, MD, TXT, PDF, or DOCX file (never guess truncated rows!). If the user explicitly names a local folder/file path to pull footage from, call \`browse_local_folder\` and \`import_local_media\`.
 18. Quality check & efficiency: batch independent tool calls in parallel when possible. After making multi-clip or graphic edits, call \`run_timeline_linter\` (and \`inspect_preview_frames\` if available and you built complex graphics) to verify & fix any warnings before your final concise reply!

@@ -438,6 +438,397 @@ fn delete_project(app: tauri::AppHandle, project_dir: String) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SfxCueInput {
+    time_sec: f64,
+    kind: String,
+    #[serde(default)]
+    pitch: Option<f64>,
+    #[serde(default)]
+    gain: Option<f64>,
+    #[serde(default)]
+    duration_sec: Option<f64>,
+    #[serde(default)]
+    pan: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SynthesizeSfxResponse {
+    ok: bool,
+    asset: MediaAsset,
+    project: Project,
+    duration_sec: f64,
+    cue_count: usize,
+}
+
+fn sfx_next_rng(state: &mut u32) -> f64 {
+    *state = state.wrapping_add(0x6d2b79f5);
+    let mut t = (*state ^ (*state >> 15)).wrapping_mul(1 | *state);
+    t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
+    ((t ^ (t >> 14)) as f64) / 4294967296.0
+}
+
+fn sfx_one_pole_lp(buf: &mut [f32], cutoff_hz: f64, sr: f64) {
+    let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff_hz.max(20.0));
+    let dt = 1.0 / sr;
+    let alpha = (dt / (rc + dt)) as f32;
+    let mut y = 0.0f32;
+    for s in buf.iter_mut() {
+        y += alpha * (*s - y);
+        *s = y;
+    }
+}
+
+fn sfx_one_pole_hp(buf: &mut [f32], cutoff_hz: f64, sr: f64) {
+    let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff_hz.max(20.0));
+    let dt = 1.0 / sr;
+    let alpha = (rc / (rc + dt)) as f32;
+    let mut y = 0.0f32;
+    let mut prev_x = 0.0f32;
+    for s in buf.iter_mut() {
+        let x = *s;
+        y = alpha * (y + x - prev_x);
+        prev_x = x;
+        *s = y;
+    }
+}
+
+fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> {
+    let kind = cue.kind.trim().to_lowercase();
+    let pitch = cue.pitch.unwrap_or(1.0).clamp(0.35, 3.0);
+    let gain = cue.gain.unwrap_or(0.85).clamp(0.05, 1.5);
+    let mut rng_state = 1337u32
+        .wrapping_add((seed_idx as u32).wrapping_mul(7919))
+        .wrapping_add((cue.time_sec.max(0.0) * 1000.0) as u32);
+    let default_dur = match kind.as_str() {
+        "riser" | "swell" => 1.4,
+        "chime" | "resolve" => 1.15,
+        "whoosh" | "wipe" => 0.38,
+        "thump" | "sub_hit" => 0.42,
+        "bounce" | "boing" => 0.28,
+        "pop" | "morph" => 0.16,
+        "glitch" => 0.14,
+        _ => 0.075,
+    };
+    let dur = cue.duration_sec.unwrap_or(default_dur).clamp(0.03, 4.0);
+    let n = ((dur * sr).round() as usize).max(1);
+    let mut out = vec![0.0f32; n];
+    let tau = 2.0 * std::f64::consts::PI;
+
+    match kind.as_str() {
+        "bounce" | "boing" => {
+            let (mut ph1, mut ph2) = (0.0f64, 0.0f64);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let u = t / dur;
+                let f0 = (115.0 + 165.0 * (1.0 - (-t * 28.0).exp()) * (-t * 3.5).exp()) * pitch;
+                ph1 += tau * f0 / sr;
+                ph2 += tau * f0 * 2.02 / sr;
+                let env = (t / 0.004).min(1.0) * (-t * 14.5).exp() * (1.0 - u * 0.25);
+                let click = if t < 0.012 {
+                    (sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * (-t * 260.0).exp() * 0.28
+                } else {
+                    0.0
+                };
+                let body = ph1.sin() * 0.78 + ph2.sin() * 0.22 * (-t * 22.0).exp();
+                *slot = ((body * env + click) * gain) as f32;
+            }
+        }
+        "thump" | "sub_hit" => {
+            let mut ph = 0.0f64;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let f0 = (38.0 + 130.0 * (-t * 26.0).exp()) * pitch;
+                ph += tau * f0 / sr;
+                let env = (t / 0.004).min(1.0) * (-t * 8.5).exp();
+                let punch = if t < 0.018 {
+                    (sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * (-t * 180.0).exp() * 0.22
+                } else {
+                    0.0
+                };
+                *slot = (((ph.sin() * 1.35).tanh() * env * 0.85 + punch) * gain) as f32;
+            }
+        }
+        "pop" | "morph" => {
+            let (mut ph1, mut ph2) = (0.0f64, 0.0f64);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let f0 = (260.0 + 440.0 * (-t * 42.0).exp()) * pitch;
+                ph1 += tau * f0 / sr;
+                ph2 += tau * f0 * 2.756 / sr;
+                let env = (t / 0.003).min(1.0) * (-t * 26.0).exp();
+                *slot = ((ph1.sin() * 0.8 + ph2.sin() * 0.2 * (-t * 50.0).exp()) * env * gain) as f32;
+            }
+        }
+        "tick" | "click" => {
+            let (mut ph1, mut ph2) = (0.0f64, 0.0f64);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let f0 = 980.0 * pitch;
+                ph1 += tau * f0 / sr;
+                ph2 += tau * f0 * 2.41 / sr;
+                let env = (t / 0.0012).min(1.0) * (-t * 85.0).exp();
+                let snap = if t < 0.005 {
+                    (sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * (-t * 520.0).exp() * 0.35
+                } else {
+                    0.0
+                };
+                *slot = (((ph1.sin() * 0.72 + ph2.sin() * 0.28) * env + snap) * gain) as f32;
+            }
+        }
+        "key_tap" | "ui_click" => {
+            let mut ph = 0.0f64;
+            let base = if kind == "key_tap" { 640.0 } else { 1280.0 } * pitch;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                ph += tau * base / sr;
+                let env = (t / 0.001).min(1.0) * (-t * 115.0).exp();
+                let click = (sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * (-t * 320.0).exp() * 0.55;
+                *slot = ((ph.sin() * 0.45 * env + click * 0.55) * gain) as f32;
+            }
+            sfx_one_pole_hp(&mut out, 220.0, sr);
+        }
+        "whoosh" | "wipe" => {
+            let mut noise = vec![0.0f32; n];
+            for (i, slot) in noise.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                let env = (std::f64::consts::PI * u.powf(0.85)).sin();
+                *slot = ((sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * env * env) as f32;
+            }
+            sfx_one_pole_lp(&mut noise, 1800.0 * pitch, sr);
+            sfx_one_pole_hp(&mut noise, 180.0 * pitch, sr);
+            let mut ph = 0.0f64;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                let f0 = (140.0 + 280.0 * (std::f64::consts::PI * u).sin()) * pitch;
+                ph += tau * f0 / sr;
+                let env = (std::f64::consts::PI * u).sin();
+                *slot = ((noise[i] as f64 * 1.45 + ph.sin() * 0.14 * env * env) * gain) as f32;
+            }
+        }
+        "riser" | "swell" => {
+            let mut noise = vec![0.0f32; n];
+            for (i, slot) in noise.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                let env = u.powf(1.8) * if u > 0.92 { (1.0 - u) / 0.08 } else { 1.0 };
+                *slot = ((sfx_next_rng(&mut rng_state) * 2.0 - 1.0) * env) as f32;
+            }
+            sfx_one_pole_lp(&mut noise, 2400.0 * pitch, sr);
+            sfx_one_pole_hp(&mut noise, 260.0, sr);
+            let (mut p1, mut p2, mut p3) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                let env = u.powf(1.5) * if u > 0.93 { (1.0 - u) / 0.07 } else { 1.0 };
+                let base = (130.0 + 390.0 * u * u) * pitch;
+                p1 += tau * base / sr;
+                p2 += tau * base * 1.5 / sr;
+                p3 += tau * base * 2.01 / sr;
+                let tonal = (p1.sin() * 0.45 + p2.sin() * 0.3 + p3.sin() * 0.2) * env;
+                *slot = ((tonal * 0.6 + noise[i] as f64 * 0.85) * gain) as f32;
+            }
+        }
+        "chime" | "resolve" => {
+            let freqs = [329.63 * pitch, 493.88 * pitch, 659.25 * pitch, 739.99 * pitch];
+            let mut phases = [0.0f64; 4];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let attack = (t / 0.012).min(1.0);
+                let decay = (-t * 3.1).exp();
+                let mut sum = 0.0f64;
+                for k in 0..4 {
+                    phases[k] += tau * freqs[k] / sr;
+                    let w = if k == 0 { 0.4 } else { 0.22 };
+                    sum += phases[k].sin() * w * (-t * (2.6 + k as f64 * 0.65)).exp();
+                }
+                *slot = (sum * attack * decay * gain) as f32;
+            }
+        }
+        "glitch" => {
+            let step = ((sr / 900.0) / pitch).round().max(12.0) as usize;
+            let mut held = 0.0f64;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let u = i as f64 / n as f64;
+                if i % step == 0 {
+                    let v = sfx_next_rng(&mut rng_state) * 2.0 - 1.0;
+                    held = if sfx_next_rng(&mut rng_state) > 0.35 { v } else { v * 0.15 };
+                }
+                *slot = (held * (std::f64::consts::PI * u).sin() * 0.65 * gain) as f32;
+            }
+            sfx_one_pole_hp(&mut out, 320.0, sr);
+        }
+        _ => {
+            let mut ph = 0.0f64;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let t = i as f64 / sr;
+                let f0 = (320.0 + 240.0 * (-t * 35.0).exp()) * pitch;
+                ph += tau * f0 / sr;
+                *slot = (ph.sin() * (t / 0.003).min(1.0) * (-t * 24.0).exp() * gain) as f32;
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn synthesize_sfx(
+    project_dir: String,
+    name: Option<String>,
+    duration_sec: Option<f64>,
+    cues: Vec<SfxCueInput>,
+) -> Result<SynthesizeSfxResponse, String> {
+    if cues.is_empty() {
+        return Err("synthesize_sfx requires at least one cue".to_string());
+    }
+    let pdir = PathBuf::from(&project_dir);
+    let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    let sr = 48_000.0f64;
+    let mut sorted = cues;
+    sorted.truncate(128);
+    sorted.sort_by(|a, b| {
+        a.time_sec
+            .partial_cmp(&b.time_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let rendered: Vec<(&SfxCueInput, Vec<f32>)> = sorted
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c, render_sfx_cue_mono(c, i, sr)))
+        .collect();
+
+    let mut max_end = duration_sec.unwrap_or(0.0).max(0.5);
+    for (c, mono) in &rendered {
+        let end = c.time_sec.max(0.0) + mono.len() as f64 / sr + 0.15;
+        if end > max_end {
+            max_end = end;
+        }
+    }
+    max_end = ((max_end * 10.0).ceil() / 10.0).min(300.0);
+    let total_samples = ((max_end * sr).round() as usize).max(24_000);
+    let mut left = vec![0.0f32; total_samples];
+    let mut right = vec![0.0f32; total_samples];
+
+    for (c, mono) in &rendered {
+        let start_idx = (c.time_sec.max(0.0) * sr).round() as usize;
+        let pan = c.pan.unwrap_or(0.0).clamp(-1.0, 1.0);
+        let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
+        let g_l = angle.cos() as f32;
+        let g_r = angle.sin() as f32;
+        for (i, sample) in mono.iter().enumerate() {
+            let dst = start_idx + i;
+            if dst >= total_samples {
+                break;
+            }
+            left[dst] += *sample * g_l;
+            right[dst] += *sample * g_r;
+        }
+    }
+
+    let audio_dir = pdir.join("audio");
+    fs::create_dir_all(&audio_dir).map_err(|e| e.to_string())?;
+    let raw_slug = name.unwrap_or_else(|| "motion_sfx".to_string());
+    let slug: String = raw_slug
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(36)
+        .collect();
+    let safe_slug = if slug.is_empty() { "motion_sfx".to_string() } else { slug };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let filename = format!("{safe_slug}_{ts}.wav");
+    let out_path = audio_dir.join(&filename);
+
+    let data_size = (total_samples * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_size as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    for i in 0..total_samples {
+        let l = (left[i] * 0.94).tanh().clamp(-1.0, 1.0);
+        let r = (right[i] * 0.94).tanh().clamp(-1.0, 1.0);
+        wav.extend_from_slice(&((l * 32767.0).round() as i16).to_le_bytes());
+        wav.extend_from_slice(&((r * 32767.0).round() as i16).to_le_bytes());
+    }
+    fs::write(&out_path, wav).map_err(|e| e.to_string())?;
+
+    let dur_rounded = ((total_samples as f64 / sr) * 100.0).round() / 100.0;
+    let asset_id = next_unique_asset_id(&proj.assets, "a_sfx_");
+    let beats: Vec<f64> = sorted.iter().map(|c| c.time_sec.max(0.0)).collect();
+    let asset = MediaAsset {
+        id: asset_id,
+        path: out_path.to_string_lossy().to_string(),
+        filename,
+        kind: MediaKind::Audio,
+        width: 0,
+        height: 0,
+        duration_sec: dur_rounded,
+        fps: 0.0,
+        has_audio: true,
+        proxy_path: String::new(),
+        thumb_path: String::new(),
+        keyframes: Vec::new(),
+        captured_at: None,
+        data_preview: None,
+        scene_config: None,
+        attribution: None,
+        signals: AssetSignals {
+            sharpness: 100.0,
+            brightness: 0.5,
+            contrast: 0.5,
+            saturation: 0.5,
+            quality_score: 100.0,
+            orientation: video_core::schema::Orientation::Landscape,
+            scene_group: 0,
+            culled: false,
+            cull_reason: None,
+            dominant_hex: "#a855f7".to_string(),
+            beats,
+            bpm: None,
+            energy_curve: Vec::new(),
+            speech_segments: Vec::new(),
+            transcript: None,
+            transcript_words: Vec::new(),
+            visual_caption: Some(format!(
+                "Procedural Motion SFX ({} synced cues, {:.1}s)",
+                sorted.len(),
+                dur_rounded
+            )),
+            tags: vec![
+                "audio".to_string(),
+                "sfx".to_string(),
+                "motion_sfx".to_string(),
+                "foley".to_string(),
+            ],
+            ..Default::default()
+        },
+    };
+    proj.assets.push(asset.clone());
+    save_project(&proj).map_err(|e| e.to_string())?;
+    Ok(SynthesizeSfxResponse {
+        ok: true,
+        asset,
+        project: proj,
+        duration_sec: dur_rounded,
+        cue_count: sorted.len(),
+    })
+}
+
 #[tauri::command]
 fn get_health(app: tauri::AppHandle) -> HealthResponse {
     let root = projects_root_dir(&app);
@@ -1959,6 +2350,7 @@ pub fn run() {
             browse_local_folder,
             add_audio_url,
             add_audio_file,
+            synthesize_sfx,
             upload_project_file,
             import_project_paths,
             remove_project_asset,

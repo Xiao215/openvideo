@@ -39,6 +39,24 @@ export interface DirectorHostHooks {
     cues: Array<{ text: string; start_sec: number; end_sec: number; duration_sec?: number }>;
     total_duration_sec: number;
   } | null>;
+  /** Synthesize a frame-accurate procedural Motion-SFX / Foley WAV stem onto Track A3+. */
+  synthesizeSfx?: (req: {
+    name?: string;
+    duration_sec?: number;
+    cues: Array<{
+      time_sec: number;
+      kind: string;
+      pitch?: number;
+      gain?: number;
+      duration_sec?: number;
+      pan?: number;
+    }>;
+  }) => Promise<{
+    project: Project;
+    asset: MediaAsset;
+    duration_sec: number;
+    cue_count: number;
+  } | null>;
   /** On-demand visual dailies indexing of unindexed photos/videos via contact sheets & film grammar. */
   indexProjectMedia?: (opts: {
     assetIds?: string[];

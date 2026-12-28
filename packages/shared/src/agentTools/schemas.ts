@@ -22,6 +22,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
   const hasVisualAssets = ctx.project.assets.some(
     (a) => (a.kind === "video" || a.kind === "photo" || a.kind === "scene_3d") && !a.signals.culled
   );
+  const hasVisualClipsOrAssets = hasVisualAssets || ctx.timeline.video_clips.length > 0;
   const hasDataAssets = ctx.project.assets.some((a) => a.kind === "data");
 
   const tools: ToolDefinition[] = [
@@ -256,29 +257,33 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
               },
             },
           },
-          {
-            type: "function" as const,
-            function: {
-              name: "auto_match_broll",
-              description:
-                "Semantically match spoken transcript segments on V1/A1 to visually indexed Media Bin photos/videos and automatically place timed V2 B-roll cutaways (never covering the same asset twice).",
-              parameters: {
-                type: "object",
-                properties: {
-                  layout: {
-                    type: "string",
-                    enum: ["full", "pip"],
-                    description: "How V2 B-roll clips display over V1 (default 'full' cutaway).",
-                  },
-                  max_cutaways: {
-                    type: "number",
-                    description: "Maximum number of V2 B-roll clips to insert (1..8, default 5).",
+          ...(hasSpeechOrTranscript
+            ? [
+                {
+                  type: "function" as const,
+                  function: {
+                    name: "auto_match_broll",
+                    description:
+                      "Semantically match spoken transcript segments on V1/A1 to visually indexed Media Bin photos/videos and automatically place timed V2 B-roll cutaways (never covering the same asset twice).",
+                    parameters: {
+                      type: "object",
+                      properties: {
+                        layout: {
+                          type: "string",
+                          enum: ["full", "pip"],
+                          description: "How V2 B-roll clips display over V1 (default 'full' cutaway).",
+                        },
+                        max_cutaways: {
+                          type: "number",
+                          description: "Maximum number of V2 B-roll clips to insert (1..8, default 5).",
+                        },
+                      },
+                      additionalProperties: false,
+                    },
                   },
                 },
-                additionalProperties: false,
-              },
-            },
-          },
+              ]
+            : []),
           {
             type: "function" as const,
             function: {
@@ -313,28 +318,32 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
           },
         ]
       : []),
-    {
-      type: "function",
-      function: {
-        name: "polish_pacing",
-        description:
-          "Align V1 cuts to musical drops and beat grids, add subtle J-cut dialogue leads between spoken clips, and smooth pacing rhythm automatically.",
-        parameters: {
-          type: "object",
-          properties: {
-            snap_to_beats: {
-              type: "boolean",
-              description: "Also snap cuts gently to detected music beats (default true).",
-            },
-            add_source_credits: {
-              type: "boolean",
-              description: "Also add subtle corner fx.sourceCredit overlays for externally sourced/CC media (default false).",
+    ...(hasVisualClipsOrAssets
+      ? [
+          {
+            type: "function" as const,
+            function: {
+              name: "polish_pacing",
+              description:
+                "Align V1 cuts to musical drops and beat grids, add subtle J-cut dialogue leads between spoken clips, and smooth pacing rhythm automatically.",
+              parameters: {
+                type: "object",
+                properties: {
+                  snap_to_beats: {
+                    type: "boolean",
+                    description: "Also snap cuts gently to detected music beats (default true).",
+                  },
+                  add_source_credits: {
+                    type: "boolean",
+                    description: "Also add subtle corner fx.sourceCredit overlays for externally sourced/CC media (default false).",
+                  },
+                },
+                additionalProperties: false,
+              },
             },
           },
-          additionalProperties: false,
-        },
-      },
-    },
+        ]
+      : []),
     // ── 3. SURGICAL TIMELINE PATCH TOOLS ────────────────────────────────────
     {
       type: "function",
@@ -517,7 +526,8 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                   box_height: { type: "number" },
                   render_code: {
                     type: "string",
-                    description: "Pure deterministic Canvas2D JS body receiving (ctx,w,h,t,dur,p,accent,fx). Prefer 1-4 line fx.* helper calls.",
+                    description:
+                      "Pure deterministic Canvas2D JS body receiving (ctx,w,h,t,dur,p,accent,fx). Use concise fx.* helpers over real footage, or author full bespoke choreographed motion-design scenes with fx.spring, fx.bouncePhysics, fx.cubicBezier, fx.morphShape, fx.steppedWipe, fx.circleReveal, fx.appMockup, fx.keycap, fx.cursor, fx.drawParticleText, and fx.hash for product promos & kinetic studies.",
                   },
                 },
                 required: ["op"],
@@ -687,78 +697,82 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
         },
       },
     },
-    {
-      type: "function",
-      function: {
-        name: "apply_speed_ramp",
-        description:
-          "Apply a smooth Premiere/CapCut-style variable Speed Ramp (time remapping) to a video clip — e.g. 'beat_drop' (fast 2.8x slamming into 0.4x slow-mo), 'hero_slowmo' (fast->slow->fast), 'fast_in', 'fast_out', 'none' (clear), or custom control points [{time_sec, value, easing}].",
-        parameters: {
-          type: "object",
-          properties: {
-            clip_id: { type: "string" },
-            preset: {
-              type: "string",
-              enum: ["none", "hero_slowmo", "beat_drop", "fast_in", "fast_out", "custom"],
-            },
-            points: {
-              type: "array",
-              description: "Optional custom speed curve points [{time_sec, value (0.25..4.0), easing}].",
-              items: {
+    ...(hasVisualClipsOrAssets
+      ? [
+          {
+            type: "function" as const,
+            function: {
+              name: "apply_speed_ramp",
+              description:
+                "Apply a smooth Premiere/CapCut-style variable Speed Ramp (time remapping) to a video clip — e.g. 'beat_drop' (fast 2.8x slamming into 0.4x slow-mo), 'hero_slowmo' (fast->slow->fast), 'fast_in', 'fast_out', 'none' (clear), or custom control points [{time_sec, value, easing}].",
+              parameters: {
                 type: "object",
                 properties: {
-                  time_sec: { type: "number" },
-                  value: { type: "number" },
-                  easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
+                  clip_id: { type: "string" },
+                  preset: {
+                    type: "string",
+                    enum: ["none", "hero_slowmo", "beat_drop", "fast_in", "fast_out", "custom"],
+                  },
+                  points: {
+                    type: "array",
+                    description: "Optional custom speed curve points [{time_sec, value (0.25..4.0), easing}].",
+                    items: {
+                      type: "object",
+                      properties: {
+                        time_sec: { type: "number" },
+                        value: { type: "number" },
+                        easing: { type: "string", enum: ["linear", "ease_in_out", "ease_out"] },
+                      },
+                      required: ["time_sec", "value"],
+                    },
+                  },
                 },
-                required: ["time_sec", "value"],
+                required: ["clip_id"],
+                additionalProperties: false,
               },
             },
           },
-          required: ["clip_id"],
-          additionalProperties: false,
-        },
-      },
-    },
-    {
-      type: "function",
-      function: {
-        name: "add_adjustment_layer",
-        description:
-          "Add a Premiere/After Effects style Adjustment Layer on an upper video track (V2/V3) that applies a color grade, Film LUT, blur, or warm light leak across ALL underlying clips during [timeline_start, timeline_start + duration] — ideal for flashbacks, act mood shifts, or dream sequences.",
-        parameters: {
-          type: "object",
-          properties: {
-            timeline_start: { type: "number" },
-            duration: { type: "number" },
-            track: { type: "number", description: "Upper track number (default 3 so it sits above V2 B-roll)." },
-            label: { type: "string" },
-            opacity: { type: "number", description: "Effect intensity 0..1 (default 1.0)." },
-            blur: { type: "number" },
-            light_leak: { type: "boolean" },
-            color: {
-              type: "object",
-              properties: {
-                brightness: { type: "number" },
-                contrast: { type: "number" },
-                saturation: { type: "number" },
-                temperature: { type: "number" },
-                tint: { type: "number" },
-                exposure: { type: "number" },
-                highlights: { type: "number" },
-                shadows: { type: "number" },
-                lut_preset: {
-                  type: "string",
-                  enum: ["none", "kodak_2383", "fuji_eternal", "cine_teal", "muted_doc", "pastel_film", "high_contrast_bw"],
+          {
+            type: "function" as const,
+            function: {
+              name: "add_adjustment_layer",
+              description:
+                "Add a Premiere/After Effects style Adjustment Layer on an upper video track (V2/V3) that applies a color grade, Film LUT, blur, or warm light leak across ALL underlying clips during [timeline_start, timeline_start + duration] — ideal for flashbacks, act mood shifts, or dream sequences.",
+              parameters: {
+                type: "object",
+                properties: {
+                  timeline_start: { type: "number" },
+                  duration: { type: "number" },
+                  track: { type: "number", description: "Upper track number (default 3 so it sits above V2 B-roll)." },
+                  label: { type: "string" },
+                  opacity: { type: "number", description: "Effect intensity 0..1 (default 1.0)." },
+                  blur: { type: "number" },
+                  light_leak: { type: "boolean" },
+                  color: {
+                    type: "object",
+                    properties: {
+                      brightness: { type: "number" },
+                      contrast: { type: "number" },
+                      saturation: { type: "number" },
+                      temperature: { type: "number" },
+                      tint: { type: "number" },
+                      exposure: { type: "number" },
+                      highlights: { type: "number" },
+                      shadows: { type: "number" },
+                      lut_preset: {
+                        type: "string",
+                        enum: ["none", "kodak_2383", "fuji_eternal", "cine_teal", "muted_doc", "pastel_film", "high_contrast_bw"],
+                      },
+                    },
+                  },
                 },
+                required: ["timeline_start", "duration"],
+                additionalProperties: false,
               },
             },
           },
-          required: ["timeline_start", "duration"],
-          additionalProperties: false,
-        },
-      },
-    },
+        ]
+      : []),
     {
       type: "function",
       function: {
@@ -901,6 +915,75 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             },
           },
           required: ["segments"],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (ctx.hosts?.synthesizeSfx) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "synthesize_sfx",
+        description:
+          "Synthesize a crisp 48kHz stereo procedural Motion-SFX / Foley audio stem locked to exact animation timestamps and place it on Track A3 (SFX). Use this whenever creating bouncing physics animations, shape morphs, stepped wipes, rhythmic kinetic typography, UI cursor clicks, keyboard shortcuts, or particle vortex swells so sound effects physically match every visual impact to the millisecond!",
+        parameters: {
+          type: "object",
+          properties: {
+            name: {
+              type: "string",
+              description: "Short stem name (e.g. 'motion_study_sfx' or 'app_promo_foley').",
+            },
+            duration_sec: {
+              type: "number",
+              description: "Optional total stem duration in seconds (auto-extends past last cue if omitted).",
+            },
+            volume: {
+              type: "number",
+              description: "Track volume 0.1..1.2 (default 0.85).",
+            },
+            cues: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  time_sec: { type: "number", description: "Exact timeline timestamp in seconds." },
+                  kind: {
+                    type: "string",
+                    enum: [
+                      "bounce",
+                      "boing",
+                      "thump",
+                      "sub_hit",
+                      "pop",
+                      "morph",
+                      "tick",
+                      "click",
+                      "key_tap",
+                      "ui_click",
+                      "whoosh",
+                      "wipe",
+                      "riser",
+                      "swell",
+                      "chime",
+                      "resolve",
+                      "glitch",
+                    ],
+                    description:
+                      "Foley voice: bounce/boing (elastic squash impact), thump/sub_hit (deep bass hit), pop/morph (shape morph bubble), tick/click (frame ruler / rhythm beat), key_tap/ui_click (macOS keycap or cursor click), whoosh/wipe (transition sweep), riser/swell (particle vortex build), chime/resolve (studio resolve chord), glitch (digital micro-burst).",
+                  },
+                  pitch: { type: "number", description: "Pitch multiplier 0.5..2.0 (default 1.0; increase slightly on successive smaller bounces)." },
+                  gain: { type: "number", description: "Cue loudness 0.1..1.2 (default 0.85; decrease on damped bounces)." },
+                  duration_sec: { type: "number", description: "Optional custom cue length in seconds (useful for risers/whooshes)." },
+                  pan: { type: "number", description: "Stereo pan -1 (left) to +1 (right), default 0." },
+                },
+                required: ["time_sec", "kind"],
+              },
+              description: "Ordered list of frame-accurate SFX cues matching visual impacts and transitions.",
+            },
+          },
+          required: ["cues"],
           additionalProperties: false,
         },
       },

@@ -1001,6 +1001,105 @@ export async function executeDirectorTool(
         });
       }
 
+      case "synthesize_sfx": {
+        if (!ctx.hosts?.synthesizeSfx) {
+          return finish({
+            ok: false,
+            label: "Procedural SFX synthesizer unavailable",
+            summary: "SFX synthesis host is not connected",
+            data: { ok: false, error: "Procedural SFX synthesis is not available in this environment." },
+          });
+        }
+        const rawCues = Array.isArray(rawArgs.cues) ? rawArgs.cues : [];
+        const cues = rawCues
+          .map((c) => {
+            const obj = c as Record<string, unknown>;
+            return {
+              time_sec: Math.max(0, Number(obj?.time_sec) || 0),
+              kind: String(obj?.kind || "pop").trim(),
+              pitch: typeof obj?.pitch === "number" ? obj.pitch : undefined,
+              gain: typeof obj?.gain === "number" ? obj.gain : undefined,
+              duration_sec: typeof obj?.duration_sec === "number" ? obj.duration_sec : undefined,
+              pan: typeof obj?.pan === "number" ? obj.pan : undefined,
+            };
+          })
+          .filter((c) => c.kind.length > 0)
+          .slice(0, 128);
+        if (cues.length === 0) {
+          return finish({
+            ok: false,
+            label: "Empty SFX cues",
+            summary: "No SFX cues provided",
+            data: { ok: false, error: "Provide at least 1 cue with time_sec and kind." },
+          });
+        }
+        let sfx;
+        try {
+          sfx = await ctx.hosts.synthesizeSfx({
+            name: typeof rawArgs.name === "string" ? rawArgs.name : "motion_sfx",
+            duration_sec: typeof rawArgs.duration_sec === "number" ? rawArgs.duration_sec : undefined,
+            cues,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return finish({
+            ok: false,
+            label: "SFX synthesis failed",
+            summary: msg,
+            data: { ok: false, error: msg },
+          });
+        }
+        if (!sfx) {
+          return finish({
+            ok: false,
+            label: "SFX synthesis failed",
+            summary: "SFX host returned no audio",
+            data: { ok: false, error: "Procedural SFX synthesis failed." },
+          });
+        }
+        ctx.project = { ...ctx.project, assets: sfx.project.assets };
+        const vol = Math.max(
+          0.1,
+          Math.min(1.2, typeof rawArgs.volume === "number" && Number.isFinite(rawArgs.volume) ? rawArgs.volume : 0.85)
+        );
+        const prevSfxIds = new Set(
+          ctx.project.assets
+            .filter((a) => a.signals?.tags?.includes("motion_sfx"))
+            .map((a) => a.id)
+        );
+        const keptAudio = ctx.timeline.audio_clips.filter(
+          (a) => !(a.track === 3 && prevSfxIds.has(a.asset_id))
+        );
+        const sfxClip: AudioClip = {
+          id: `au_sfx_${Date.now().toString(36).slice(-4)}`,
+          asset_id: sfx.asset.id,
+          track: 3,
+          timeline_start: 0,
+          duration: sfx.duration_sec,
+          source_in: 0,
+          volume: vol,
+          fade_in: 0,
+          fade_out: 0.08,
+          duck_under_speech: false,
+        };
+        ctx.timeline = {
+          ...ctx.timeline,
+          audio_clips: [...keptAudio, sfxClip],
+        };
+        return finish({
+          ok: true,
+          label: `Synthesized ${sfx.cue_count} synced SFX cues (${round2(sfx.duration_sec)}s)`,
+          summary: `Placed stereo foley stem on Track A3 (${sfx.cue_count} cues)`,
+          data: {
+            ok: true,
+            asset_id: sfx.asset.id,
+            track: 3,
+            duration_sec: round2(sfx.duration_sec),
+            cue_count: sfx.cue_count,
+          },
+        });
+      }
+
       case "scout_online_media": {
         if (!ctx.hosts?.scoutMedia) {
           return finish({

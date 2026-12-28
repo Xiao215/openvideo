@@ -134,6 +134,7 @@ import {
   saveProjectWorkspaceState,
   saveStudioSettings,
   searchOnlineResources,
+  synthesizeSfx,
   synthesizeVoiceover,
   transcribeAsset,
   uploadProjectFile,
@@ -2407,6 +2408,21 @@ export default function App() {
                 asset: ttsOut.asset,
                 cues: ttsOut.cues ?? [],
                 total_duration_sec: ttsOut.total_duration_sec,
+              };
+            },
+            synthesizeSfx: async (sfxReq) => {
+              const sfxOut = await synthesizeSfx({
+                projectDir: projForHost.project_dir,
+                name: sfxReq.name,
+                durationSec: sfxReq.duration_sec,
+                cues: sfxReq.cues as Parameters<typeof synthesizeSfx>[0]["cues"],
+              });
+              if (!sfxOut.ok || !sfxOut.asset) return null;
+              return {
+                project: sfxOut.project,
+                asset: sfxOut.asset,
+                duration_sec: sfxOut.duration_sec,
+                cue_count: sfxOut.cue_count,
               };
             },
             scoutMedia:

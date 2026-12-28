@@ -16,6 +16,10 @@ import {
   createNarrativePrimitives,
   type NarrativePrimitives,
 } from "./narrativeToolkit";
+import {
+  createMotionPhysicsPrimitives,
+  type MotionPhysicsPrimitives,
+} from "./motionPhysicsToolkit";
 
 const CJK_SANS =
   '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
@@ -26,7 +30,8 @@ const MONO_FONT =
 
 export interface EditorialMotionToolkit
   extends MotionEffectsPrimitives,
-    NarrativePrimitives {
+    NarrativePrimitives,
+    MotionPhysicsPrimitives {
   s: number;
   clamp: (v: number, lo?: number, hi?: number) => number;
   lerp: (a: number, b: number, t: number) => number;
@@ -1730,6 +1735,16 @@ function createToolkit(
     assetImages,
   });
 
+  const physicsPrimitives = createMotionPhysicsPrimitives({
+    ctx,
+    w,
+    h,
+    s,
+    clamp,
+    lerp,
+    easeInOut,
+  });
+
   return {
     s,
     clamp,
@@ -1756,6 +1771,7 @@ function createToolkit(
     wordCaption,
     ...motionPrimitives,
     ...narrativePrimitives,
+    ...physicsPrimitives,
   };
 }
 

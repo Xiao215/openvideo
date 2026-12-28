@@ -27,7 +27,7 @@ export interface SandboxValidationResult {
 export const SANDBOX_KEY_GUARD_PARAM = "__ovk" as const;
 export const SANDBOX_LOOP_GUARD_VAR = "__ovl" as const;
 export const SANDBOX_BUDGET_FN_VAR = "__ovb" as const;
-export const SANDBOX_MAX_LOOP_ITERATIONS = 25_000;
+export const SANDBOX_MAX_LOOP_ITERATIONS = 60_000;
 
 export const SANDBOX_SHADOWED_GLOBALS = [
   "window",
