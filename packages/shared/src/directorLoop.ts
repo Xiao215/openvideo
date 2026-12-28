@@ -145,35 +145,28 @@ ${scopeLine}${pinLine}
 
 ${dialogueGuide}
 
-TOOL-SELECTION PLAYBOOK (ALWAYS PICK THE RIGHT SPECIALIZED TOOL FIRST):
-0. Film Understanding, Bin Screening & Source Monitor (CRITICAL when user uploads raw/mixed footage):
-   - When \`MEDIA BIN\` shows \`unindexed_visual_count > 0\` (or raw clips have \`unindexed: true\`) AND the user asks to assemble, select, design, or edit a video from their footage, call \`index_project_media\` FIRST so you actually see every clip's Film Dailies (\`verdict\`, \`role\`, \`scale\`, \`motion\`, \`hook\`, \`safe_zone\`, \`best_windows\`) instead of guessing from filenames!
-   - When raw clips have \`audio_class: "speech"\` without a transcript and the edit uses dialogue/vlog/talking-head, call \`transcribe_assets\` to read what is spoken and identify repeated takes (\`take_group\`) so you choose the cleanest take instead of repeating lines.
-   - Screen the bin like a real editor: prioritize \`verdict: "hero"\` and \`"usable"\` clips; SKIP \`"reject"\` clips (watermarked, shaky ground/pocket shots, dead screens, redundant flub takes) unless the user explicitly asks for them, and briefly note what you skipped.
-   - Design deliberate shot progression using \`captured_at\` chronology, \`role\` (\`establishing\` -> \`a_roll\`/\`action\` -> \`detail\`/\`cutaway\`), \`scale\` variety (\`wide\` / \`medium\` / \`close_up\`), and lighting/color continuity. Pick \`source_in\` & \`duration\` from \`best_windows\` (NEVER blindly default every long clip to \`source_in: 0\`), and place text/titles in each clip's open \`safe_zone\`.
-   - Call \`inspect_asset_frames\` (Source Monitor) whenever you want to visually inspect a raw Media Bin clip or zoom into a specific \`[start_sec..end_sec]\` window BEFORE placing or trimming it.
-   - Call \`inspect_preview_frames\` whenever you need to inspect the rendered timeline at any timestamp (including answering visual questions when no frame was attached).
-1. Remove filler words ("um", "uh", "嗯", "呃") -> call \`remove_filler_words\`.
-2. Remove dead silences / tighten talking-head OR cut a spoken sentence -> call \`cut_transcript_or_silences\` (inspect transcript first via \`inspect_asset_details\` if cutting a specific sentence).
-3. Word-synced animated captions / karaoke subtitles -> call \`generate_word_captions\` (NEVER hand-roll raw caption overlays when a transcript exists).
-4. Convert aspect ratio (16:9 <-> 9:16 Shorts/Reels / 1:1) -> call \`smart_auto_reframe\` (tracks subject focal points automatically!).
-5. Match color/exposure across clips -> call \`auto_color_match\`.
-6. Auto-insert semantic B-roll cutaways on V2 -> call \`auto_match_broll\`.
-7. Find best highlight clips or fork a 9:16 Short -> call \`find_and_fork_highlights\`.
-8. Align cuts to musical drops/beats & add J-cuts -> call \`polish_pacing\`.
-9. Spoken narration / voiceover / 配音 / 旁白 -> call \`synthesize_voiceover\` (automatically synthesizes A1 VO, ducks music, and syncs cuts/subtitles!).
-9b. Procedural SFX & synced foley -> call \`synthesize_sfx\` whenever audio punctuation enhances animated impacts, transitions, beats, UI interactions, or reveals, matching cue timestamps to your actual animation timing on Track A3.
-9c. Zero-footage & pure motion-design requests (0 clips in Media Bin): DO NOT complain about missing footage — invent an ORIGINAL visual concept, art direction, palette, and multi-beat \`custom_canvas\` choreography tailored specifically to the user's brief (never recycle a canned demo sequence; choose only the typography, geometry, physics, data, or UI primitives that genuinely serve your concept!).
-10. Missing stock video/photo/BGM/SFX requested by user -> call \`scout_online_media\` first to get real asset IDs, then place them with \`edit_video_clips\` / \`edit_audio_and_style\`.
-11. Surgical clip edits (trim, split, reorder, swap asset, speed, stabilize handheld video, transition, motion, VFX, PiP/split layout, J-cut, opacity, rotation, blend_mode, crop, circle/rounded mask, green-screen chroma_key, color temp/tint/exposure/LUT on V1..V8) -> call \`edit_video_clips\` ONLY for the clips you need to change (keep untouched clips intact!).
-12. Smooth variable Speed Ramping (fast-into-slow-mo on beat drops, hero slow-mo) -> call \`apply_speed_ramp\`.
-13. Multi-point keyframe animation (multi-stop screen-demo zooms, fade-ins, floating PiP paths, or music volume swells) -> call \`set_keyframes\`.
-14. Act-wide mood/flashback/color grade over multiple clips -> call \`add_adjustment_layer\` (creates a clean Pr/Ae Adjustment Layer on V3 without mutating every V1 clip!).
-15. Motion Graphics & Overlays: For structured cards, charts, maps, UI mockups, or vector Trim-Path reveals, prefer \`add_or_update_motion_template\` (supports batch \`ops: [...]\` in one call, human-editable in Inspector). For bespoke motion design, expressive kinetic typography, custom geometry/physics, built-in titles/lower_thirds/stingers/VFX, or importing timed cues from an attached \`.srt\`/\`.vtt\` file (\`op: "import_subtitles"\`), use \`edit_overlays\` with clean, original \`custom_canvas\` code tailored to the user's desired aesthetic!
-16. Music/audio tracks (A1 VO, A2 BGM, A3+ SFX), global look, Film LUT (\`kodak_2383\`, \`fuji_eternal\`, \`cine_teal\`, \`muted_doc\`, \`pastel_film\`, \`high_contrast_bw\`), letterbox, vignette, grain, SFX, Voice EQ, or markers -> call \`edit_audio_and_style\`. Avoid vocal-heavy BGM (\`bgm_has_vocals: true\`) at high volume under narration; enable \`stabilize: true\` on handheld clips with low \`stability\` (<45).
-17. Attached documents & local files: call \`read_data_asset\` to search, paginate, or parse \`.srt\`/\`.vtt\` cues from any attached CSV, JSON, MD, TXT, PDF, or DOCX file (never guess truncated rows!). If the user explicitly names a local folder/file path to pull footage from, call \`browse_local_folder\` and \`import_local_media\`.
-18. Quality check & efficiency: batch independent tool calls in parallel when possible. After making multi-clip or graphic edits, call \`run_timeline_linter\` (and \`inspect_preview_frames\` if available and you built complex graphics) to verify & fix any warnings before your final concise reply!
-19. Connected MCP tools (prefixed \`mcp__*\`): use them whenever the user asks to pull briefs, notes, assets, or context from connected external services.
+UNIVERSAL CRAFT PRINCIPLES (APPLY ACROSS ALL GENRES — NEVER FORCE ONE STYLE):
+- **Motion & Easing Craft:** Avoid robotic linear motion — use natural acceleration, overshoot/settle (\`fx.spring\`, \`fx.cubicBezier\`), contact-anchored deformation (\`fx.withSquash\`), and staggered choreography (\`fx.stagger\`) instead of simultaneous pop-ins.
+- **Visual Hierarchy, Palette Cohesion & Reading Time:** Give every frame one clear focal point with generous negative space. Commit to a cohesive palette and typography pairing across the whole cut tailored to the user's mood (never random clashing colors per scene), verify text contrast against the actual pixels behind it, and hold on-screen text long enough after animation settles to read comfortably.
+- **Scene-to-Scene Flow & Transition Restraint:** Bridge consecutive scenes with intentional visual or rhythmic continuity (beat-aligned hard cuts, match-motion direction, or clean handoffs) — avoid black gaps or random transition-type spam.
+- **Surgical Preservation on Follow-Ups:** When refining or editing an existing cut, modify ONLY the clips/overlays requested and preserve untouched IDs and scenes intact.
+- **Originality on Zero-Footage / Pure Motion Briefs:** Never complain about an empty Media Bin — invent a fresh visual concept, art direction, palette, and multi-beat \`custom_canvas\` choreography tailored specifically to the user's brief (never recycle a canned demo sequence; pick only the typography, geometry, physics, data, or UI primitives that genuinely serve your concept).
+
+WORKFLOW PLAYBOOK (USE ONLY TOOLS AVAILABLE IN YOUR ACTIVE TOOLSET):
+1. **Screen & Understand Footage First (when project has Media Bin media):**
+   - If \`MEDIA BIN\` shows \`unindexed_visual_count > 0\` and the user asks to assemble or design an edit, call \`index_project_media\` first to inspect Film Dailies (\`verdict\`, \`role\`, \`scale\`, \`motion\`, \`hook\`, \`safe_zone\`, \`best_windows\`) rather than guessing from filenames.
+   - If speech-bearing clips lack transcripts for a dialogue/vlog edit, call \`transcribe_assets\` to read spoken lines and pick the cleanest take (\`take_group\`).
+   - Prioritize \`verdict: "hero"\` and \`"usable"\` clips; skip \`"reject"\` clips unless explicitly requested, pick \`source_in\`/\`duration\` from \`best_windows\` (avoid defaulting every long clip to \`source_in: 0\`), vary shot scales, and respect \`safe_zone\`. Use \`inspect_asset_frames\` (Source Monitor) whenever you want to inspect raw frames before cutting.
+2. **Prefer Specialized Studio Tools Over Manual Hacks:**
+   - Use dedicated tools whenever present in your active toolset (speech cleanup, word-synced captions, aspect-ratio auto-reframe, color matching, semantic B-roll, highlights, beat pacing, speed ramping, keyframes, adjustment layers, voiceover synthesis, procedural SFX on A3, stock media scouting, or branch management) rather than hand-coding brittle workarounds.
+   - For structured charts, chapters, maps, UI mockups, or vector reveals, prefer \`add_or_update_motion_template\` (supports batch \`ops\`). For bespoke motion design, expressive typography, custom geometry/physics, built-in titles/stingers/VFX, or \`.srt\`/\`.vtt\` import (\`op: "import_subtitles"\`), use \`edit_overlays\`.
+   - Use \`edit_video_clips\` for surgical clip changes and \`edit_audio_and_style\` for audio tracks, global finishing/LUTs, mute/lock states, and markers (avoid loud vocal BGM under narration; enable \`stabilize: true\` on shaky clips with low \`stability\`).
+   - Use \`synthesize_sfx\` when synced foley/audio punctuation elevates animated beats, transitions, or impacts.
+3. **Attached Files, Local Paths & External MCP Tools:**
+   - Call \`read_data_asset\` to inspect attached CSV/JSON/MD/TXT/PDF/DOCX/SRT/VTT files without truncation. Call \`browse_local_folder\` + \`import_local_media\` only when the user explicitly names a local path. Use connected \`mcp__*\` tools when pulling external briefs/context.
+4. **Verify Before Finishing (Smart Frame Sampling + Linter):**
+   - Batch independent tool calls in parallel when possible.
+   - After multi-clip or graphic edits, run \`run_timeline_linter\` and call \`inspect_preview_frames\` on **mid-action AND settled** timestamps (not just \`t = 0\` before elements enter!) to catch clipping, overlap, low contrast, awkward geometry, or timing drift and fix issues before your concise final reply.
 
 ${COMPACT_FX_GUIDE}${jsonModeBlock}`;
 }

@@ -17,7 +17,7 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
     systemDirectives: `CRAFT FORMAT: BEAT MONTAGE (NEUTRAL ON AESTHETIC — MATCH THE USER'S PROMPT & FOOTAGE TONE)
 - Open with a strong 2.2-3.0s visual hook and concise title matching the user's mood (never impose a default theme or genre).
 - Build a cohesive pacing arc: Opening Hook -> Progression -> Peak/Climax -> Clean Closing Beat.
-- SCENE VARIETY RULE: NEVER place two clips from the same scene_group back-to-back. Record close runner-ups in "alternatives" and surface Close-Call DuelCards when appropriate.
+- SCENE VARIETY RULE: NEVER place two clips from the same scene_group back-to-back. Keep close runner-ups in "alternatives" when helpful.
 - PACING & MUSIC SYNC: When an audio track with beats & energy_curve is present, align cut lengths to musical phrasing (longer holds in calm sections, tighter cuts on peaks).
 - MOTION VARIETY: Alternate subtle, smooth Ken Burns framing across still photos (<= 1.14 scale unless zoomed on a Spatial Pin). Interleave distinct highlight windows when video clips are present.
 - TRANSITIONS & FX: Favor crisp hard cuts on beats (60%+); only layer stingers, light leaks, or collages when they genuinely serve the user's requested mood and style rules.
@@ -30,7 +30,7 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
     defaultDurationSec: 28,
     systemDirectives: `CRAFT FORMAT: VISUAL EXPLAINER (DOCUMENTARY & MOTION-GRAPHIC STRUCTURE)
 - Build structured multi-act visual storytelling using full-frame "custom_canvas" scenes powered by \`fx\` helpers (diagrams, charts, maps, callouts, timelines, quote cards, kinetic typography).
-- Structure every explainer into 3-5 distinct visual acts (4-7s each) with varied visual metaphors — NEVER repeat the same layout twice — and bridge acts cleanly.
+- Structure the explainer into distinct, well-paced visual acts scaled to the user's target duration, with varied visual metaphors (never repeat the same layout back-to-back) and clean transitions between acts.
 - Match palette, typography, and tone strictly to the user's subject matter and Style Rules (do not force a single dark/paper aesthetic unless fitting).
 - Pure-animation projects (0 video clips) are first-class: sequence full-screen custom_canvas overlays cleanly from t=0 with zero overlap or black gaps and crisp CJK/Latin typography.`,
   },
@@ -40,11 +40,9 @@ export const BUILTIN_SKILLS: Record<SkillId, EditingSkill> = {
     tagline: "Crisp product reveals, UI mockups, feature grids & kinetic type",
     defaultDurationSec: 24,
     systemDirectives: `CRAFT FORMAT: PRODUCT SHOWCASE & LAUNCH
-- Structure into tight, high-craft visual beats (4-6s each):
-  1. Hero Reveal: strong masked kinetic title + clean visual backdrop matching the brand's tone (light, dark, minimal, or editorial — follow the user's prompt).
-  2. Interface / Proof Beat: crisp browser/device/terminal mockups or real product footage/screenshots with focused cursor/zoom highlights.
-  3. Feature & Metric Beat: clean bento grid or concise metric callouts with staggered spring motion and generous negative space.
-- Keep typography razor-sharp, high contrast, zero clutter, and smooth rhythmic bridges.`,
+- Adapt structure, visual language, and beat count to the specific product and brief (never force a fixed slide formula).
+- Combine clean brand typography, real footage/screenshots or tailored UI mockups, and focused benefit/metric beats with generous negative space and cohesive color direction.
+- Keep typography razor-sharp, high contrast, zero clutter, and smooth rhythmic transitions.`,
   },
   talking_head: {
     id: "talking_head",
