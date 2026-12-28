@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
-import type { AudioClip, MediaAsset, Timeline } from "@video-editor/shared";
+import type { AudioClip, MediaAsset, Project, Timeline, VideoClip } from "@video-editor/shared";
 import {
   appendAssetIfMissing,
+  appendAssetsIfMissing,
   findLockedTrackForClipMove,
   isTrackLocked,
+  mergeAssetTranscriptIntoProject,
+  mergeFocalPointsIntoProject,
+  mergeKeyframeCaptionsIntoProject,
+  mergeVisualDailiesIntoProject,
+  placeSynthesizedVoiceoverOnProject,
+  removeAssetFromProject,
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
   shouldApplyAsyncProjectMutation,
+  swapAssetReferencesInTimeline,
 } from "./App";
 
 function makeAudioClip(overrides: Partial<AudioClip> & { id: string; track: number }): AudioClip {
@@ -120,5 +128,320 @@ describe("App audio preservation & track-lock helpers", () => {
 
     expect(appendAssetIfMissing([a1], a2).map((a) => a.id)).toEqual(["asset-1", "asset-2"]);
     expect(appendAssetIfMissing([a1, a2], a2).map((a) => a.id)).toEqual(["asset-1", "asset-2"]);
+  });
+
+  it("appends multiple imported assets without duplicating existing or repeated incoming ids", () => {
+    const a1 = { id: "asset-1", filename: "shot1.mp4" } as MediaAsset;
+    const a2 = { id: "asset-2", filename: "shot2.mp4" } as MediaAsset;
+    const a3 = { id: "asset-3", filename: "shot3.mp4" } as MediaAsset;
+
+    const existing = [a1];
+    expect(appendAssetsIfMissing(existing, [a1])).toBe(existing);
+    expect(appendAssetsIfMissing(existing, [a2, a1, a3, a2]).map((a) => a.id)).toEqual([
+      "asset-1",
+      "asset-2",
+      "asset-3",
+    ]);
+  });
+});
+
+function makeAsset(overrides: Partial<MediaAsset> & { id: string }): MediaAsset {
+  return {
+    filename: `${overrides.id}.mp4`,
+    path: `/proj/a/${overrides.id}.mp4`,
+    proxy_path: `/proj/a/proxies/${overrides.id}.mp4`,
+    thumb_path: `/proj/a/thumbs/${overrides.id}.jpg`,
+    kind: "video",
+    duration_sec: 8,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    has_audio: true,
+    keyframes: [
+      { time: 1.0, thumb_path: `/proj/a/kf/${overrides.id}_1.jpg` },
+      { time: 4.0, thumb_path: `/proj/a/kf/${overrides.id}_2.jpg` },
+    ],
+    signals: {
+      sharpness: 0.9,
+      brightness: 0.5,
+      contrast: 1.0,
+      saturation: 1.0,
+      quality_score: 0.9,
+      orientation: "landscape",
+      scene_group: 0,
+      culled: false,
+      dominant_hex: "#223344",
+      beats: [],
+      energy_curve: [],
+      speech_segments: [],
+      audio_class: "speech",
+      tags: [],
+    },
+    ...overrides,
+  };
+}
+
+function makeVideoClip(overrides: Partial<VideoClip> & { id: string; asset_id: string; track: number }): VideoClip {
+  return {
+    timeline_start: 0,
+    duration: 4,
+    source_in: 0,
+    motion: {
+      start_scale: 1,
+      end_scale: 1,
+      start_x: 0.5,
+      start_y: 0.5,
+      end_x: 0.5,
+      end_y: 0.5,
+      easing: "linear",
+    },
+    transition_in: "cut",
+    transition_sec: 0,
+    color: { brightness: 0, contrast: 1, saturation: 1 },
+    speed: 1,
+    volume: 1,
+    label: overrides.id,
+    alternatives: [],
+    ...overrides,
+  };
+}
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  const mainTl = makeTimeline();
+  return {
+    version: 1,
+    name: "Test Project",
+    root_dir: "/proj",
+    project_dir: "/proj/a",
+    assets: [],
+    active_branch: "main",
+    branches: { main: mainTl },
+    story_plan: null,
+    pending_diff: null,
+    duel_cards: [],
+    ...overrides,
+  };
+}
+
+describe("Async project mutation merge helpers", () => {
+  it("merges visual dailies into live project assets without clobbering concurrent timeline or asset edits", () => {
+    const existingVideo = makeAsset({
+      id: "v01",
+      signals: {
+        ...makeAsset({ id: "v01" }).signals,
+        transcript: "existing transcript preserved",
+      },
+    });
+    const concurrentlyUploaded = makeAsset({ id: "v02", filename: "new_upload.mp4" });
+    const concurrentClip = makeVideoClip({ id: "clip-live", asset_id: "v02", track: 1 });
+    const liveProj = makeProject({
+      name: "Renamed During Indexing",
+      assets: [existingVideo, concurrentlyUploaded],
+      branches: {
+        main: {
+          ...makeTimeline(),
+          video_clips: [concurrentClip],
+        },
+        alt: makeTimeline(),
+      },
+    });
+
+    const merged = mergeVisualDailiesIntoProject(liveProj, [
+      {
+        id: "v01",
+        caption: "Wide establishing shot of city skyline at golden hour",
+        tags: ["skyline", "golden-hour"],
+        hookScore: 0.92,
+        usability: "hero",
+        editorialRole: "establishing",
+        shotScale: "wide",
+        cameraMotion: "smooth",
+      },
+    ]);
+
+    expect(merged.name).toBe("Renamed During Indexing");
+    expect(merged.branches.main?.video_clips).toEqual([concurrentClip]);
+    expect(merged.branches.alt).toBeDefined();
+    expect(merged.assets.map((a) => a.id)).toEqual(["v01", "v02"]);
+    expect(merged.assets[0]?.signals.visual_indexed).toBe(true);
+    expect(merged.assets[0]?.signals.visual_caption).toBe(
+      "Wide establishing shot of city skyline at golden hour"
+    );
+    expect(merged.assets[0]?.signals.transcript).toBe("existing transcript preserved");
+    expect(merged.assets[1]?.filename).toBe("new_upload.mp4");
+  });
+
+  it("merges legacy keyframe captions without clobbering concurrent edits or unrelated assets", () => {
+    const v1 = makeAsset({ id: "v01" });
+    const v2 = makeAsset({ id: "v02" });
+    const liveClip = makeVideoClip({ id: "c1", asset_id: "v02", track: 1 });
+    const liveProj = makeProject({
+      assets: [v1, v2],
+      branches: { main: { ...makeTimeline(), video_clips: [liveClip] } },
+    });
+
+    const merged = mergeKeyframeCaptionsIntoProject(liveProj, [
+      {
+        assetId: "v01",
+        captions: [
+          { time: 1.1, caption: "Opening slate" },
+          { time: 4.0, caption: "Subject smiles at camera" },
+        ],
+      },
+    ]);
+
+    expect(merged.branches.main?.video_clips).toEqual([liveClip]);
+    expect(merged.assets[0]?.keyframes?.map((k) => k.caption)).toEqual([
+      "Opening slate",
+      "Subject smiles at camera",
+    ]);
+    expect(merged.assets[1]).toBe(v2);
+  });
+
+  it("merges transcript signals into live project while preserving visual dailies and concurrent edits", () => {
+    const liveAsset = makeAsset({
+      id: "v01",
+      signals: {
+        ...makeAsset({ id: "v01" }).signals,
+        visual_indexed: true,
+        visual_caption: "Host speaking to camera",
+        usability: "hero",
+      },
+    });
+    const concurrentUpload = makeAsset({ id: "v02" });
+    const liveProj = makeProject({
+      assets: [liveAsset, concurrentUpload],
+      branches: {
+        main: {
+          ...makeTimeline(),
+          video_clips: [makeVideoClip({ id: "c-live", asset_id: "v01", track: 1 })],
+        },
+      },
+    });
+
+    // Simulate backend returning stale disk asset without visual_caption, but with new transcript
+    const backendTranscribed = makeAsset({
+      id: "v01",
+      signals: {
+        ...makeAsset({ id: "v01" }).signals,
+        speech_segments: [{ start: 0.2, end: 2.4 }],
+        transcript: "Welcome back to the studio.",
+        transcript_words: [
+          { word: "Welcome", start: 0.2, end: 0.6 },
+          { word: "back", start: 0.6, end: 0.9 },
+        ],
+      },
+    });
+
+    const merged = mergeAssetTranscriptIntoProject(liveProj, backendTranscribed);
+    expect(merged.assets.map((a) => a.id)).toEqual(["v01", "v02"]);
+    expect(merged.branches.main?.video_clips).toHaveLength(1);
+    expect(merged.assets[0]?.signals.transcript).toBe("Welcome back to the studio.");
+    expect(merged.assets[0]?.signals.transcript_words).toHaveLength(2);
+    expect(merged.assets[0]?.signals.speech_segments).toEqual([{ start: 0.2, end: 2.4 }]);
+    expect(merged.assets[0]?.signals.visual_indexed).toBe(true);
+    expect(merged.assets[0]?.signals.visual_caption).toBe("Host speaking to camera");
+  });
+
+  it("merges focal points and removes deleted assets without losing concurrent project edits", () => {
+    const v1 = makeAsset({ id: "v01" });
+    const v2 = makeAsset({ id: "v02" });
+    const liveClip = makeVideoClip({ id: "c-keep", asset_id: "v02", track: 1 });
+    const liveProj = makeProject({
+      assets: [v1, v2],
+      branches: { main: { ...makeTimeline(), video_clips: [liveClip] } },
+    });
+
+    const withFocal = mergeFocalPointsIntoProject(liveProj, {
+      v01: { x: 0.32, y: 0.44 },
+    });
+    expect(withFocal.assets[0]?.signals.focal_point).toEqual({ x: 0.32, y: 0.44 });
+    expect(withFocal.branches.main?.video_clips).toEqual([liveClip]);
+
+    const afterDelete = removeAssetFromProject(withFocal, "v01");
+    expect(afterDelete.assets.map((a) => a.id)).toEqual(["v02"]);
+    expect(afterDelete.branches.main?.video_clips).toEqual([liveClip]);
+  });
+
+  it("places synthesized voiceover on A1 when unlocked and preserves Media Bin only when A1 is locked", () => {
+    const voAsset = makeAsset({ id: "vo-new", kind: "audio", filename: "vo.wav", duration_sec: 6.4 });
+    const existingA1 = makeAudioClip({ id: "vo-old", track: 1 });
+    const existingA2 = makeAudioClip({ id: "bgm-1", track: 2, duck_under_speech: false });
+    const existingA3 = makeAudioClip({ id: "sfx-1", track: 3, duck_under_speech: false });
+    const concurrentVideo = makeVideoClip({ id: "v-live", asset_id: "v01", track: 1 });
+
+    // Locked A1: save asset to Media Bin without mutating A1 or other clips
+    const lockedProj = makeProject({
+      assets: [makeAsset({ id: "v01" })],
+      branches: {
+        main: {
+          ...makeTimeline({ A1: { locked: true } }),
+          video_clips: [concurrentVideo],
+          audio_clips: [existingA1, existingA2, existingA3],
+        },
+      },
+    });
+    const lockedRes = placeSynthesizedVoiceoverOnProject(lockedProj, voAsset, 6.4, "au_vo_locked");
+    expect(lockedRes.lockedA1).toBe(true);
+    expect(lockedRes.placedOnA1).toBe(false);
+    expect(lockedRes.project.assets.map((a) => a.id)).toEqual(["v01", "vo-new"]);
+    expect(lockedRes.project.branches.main?.audio_clips).toEqual([
+      existingA1,
+      existingA2,
+      existingA3,
+    ]);
+    expect(lockedRes.project.branches.main?.video_clips).toEqual([concurrentVideo]);
+
+    // Unlocked A1: replace A1 VO, preserve A2/A3 with ducking, preserve concurrent video edits
+    const unlockedProj = makeProject({
+      assets: [makeAsset({ id: "v01" })],
+      branches: {
+        main: {
+          ...makeTimeline({ A1: { locked: false } }),
+          video_clips: [concurrentVideo],
+          audio_clips: [existingA1, existingA2, existingA3],
+        },
+      },
+    });
+    const unlockedRes = placeSynthesizedVoiceoverOnProject(
+      unlockedProj,
+      voAsset,
+      6.4,
+      "au_vo_ok"
+    );
+    expect(unlockedRes.lockedA1).toBe(false);
+    expect(unlockedRes.placedOnA1).toBe(true);
+    expect(unlockedRes.project.assets.map((a) => a.id)).toEqual(["v01", "vo-new"]);
+    expect(unlockedRes.project.branches.main?.video_clips).toEqual([concurrentVideo]);
+    expect(unlockedRes.project.branches.main?.audio_clips.map((c) => c.id)).toEqual([
+      "au_vo_ok",
+      "bgm-1",
+      "sfx-1",
+    ]);
+    expect(
+      unlockedRes.project.branches.main?.audio_clips
+        .filter((c) => c.track !== 1)
+        .every((c) => c.duck_under_speech)
+    ).toBe(true);
+  });
+
+  it("swaps sourced asset references while respecting locked video and audio tracks", () => {
+    const newAsset = makeAsset({ id: "asset-new", filename: "clean_broll.mp4" });
+    const v1Clip = makeVideoClip({ id: "c-v1", asset_id: "asset-old", track: 1 });
+    const v2Clip = makeVideoClip({ id: "c-v2", asset_id: "asset-old", track: 2 });
+    const a2Clip = makeAudioClip({ id: "c-a2", asset_id: "asset-old", track: 2 });
+
+    // V1 locked, V2 unlocked, A2 locked
+    const tl = {
+      ...makeTimeline({ V1: { locked: true }, V2: { locked: false }, A2: { locked: true } }),
+      video_clips: [v1Clip, v2Clip],
+      audio_clips: [a2Clip],
+    };
+    const res = swapAssetReferencesInTimeline(tl, "asset-old", newAsset, "Clean B-Roll");
+    expect(res.swappedCount).toBe(1);
+    expect(res.lockedTracks).toEqual(["V1", "A2"]);
+    expect(res.timeline.video_clips.find((c) => c.id === "c-v1")?.asset_id).toBe("asset-old");
+    expect(res.timeline.video_clips.find((c) => c.id === "c-v2")?.asset_id).toBe("asset-new");
+    expect(res.timeline.audio_clips.find((c) => c.id === "c-a2")?.asset_id).toBe("asset-old");
   });
 });
