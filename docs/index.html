@@ -683,45 +683,87 @@ pnpm dev</code></pre>
           card.classList.toggle("recommended", Boolean(os) && card.getAttribute("data-os") === os);
         });
 
-        // Resolve all OS installer links from a single release: prefer newest stable (non-prerelease),
-        // falling back cleanly to the latest prerelease with a visible Beta badge if no stable release exists yet.
+        // Resolve all OS installer links from whichever published GitHub release has the highest
+        // SemVer version (always preferring the latest rolling Beta build when newer than Stable).
         fetch("https://api.github.com/repos/Xiao215/openvideo/releases?per_page=15", {
           headers: { Accept: "application/vnd.github+json" },
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((list) => {
             if (!Array.isArray(list) || list.length === 0) return;
+
+            const extractVersion = (rel) => {
+              const tag = typeof rel.tag_name === "string" ? rel.tag_name : "";
+              if (/^v?\d+\.\d+\.\d+/i.test(tag)) return tag.replace(/^v/i, "");
+              const m = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(rel.name || "");
+              return m ? m[1] : "";
+            };
+
+            const compareSemver = (aStr, bStr) => {
+              const parse = (s) => {
+                const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(s);
+                return m
+                  ? {
+                      maj: Number(m[1]),
+                      min: Number(m[2]),
+                      pat: Number(m[3]),
+                      pre: m[4] ? m[4].split(".") : [],
+                    }
+                  : null;
+              };
+              const a = parse(aStr);
+              const b = parse(bStr);
+              if (!a && !b) return 0;
+              if (!a) return -1;
+              if (!b) return 1;
+              if (a.maj !== b.maj) return a.maj - b.maj;
+              if (a.min !== b.min) return a.min - b.min;
+              if (a.pat !== b.pat) return a.pat - b.pat;
+              if (a.pre.length === 0 && b.pre.length === 0) return 0;
+              if (a.pre.length === 0) return 1;
+              if (b.pre.length === 0) return -1;
+              const len = Math.max(a.pre.length, b.pre.length);
+              for (let i = 0; i < len; i++) {
+                const pa = a.pre[i];
+                const pb = b.pre[i];
+                if (pa === undefined) return -1;
+                if (pb === undefined) return 1;
+                if (pa === pb) continue;
+                const na = /^\d+$/.test(pa) ? Number(pa) : null;
+                const nb = /^\d+$/.test(pb) ? Number(pb) : null;
+                if (na !== null && nb !== null) return na - nb;
+                return pa > pb ? 1 : -1;
+              }
+              return 0;
+            };
+
             const releases = list
               .filter((r) => r && !r.draft && Array.isArray(r.assets) && r.assets.length > 0)
-              .sort(
-                (a, b) =>
+              .sort((a, b) => {
+                const cmp = compareSemver(extractVersion(b), extractVersion(a));
+                if (cmp !== 0) return cmp;
+                return (
                   new Date(b.published_at || b.created_at || 0).getTime() -
                   new Date(a.published_at || a.created_at || 0).getTime()
-              );
+                );
+              });
             if (releases.length === 0) return;
 
-            const stableRelease = releases.find((r) => !r.prerelease);
-            const targetRelease = stableRelease || releases[0];
-            const isBetaFallback = !stableRelease && Boolean(targetRelease.prerelease);
+            const targetRelease = releases[0];
+            const isBetaRelease = Boolean(targetRelease.prerelease);
             const betaRelease = releases.find((r) => r.prerelease);
-
-            const extractLabel = (rel) => {
-              const tag = typeof rel.tag_name === "string" ? rel.tag_name : "";
-              if (/^v?\d+\.\d+\.\d+/i.test(tag)) return tag.startsWith("v") ? tag : `v${tag}`;
-              const m = /v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(rel.name || "");
-              return m ? `v${m[1]}` : tag;
-            };
+            const rawVer = extractVersion(targetRelease);
+            const versionLabel = rawVer ? `v${rawVer}` : targetRelease.tag_name || "";
 
             const pill = document.getElementById("release-version-pill");
             const betaBadge = document.getElementById("release-beta-badge");
             const betaChannelLink = document.getElementById("beta-channel-link");
-            const versionLabel = extractLabel(targetRelease);
 
             if (pill && versionLabel) {
               pill.textContent = `Desktop Installers · ${versionLabel}`;
             }
             if (betaBadge) {
-              betaBadge.hidden = !isBetaFallback;
+              betaBadge.hidden = !isBetaRelease;
             }
             if (betaChannelLink && betaRelease && betaRelease.html_url) {
               betaChannelLink.setAttribute("href", betaRelease.html_url);
