@@ -14,6 +14,21 @@ import {
   MAX_REVIEW_FRAMES_PER_REQUEST,
   MAX_REVIEW_FRAME_BYTES,
 } from "./routes/projectStateRoutes.mjs";
+import {
+  evictMapCache,
+  getMapSnapshotPng,
+  parseCoordinate,
+  resolveMapSnapshotParams,
+} from "./mapSnapshot.mjs";
+import {
+  alignWordsToWindows,
+  hasUsableWhisperEndpoint,
+  normalizeWhisperWords,
+  transcribeMediaAsset,
+} from "./transcribeAudio.mjs";
+import { synthesizeTravelScoreWav } from "./synthScore.mjs";
+import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
+import { synthesizeSfxTrack } from "./sfxSynth.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_SERVER_PATH = path.join(__dirname, "devServer.mjs");
@@ -43,7 +58,7 @@ function rawHttpRequest({
   method?: string;
   reqPath?: string;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Buffer;
 }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -1126,4 +1141,416 @@ describe("Security & Reliability Backend Suite", () => {
       }
     }
   }, 20_000);
+
+  it("mapSnapshot.mjs preserves 0° Equator/Prime Meridian, deduplicates concurrent renders atomically, and evicts LRU entries", async () => {
+    // 1. Coordinate parsing must preserve 0 (Equator & Prime Meridian) and reject null/empty/NaN
+    expect(parseCoordinate(0, 43.653)).toBe(0);
+    expect(parseCoordinate("0", -79.383)).toBe(0);
+    expect(parseCoordinate(-0, 43.653)).toBe(0);
+    expect(parseCoordinate("", 43.653)).toBe(43.653);
+    expect(parseCoordinate("   ", -79.383)).toBe(-79.383);
+    expect(parseCoordinate(null, 43.653)).toBe(43.653);
+    expect(parseCoordinate(undefined, -79.383)).toBe(-79.383);
+    expect(parseCoordinate(NaN, 43.653)).toBe(43.653);
+
+    const eqParams = resolveMapSnapshotParams({ lat: 0, lon: 0, zoom: 11, style: "voyager" });
+    expect(eqParams.lat).toBe(0);
+    expect(eqParams.lon).toBe(0);
+    expect(eqParams.key).toBe("map_v2_0.00_0.00_z11_voyager.png");
+
+    const eqStrParams = resolveMapSnapshotParams({ lat: "0", lon: "0", zoom: "8", style: "dark" });
+    expect(eqStrParams.lat).toBe(0);
+    expect(eqStrParams.lon).toBe(0);
+    expect(eqStrParams.zoom).toBe(8);
+    expect(eqStrParams.key).toBe("map_v2_0.00_0.00_z8_dark.png");
+
+    // 2. Concurrent deduplication + atomic sibling temp write + validation (>8192 bytes)
+    const mapCacheDir = path.join(tmpRoot, "map-cache-test");
+    fs.mkdirSync(mapCacheDir, { recursive: true });
+    let stitchCalls = 0;
+    const validPngBytes = Buffer.alloc(12_000, 0x55);
+    const fakeFetchTile = async (_url: string, tmpDir: string, idx: number) => {
+      const p = path.join(tmpDir, `t${idx}.png`);
+      fs.writeFileSync(p, Buffer.from([137, 80, 78, 71]));
+      return p;
+    };
+    const fakeStitch = async (_tiles: string[], outPath: string) => {
+      stitchCalls += 1;
+      expect(outPath).toMatch(/\.tmp\.png$/);
+      await new Promise((r) => setTimeout(r, 40));
+      fs.writeFileSync(outPath, validPngBytes);
+    };
+
+    const concurrentPaths = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        getMapSnapshotPng({
+          lat: 0,
+          lon: 0,
+          zoom: 11,
+          style: "voyager",
+          cacheDir: mapCacheDir,
+          fetchTile: fakeFetchTile,
+          stitchTiles: fakeStitch,
+        })
+      )
+    );
+    expect(stitchCalls).toBe(1);
+    const expectedPath = path.join(mapCacheDir, "map_v2_0.00_0.00_z11_voyager.png");
+    for (const p of concurrentPaths) expect(p).toBe(expectedPath);
+    expect(fs.statSync(expectedPath).size).toBe(12_000);
+    // No leftover .tmp.png files
+    expect(fs.readdirSync(mapCacheDir).filter((f) => f.endsWith(".tmp.png"))).toEqual([]);
+
+    // Corrupt/tiny render (<8192 bytes) must reject and clean up temp file
+    await expect(
+      getMapSnapshotPng({
+        lat: 10,
+        lon: 20,
+        zoom: 10,
+        style: "light",
+        cacheDir: mapCacheDir,
+        fetchTile: fakeFetchTile,
+        stitchTiles: async (_tiles: string[], outPath: string) => {
+          fs.writeFileSync(outPath, Buffer.alloc(1024, 0x11));
+        },
+      })
+    ).rejects.toThrow(/invalid PNG/i);
+    expect(fs.readdirSync(mapCacheDir).filter((f) => f.endsWith(".tmp.png"))).toEqual([]);
+
+    // 3. LRU eviction by mtimeMs (file count & byte cap) while ignoring active .tmp.png
+    const lruDir = path.join(tmpRoot, "map-lru-test");
+    fs.mkdirSync(lruDir, { recursive: true });
+    const baseTime = Date.now() - 60_000;
+    const files = ["a.png", "b.png", "c.png", "d.png", "e.png"];
+    files.forEach((name, idx) => {
+      const fp = path.join(lruDir, name);
+      fs.writeFileSync(fp, Buffer.alloc(10_000, idx + 1));
+      const ts = new Date(baseTime + idx * 1000);
+      fs.utimesSync(fp, ts, ts);
+    });
+    const activeTmp = path.join(lruDir, "in_progress.tmp.png");
+    fs.writeFileSync(activeTmp, Buffer.alloc(5000, 0x99));
+
+    const ev1 = evictMapCache(lruDir, { maxFiles: 3, maxBytes: 100_000 });
+    expect(ev1.evicted).toBe(2);
+    expect(ev1.remainingFiles).toBe(3);
+    expect(fs.existsSync(path.join(lruDir, "a.png"))).toBe(false);
+    expect(fs.existsSync(path.join(lruDir, "b.png"))).toBe(false);
+    expect(fs.existsSync(path.join(lruDir, "c.png"))).toBe(true);
+    expect(fs.existsSync(path.join(lruDir, "d.png"))).toBe(true);
+    expect(fs.existsSync(path.join(lruDir, "e.png"))).toBe(true);
+    expect(fs.existsSync(activeTmp)).toBe(true);
+
+    // Byte-cap sweep should evict oldest remaining ("c.png") to fit <= 20_000 bytes
+    const ev2 = evictMapCache(lruDir, { maxFiles: 10, maxBytes: 20_000 });
+    expect(ev2.evicted).toBe(1);
+    expect(ev2.remainingFiles).toBe(2);
+    expect(ev2.remainingBytes).toBe(20_000);
+    expect(fs.existsSync(path.join(lruDir, "c.png"))).toBe(false);
+    expect(fs.existsSync(path.join(lruDir, "d.png"))).toBe(true);
+    expect(fs.existsSync(path.join(lruDir, "e.png"))).toBe(true);
+  });
+
+  it("transcribeAudio.mjs handles <0.04s/invalid windows without crashing, avoids NaN end times, and skips offline FFmpeg", async () => {
+    // 1. All windows < 0.04s or NaN must fall back cleanly instead of throwing TypeError
+    const alignedShort = alignWordsToWindows(
+      "Hello open video world",
+      [
+        { start: 0, end: 0.02 },
+        { start: 1.0, end: 1.03 },
+        { start: Number.NaN, end: 2.0 },
+        { start: 3.0, end: 2.5 },
+      ],
+      6
+    );
+    expect(alignedShort.length).toBe(4);
+    for (const w of alignedShort) {
+      expect(Number.isFinite(w.start)).toBe(true);
+      expect(Number.isFinite(w.end)).toBe(true);
+      expect(w.end).toBeGreaterThan(w.start);
+    }
+
+    // 2. Whisper word normalization must never emit NaN on missing/non-numeric start or end
+    const normWords = normalizeWhisperWords([
+      { word: "alpha", start: undefined, end: undefined },
+      { word: "beta", start: "not-a-num", end: 1.5 },
+      { word: "gamma", start: 2.0, end: null },
+      { word: "   ", start: 3.0, end: 3.5 },
+    ]);
+    expect(normWords).toHaveLength(3);
+    expect(normWords[0]).toMatchObject({ word: "alpha", start: 0, end: 0.08 });
+    expect(normWords[1]).toMatchObject({ word: "beta", start: 0, end: 1.5 });
+    expect(normWords[2]).toMatchObject({ word: "gamma", start: 2, end: 2.08 });
+    for (const w of normWords) {
+      expect(Number.isFinite(w.start)).toBe(true);
+      expect(Number.isFinite(w.end)).toBe(true);
+    }
+
+    // 3. Offline / 8787 bridge guard must skip FFmpeg transcoding before creating tmpDir
+    expect(hasUsableWhisperEndpoint({ openaiBaseUrl: "", openaiApiKey: "sk-test" })).toBe(false);
+    expect(hasUsableWhisperEndpoint({ openaiBaseUrl: "https://api.openai.com/v1", openaiApiKey: "" })).toBe(false);
+    expect(
+      hasUsableWhisperEndpoint({ openaiBaseUrl: "http://127.0.0.1:8787/v1", openaiApiKey: "sk-test" })
+    ).toBe(false);
+    expect(
+      hasUsableWhisperEndpoint({ openaiBaseUrl: "http://localhost:8787", openaiApiKey: "sk-test" })
+    ).toBe(false);
+    expect(
+      hasUsableWhisperEndpoint({ openaiBaseUrl: "https://api.openai.com/v1", openaiApiKey: "sk-test" })
+    ).toBe(true);
+
+    const offlineRes = await transcribeMediaAsset({
+      mediaPath: path.join(tmpRoot, "does-not-exist-should-not-spawn-ffmpeg.mp4"),
+      durationSec: 5,
+      existingSpeechSegments: [{ start: 0.5, end: 4.5 }],
+      openaiBaseUrl: "http://127.0.0.1:8787/v1",
+      openaiApiKey: "local-bridge-key",
+    });
+    expect(offlineRes.ok).toBe(true);
+    expect(offlineRes.needsScript).toBe(true);
+    expect(offlineRes.engine).toBe("speech-segments");
+    expect(offlineRes.speechSegments).toEqual([{ start: 0.5, end: 4.5 }]);
+  });
+
+  it("procedural WAV synths safely handle dur=10, NaN, Infinity and produce finite WAV headers & unique filenames", () => {
+    const assertValidWav = (wavPath: string, expectNonSilent = false) => {
+      expect(fs.existsSync(wavPath)).toBe(true);
+      const buf = fs.readFileSync(wavPath);
+      expect(buf.byteLength).toBeGreaterThan(44);
+      expect(buf.subarray(0, 4).toString("ascii")).toBe("RIFF");
+      expect(buf.subarray(8, 12).toString("ascii")).toBe("WAVE");
+      expect(buf.subarray(12, 16).toString("ascii")).toBe("fmt ");
+      expect(buf.subarray(36, 40).toString("ascii")).toBe("data");
+      const riffSize = buf.readUInt32LE(4);
+      const dataSize = buf.readUInt32LE(40);
+      expect(riffSize).toBe(36 + dataSize);
+      expect(buf.byteLength).toBe(44 + dataSize);
+
+      let maxAbs = 0;
+      let nonFinite = 0;
+      const sampleCount = Math.min(dataSize / 2, 48000 * 4);
+      for (let i = 0; i < sampleCount; i++) {
+        const s = buf.readInt16LE(44 + i * 2);
+        if (!Number.isFinite(s)) nonFinite += 1;
+        const abs = Math.abs(s);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+      expect(nonFinite).toBe(0);
+      if (expectNonSilent) {
+        expect(maxAbs).toBeGreaterThan(100);
+      }
+      return { dataSize, maxAbs };
+    };
+
+    const synthDir = path.join(tmpRoot, "synth-safety");
+    fs.mkdirSync(synthDir, { recursive: true });
+
+    // 1. synthScore.mjs: dur = 10 must not produce negative outroStart / finIdx, and NaN/Infinity must not crash or mute
+    const score10Path = path.join(synthDir, "score_10.wav");
+    const score10 = synthesizeTravelScoreWav(score10Path, { durationSec: 10 });
+    expect(score10.durationSec).toBe(10);
+    assertValidWav(score10Path, true);
+
+    const scoreNanPath = path.join(synthDir, "score_nan.wav");
+    const scoreNan = synthesizeTravelScoreWav(scoreNanPath, {
+      durationSec: 10,
+      introEndSec: Number.NaN,
+      outroStartSec: Number.NaN,
+      legs: [{ mode: "Flight", distanceKm: 5000, startSec: Number.NaN }],
+    });
+    expect(scoreNan.durationSec).toBe(10);
+    assertValidWav(scoreNanPath, true);
+
+    const scoreInfPath = path.join(synthDir, "score_inf.wav");
+    const scoreInf = synthesizeTravelScoreWav(scoreInfPath, {
+      durationSec: Number.POSITIVE_INFINITY,
+    });
+    expect(scoreInf.durationSec).toBeGreaterThanOrEqual(1);
+    expect(scoreInf.durationSec).toBeLessThanOrEqual(600);
+    assertValidWav(scoreInfPath, true);
+
+    // 2. synthDocumentarySfx.mjs: dur=10, NaN, Infinity
+    const docTimeline = {
+      overlays: [
+        { kind: "kinetic_intro", timeline_start: 0.2, duration: 2.5 },
+        { kind: "stinger_wipe", timeline_start: Number.NaN, duration: Number.POSITIVE_INFINITY },
+      ],
+    };
+    const doc10Path = path.join(synthDir, "doc_10.wav");
+    synthesizeMotionSfxWav(doc10Path, docTimeline, 10, true);
+    assertValidWav(doc10Path, true);
+
+    const docNanPath = path.join(synthDir, "doc_nan.wav");
+    synthesizeMotionSfxWav(docNanPath, docTimeline, Number.NaN, true);
+    assertValidWav(docNanPath, true);
+
+    const docInfPath = path.join(synthDir, "doc_inf.wav");
+    synthesizeMotionSfxWav(docInfPath, docTimeline, Number.POSITIVE_INFINITY, false);
+    assertValidWav(docInfPath, true);
+
+    // 3. sfxSynth.mjs: dur=10, NaN, Infinity, non-finite cue params, and unique filenames in same ms
+    const sfxProj = path.join(synthDir, "sfx-proj.vproj");
+    fs.mkdirSync(sfxProj, { recursive: true });
+    const sfx1 = synthesizeSfxTrack({
+      projectDir: sfxProj,
+      name: "burst",
+      durationSec: 10,
+      cues: [{ time_sec: 0.1, kind: "bounce", pitch: Number.NaN, gain: Number.POSITIVE_INFINITY, pan: Number.NaN }],
+    });
+    const sfx2 = synthesizeSfxTrack({
+      projectDir: sfxProj,
+      name: "burst",
+      durationSec: Number.NaN,
+      cues: [{ time_sec: 0.05, kind: "pop" }],
+    });
+    const sfx3 = synthesizeSfxTrack({
+      projectDir: sfxProj,
+      name: "burst",
+      durationSec: Number.POSITIVE_INFINITY,
+      cues: [{ time_sec: Number.POSITIVE_INFINITY, kind: "chime" }],
+    });
+    expect(sfx1.duration_sec).toBe(10);
+    expect(sfx2.duration_sec).toBeGreaterThanOrEqual(1);
+    expect(sfx2.duration_sec).toBeLessThanOrEqual(600);
+    expect(sfx3.duration_sec).toBeGreaterThanOrEqual(1);
+    expect(sfx3.duration_sec).toBeLessThanOrEqual(600);
+    expect(new Set([sfx1.filename, sfx2.filename, sfx3.filename]).size).toBe(3);
+    assertValidWav(sfx1.path, true);
+    assertValidWav(sfx2.path, true);
+    assertValidWav(sfx3.path, true);
+  }, 15_000);
+
+  it("POST /api/project/upload-raw streams binary uploads cleanly, rejects invalid projectDir with 403, and blocks CSRF/simple requests", async () => {
+    const rawProjDir = path.join(tmpRoot, "raw-upload.vproj");
+    fs.mkdirSync(path.join(rawProjDir, "uploads"), { recursive: true });
+    writeJsonAtomic(path.join(rawProjDir, "project.json"), {
+      version: 1,
+      id: "proj_raw_upload",
+      name: "Raw Upload Test",
+      root_dir: path.join(rawProjDir, "uploads"),
+      project_dir: rawProjDir,
+      assets: [],
+      branches: {
+        main: {
+          id: "tl-main",
+          name: "main",
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [],
+          markers: [],
+        },
+      },
+      active_branch: "main",
+    });
+
+    // 1. Streaming binary upload via X-Project-Dir & X-File-Name headers + application/octet-stream
+    const payloadA = Buffer.from("Line 1: streaming binary upload test\nLine 2: 0123456789\n", "utf8");
+    const uploadResA = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/upload-raw",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/octet-stream",
+        "X-Project-Dir": rawProjDir,
+        "X-File-Name": "notes_stream.txt",
+      },
+      body: payloadA,
+    });
+    expect(uploadResA.status).toBe(200);
+    const jsonA = JSON.parse(uploadResA.body.toString("utf8"));
+    expect(jsonA.ok).toBe(true);
+    expect(jsonA.asset.filename).toBe("notes_stream.txt");
+    expect(fs.readFileSync(jsonA.asset.path)).toEqual(payloadA);
+
+    // 2. Streaming upload via query params + X-OpenVideo-Upload: 1 (allowing text/plain when explicitly marked)
+    const payloadB = Buffer.from("1\n00:00:00,000 --> 00:00:02,000\nHello streaming SRT\n", "utf8");
+    const uploadResB = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: `/api/project/upload-raw?projectDir=${encodeURIComponent(rawProjDir)}&fileName=${encodeURIComponent("captions.srt")}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "text/plain",
+        "X-OpenVideo-Upload": "1",
+      },
+      body: payloadB,
+    });
+    expect(uploadResB.status).toBe(200);
+    const jsonB = JSON.parse(uploadResB.body.toString("utf8"));
+    expect(jsonB.asset.filename).toBe("captions.srt");
+    expect(fs.readFileSync(jsonB.asset.path)).toEqual(payloadB);
+
+    // Verify no leftover .part files and both assets persisted in project.json
+    expect(
+      fs.readdirSync(path.join(rawProjDir, "uploads")).filter((f) => f.endsWith(".part"))
+    ).toEqual([]);
+    const persisted = JSON.parse(fs.readFileSync(path.join(rawProjDir, "project.json"), "utf8"));
+    expect(persisted.assets.map((a: { filename: string }) => a.filename)).toEqual([
+      "notes_stream.txt",
+      "captions.srt",
+    ]);
+
+    // 3. Reject invalid/forbidden projectDir with 403
+    const badDirRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/upload-raw",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/octet-stream",
+        "X-Project-Dir": "/etc",
+        "X-File-Name": "pwn.txt",
+      },
+      body: Buffer.from("blocked"),
+    });
+    expect(badDirRes.status).toBe(403);
+
+    // 4. Block cross-origin CSRF & cross-site requests with 403
+    const evilOriginRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/upload-raw",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: "https://evil.example",
+        "Content-Type": "application/octet-stream",
+        "X-Project-Dir": rawProjDir,
+        "X-File-Name": "csrf.bin",
+      },
+      body: Buffer.from("csrf-data"),
+    });
+    expect(evilOriginRes.status).toBe(403);
+
+    const crossSiteRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/upload-raw",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/octet-stream",
+        "X-Project-Dir": rawProjDir,
+        "X-File-Name": "csrf2.bin",
+      },
+      body: Buffer.from("csrf-data"),
+    });
+    expect(crossSiteRes.status).toBe(403);
+
+    // 5. Block CORS simple requests (text/plain without X-OpenVideo-Upload: 1) with 415
+    const simpleReqRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: `/api/project/upload-raw?projectDir=${encodeURIComponent(rawProjDir)}&fileName=simple.txt`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "text/plain",
+      },
+      body: Buffer.from("simple-csrf-attempt"),
+    });
+    expect(simpleReqRes.status).toBe(415);
+  });
 });

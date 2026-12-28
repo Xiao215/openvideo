@@ -182,6 +182,91 @@ async function probeMedia(targetPath) {
 }
 
 const MAX_JSON_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_RAW_UPLOAD_BYTES = 512 * 1024 * 1024;
+const ALLOWED_CORS_HEADERS =
+  "Content-Type, X-Project-Dir, X-File-Name, X-OpenVideo-Upload, X-Mime-Type, X-File-Width, X-File-Height";
+
+function decodeHeaderValue(rawVal, checkPathExists = false) {
+  const str = String(rawVal || "").trim();
+  if (!str) return "";
+  if (checkPathExists && fs.existsSync(str)) return str;
+  if (/%[0-9a-fA-F]{2}/.test(str)) {
+    try {
+      return decodeURIComponent(str);
+    } catch {
+      return str;
+    }
+  }
+  return str;
+}
+
+function streamRequestToFile(req, destPath, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let totalBytes = 0;
+    let settled = false;
+    const ws = fs.createWriteStream(destPath);
+
+    const cleanupFile = () => {
+      try {
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onReqError);
+      req.off("aborted", onAborted);
+      ws.destroy();
+      cleanupFile();
+      reject(err);
+    };
+
+    const onData = (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        req.pause();
+        const err = new Error(`Upload exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once("drain", () => {
+          if (!settled) req.resume();
+        });
+      }
+    };
+
+    const onEnd = () => {
+      ws.end();
+    };
+
+    const onReqError = (err) => fail(err);
+    const onAborted = () => {
+      const err = new Error("Upload aborted by client");
+      err.statusCode = 499;
+      fail(err);
+    };
+
+    ws.on("error", fail);
+    ws.on("finish", () => {
+      if (settled) return;
+      settled = true;
+      resolve(totalBytes);
+    });
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onReqError);
+    req.on("aborted", onAborted);
+  });
+}
 
 /**
  * Real document text extraction for PDF (pdftotext -> Python pypdf/fitz -> pure-Node FlateDecode stream decoder)
@@ -682,7 +767,7 @@ function sendJson(res, status, data, req) {
     "Access-Control-Allow-Origin": resolveCorsOrigin(actualReq),
     "Vary": "Origin",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": ALLOWED_CORS_HEADERS,
   });
   res.end(JSON.stringify(data));
 }
@@ -962,7 +1047,7 @@ const server = http.createServer(async (req, res) => {
       "Access-Control-Allow-Origin": resolveCorsOrigin(req),
       "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Headers": ALLOWED_CORS_HEADERS,
     });
     res.end();
     return;
@@ -1725,30 +1810,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, result, req);
     }
 
-    // ── Drag-and-Drop / Attach Document, Image, or Media Upload into Project ──
-    if (req.method === "POST" && pathname === "/api/project/upload") {
-      const body = await readJsonBody(req);
-      const rawProjectDir = String(body.projectDir || "").trim();
-      const rawName = String(body.filename || `upload_${Date.now()}.txt`);
-      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
-      const mime = String(body.mimeType || "application/octet-stream").toLowerCase();
-      const b64 = String(body.base64 || "");
-      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
-        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
-      }
-      const projectDir = resolveRealPathSafe(rawProjectDir);
-      if (!fs.existsSync(path.join(projectDir, "project.json"))) {
-        return sendJson(res, 400, { error: "Active project not found" }, req);
-      }
-      const uploadDir = path.join(projectDir, "uploads");
-      fs.mkdirSync(uploadDir, { recursive: true });
-      const filePath = path.join(
-        uploadDir,
-        `${Date.now()}_${crypto.randomBytes(3).toString("hex")}_${safeName}`
-      );
-      const buf = Buffer.from(b64, "base64");
-      fs.writeFileSync(filePath, buf);
-
+    const ingestUploadedFile = async ({
+      projectDir,
+      uploadDir,
+      filePath,
+      rawName,
+      safeName,
+      mime,
+      byteSize,
+      rawBuf = null,
+      widthHint = 0,
+      heightHint = 0,
+    }) => {
       const pfile = path.join(projectDir, "project.json");
       const ext = path.extname(safeName).toLowerCase().replace(/^\./, "");
 
@@ -1793,7 +1866,7 @@ const server = http.createServer(async (req, res) => {
           return null;
         });
         if (cliIngested) {
-          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
+          return { ok: true, asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" };
         }
 
         let proxyPath = filePath;
@@ -1823,8 +1896,8 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const meta = await probeMedia(proxyPath);
-        const w = meta.width || Number(body.width) || 1920;
-        const h = meta.height || Number(body.height) || 1080;
+        const w = meta.width || Number(widthHint) || 1920;
+        const h = meta.height || Number(heightHint) || 1080;
         const saved = await withProjectLock(projectDir, async () => {
           const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
           const id = nextUniqueAssetId(project, "p");
@@ -1870,7 +1943,7 @@ const server = http.createServer(async (req, res) => {
           writeJsonAtomic(pfile, project);
           return { asset: nextAsset, project };
         });
-        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
+        return { ok: true, asset: saved.asset, project: saved.project, textExcerpt };
       } else if (isAudio) {
         // Unified Rust ingestion for real duration, BPM, beats, energy curve & speech/music classification!
         const cliIngested = await withProjectLock(projectDir, async () => {
@@ -1893,7 +1966,7 @@ const server = http.createServer(async (req, res) => {
           return null;
         });
         if (cliIngested) {
-          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
+          return { ok: true, asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" };
         }
         const meta = await probeMedia(filePath);
         const saved = await withProjectLock(projectDir, async () => {
@@ -1940,7 +2013,7 @@ const server = http.createServer(async (req, res) => {
           writeJsonAtomic(pfile, project);
           return { asset: nextAsset, project };
         });
-        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
+        return { ok: true, asset: saved.asset, project: saved.project, textExcerpt };
       } else if (isVideo) {
         // Unified Rust ingestion: fast scene-cut keyframes, multi-frame sharpness/exposure/motion & speech/ambient DSP!
         const cliIngested = await withProjectLock(projectDir, async () => {
@@ -1963,7 +2036,7 @@ const server = http.createServer(async (req, res) => {
           return null;
         });
         if (cliIngested) {
-          return sendJson(res, 200, { asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" }, req);
+          return { ok: true, asset: cliIngested.asset, project: cliIngested.project, textExcerpt: "" };
         }
         const meta = await probeMedia(filePath);
         const w = meta.width || 1920;
@@ -2044,19 +2117,36 @@ const server = http.createServer(async (req, res) => {
           writeJsonAtomic(pfile, project);
           return { asset: nextAsset, project };
         });
-        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
+        return { ok: true, asset: saved.asset, project: saved.project, textExcerpt };
       } else {
         // Document / Data file (.csv, .md, .txt, .json, .pdf, .docx, .srt, .vtt, etc.)
-        const decoded = await extractDocumentText(filePath, ext, buf);
+        const totalSize = Number.isFinite(byteSize) ? byteSize : fs.statSync(filePath).size;
+        let docBuf = rawBuf;
+        if (!docBuf) {
+          if (totalSize <= MAX_JSON_BODY_BYTES) {
+            docBuf = fs.readFileSync(filePath);
+          } else {
+            // Bounded prefix read for very large binary/data uploads so RAM stays capped
+            const readLen = Math.min(totalSize, 2 * 1024 * 1024);
+            docBuf = Buffer.alloc(readLen);
+            const fd = fs.openSync(filePath, "r");
+            try {
+              fs.readSync(fd, docBuf, 0, readLen, 0);
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+        }
+        const decoded = await extractDocumentText(filePath, ext, docBuf);
         const totalLines = decoded.split("\n").length;
         textExcerpt = decoded.slice(0, 6000);
         const srtCues = ext === "srt" || ext === "vtt" ? parseSrtVttCues(decoded) : [];
         const caption =
           ext === "csv"
-            ? `CSV dataset (${Math.max(0, totalLines - 1)} rows, ${(buf.length / 1024).toFixed(1)} KB)`
+            ? `CSV dataset (${Math.max(0, totalLines - 1)} rows, ${(totalSize / 1024).toFixed(1)} KB)`
             : srtCues.length > 0
             ? `${ext.toUpperCase()} subtitles (${srtCues.length} cues)`
-            : `${(ext || "DOC").toUpperCase()} document (${totalLines} lines, ${(buf.length / 1024).toFixed(1)} KB)`;
+            : `${(ext || "DOC").toUpperCase()} document (${totalLines} lines, ${(totalSize / 1024).toFixed(1)} KB)`;
         const saved = await withProjectLock(projectDir, async () => {
           const project = JSON.parse(fs.readFileSync(pfile, "utf8"));
           const id = nextUniqueAssetId(project, "d");
@@ -2103,8 +2193,143 @@ const server = http.createServer(async (req, res) => {
           writeJsonAtomic(pfile, project);
           return { asset: nextAsset, project };
         });
-        return sendJson(res, 200, { ok: true, asset: saved.asset, project: saved.project, textExcerpt }, req);
+        return { ok: true, asset: saved.asset, project: saved.project, textExcerpt };
       }
+    };
+
+    // ── Streaming Raw Binary Media Upload (avoids 1.33x base64 RAM bloat & 32 MB JSON cap) ──
+    if (req.method === "POST" && pathname === "/api/project/upload-raw") {
+      const rawCt = String(req.headers["content-type"] || "")
+        .toLowerCase()
+        .split(";")[0]
+        .trim();
+      const hasUploadMarker = String(req.headers["x-openvideo-upload"] || "").trim() === "1";
+      const isAllowedRawContentType =
+        rawCt === "application/octet-stream" ||
+        rawCt.startsWith("video/") ||
+        rawCt.startsWith("audio/") ||
+        rawCt.startsWith("image/") ||
+        rawCt === "application/pdf";
+      if (!hasUploadMarker && !isAllowedRawContentType) {
+        return sendJson(
+          res,
+          415,
+          {
+            error:
+              "Unsupported Media Type: /api/project/upload-raw requires Content-Type: application/octet-stream (or media MIME) or X-OpenVideo-Upload: 1",
+          },
+          req
+        );
+      }
+
+      const rawProjectDir =
+        decodeHeaderValue(req.headers["x-project-dir"], true) ||
+        String(url.searchParams.get("projectDir") || "").trim();
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      if (!fs.existsSync(path.join(projectDir, "project.json"))) {
+        return sendJson(res, 400, { error: "Active project not found" }, req);
+      }
+
+      const declaredLen = Number(req.headers["content-length"]);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_RAW_UPLOAD_BYTES) {
+        return sendJson(
+          res,
+          413,
+          { error: `Upload exceeds ${Math.round(MAX_RAW_UPLOAD_BYTES / (1024 * 1024))} MB limit` },
+          req
+        );
+      }
+
+      const rawName =
+        decodeHeaderValue(req.headers["x-file-name"]) ||
+        String(url.searchParams.get("fileName") || url.searchParams.get("filename") || "").trim() ||
+        `upload_${Date.now()}.bin`;
+      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
+      const mime = String(
+        req.headers["x-mime-type"] ||
+          url.searchParams.get("mimeType") ||
+          rawCt ||
+          "application/octet-stream"
+      )
+        .toLowerCase()
+        .split(";")[0]
+        .trim();
+
+      const uploadDir = path.join(projectDir, "uploads");
+      fs.mkdirSync(uploadDir, { recursive: true });
+      const filePath = path.join(
+        uploadDir,
+        `${Date.now()}_${crypto.randomBytes(3).toString("hex")}_${safeName}`
+      );
+      const tmpPartPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.part`;
+
+      let byteSize = 0;
+      try {
+        byteSize = await streamRequestToFile(req, tmpPartPath, MAX_RAW_UPLOAD_BYTES);
+        fs.renameSync(tmpPartPath, filePath);
+      } catch (streamErr) {
+        try {
+          if (fs.existsSync(tmpPartPath)) fs.unlinkSync(tmpPartPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw streamErr;
+      }
+
+      const result = await ingestUploadedFile({
+        projectDir,
+        uploadDir,
+        filePath,
+        rawName,
+        safeName,
+        mime,
+        byteSize,
+        widthHint: Number(req.headers["x-file-width"]) || 0,
+        heightHint: Number(req.headers["x-file-height"]) || 0,
+      });
+      return sendJson(res, 200, result, req);
+    }
+
+    // ── Drag-and-Drop / Attach Document, Image, or Media Upload into Project ──
+    if (req.method === "POST" && pathname === "/api/project/upload") {
+      const body = await readJsonBody(req);
+      const rawProjectDir = String(body.projectDir || "").trim();
+      const rawName = String(body.filename || `upload_${Date.now()}.txt`);
+      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff ]/g, "_");
+      const mime = String(body.mimeType || "application/octet-stream").toLowerCase();
+      const b64 = String(body.base64 || "");
+      if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
+        return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
+      }
+      const projectDir = resolveRealPathSafe(rawProjectDir);
+      if (!fs.existsSync(path.join(projectDir, "project.json"))) {
+        return sendJson(res, 400, { error: "Active project not found" }, req);
+      }
+      const uploadDir = path.join(projectDir, "uploads");
+      fs.mkdirSync(uploadDir, { recursive: true });
+      const filePath = path.join(
+        uploadDir,
+        `${Date.now()}_${crypto.randomBytes(3).toString("hex")}_${safeName}`
+      );
+      const buf = Buffer.from(b64, "base64");
+      fs.writeFileSync(filePath, buf);
+
+      const result = await ingestUploadedFile({
+        projectDir,
+        uploadDir,
+        filePath,
+        rawName,
+        safeName,
+        mime,
+        byteSize: buf.length,
+        rawBuf: buf,
+        widthHint: Number(body.width) || 0,
+        heightHint: Number(body.height) || 0,
+      });
+      return sendJson(res, 200, result, req);
     }
 
     // ── MCP & External Connectors (delegated to routes/connectorRoutes.mjs) ──
@@ -2134,9 +2359,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && pathname === "/api/map/snapshot") {
-      const lat = Number(url.searchParams.get("lat") || 43.653);
-      const lon = Number(url.searchParams.get("lon") || -79.383);
-      const zoom = Number(url.searchParams.get("zoom") || 11);
+      const lat = url.searchParams.get("lat");
+      const lon = url.searchParams.get("lon");
+      const zoom = url.searchParams.get("zoom");
       const style = url.searchParams.get("style") || "voyager";
       const pngPath = await getMapSnapshotPng({ lat, lon, zoom, style });
       const data = fs.readFileSync(pngPath);

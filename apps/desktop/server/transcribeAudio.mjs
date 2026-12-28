@@ -57,12 +57,21 @@ export function alignWordsToWindows(text, windows, fallbackDurationSec = 4) {
   }
   if (tokens.length === 0) return [];
 
+  const safeFallbackDur =
+    Number.isFinite(Number(fallbackDurationSec)) && Number(fallbackDurationSec) > 0
+      ? Number(fallbackDurationSec)
+      : 4;
+  const filteredWins = Array.isArray(windows)
+    ? windows
+        .filter((w) => w && typeof w === "object")
+        .map((w) => ({ start: Number(w.start), end: Number(w.end) }))
+        .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start + 0.04)
+        .sort((a, b) => a.start - b.start)
+    : [];
   const validWins =
-    Array.isArray(windows) && windows.length > 0
-      ? windows
-          .filter((w) => Number(w.end) > Number(w.start) + 0.04)
-          .sort((a, b) => a.start - b.start)
-      : [{ start: 0, end: Math.max(0.6, Number(fallbackDurationSec) || 4) }];
+    filteredWins.length > 0
+      ? filteredWins
+      : [{ start: 0, end: Math.max(0.6, safeFallbackDur) }];
 
   const totalSpeech = validWins.reduce((s, w) => s + Math.max(0.05, w.end - w.start), 0);
   const weights = tokens.map((w) => Math.max(1.5, w.replace(/[^a-z0-9\u4e00-\u9fff]/gi, "").length));
@@ -140,11 +149,43 @@ async function detectSpeechSegmentsFfmpeg(mediaPath, durationSec) {
   }
 }
 
+export function hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey } = {}) {
+  const base = String(openaiBaseUrl || "").trim();
+  const key = String(openaiApiKey || "").trim();
+  if (!base || !key) return false;
+  if (/127\.0\.0\.1:8787|localhost:8787/i.test(base)) return false;
+  return true;
+}
+
+export function normalizeWhisperWords(rawWords) {
+  if (!Array.isArray(rawWords)) return [];
+  return rawWords
+    .filter((w) => w && typeof w === "object")
+    .map((w) => {
+      const startNum =
+        w.start !== null && w.start !== undefined && String(w.start).trim() !== ""
+          ? Number(w.start)
+          : NaN;
+      const start = Number.isFinite(startNum) ? startNum : 0;
+      const endNum =
+        w.end !== null && w.end !== undefined && String(w.end).trim() !== ""
+          ? Number(w.end)
+          : NaN;
+      const end = Math.max(start + 0.08, Number.isFinite(endNum) ? endNum : 0);
+      return {
+        word: String(w.word || "").trim(),
+        start: round2(start),
+        end: round2(end),
+        filler: isFiller(w.word),
+      };
+    })
+    .filter((w) => w.word.length > 0);
+}
+
 async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
-  if (!openaiBaseUrl || !openaiApiKey) return null;
-  if (/127\.0\.0\.1:8787|localhost:8787/i.test(openaiBaseUrl)) return null;
+  if (!hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey })) return null;
   try {
-    const base = openaiBaseUrl.replace(/\/+$/, "");
+    const base = String(openaiBaseUrl).trim().replace(/\/+$/, "");
     const url = base.endsWith("/v1")
       ? `${base}/audio/transcriptions`
       : `${base}/v1/audio/transcriptions`;
@@ -166,16 +207,7 @@ async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
     if (!res.ok) return null;
     const json = await res.json();
     const text = String(json.text || "").trim();
-    const words = Array.isArray(json.words)
-      ? json.words
-          .map((w) => ({
-            word: String(w.word || "").trim(),
-            start: round2(Number(w.start) || 0),
-            end: round2(Math.max(Number(w.start) + 0.08, Number(w.end) || 0)),
-            filler: isFiller(w.word),
-          }))
-          .filter((w) => w.word.length > 0)
-      : [];
+    const words = normalizeWhisperWords(json.words);
     return { text, words, engine: "openai-whisper" };
   } catch {
     return null;
@@ -203,6 +235,18 @@ export async function transcribeMediaAsset({
       engine: "aligned-script",
       text: cleanText,
       words,
+      speechSegments,
+    };
+  }
+
+  // Skip temp dir creation & FFmpeg transcode when no usable Whisper endpoint is configured
+  if (!hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey })) {
+    return {
+      ok: true,
+      needsScript: true,
+      engine: "speech-segments",
+      text: "",
+      words: [],
       speechSegments,
     };
   }

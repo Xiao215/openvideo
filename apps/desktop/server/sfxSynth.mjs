@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -13,9 +14,22 @@ import path from "node:path";
  */
 
 const SAMPLE_RATE = 48_000;
+const MIN_DURATION_SEC = 1;
+const MAX_DURATION_SEC = 600;
 
 function clamp(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function finiteOr(v, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function sanitizeSampleToInt16(sample) {
+  const safe = Number.isFinite(sample) ? clamp(sample, -1, 1) : 0;
+  return Math.max(-32768, Math.min(32767, Math.round(safe * 32767)));
 }
 
 /** Deterministic PRNG (Mulberry32) so identical cue sheets synthesize identical waveforms. */
@@ -71,9 +85,10 @@ function onePoleHP(buf, cutoffHz) {
  */
 function renderCueMono(cue, seedIdx) {
   const kind = String(cue.kind || "pop").toLowerCase().trim();
-  const pitch = clamp(Number(cue.pitch) || 1.0, 0.35, 3.0);
-  const gain = clamp(Number(cue.gain) || 0.85, 0.05, 1.5);
-  const rng = makeRng(1337 + seedIdx * 7919 + Math.round((cue.time_sec || 0) * 1000));
+  const pitch = clamp(finiteOr(cue.pitch, 1.0), 0.35, 3.0);
+  const gain = clamp(finiteOr(cue.gain, 0.85), 0.05, 1.5);
+  const safeTimeSec = clamp(finiteOr(cue.time_sec, 0), 0, MAX_DURATION_SEC);
+  const rng = makeRng(1337 + seedIdx * 7919 + Math.round(safeTimeSec * 1000));
 
   const defaultDur =
     kind === "riser" || kind === "swell"
@@ -92,7 +107,7 @@ function renderCueMono(cue, seedIdx) {
       ? 0.14
       : 0.075; // tick / click / key_tap / ui_click
 
-  const dur = clamp(Number(cue.duration_sec) || defaultDur, 0.03, 4.0);
+  const dur = clamp(finiteOr(cue.duration_sec, defaultDur), 0.03, 4.0);
   const n = Math.max(1, Math.round(dur * SAMPLE_RATE));
   const out = new Float32Array(n);
 
@@ -268,10 +283,10 @@ function encodeWavStereo16(left, right) {
   let offset = 44;
   for (let i = 0; i < numFrames; i++) {
     // Soft-clip master bus at -0.5 dBFS so layered SFX never harshly clip
-    const l = Math.tanh(left[i] * 0.94);
-    const r = Math.tanh(right[i] * 0.94);
-    buf.writeInt16LE(Math.round(clamp(l, -1, 1) * 32767), offset);
-    buf.writeInt16LE(Math.round(clamp(r, -1, 1) * 32767), offset + 2);
+    const l = Number.isFinite(left[i]) ? Math.tanh(left[i] * 0.94) : 0;
+    const r = Number.isFinite(right[i]) ? Math.tanh(right[i] * 0.94) : 0;
+    buf.writeInt16LE(sanitizeSampleToInt16(l), offset);
+    buf.writeInt16LE(sanitizeSampleToInt16(r), offset + 2);
     offset += 4;
   }
   return buf;
@@ -289,12 +304,15 @@ export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
   const normalizedCues = cues
     .slice(0, 128)
     .map((c) => ({
-      time_sec: Math.max(0, Number(c?.time_sec) || 0),
+      time_sec: clamp(finiteOr(c?.time_sec, 0), 0, MAX_DURATION_SEC),
       kind: String(c?.kind || "pop").toLowerCase().trim(),
-      pitch: clamp(Number(c?.pitch) || 1.0, 0.35, 3.0),
-      gain: clamp(Number(c?.gain) || 0.85, 0.05, 1.5),
-      duration_sec: c?.duration_sec ? clamp(Number(c.duration_sec), 0.03, 4.0) : undefined,
-      pan: clamp(Number(c?.pan) || 0, -1, 1),
+      pitch: clamp(finiteOr(c?.pitch, 1.0), 0.35, 3.0),
+      gain: clamp(finiteOr(c?.gain, 0.85), 0.05, 1.5),
+      duration_sec:
+        c?.duration_sec !== undefined && c?.duration_sec !== null
+          ? clamp(finiteOr(c.duration_sec, 0.2), 0.03, 4.0)
+          : undefined,
+      pan: clamp(finiteOr(c?.pan, 0), -1, 1),
     }))
     .sort((a, b) => a.time_sec - b.time_sec);
 
@@ -303,14 +321,16 @@ export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
     mono: renderCueMono(cue, idx),
   }));
 
-  let maxEndSec = Math.max(0.5, Number(durationSec) || 0);
+  const rawDur = Number(durationSec);
+  let maxEndSec =
+    Number.isFinite(rawDur) && rawDur > 0 ? clamp(rawDur, MIN_DURATION_SEC, MAX_DURATION_SEC) : MIN_DURATION_SEC;
   for (const { cue, mono } of renderedCues) {
     const end = cue.time_sec + mono.length / SAMPLE_RATE + 0.15;
-    if (end > maxEndSec) maxEndSec = end;
+    if (Number.isFinite(end) && end > maxEndSec) maxEndSec = end;
   }
-  maxEndSec = Math.min(300, Math.ceil(maxEndSec * 10) / 10);
+  maxEndSec = clamp(Math.ceil(maxEndSec * 10) / 10, MIN_DURATION_SEC, MAX_DURATION_SEC);
 
-  const totalSamples = Math.max(SAMPLE_RATE / 2, Math.round(maxEndSec * SAMPLE_RATE));
+  const totalSamples = Math.max(SAMPLE_RATE * MIN_DURATION_SEC, Math.round(maxEndSec * SAMPLE_RATE));
   const left = new Float32Array(totalSamples);
   const right = new Float32Array(totalSamples);
 
@@ -336,7 +356,7 @@ export function synthesizeSfxTrack({ projectDir, name, durationSec, cues }) {
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 36) || "motion_sfx";
-  const filename = `${slug}_${Date.now()}.wav`;
+  const filename = `${slug}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.wav`;
   const outPath = path.join(audioDir, filename);
   const wavBuf = encodeWavStereo16(left, right);
   fs.writeFileSync(outPath, wavBuf);

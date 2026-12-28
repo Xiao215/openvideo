@@ -8,9 +8,24 @@ import fs from "node:fs";
  * - Tactile mechanical detent click & soft sub-thud on kinetic/chapter hits
  * - Subtle dark editorial pulse bed when exporting a silent pure-motion cut
  */
+const MIN_DURATION_SEC = 1;
+const MAX_DURATION_SEC = 600;
+
+function clamp(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function sanitizeSampleToInt16(sample) {
+  const safe = Number.isFinite(sample) ? clamp(sample, -1, 1) : 0;
+  return Math.max(-32768, Math.min(32767, Math.round(safe * 32767)));
+}
+
 export function synthesizeMotionSfxWav(outWavPath, timeline, durationSec, includeAmbientBed = false) {
   const sampleRate = 48000;
-  const totalDur = Math.max(1, Number(durationSec) || 10);
+  const rawDur = Number(durationSec);
+  const totalDur =
+    Number.isFinite(rawDur) && rawDur > 0 ? clamp(rawDur, MIN_DURATION_SEC, MAX_DURATION_SEC) : 10;
   const numSamples = Math.ceil(totalDur * sampleRate);
   const left = new Float32Array(numSamples);
   const right = new Float32Array(numSamples);
@@ -155,8 +170,11 @@ export function synthesizeMotionSfxWav(outWavPath, timeline, durationSec, includ
   // Trigger synced Foley SFX for every overlay & motion-graphic scene
   for (let i = 0; i < overlays.length; i++) {
     const ov = overlays[i];
-    const st = Math.max(0, Number(ov.timeline_start) || 0);
-    const dur = Math.max(0.5, Number(ov.duration) || 3);
+    if (!ov || typeof ov !== "object") continue;
+    const rawSt = Number(ov.timeline_start);
+    const st = Number.isFinite(rawSt) && rawSt >= 0 ? Math.min(rawSt, totalDur) : 0;
+    const rawOvDur = Number(ov.duration);
+    const dur = Number.isFinite(rawOvDur) && rawOvDur > 0 ? clamp(rawOvDur, 0.5, MAX_DURATION_SEC) : 3;
     const code = typeof ov.render_code === "string" ? ov.render_code : "";
     if (ov.kind === "stinger_wipe") {
       addWhoosh(Math.max(0, st - 0.05), Math.min(0.55, dur * 0.7), 0.28, i % 2 === 0 ? -0.25 : 0.25);
@@ -213,10 +231,10 @@ export function synthesizeMotionSfxWav(outWavPath, timeline, durationSec, includ
 
   let off = 44;
   for (let i = 0; i < numSamples; i++) {
-    const l = Math.tanh(left[i]) * 32767;
-    const r = Math.tanh(right[i]) * 32767;
-    buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(l))), off);
-    buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(r))), off + 2);
+    const l = Number.isFinite(left[i]) ? Math.tanh(left[i]) : 0;
+    const r = Number.isFinite(right[i]) ? Math.tanh(right[i]) : 0;
+    buf.writeInt16LE(sanitizeSampleToInt16(l), off);
+    buf.writeInt16LE(sanitizeSampleToInt16(r), off + 2);
     off += 4;
   }
   fs.writeFileSync(outWavPath, buf);
