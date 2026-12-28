@@ -5285,6 +5285,37 @@ input[type="range"]::-webkit-slider-thumb:hover {
   gap: 2px;
 }
 
+.live-thinking-card.compact {
+  padding: 6px 10px;
+}
+
+.live-thinking-head-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  text-align: left;
+}
+
+.live-thinking-head-btn:hover {
+  opacity: 0.92;
+}
+
+.live-thinking-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
 .live-thinking-head {
   display: flex;
   align-items: center;
@@ -5300,6 +5331,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
   min-width: 0;
   font-size: 12px;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .live-thinking-sec {

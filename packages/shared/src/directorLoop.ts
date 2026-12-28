@@ -48,7 +48,7 @@ export function resetNativeToolsSupportCache(): void {
 export interface DirectorLoopOptions extends InlineEditOptions {
   hosts?: DirectorHostHooks;
   maxSteps?: number;
-  onToolStep?: (label: string, detail?: string) => void;
+  onToolStep?: (label: string, detail?: string, status?: "running" | "done" | "error") => void;
   /** Live streamed assistant text callback (emits clean text-so-far during SSE responses). */
   onTextDelta?: (textSoFar: string) => void;
   /** Force JSON tool-call mode (useful for testing fallback or non-tool models). */
@@ -462,9 +462,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           builtInToolNames,
           externalMcpToolNames
         );
-        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`);
+        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`, undefined, "running");
         const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
-        options?.onToolStep?.(res.label, res.summary);
+        options?.onToolStep?.(res.label, res.summary, res.ok ? "done" : "error");
 
         messages.push({
           role: "tool",
@@ -613,9 +613,9 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
           builtInToolNames,
           externalMcpToolNames
         );
-        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`);
+        options?.onToolStep?.(`Running ${dispatchName.replace(/_/g, " ")}…`, undefined, "running");
         const res = await executeDirectorTool(ctx, dispatchName, parsedArgs);
-        options?.onToolStep?.(res.label, res.summary);
+        options?.onToolStep?.(res.label, res.summary, res.ok ? "done" : "error");
         resultsText.push(`Tool ${tc.function.name} -> ${JSON.stringify(res.data)}`);
         if (res.frames && res.frames.length > 0) stepFrames.push(...res.frames);
         if (res.terminateLoop) shouldStop = true;

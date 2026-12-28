@@ -423,6 +423,10 @@ export const AgentPanel = memo(function AgentPanel({
   };
 
   useEffect(() => () => stopPreviewAudio(), []);
+  const [liveThinkingOpen, setLiveThinkingOpen] = useState(false);
+  useEffect(() => {
+    if (busy) setLiveThinkingOpen(false);
+  }, [busy]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2142,51 +2146,84 @@ export const AgentPanel = memo(function AgentPanel({
 
         {busy && (
           <>
-            <div
-              className="chat-msg assistant thinking-card live-thinking-card"
-              data-testid="agent-thinking-row"
-            >
-              <div className="live-thinking-head">
-                <span className="live-thinking-title">
-                  <Loader2 size={13} className="spin-live" />
-                  <span className="thinking-label">
-                    {busyLabel || "Thinking..."}
-                  </span>
-                  <span className="live-thinking-sec">{elapsedSec}s</span>
-                </span>
-              </div>
-              {liveThinking && (liveThinking.steps.length > 0 || liveThinking.reasoning) && (
-                <div className="thinking-body live">
-                  {liveThinking.steps.length > 0 && (
-                    <div className="thinking-steps-list">
-                      {liveThinking.steps.map((s, idx) => (
-                        <div key={idx} className="thinking-step-row">
-                          <span className={`thinking-step-icon ${s.status}`}>
-                            {s.status === "done" ? (
-                              <Check size={10} />
-                            ) : s.status === "error" ? (
-                              <X size={10} />
-                            ) : (
-                              <Loader2 size={10} className="spin-live" />
-                            )}
-                          </span>
-                          <span className="thinking-step-label">{s.label}</span>
-                          {s.detail && <span className="thinking-step-detail">{s.detail}</span>}
-                          {typeof s.durationMs === "number" && (
-                            <span className="thinking-step-dur">
-                              {(s.durationMs / 1000).toFixed(1)}s
-                            </span>
-                          )}
+            {(() => {
+              const stepCount = liveThinking?.steps.length ?? 0;
+              const hasDetails = Boolean(
+                liveThinking && (liveThinking.steps.length > 0 || liveThinking.reasoning)
+              );
+              return (
+                <div
+                  className={`chat-msg assistant thinking-card live-thinking-card ${
+                    liveThinkingOpen ? "expanded" : "compact"
+                  }`}
+                  data-testid="agent-thinking-row"
+                >
+                  <button
+                    type="button"
+                    className="live-thinking-head-btn"
+                    onClick={() => hasDetails && setLiveThinkingOpen((v) => !v)}
+                    aria-expanded={liveThinkingOpen}
+                    data-testid="live-thinking-toggle"
+                  >
+                    <span className="live-thinking-title">
+                      <Loader2 size={12} className="spin-live" />
+                      <span className="thinking-label">
+                        {busyLabel || "Thinking..."}
+                      </span>
+                    </span>
+                    <span className="live-thinking-meta">
+                      {stepCount > 0 && (
+                        <span>
+                          {stepCount} {stepCount === 1 ? "step" : "steps"} ·
+                        </span>
+                      )}
+                      <span className="live-thinking-sec">{elapsedSec}s</span>
+                      {hasDetails &&
+                        (liveThinkingOpen ? (
+                          <ChevronDown size={12} />
+                        ) : (
+                          <ChevronRight size={12} />
+                        ))}
+                    </span>
+                  </button>
+                  {liveThinkingOpen && liveThinking && hasDetails && (
+                    <div className="thinking-body live">
+                      {liveThinking.steps.length > 0 && (
+                        <div className="thinking-steps-list">
+                          {liveThinking.steps.map((s, idx) => (
+                            <div key={idx} className="thinking-step-row">
+                              <span className={`thinking-step-icon ${s.status}`}>
+                                {s.status === "done" ? (
+                                  <Check size={10} />
+                                ) : s.status === "error" ? (
+                                  <X size={10} />
+                                ) : (
+                                  <Loader2 size={10} className="spin-live" />
+                                )}
+                              </span>
+                              <span className="thinking-step-label">{s.label}</span>
+                              {s.detail && (
+                                <span className="thinking-step-detail" title={s.detail}>
+                                  {s.detail}
+                                </span>
+                              )}
+                              {typeof s.durationMs === "number" && (
+                                <span className="thinking-step-dur">
+                                  {(s.durationMs / 1000).toFixed(1)}s
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
+                      {liveThinking.reasoning && (
+                        <div className="thinking-reasoning">{liveThinking.reasoning}</div>
+                      )}
                     </div>
                   )}
-                  {liveThinking.reasoning && (
-                    <div className="thinking-reasoning">{liveThinking.reasoning}</div>
-                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
             {liveThinking?.streamText && (
               <div
                 className="chat-msg assistant live-stream-bubble"

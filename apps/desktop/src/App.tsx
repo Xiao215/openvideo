@@ -292,57 +292,114 @@ export default function App() {
     setLiveThinking({ startedAt: now, steps: next.steps, reasoning: "", streamText: "" });
   }, []);
 
-  const stepThinking = useCallback((nextLabel: string, prevDetail?: string) => {
-    const now = Date.now();
-    const cur = thinkingRef.current;
-    if (!cur) {
-      startThinking(nextLabel);
-      return;
-    }
-    const last = cur.steps[cur.steps.length - 1];
-    if (last && last.status === "running" && last.label === nextLabel) {
-      if (prevDetail && prevDetail !== last.detail) {
-        const updatedSame = {
-          ...cur,
-          steps: cur.steps.map((s, idx) =>
-            idx === cur.steps.length - 1 ? { ...s, detail: prevDetail } : s
-          ),
-        };
-        thinkingRef.current = updatedSame;
-        setLiveThinking({
-          startedAt: updatedSame.startedAt,
-          steps: updatedSame.steps,
-          reasoning: updatedSame.reasoning,
-          streamText: updatedSame.streamText,
-        });
+  const sanitizeStepDetail = useCallback((raw?: string): string | undefined => {
+    if (!raw) return undefined;
+    const cleaned = raw
+      .replace(/Command failed:\s*\S+[^\n]*/gi, "Command failed")
+      .replace(/\/Users\/[^\s"']+/g, "…")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return undefined;
+    return cleaned.length > 96 ? `${cleaned.slice(0, 93)}…` : cleaned;
+  }, []);
+
+  const stepThinking = useCallback(
+    (nextLabel: string, detail?: string, status?: "running" | "done" | "error") => {
+      const now = Date.now();
+      const cur = thinkingRef.current;
+      const cleanDetail = sanitizeStepDetail(detail);
+      if (!cur) {
+        startThinking(nextLabel);
+        return;
       }
-      return;
-    }
-    const doneSteps = cur.steps.map((s, idx) =>
-      idx === cur.steps.length - 1 && s.status === "running"
-        ? {
-            ...s,
-            status: "done" as const,
-            durationMs: Math.max(50, now - cur.stepStartedAt),
-            ...(prevDetail ? { detail: prevDetail } : {}),
-          }
-        : s
-    );
-    const updated = {
-      ...cur,
-      stepStartedAt: now,
-      steps: [...doneSteps, { label: nextLabel, status: "running" as const }],
-      streamText: "",
-    };
-    thinkingRef.current = updated;
-    setBusyLabel(nextLabel);
-    setLiveThinking({
-      startedAt: updated.startedAt,
-      steps: updated.steps,
-      reasoning: updated.reasoning,
-      streamText: "",
-    });
-  }, [startThinking]);
+      const last = cur.steps[cur.steps.length - 1];
+
+      // Finish the currently running tool step IN-PLACE (1 clean row per tool — never 2 duplicate rows!)
+      if (status === "done" || status === "error") {
+        const durMs = Math.max(50, now - cur.stepStartedAt);
+        const updatedSteps: AgentThinkingStep[] =
+          last && last.status === "running"
+            ? cur.steps.map((s, idx) =>
+                idx === cur.steps.length - 1
+                  ? {
+                      label: nextLabel,
+                      status,
+                      durationMs: durMs,
+                      ...(cleanDetail ? { detail: cleanDetail } : {}),
+                    }
+                  : s
+              )
+            : [
+                ...cur.steps,
+                {
+                  label: nextLabel,
+                  status,
+                  durationMs: durMs,
+                  ...(cleanDetail ? { detail: cleanDetail } : {}),
+                },
+              ];
+        const updated = {
+          ...cur,
+          stepStartedAt: now,
+          steps: updatedSteps,
+          streamText: "",
+        };
+        thinkingRef.current = updated;
+        setBusyLabel("Thinking…");
+        setLiveThinking({
+          startedAt: updated.startedAt,
+          steps: updated.steps,
+          reasoning: updated.reasoning,
+          streamText: "",
+        });
+        return;
+      }
+
+      if (last && last.status === "running" && last.label === nextLabel) {
+        if (cleanDetail && cleanDetail !== last.detail) {
+          const updatedSame = {
+            ...cur,
+            steps: cur.steps.map((s, idx) =>
+              idx === cur.steps.length - 1 ? { ...s, detail: cleanDetail } : s
+            ),
+          };
+          thinkingRef.current = updatedSame;
+          setLiveThinking({
+            startedAt: updatedSame.startedAt,
+            steps: updatedSame.steps,
+            reasoning: updatedSame.reasoning,
+            streamText: updatedSame.streamText,
+          });
+        }
+        return;
+      }
+      const doneSteps = cur.steps.map((s, idx) =>
+        idx === cur.steps.length - 1 && s.status === "running"
+          ? {
+              ...s,
+              status: "done" as const,
+              durationMs: Math.max(50, now - cur.stepStartedAt),
+              ...(cleanDetail ? { detail: cleanDetail } : {}),
+            }
+          : s
+      );
+      const updated = {
+        ...cur,
+        stepStartedAt: now,
+        steps: [...doneSteps, { label: nextLabel, status: "running" as const }],
+        streamText: "",
+      };
+      thinkingRef.current = updated;
+      setBusyLabel(nextLabel);
+      setLiveThinking({
+        startedAt: updated.startedAt,
+        steps: updated.steps,
+        reasoning: updated.reasoning,
+        streamText: "",
+      });
+    },
+    [startThinking, sanitizeStepDetail]
+  );
 
   const setThinkingStreamText = useCallback((textSoFar: string) => {
     const cur = thinkingRef.current;
@@ -2585,7 +2642,7 @@ export default function App() {
                   attachments: effectiveAttachments,
                   onReasoning: addThinkingReasoning,
                   onTextDelta: setThinkingStreamText,
-                  onToolStep: (label, detail) => stepThinking(label, detail),
+                  onToolStep: (label, detail, status) => stepThinking(label, detail, status),
                   hosts: buildHostsForTurn(workingProjInit),
                 }
               )
@@ -2734,7 +2791,7 @@ export default function App() {
                           fullTimeline: true,
                           attachments: frameAtts,
                           maxSteps: 5,
-                          onToolStep: (label, detail) => stepThinking(label, detail),
+                          onToolStep: (label, detail, status) => stepThinking(label, detail, status),
                           hosts: buildHostsForTurn(bestProj),
                         }
                       );
@@ -4457,7 +4514,7 @@ export default function App() {
             fullTimeline: true,
             onReasoning: addThinkingReasoning,
             onTextDelta: setThinkingStreamText,
-            onToolStep: (label, detail) => stepThinking(label, detail),
+            onToolStep: (label, detail, status) => stepThinking(label, detail, status),
           }
         );
 

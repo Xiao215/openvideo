@@ -267,8 +267,48 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                 }
-                let media_src = PathBuf::from(&asset.path);
-                let (timestamps, w, h) = extract_video_contact_sheet(&media_src, start, end, count, &out)?;
+                // Photo assets: render a single labeled still cleanly instead of video frame extraction
+                if asset.kind == MediaKind::Photo {
+                    let img_src = [
+                        PathBuf::from(&asset.path),
+                        PathBuf::from(&asset.proxy_path),
+                        PathBuf::from(&asset.thumb_path),
+                    ]
+                    .into_iter()
+                    .find(|p| !p.as_os_str().is_empty() && p.exists())
+                    .ok_or_else(|| anyhow!("No readable image file found for photo asset '{aid}'"))?;
+                    let (w, h) = build_contact_sheet_jpeg(&[(0.0, img_src)], &out)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "output": out.to_string_lossy(),
+                            "width": w,
+                            "height": h,
+                            "timestamps": [0.0],
+                        })
+                    );
+                    return Ok(());
+                }
+                let media_src = [
+                    PathBuf::from(&asset.path),
+                    PathBuf::from(&asset.proxy_path),
+                ]
+                .into_iter()
+                .find(|p| !p.as_os_str().is_empty() && p.exists())
+                .unwrap_or_else(|| PathBuf::from(&asset.path));
+                let (timestamps, w, h) = match extract_video_contact_sheet(&media_src, start, end, count, &out) {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        let thumb = PathBuf::from(&asset.thumb_path);
+                        if !asset.thumb_path.is_empty() && thumb.exists() {
+                            let (w, h) = build_contact_sheet_jpeg(&[(0.0, thumb)], &out)?;
+                            (vec![0.0], w, h)
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
                 println!(
                     "{}",
                     serde_json::json!({
