@@ -1570,11 +1570,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const clipIdx = v1Sorted.findIndex((c) => c.id === clip.id);
       const prevClip = clipIdx > 0 ? v1Sorted[clipIdx - 1]! : null;
       const elapsedInClip = currentTime - clip.timeline_start;
-      const transDur = clip.transition_in !== "cut" ? Math.max(0.25, clip.transition_sec || 0.4) : 0;
+      const minTrans = clip.transition_in === "whip_pan" ? 0.16 : 0.22;
+      const defaultTrans = clip.transition_in === "whip_pan" ? 0.24 : 0.36;
+      const transDur = clip.transition_in !== "cut" ? Math.max(minTrans, clip.transition_sec || defaultTrans) : 0;
 
       if (prevClip && transDur > 0 && elapsedInClip >= 0 && elapsedInClip < transDur) {
         const rawTp = Math.min(1, Math.max(0, elapsedInClip / transDur));
-        const tp = 0.5 - 0.5 * Math.cos(Math.PI * rawTp);
+        // Cubic S-curve ease-in-out matching FFmpeg custom xfade expressions
+        const tp = rawTp < 0.5 ? 4 * rawTp * rawTp * rawTp : 1 - Math.pow(-2 * rawTp + 2, 3) / 2;
         const prevEndTime = prevClip.timeline_start + prevClip.duration - 0.02;
 
         if (clip.transition_in === "dip_black") {
@@ -1687,12 +1690,19 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           drawClipVisual(clip, currentTime, true);
           ctx.restore();
         } else if (clip.transition_in === "zoom_in") {
+          // Dual-clip optical zoom punch matching FFmpeg custom zoom_in xfade
+          const outScale = 1.0 + 0.22 * tp;
+          const inScale = 0.86 + 0.14 * tp;
+          ctx.save();
+          ctx.translate(cw / 2, ch / 2);
+          ctx.scale(outScale, outScale);
+          ctx.translate(-cw / 2, -ch / 2);
           drawClipVisual(prevClip, prevEndTime, false);
-          const zScale = 0.88 + 0.12 * tp;
+          ctx.restore();
           ctx.save();
           ctx.globalAlpha = tp;
           ctx.translate(cw / 2, ch / 2);
-          ctx.scale(zScale, zScale);
+          ctx.scale(inScale, inScale);
           ctx.translate(-cw / 2, -ch / 2);
           drawClipVisual(clip, currentTime, true);
           ctx.restore();

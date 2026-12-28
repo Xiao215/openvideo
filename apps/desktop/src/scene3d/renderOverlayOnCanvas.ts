@@ -1,5 +1,15 @@
 import type { OverlayClip } from "@video-editor/shared";
 import { runCustomCanvasOverlay } from "./customCanvasRunner";
+import {
+  solveCubicBezier,
+  solveSpring,
+  wrapCjkLatinLines,
+} from "./motionPhysicsToolkit";
+
+const GOOGLE_SANS =
+  '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
+const MONO_FONT =
+  '"Google Sans Code Variable", "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace';
 
 export interface RenderedOverlayHitBox {
   id: string;
@@ -30,6 +40,133 @@ export function overlayZRank(ov: { kind: string; render_code?: string | null }):
   return 1;
 }
 
+function clamp01(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
+
+/** Snappy Apple/Editorial quintic-feel ease-out curve. */
+function easeEditorial(u: number): number {
+  return solveCubicBezier(clamp01(u), 0.16, 1, 0.3, 1);
+}
+
+/** Snappy symmetric S-curve for full-frame wipes & curtains. */
+function easeCurtain(u: number): number {
+  return solveCubicBezier(clamp01(u), 0.76, 0, 0.24, 1);
+}
+
+/**
+ * Draws a crisp, state-isolated elevated card with 2-pass layered ambient + contact shadow,
+ * hairline outer border, and subtle top-edge specular sheen (zero shadow leak).
+ */
+function drawElevatedCard(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  bg: string,
+  s: number,
+  opts?: { borderColor?: string; topHighlight?: boolean }
+) {
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+
+  // Pass 1: broad soft ambient shadow
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.34)";
+  ctx.shadowBlur = 28 * s;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 10 * s;
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.restore();
+
+  // Pass 2: crisp close contact shadow + clean fill
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.22)";
+  ctx.shadowBlur = 6 * s;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 2 * s;
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.restore();
+
+  // Subtle top specular highlight
+  if (opts?.topHighlight !== false && w > 18 * s) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
+    ctx.clip();
+    ctx.beginPath();
+    ctx.moveTo(x + r * 0.6, y + 1);
+    ctx.lineTo(x + w - r * 0.6, y + 1);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = Math.max(1, 1.1 * s);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Crisp outer hairline border
+  ctx.save();
+  ctx.strokeStyle = opts?.borderColor ?? "rgba(255, 255, 255, 0.13)";
+  ctx.lineWidth = Math.max(1, 1.0 * s);
+  ctx.beginPath();
+  ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Masked editorial baseline clip-reveal: text rises cleanly out of an invisible horizontal mask
+ * on entry and tucks smoothly on exit instead of flatly fading in like a slide deck.
+ */
+function drawMaskedLine(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  drawX: number,
+  centerY: number,
+  clipLeft: number,
+  clipWidth: number,
+  fontPx: number,
+  enterP: number,
+  exitP: number,
+  opts?: { riseScale?: number; shadow?: boolean }
+) {
+  const combined = clamp01(enterP) * clamp01(exitP);
+  if (combined <= 0.002 || !text) return;
+  const riseAmt = fontPx * (opts?.riseScale ?? 0.85);
+  const enterOffset = (1 - clamp01(enterP)) * riseAmt;
+  const exitOffset = (1 - clamp01(exitP)) * (riseAmt * 0.45);
+  const maskH = fontPx * 1.42;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(clipLeft, centerY - maskH * 0.52, clipWidth, maskH);
+  ctx.clip();
+  ctx.globalAlpha *= Math.min(1, clamp01(enterP) * 1.35) * clamp01(exitP);
+  if (opts?.shadow) {
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = Math.max(8, fontPx * 0.28);
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = Math.max(2, fontPx * 0.06);
+  }
+  ctx.fillText(text, drawX, centerY + enterOffset + exitOffset);
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.restore();
+}
+
 /**
  * Single source of truth for rendering ANY OpenVideo overlay (custom_canvas OR built-in
  * title / subtitle / lower_third / spotlight / stinger_wipe / kinetic_intro / chapter_bumper /
@@ -45,152 +182,150 @@ export function renderOverlayOnCanvas(
   timelineTime: number,
   assetImgMap?: Map<string, HTMLImageElement>
 ): RenderedOverlayHitBox | null {
-  const remain = Math.max(0, ov.duration - elapsed);
-  const inP = 1 - Math.pow(1 - Math.min(1, Math.max(0, elapsed / 0.45)), 3);
-  const outA = 1 - Math.pow(1 - Math.min(1, Math.max(0, remain / 0.28)), 3);
-  const alpha = Math.min(1, inP * outA);
+  const safeDur = Math.max(0.2, ov.duration || 3);
+  const remain = Math.max(0, safeDur - elapsed);
+  const inP = easeEditorial(elapsed / 0.42);
+  const outP = easeEditorial(remain / 0.26);
   const scaleFactor = cw / 1280;
   const accent = ov.accent_color || "#6c8cff";
+  const hasCustomAccent = Boolean(
+    ov.accent_color && ov.accent_color.toLowerCase() !== "#6c8cff"
+  );
+  const safeText = typeof ov.text === "string" ? ov.text : ov.text == null ? "" : String(ov.text);
+  const safeSub = typeof ov.subtext === "string" ? ov.subtext.trim() : "";
+  const hasSub = safeSub.length > 0;
   let hitBox: RenderedOverlayHitBox | null = null;
 
   ctx.save();
-  ctx.globalAlpha = Math.max(0, alpha);
-
-  if (ov.kind === "spotlight") {
-    const bw = (ov.box_width ?? 0.3) * cw;
-    const bh = (ov.box_height ?? 0.24) * ch;
-    const bx = ov.x * cw - bw / 2;
-    const by = ov.y * ch - bh / 2;
-    hitBox = { id: ov.id, x0: bx / cw, y0: by / ch, x1: (bx + bw) / cw, y1: (by + bh) / ch };
-    ctx.fillStyle = "rgba(4,6,12,0.38)";
-    ctx.beginPath();
-    ctx.rect(0, 0, cw, ch);
-    ctx.roundRect(bx, by, bw, bh, 12 * scaleFactor);
-    ctx.fill("evenodd");
-
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 4 * scaleFactor;
-    ctx.beginPath();
-    ctx.roundRect(bx, by, bw, bh, 12 * scaleFactor);
-    ctx.stroke();
-
-    if (ov.text.trim()) {
-      const lpx = Math.round(26 * scaleFactor);
-      ctx.font = `700 ${lpx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      const tw = ctx.measureText(ov.text).width;
-      const pw = tw + 28 * scaleFactor;
-      const ph = lpx + 16 * scaleFactor;
-      const px = Math.min(cw - pw - 12, Math.max(12, ov.x * cw - pw / 2));
-      const py = by > ph + 16 ? by - ph - 10 : Math.min(ch - ph - 10, by + bh + 10);
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.roundRect(px, py, pw, ph, 8 * scaleFactor);
-      ctx.fill();
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(ov.text, px + pw / 2, py + ph / 2);
-    }
-    ctx.restore();
-    return hitBox;
-  }
 
   if (ov.kind === "custom_canvas" && Boolean(ov.render_code || ov.template_id)) {
+    ctx.globalAlpha = Math.min(1, inP * outP);
     runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed, assetImgMap);
     ctx.restore();
     return null;
   }
 
-  if (ov.kind === "kinetic_intro") {
-    const ringP = 1 - Math.pow(1 - Math.min(1, elapsed / 0.95), 3);
-    const springT = Math.min(1, Math.max(0, (elapsed - 0.1) / 0.45));
-    const c1 = 1.70158;
-    const spring = 1 + (c1 + 1) * Math.pow(springT - 1, 3) + c1 * Math.pow(springT - 1, 2);
-    const subP = 1 - Math.pow(1 - Math.min(1, Math.max(0, (elapsed - 0.32) / 0.4)), 3);
+  // ── SPOTLIGHT ──────────────────────────────────────────────────────────────
+  if (ov.kind === "spotlight") {
+    const spotSpring = solveSpring(elapsed, { duration: 0.45, bounce: 0.18, from: 0.92, to: 1 });
+    const bw = (ov.box_width ?? 0.3) * cw * spotSpring;
+    const bh = (ov.box_height ?? 0.24) * ch * spotSpring;
+    const bx = ov.x * cw - bw / 2;
+    const by = ov.y * ch - bh / 2;
+    hitBox = { id: ov.id, x0: bx / cw, y0: by / ch, x1: (bx + bw) / cw, y1: (by + bh) / ch };
 
-    const rGrad = ctx.createRadialGradient(cw / 2, ch / 2, ch * 0.08, cw / 2, ch / 2, cw * 0.65);
-    rGrad.addColorStop(0, "rgba(8,11,18,0.68)");
-    rGrad.addColorStop(1, "rgba(6,8,14,0.92)");
-    ctx.fillStyle = rGrad;
-    ctx.fillRect(0, 0, cw, ch);
-
-    const baseR = ch * 0.24 * (0.45 + 0.7 * ringP);
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.5 * scaleFactor;
+    ctx.globalAlpha = Math.min(1, inP * outP);
+    ctx.fillStyle = "rgba(4, 6, 12, 0.42)";
     ctx.beginPath();
-    ctx.arc(cw / 2, ch / 2, baseR, 0, Math.PI * 2);
-    ctx.stroke();
+    ctx.rect(0, 0, cw, ch);
+    ctx.roundRect(bx, by, bw, bh, 14 * scaleFactor);
+    ctx.fill("evenodd");
 
-    ctx.save();
-    ctx.strokeStyle = "rgba(255,255,255,0.38)";
-    ctx.setLineDash([18 * scaleFactor, 12 * scaleFactor]);
-    ctx.lineWidth = 1.8 * scaleFactor;
-    ctx.translate(cw / 2, ch / 2);
-    ctx.rotate(elapsed * 0.7);
-    ctx.beginPath();
-    ctx.arc(0, 0, baseR * 1.38, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-
-    const m = (70 + (1 - inP) * 60) * scaleFactor;
-    const arm = 34 * scaleFactor;
     ctx.strokeStyle = accent;
     ctx.lineWidth = 3 * scaleFactor;
-    const corners: Array<[number, number, number, number]> = [
-      [m, m, 1, 1],
-      [cw - m, m, -1, 1],
-      [m, ch - m, 1, -1],
-      [cw - m, ch - m, -1, -1],
-    ];
-    for (const [ox, oy, sx, sy] of corners) {
-      ctx.beginPath();
-      ctx.moveTo(ox + sx * arm, oy);
-      ctx.lineTo(ox, oy);
-      ctx.lineTo(ox, oy + sy * arm);
-      ctx.stroke();
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 14 * scaleFactor);
+    ctx.stroke();
+
+    if (safeText.trim()) {
+      const lpx = Math.round(24 * scaleFactor);
+      ctx.font = `700 ${lpx}px ${GOOGLE_SANS}`;
+      const tw = ctx.measureText(safeText).width;
+      const pw = tw + 28 * scaleFactor;
+      const ph = lpx + 18 * scaleFactor;
+      const px = Math.min(cw - pw - 12, Math.max(12, ov.x * cw - pw / 2));
+      const py = by > ph + 16 ? by - ph - 12 * scaleFactor : Math.min(ch - ph - 12, by + bh + 12 * scaleFactor);
+      drawElevatedCard(ctx, px, py, pw, ph, 10 * scaleFactor, accent, scaleFactor, {
+        borderColor: "rgba(255,255,255,0.22)",
+      });
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(safeText, px + pw / 2, py + ph / 2);
+    }
+    ctx.restore();
+    return hitBox;
+  }
+
+  // ── KINETIC INTRO (Modern editorial display reveal — zero sci-fi HUD clichés) ──
+  if (ov.kind === "kinetic_intro") {
+    const bgAlpha = clamp01(elapsed / 0.32) * clamp01(remain / 0.28);
+    const scaleSettle = solveSpring(elapsed, { duration: 0.65, bounce: 0.14, from: 0.94, to: 1 });
+    const veil = ctx.createRadialGradient(cw / 2, ch / 2, ch * 0.05, cw / 2, ch / 2, cw * 0.72);
+    veil.addColorStop(0, `rgba(9, 11, 16, ${(0.56 * bgAlpha).toFixed(3)})`);
+    veil.addColorStop(1, `rgba(6, 8, 13, ${(0.84 * bgAlpha).toFixed(3)})`);
+    ctx.fillStyle = veil;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const label = safeText.trim() || "INTRO";
+    const fpx = Math.round(Math.max(46, ov.font_size * 1.28) * scaleFactor);
+    ctx.font = `800 ${fpx}px ${GOOGLE_SANS}`;
+    const maxW = cw * 0.78;
+    const lines = wrapCjkLatinLines(label, maxW, (s) => ctx.measureText(s).width, 3);
+    const lineH = fpx * 1.18;
+    const subPx = Math.round(fpx * 0.34);
+    const totalBlockH = lines.length * lineH + (hasSub ? subPx * 2.2 : 0);
+    const startY = ch / 2 - totalBlockH / 2 + lineH / 2;
+
+    ctx.save();
+    ctx.translate(cw / 2, ch / 2);
+    ctx.scale(scaleSettle, scaleSettle);
+    ctx.translate(-cw / 2, -ch / 2);
+
+    // Subtle expanding hairline accent above title when subtext or custom accent is present
+    const ruleP = easeEditorial((elapsed - 0.06) / 0.42) * outP;
+    if (ruleP > 0.01) {
+      const ruleW = Math.min(cw * 0.14, 140 * scaleFactor) * ruleP;
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.85 * bgAlpha;
+      ctx.fillRect(cw / 2 - ruleW / 2, startY - lineH * 0.78, ruleW, Math.max(2, 2.5 * scaleFactor));
     }
 
-    const label = ov.text.trim() || "INTRO";
-    const fpx = Math.round(Math.max(42, ov.font_size * 1.25) * scaleFactor * (0.78 + 0.22 * spring));
-    ctx.font = `800 ${fpx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.globalAlpha = 1;
     ctx.fillStyle = ov.color || "#ffffff";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const ty = ch / 2 - (1 - spring) * 26 * scaleFactor;
-    ctx.fillText(label, cw / 2, ty);
-
-    const ruleP = 1 - Math.pow(1 - Math.min(1, Math.max(0, (elapsed - 0.14) / 0.42)), 3);
-    const halfRule = cw * 0.22 * ruleP;
-    const ruleY = ch / 2 + fpx * 0.56;
-    ctx.fillStyle = accent;
-    ctx.fillRect(cw / 2 - halfRule, ruleY, halfRule * 2, 3 * scaleFactor);
-
-    if (ov.subtext && ov.subtext.trim()) {
-      ctx.globalAlpha = Math.max(0, alpha * subP);
-      ctx.font = `500 ${Math.round(fpx * 0.34)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
-      ctx.fillText(ov.subtext, cw / 2, ruleY + fpx * 0.48 + (1 - subP) * 12);
+    for (let i = 0; i < lines.length; i++) {
+      const lp = easeEditorial((elapsed - 0.04 - i * 0.075) / 0.42);
+      const ly = startY + i * lineH;
+      drawMaskedLine(ctx, lines[i]!, cw / 2, ly, cw * 0.08, cw * 0.84, fpx, lp, outP, {
+        riseScale: 0.92,
+        shadow: true,
+      });
     }
+
+    if (hasSub) {
+      const subEnter = easeEditorial((elapsed - 0.16 - lines.length * 0.05) / 0.38);
+      ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.76)";
+      const subY = startY + lines.length * lineH + subPx * 0.45;
+      drawMaskedLine(ctx, safeSub, cw / 2, subY, cw * 0.1, cw * 0.8, subPx, subEnter, outP, {
+        riseScale: 0.75,
+        shadow: true,
+      });
+    }
+    ctx.restore();
     ctx.restore();
     return null;
   }
 
+  // ── STINGER WIPE (Crisp expo-eased geometric curtain wipe with leading sheen) ──
   if (ov.kind === "stinger_wipe") {
-    const p = Math.min(1, Math.max(0, elapsed / Math.max(0.25, ov.duration)));
-    const skew = cw * 0.16;
-    const ribbons: Array<[string, number, number]> = [
-      [accent, 0.0, 0.42],
-      ["rgba(245,248,255,0.95)", 0.1, 0.16],
-      ["rgba(12,16,26,0.98)", 0.16, 0.48],
+    const p = clamp01(elapsed / Math.max(0.24, safeDur));
+    const skew = cw * 0.09;
+    const layers: Array<{ color: string; delay: number; span: number; width: number }> = [
+      { color: accent, delay: 0.0, span: 0.82, width: 0.24 },
+      { color: "#0b0d14", delay: 0.07, span: 0.86, width: 1.12 },
+      { color: "rgba(255, 255, 255, 0.14)", delay: 0.11, span: 0.82, width: 0.035 },
     ];
-    ctx.globalAlpha = 1;
-    for (const [col, delay, widthFrac] of ribbons) {
-      const lp = Math.min(1, Math.max(0, (p - delay) / Math.max(0.1, 1 - delay)));
-      const eased = lp < 0.5 ? 4 * lp * lp * lp : 1 - Math.pow(-2 * lp + 2, 3) / 2;
-      const rw = cw * widthFrac;
+    for (const layer of layers) {
+      const lp = clamp01((p - layer.delay) / layer.span);
+      if (lp <= 0 || lp >= 1) continue;
+      const eased = easeCurtain(lp);
+      const rw = cw * layer.width;
       const headX = -skew + eased * (cw + rw + skew * 2);
       const tailX = headX - rw;
-      ctx.fillStyle = col;
+      ctx.fillStyle = layer.color;
       ctx.beginPath();
       ctx.moveTo(tailX, 0);
       ctx.lineTo(headX, 0);
@@ -199,117 +334,155 @@ export function renderOverlayOnCanvas(
       ctx.closePath();
       ctx.fill();
     }
-    if (ov.text.trim() && p > 0.22 && p < 0.78) {
-      const peak = 1 - Math.min(1, Math.abs(p - 0.5) / 0.28);
-      ctx.globalAlpha = 1 - Math.pow(1 - peak, 3);
-      const fpx = Math.round(Math.max(46, ov.font_size) * scaleFactor);
-      ctx.font = `800 ${fpx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+    if (safeText.trim() && p > 0.2 && p < 0.8) {
+      const midIn = easeEditorial((p - 0.2) / 0.22);
+      const midOut = easeEditorial((0.8 - p) / 0.22);
+      const fpx = Math.round(Math.max(48, ov.font_size * 1.1) * scaleFactor);
+      ctx.font = `800 ${fpx}px ${GOOGLE_SANS}`;
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(ov.text, cw / 2, ch / 2);
+      drawMaskedLine(ctx, safeText, cw / 2, ch / 2, cw * 0.1, cw * 0.8, fpx, midIn, midOut, {
+        riseScale: 0.7,
+      });
     }
     ctx.restore();
     return null;
   }
 
+  // ── CHAPTER BUMPER (Minimalist editorial chapter card — zero neon PowerPoint strips) ──
   if (ov.kind === "chapter_bumper") {
-    const fillP = Math.min(1, Math.max(0, elapsed / Math.max(0.3, ov.duration)));
-    const bandH = ch * 0.36;
-    const bandY = (ch - bandH) / 2;
-    const bandW = cw * inP;
-    const bandX = (cw - bandW) / 2;
-    ctx.fillStyle = "rgba(10,13,22,0.86)";
-    ctx.fillRect(bandX, bandY, bandW, bandH);
-    ctx.fillStyle = accent;
-    ctx.fillRect(bandX, bandY, bandW, 2);
-    ctx.fillRect(bandX, bandY + bandH - 2, bandW, 2);
+    const veilAlpha = clamp01(elapsed / 0.28) * clamp01(remain / 0.26);
+    ctx.fillStyle = `rgba(10, 12, 18, ${(0.84 * veilAlpha).toFixed(3)})`;
+    ctx.fillRect(0, 0, cw, ch);
 
-    const rm = cw * 0.18;
-    const rw = cw - rm * 2;
-    const ry = bandY + bandH - 24 * scaleFactor;
-    ctx.fillStyle = "rgba(255,255,255,0.22)";
-    ctx.fillRect(rm, ry, rw, 4 * scaleFactor);
-    ctx.fillStyle = accent;
-    ctx.fillRect(rm, ry, rw * fillP, 4 * scaleFactor);
+    const fpx = Math.round(Math.max(46, ov.font_size * 1.18) * scaleFactor);
+    ctx.font = `800 ${fpx}px ${GOOGLE_SANS}`;
+    const maxW = cw * 0.72;
+    const lines = wrapCjkLatinLines(safeText.trim() || "CHAPTER", maxW, (s) => ctx.measureText(s).width, 2);
+    const lineH = fpx * 1.18;
+    const subPx = Math.round(fpx * 0.34);
+    const anchorX = cw * 0.14;
+    const blockH = lines.length * lineH + (hasSub ? subPx * 2.0 : 0);
+    const topY = ch / 2 - blockH / 2;
 
-    const fpx = Math.round(Math.max(48, ov.font_size * 1.15) * scaleFactor);
-    ctx.font = `800 ${fpx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    ctx.fillStyle = "#ffffff";
-    ctx.textAlign = "center";
+    // Clean vertical accent hairline on the left
+    const barP = easeEditorial(elapsed / 0.34) * outP;
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = veilAlpha;
+    ctx.fillRect(anchorX - 24 * scaleFactor, topY + 4 * scaleFactor, Math.max(3, 3.5 * scaleFactor), blockH * barP);
+
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const ty = ch / 2 - (ov.subtext ? fpx * 0.24 : 0) + (1 - inP) * 18;
-    ctx.fillText(ov.text.trim() || "NEXT CHAPTER", cw / 2, ty);
-    if (ov.subtext && ov.subtext.trim()) {
-      ctx.font = `500 ${Math.round(fpx * 0.38)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
-      ctx.fillText(ov.subtext, cw / 2, ty + fpx * 0.72);
+
+    if (hasSub) {
+      const eyEnter = easeEditorial((elapsed - 0.04) / 0.34);
+      ctx.font = `600 ${subPx}px ${GOOGLE_SANS}`;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.68)";
+      drawMaskedLine(
+        ctx,
+        safeSub.toUpperCase(),
+        anchorX,
+        topY + subPx * 0.65,
+        anchorX - 8,
+        maxW + 16,
+        subPx,
+        eyEnter,
+        outP,
+        { riseScale: 0.7 }
+      );
     }
+
+    const titleStartY = topY + (hasSub ? subPx * 2.0 : 0) + lineH * 0.5;
+    ctx.font = `800 ${fpx}px ${GOOGLE_SANS}`;
+    ctx.fillStyle = ov.color || "#ffffff";
+    for (let i = 0; i < lines.length; i++) {
+      const lp = easeEditorial((elapsed - 0.1 - i * 0.07) / 0.38);
+      drawMaskedLine(
+        ctx,
+        lines[i]!,
+        anchorX,
+        titleStartY + i * lineH,
+        anchorX - 8,
+        maxW + 16,
+        fpx,
+        lp,
+        outP,
+        { riseScale: 0.88 }
+      );
+    }
+
+    // Whisper-thin 2px timeline progress hairline along the bottom safe margin
+    const fillP = clamp01(elapsed / Math.max(0.3, safeDur));
+    const py = ch - 54 * scaleFactor;
+    ctx.globalAlpha = veilAlpha;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.fillRect(anchorX, py, cw - anchorX * 2, Math.max(1.5, 2 * scaleFactor));
+    ctx.fillStyle = accent;
+    ctx.fillRect(anchorX, py, (cw - anchorX * 2) * fillP, Math.max(1.5, 2 * scaleFactor));
     ctx.restore();
     return null;
   }
 
+  // ── ROUTE PROGRESS ─────────────────────────────────────────────────────────
   if (ov.kind === "route_progress") {
-    const travelP =
-      1 - Math.pow(1 - Math.min(1, Math.max(0, (elapsed - 0.15) / Math.max(0.3, ov.duration * 0.65))), 3);
-    const capW = cw * 0.82;
+    const travelP = easeEditorial((elapsed - 0.12) / Math.max(0.3, safeDur * 0.65));
+    const capW = cw * 0.8;
     const capH = 92 * scaleFactor;
     const rx = (cw - capW) / 2;
-    const ry = Math.min(ch - capH - 12, Math.max(12, ov.y * ch - capH / 2));
+    const ry = Math.min(ch - capH - 14, Math.max(14, ov.y * ch - capH / 2));
     hitBox = { id: ov.id, x0: rx / cw, y0: ry / ch, x1: (rx + capW) / cw, y1: (ry + capH) / ch };
 
-    ctx.fillStyle = "rgba(10,14,24,0.82)";
-    ctx.beginPath();
-    ctx.roundRect(rx, ry, capW, capH, 14 * scaleFactor);
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.14)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    ctx.globalAlpha = Math.min(1, inP * outP);
+    drawElevatedCard(ctx, rx, ry, capW, capH, 14 * scaleFactor, "rgba(12, 15, 24, 0.86)", scaleFactor);
 
-    const rawNodes = ov.text
+    const rawNodes = safeText
       .split(/\||·|→|->/)
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, 5);
     const nodes = rawNodes.length >= 2 ? rawNodes : ["START", "JOURNEY", "FINALE"];
-    const lx = rx + capW * 0.12;
-    const rgt = rx + capW * 0.88;
+    const lx = rx + capW * 0.11;
+    const rgt = rx + capW * 0.89;
     const lineY = ry + capH * 0.36;
-    ctx.fillStyle = "rgba(255,255,255,0.22)";
-    ctx.fillRect(lx, lineY - 2, rgt - lx, 4);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.18)";
+    ctx.fillRect(lx, lineY - 1.5 * scaleFactor, rgt - lx, 3 * scaleFactor);
     ctx.fillStyle = accent;
-    ctx.fillRect(lx, lineY - 2, (rgt - lx) * travelP, 4);
+    ctx.fillRect(lx, lineY - 1.5 * scaleFactor, (rgt - lx) * travelP, 3 * scaleFactor);
 
-    const nPx = Math.round(18 * scaleFactor);
-    ctx.font = `700 ${nPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+    const nPx = Math.round(17 * scaleFactor);
+    ctx.font = `600 ${nPx}px ${GOOGLE_SANS}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     nodes.forEach((lbl, idx) => {
       const frac = idx / Math.max(1, nodes.length - 1);
       const nx = lx + (rgt - lx) * frac;
       const reached = travelP + 0.02 >= frac;
-      ctx.fillStyle = reached ? accent : "#5a6680";
+      ctx.fillStyle = reached ? accent : "#4b5568";
       ctx.beginPath();
-      ctx.arc(nx, lineY, 7 * scaleFactor, 0, Math.PI * 2);
+      ctx.arc(nx, lineY, 6.5 * scaleFactor, 0, Math.PI * 2);
       ctx.fill();
       if (reached) {
         ctx.fillStyle = "#ffffff";
         ctx.beginPath();
-        ctx.arc(nx, lineY, 3.2 * scaleFactor, 0, Math.PI * 2);
+        ctx.arc(nx, lineY, 2.8 * scaleFactor, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.fillStyle = reached ? "#ffffff" : "#9aa7c0";
+      ctx.fillStyle = reached ? "#ffffff" : "rgba(255,255,255,0.58)";
       ctx.fillText(lbl, nx, lineY + 26 * scaleFactor);
     });
     ctx.restore();
     return hitBox;
   }
 
+  // ── VIEWFINDER ─────────────────────────────────────────────────────────────
   if (ov.kind === "viewfinder") {
+    ctx.globalAlpha = Math.min(1, inP * outP);
     const m = 36 * scaleFactor;
-    const arm = 32 * scaleFactor;
-    ctx.strokeStyle = "rgba(255,255,255,0.82)";
-    ctx.lineWidth = 2.5 * scaleFactor;
+    const arm = 30 * scaleFactor;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.8)";
+    ctx.lineWidth = 2 * scaleFactor;
     const corners: Array<[number, number, number, number]> = [
       [m, m, 1, 1],
       [cw - m, m, -1, 1],
@@ -323,37 +496,37 @@ export function renderOverlayOnCanvas(
       ctx.lineTo(ox, oy + sy * arm);
       ctx.stroke();
     }
-    ctx.strokeStyle = "rgba(255,255,255,0.48)";
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.42)";
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(cw / 2 - 14 * scaleFactor, ch / 2);
+    ctx.moveTo(cw / 2 - 12 * scaleFactor, ch / 2);
     ctx.lineTo(cw / 2 - 4 * scaleFactor, ch / 2);
     ctx.moveTo(cw / 2 + 4 * scaleFactor, ch / 2);
-    ctx.lineTo(cw / 2 + 14 * scaleFactor, ch / 2);
-    ctx.moveTo(cw / 2, ch / 2 - 14 * scaleFactor);
+    ctx.lineTo(cw / 2 + 12 * scaleFactor, ch / 2);
+    ctx.moveTo(cw / 2, ch / 2 - 12 * scaleFactor);
     ctx.lineTo(cw / 2, ch / 2 - 4 * scaleFactor);
     ctx.moveTo(cw / 2, ch / 2 + 4 * scaleFactor);
-    ctx.lineTo(cw / 2, ch / 2 + 14 * scaleFactor);
+    ctx.lineTo(cw / 2, ch / 2 + 12 * scaleFactor);
     ctx.stroke();
 
     const pulse = 0.68 + 0.32 * Math.sin(timelineTime * 5.0);
-    const hPx = Math.round(18 * scaleFactor);
+    const hPx = Math.round(17 * scaleFactor);
     ctx.save();
-    ctx.globalAlpha = pulse;
-    ctx.fillStyle = "rgba(255,68,92,0.32)";
+    ctx.globalAlpha *= pulse;
+    ctx.fillStyle = "rgba(255, 68, 92, 0.32)";
     ctx.beginPath();
-    ctx.arc(m + 20 * scaleFactor, m + 20 * scaleFactor, 11 * scaleFactor, 0, Math.PI * 2);
+    ctx.arc(m + 18 * scaleFactor, m + 18 * scaleFactor, 10 * scaleFactor, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = "#ff445c";
     ctx.beginPath();
-    ctx.arc(m + 20 * scaleFactor, m + 20 * scaleFactor, 6 * scaleFactor, 0, Math.PI * 2);
+    ctx.arc(m + 18 * scaleFactor, m + 18 * scaleFactor, 5.5 * scaleFactor, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-    ctx.font = `700 ${hPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `600 ${hPx}px ${MONO_FONT}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillStyle = "#ffffff";
-    ctx.fillText("REC", m + 34 * scaleFactor, m + 20 * scaleFactor);
+    ctx.fillText("REC", m + 32 * scaleFactor, m + 18 * scaleFactor);
 
     const mins = Math.floor(timelineTime / 60);
     const secs = Math.floor(timelineTime % 60);
@@ -361,75 +534,288 @@ export function renderOverlayOnCanvas(
     const tc = `00:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}:${String(frms).padStart(2, "0")}`;
     ctx.textAlign = "right";
     ctx.fillStyle = accent;
-    ctx.fillText(tc, cw - m - 14 * scaleFactor, m + 20 * scaleFactor);
+    ctx.fillText(tc, cw - m - 14 * scaleFactor, m + 18 * scaleFactor);
 
     ctx.textAlign = "left";
-    ctx.fillStyle = "rgba(220,232,252,0.82)";
-    ctx.fillText(ov.text.trim() || "24MM · F/1.8 · 4K", m + 14 * scaleFactor, ch - m - 16 * scaleFactor);
+    ctx.fillStyle = "rgba(220, 232, 252, 0.82)";
+    ctx.fillText(safeText.trim() || "24MM · F/1.8 · 4K", m + 14 * scaleFactor, ch - m - 16 * scaleFactor);
     ctx.restore();
     return null;
   }
 
-  let visibleText = ov.text;
+  // ── SHARED TEXT PREPARATION (stat_counter / typewriter / multi-line wrapping) ──
+  let visibleText = safeText;
+  let showTypeCaret = false;
   if (ov.kind === "stat_counter") {
-    const match = ov.text.match(/(\d+(?:\.\d+)?)/);
+    const match = safeText.match(/(\d+(?:\.\d+)?)/);
     if (match && match.index !== undefined) {
       const target = parseFloat(match[1]!);
       const dec = match[1]!.includes(".") ? match[1]!.split(".")[1]!.length : 0;
-      const pNum = 1 - Math.pow(1 - Math.min(1, elapsed / 0.9), 3);
+      const pNum = easeEditorial(elapsed / 0.88);
       const cur = (target * pNum).toFixed(dec);
       visibleText =
-        ov.text.slice(0, match.index) +
+        safeText.slice(0, match.index) +
         cur +
-        ov.text.slice(match.index + match[1]!.length);
+        safeText.slice(match.index + match[1]!.length);
     }
   } else if (ov.animation === "typewriter") {
-    const rev = Math.min(1, elapsed / Math.min(1.1, ov.duration * 0.42));
-    const n = Math.max(1, Math.ceil(ov.text.length * rev));
-    const blink = Math.floor(elapsed * 3.2) % 2 === 0;
-    visibleText = ov.text.slice(0, n) + (rev < 1 || blink ? "|" : "");
+    const chars = Array.from(safeText);
+    const rev = clamp01(elapsed / Math.min(1.05, safeDur * 0.45));
+    const n = Math.max(1, Math.ceil(chars.length * rev));
+    visibleText = chars.slice(0, n).join("");
+    showTypeCaret = rev < 1 || Math.floor(elapsed * 3.0) % 2 === 0;
   }
 
-  const animY =
-    ov.animation === "slide_up"
-      ? ch * 0.03 * (1 - inP)
-      : ov.animation === "pop"
-      ? ch * 0.015 * Math.cos((Math.min(1, elapsed / 0.3) * Math.PI) / 2)
-      : 0;
+  // Perceptual spring transform for "pop" animation mode
+  const isPop = ov.animation === "pop";
+  const popScale = isPop
+    ? solveSpring(elapsed, { duration: 0.46, bounce: 0.28, from: 0.84, to: 1 }) *
+      (0.92 + 0.08 * outP)
+    : 1;
 
-  const hasSub = Boolean(ov.subtext && ov.subtext.trim());
-  let fontPx = Math.round(ov.font_size * scaleFactor);
-  let subPx = Math.round(fontPx * 0.46);
+  // ── TITLE (Editorial unboxed display typography — multi-line + masked baseline rise) ──
+  if (ov.kind === "title") {
+    const fontPx = Math.round(Math.max(30, ov.font_size) * scaleFactor);
+    const subPx = Math.round(fontPx * 0.42);
+    const maxW = cw * 0.82;
+    ctx.font = `700 ${fontPx}px ${GOOGLE_SANS}`;
+    const lines = wrapCjkLatinLines(visibleText, maxW, (s) => ctx.measureText(s).width, 3);
+    const lineH = fontPx * 1.18;
+    let widest = 0;
+    for (const l of lines) widest = Math.max(widest, ctx.measureText(l).width);
+    ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+    const subLines = hasSub ? wrapCjkLatinLines(safeSub, maxW, (s) => ctx.measureText(s).width, 2) : [];
+    for (const sl of subLines) widest = Math.max(widest, ctx.measureText(sl).width);
+
+    const totalH = lines.length * lineH + (subLines.length > 0 ? subLines.length * subPx * 1.38 + fontPx * 0.28 : 0);
+    const cx = Math.min(cw - widest / 2 - 28 * scaleFactor, Math.max(widest / 2 + 28 * scaleFactor, ov.x * cw));
+    const topY = Math.min(ch - totalH - 20 * scaleFactor, Math.max(20 * scaleFactor, ov.y * ch - totalH / 2));
+    hitBox = {
+      id: ov.id,
+      x0: (cx - widest / 2 - 20 * scaleFactor) / cw,
+      y0: (topY - 12 * scaleFactor) / ch,
+      x1: (cx + widest / 2 + 20 * scaleFactor) / cw,
+      y1: (topY + totalH + 12 * scaleFactor) / ch,
+    };
+
+    // Whisper-soft wide contrast scrim behind unboxed display type (never a harsh dark circle)
+    const scrimAlpha = clamp01(elapsed / 0.35) * outP;
+    const scrimR = Math.max(widest * 0.62, totalH * 1.6);
+    const scrimY = topY + totalH * 0.5;
+    const scrim = ctx.createRadialGradient(cx, scrimY, scrimR * 0.08, cx, scrimY, scrimR);
+    scrim.addColorStop(0, `rgba(4, 6, 10, ${(0.42 * scrimAlpha).toFixed(3)})`);
+    scrim.addColorStop(0.6, `rgba(4, 6, 10, ${(0.14 * scrimAlpha).toFixed(3)})`);
+    scrim.addColorStop(1, "rgba(4, 6, 10, 0)");
+    ctx.fillStyle = scrim;
+    ctx.fillRect(cx - scrimR, scrimY - scrimR, scrimR * 2, scrimR * 2);
+
+    ctx.save();
+    if (isPop) {
+      ctx.translate(cx, scrimY);
+      ctx.scale(popScale, popScale);
+      ctx.translate(-cx, -scrimY);
+    }
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `700 ${fontPx}px ${GOOGLE_SANS}`;
+    ctx.fillStyle = ov.color || "#ffffff";
+    const useMask = ov.animation !== "fade" && ov.animation !== "typewriter";
+    for (let i = 0; i < lines.length; i++) {
+      const ly = topY + i * lineH + lineH * 0.5;
+      if (useMask) {
+        const lp = easeEditorial((elapsed - i * 0.075) / 0.42);
+        drawMaskedLine(ctx, lines[i]!, cx, ly, cx - maxW / 2 - 12, maxW + 24, fontPx, lp, outP, {
+          riseScale: 0.85,
+          shadow: true,
+        });
+      } else {
+        ctx.save();
+        ctx.globalAlpha = inP * outP;
+        ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+        ctx.shadowBlur = 16 * scaleFactor;
+        ctx.shadowOffsetY = 3 * scaleFactor;
+        ctx.fillText(lines[i]!, cx, ly);
+        ctx.restore();
+      }
+    }
+
+    if (showTypeCaret && lines.length > 0) {
+      const lastLine = lines[lines.length - 1]!;
+      const lw = ctx.measureText(lastLine).width;
+      const ly = topY + (lines.length - 1) * lineH + lineH * 0.5;
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = outP;
+      ctx.fillRect(cx + lw / 2 + 4 * scaleFactor, ly - fontPx * 0.42, Math.max(2, 2.5 * scaleFactor), fontPx * 0.84);
+    }
+
+    // Subtle hairline only when explicitly customized with a distinct accent color
+    if (hasCustomAccent) {
+      const ruleP = easeEditorial((elapsed - 0.14) / 0.36) * outP;
+      const ruleW = Math.min(widest * 0.28, 72 * scaleFactor) * ruleP;
+      const ruleY = topY + lines.length * lineH + fontPx * 0.08;
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.85 * outP;
+      ctx.fillRect(cx - ruleW / 2, ruleY, ruleW, Math.max(2, 2 * scaleFactor));
+    }
+
+    if (subLines.length > 0) {
+      ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.82)";
+      const subTop = topY + lines.length * lineH + fontPx * 0.28;
+      for (let i = 0; i < subLines.length; i++) {
+        const sy = subTop + i * subPx * 1.38 + subPx * 0.6;
+        const sp = easeEditorial((elapsed - 0.14 - i * 0.06) / 0.38);
+        drawMaskedLine(ctx, subLines[i]!, cx, sy, cx - maxW / 2 - 12, maxW + 24, subPx, sp, outP, {
+          riseScale: 0.7,
+          shadow: true,
+        });
+      }
+    }
+    ctx.restore();
+    ctx.restore();
+    return hitBox;
+  }
+
+  // ── SUBTITLE (Snappy speech-timed multi-line pill — zero 0.45s fade lag) ──
+  if (ov.kind === "subtitle") {
+    const subIn = easeEditorial(elapsed / 0.14);
+    const subOut = easeEditorial(remain / 0.12);
+    const fontPx = Math.round(Math.max(22, ov.font_size) * scaleFactor);
+    const maxW = cw * 0.78;
+    ctx.font = `600 ${fontPx}px ${GOOGLE_SANS}`;
+    const lines = wrapCjkLatinLines(visibleText, maxW, (s) => ctx.measureText(s).width, 2);
+    const lineH = fontPx * 1.32;
+    let widest = 0;
+    for (const l of lines) widest = Math.max(widest, ctx.measureText(l).width);
+    const padX = 24 * scaleFactor;
+    const padY = 12 * scaleFactor;
+    const rw = widest + padX * 2;
+    const rh = Math.max(1, lines.length) * lineH + padY * 2 - fontPx * 0.16;
+    const cx = Math.min(cw - rw / 2 - 16, Math.max(rw / 2 + 16, ov.x * cw));
+    const ry = Math.min(ch - rh - 14, Math.max(14, ov.y * ch - rh / 2));
+    const rx = cx - rw / 2;
+    hitBox = { id: ov.id, x0: rx / cw, y0: ry / ch, x1: (rx + rw) / cw, y1: (ry + rh) / ch };
+
+    ctx.globalAlpha = Math.min(1, subIn * subOut);
+    const bg = ov.bg_color && ov.bg_color !== "transparent" ? ov.bg_color : "rgba(10, 12, 18, 0.74)";
+    drawElevatedCard(ctx, rx, ry, rw, rh, Math.min(13 * scaleFactor, rh * 0.34), bg, scaleFactor, {
+      topHighlight: false,
+      borderColor: "rgba(255, 255, 255, 0.1)",
+    });
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = ov.color || "#ffffff";
+    for (let i = 0; i < lines.length; i++) {
+      const ly = ry + padY + i * lineH + fontPx * 0.55;
+      ctx.fillText(lines[i]!, cx, ly);
+    }
+    ctx.restore();
+    return hitBox;
+  }
+
+  // ── LOWER THIRD (Broadcast/Editorial masked reveal sliding off a crisp accent rule) ──
+  if (ov.kind === "lower_third") {
+    const fontPx = Math.round(Math.max(24, ov.font_size) * scaleFactor);
+    const subPx = Math.round(fontPx * 0.52);
+    const maxW = cw * 0.64;
+    ctx.font = `700 ${fontPx}px ${GOOGLE_SANS}`;
+    const titleLines = wrapCjkLatinLines(visibleText, maxW, (s) => ctx.measureText(s).width, 2);
+    let widest = 0;
+    for (const l of titleLines) widest = Math.max(widest, ctx.measureText(l).width);
+    ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+    const subLines = hasSub ? wrapCjkLatinLines(safeSub, maxW, (s) => ctx.measureText(s).width, 1) : [];
+    for (const sl of subLines) widest = Math.max(widest, ctx.measureText(sl).width);
+
+    const padX = 22 * scaleFactor;
+    const padY = 14 * scaleFactor;
+    const barW = Math.max(3.5, 4 * scaleFactor);
+    const barGap = 16 * scaleFactor;
+    const lineH = fontPx * 1.2;
+    const subBlockH = subLines.length > 0 ? subPx * 1.55 : 0;
+    const rw = widest + padX * 2 + barW + barGap;
+    const rh = titleLines.length * lineH + subBlockH + padY * 2;
+    const cx = Math.min(cw - rw / 2 - 18, Math.max(rw / 2 + 18, ov.x * cw));
+    const ry = Math.min(ch - rh - 18, Math.max(18, ov.y * ch - rh / 2));
+    const rx = cx - rw / 2;
+    hitBox = { id: ov.id, x0: rx / cw, y0: ry / ch, x1: (rx + rw) / cw, y1: (ry + rh) / ch };
+
+    const barP = easeEditorial(elapsed / 0.28) * outP;
+    const cardP = easeEditorial((elapsed - 0.05) / 0.36) * outP;
+    const bg = ov.bg_color || "rgba(12, 15, 23, 0.82)";
+
+    // Card smoothly unfurls horizontally from the vertical accent bar
+    if (cardP > 0.01) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(rx - 20 * scaleFactor, ry - 40 * scaleFactor, (rw + 40 * scaleFactor) * cardP, rh + 80 * scaleFactor);
+      ctx.clip();
+      ctx.globalAlpha = Math.min(1, cardP * 1.25);
+      drawElevatedCard(ctx, rx, ry, rw, rh, 12 * scaleFactor, bg, scaleFactor);
+      ctx.restore();
+    }
+
+    // Crisp vertical accent rule
+    const barH = Math.max(6, (rh - 20 * scaleFactor) * barP);
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = clamp01(barP * 1.2);
+    ctx.beginPath();
+    ctx.roundRect(rx + 12 * scaleFactor, ry + (rh - barH) / 2, barW, barH, 2 * scaleFactor);
+    ctx.fill();
+
+    // Masked text sliding cleanly rightward out of the accent bar
+    const textLeft = rx + 12 * scaleFactor + barW + barGap;
+    const slideShift = (1 - easeEditorial((elapsed - 0.08) / 0.38)) * 26 * scaleFactor;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(textLeft - 4, ry, rw - (textLeft - rx), rh);
+    ctx.clip();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.font = `700 ${fontPx}px ${GOOGLE_SANS}`;
+    ctx.fillStyle = ov.color || "#ffffff";
+    ctx.globalAlpha = easeEditorial((elapsed - 0.08) / 0.32) * outP;
+    for (let i = 0; i < titleLines.length; i++) {
+      const ly = ry + padY + i * lineH + lineH * 0.48;
+      ctx.fillText(titleLines[i]!, textLeft - slideShift, ly);
+    }
+    if (subLines.length > 0) {
+      const subShift = (1 - easeEditorial((elapsed - 0.16) / 0.38)) * 22 * scaleFactor;
+      ctx.globalAlpha = easeEditorial((elapsed - 0.16) / 0.32) * outP;
+      ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+      const sy = ry + padY + titleLines.length * lineH + subPx * 0.78;
+      ctx.fillText(subLines[0]!, textLeft - subShift, sy);
+    }
+    ctx.restore();
+    ctx.restore();
+    return hitBox;
+  }
+
+  // ── CALLOUT & STAT COUNTER (Elevated glass card + spring/masked choreography) ──
+  const fontPx = Math.round(Math.max(24, ov.font_size) * scaleFactor);
+  const subPx = Math.round(fontPx * 0.46);
   const padX = 24 * scaleFactor;
   const padY = 14 * scaleFactor;
-  const stripeW = ov.kind === "lower_third" ? 7 * scaleFactor : 0;
-  const stripeGap = ov.kind === "lower_third" ? 16 * scaleFactor : 0;
+  const calloutLead = ov.kind === "callout" ? 44 * scaleFactor : 0;
+  const maxInnerW = cw * 0.72 - padX * 2 - calloutLead;
 
-  ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-  let titleW = ctx.measureText(visibleText).width;
-  ctx.font = `600 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-  let subW = hasSub ? ctx.measureText(ov.subtext!).width : 0;
-  const maxInnerW = cw * 0.84 - padX * 2 - stripeW - stripeGap;
-  const widest = Math.max(titleW, subW);
-  if (widest > maxInnerW && widest > 1) {
-    const shrink = maxInnerW / widest;
-    fontPx = Math.max(14, Math.round(fontPx * shrink));
-    subPx = Math.max(11, Math.round(subPx * shrink));
-    ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    titleW = ctx.measureText(visibleText).width;
-    ctx.font = `600 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    subW = hasSub ? ctx.measureText(ov.subtext!).width : 0;
-  }
+  ctx.font = `700 ${fontPx}px ${GOOGLE_SANS}`;
+  const mainLines = wrapCjkLatinLines(visibleText, maxInnerW, (s) => ctx.measureText(s).width, 2);
+  let widest = 0;
+  for (const l of mainLines) widest = Math.max(widest, ctx.measureText(l).width);
+  ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+  const subLines = hasSub ? wrapCjkLatinLines(safeSub, maxInnerW, (s) => ctx.measureText(s).width, 1) : [];
+  for (const sl of subLines) widest = Math.max(widest, ctx.measureText(sl).width);
 
-  const contentW = Math.max(titleW, subW);
-  const subH = hasSub ? subPx * 1.8 : 0;
-  const calloutLead = ov.kind === "callout" ? 42 * scaleFactor : 0;
-  const rw = contentW + padX * 2 + stripeW + stripeGap + calloutLead;
-  const rh = fontPx + subH + padY * 2;
-  const cx = Math.min(cw - rw / 2 - 14, Math.max(rw / 2 + 14, ov.x * cw));
-  const ty = ov.y * ch + animY;
+  const lineH = fontPx * 1.2;
+  const statRuleExtra = ov.kind === "stat_counter" ? 12 * scaleFactor : 0;
+  const subH = subLines.length > 0 ? subPx * 1.7 + statRuleExtra : statRuleExtra;
+  const rw = widest + padX * 2 + calloutLead;
+  const rh = mainLines.length * lineH + subH + padY * 2;
+  const cx = Math.min(cw - rw / 2 - 16, Math.max(rw / 2 + 16, ov.x * cw));
+  const ry = Math.min(ch - rh - 16, Math.max(16, ov.y * ch - rh / 2));
   const rx = cx - rw / 2;
-  const ry = ty - fontPx / 2 - padY;
   hitBox = { id: ov.id, x0: rx / cw, y0: ry / ch, x1: (rx + rw) / cw, y1: (ry + rh) / ch };
 
   if (ov.kind === "callout") {
@@ -437,176 +823,121 @@ export function renderOverlayOnCanvas(
     const dotY = ry + rh / 2;
     const pillX = rx + calloutLead;
     const pillW = rw - calloutLead;
+    const dotSpring = solveSpring(elapsed, { duration: 0.38, bounce: 0.32, from: 0, to: 1 }) * outP;
+    const lineDrawP = easeEditorial((elapsed - 0.06) / 0.24) * outP;
+    const cardP = easeEditorial((elapsed - 0.12) / 0.32) * outP;
 
-    ctx.save();
-    ctx.fillStyle = "rgba(255,255,255,0.22)";
-    ctx.beginPath();
-    ctx.arc(dotX, dotY, 7.5 * scaleFactor, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.arc(dotX, dotY, 4 * scaleFactor, 0, Math.PI * 2);
-    ctx.fill();
+    // Animated pulse ring + crisp anchor dot
+    if (dotSpring > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = clamp01(outP);
+      const ringR = (8 + 6 * clamp01(elapsed / 0.5)) * scaleFactor;
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha *= (1 - clamp01(elapsed / 0.65)) * 0.6;
+      ctx.lineWidth = 1.6 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
 
-    ctx.strokeStyle = "rgba(255,255,255,0.45)";
-    ctx.lineWidth = 1.4 * scaleFactor;
-    ctx.beginPath();
-    ctx.moveTo(dotX + 7.5 * scaleFactor, dotY);
-    ctx.lineTo(pillX, dotY);
-    ctx.stroke();
-
-    ctx.shadowColor = "rgba(0,0,0,0.42)";
-    ctx.shadowBlur = 18 * scaleFactor;
-    ctx.shadowOffsetY = 5 * scaleFactor;
-    ctx.fillStyle = ov.bg_color || "rgba(10,12,18,0.72)";
-    ctx.beginPath();
-    ctx.roundRect(pillX, ry, pillW, rh, 10 * scaleFactor);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.strokeStyle = "rgba(255,255,255,0.14)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.roundRect(pillX + 0.5, ry + 0.5, pillW - 1, rh - 1, 10 * scaleFactor);
-    ctx.stroke();
-
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    ctx.fillStyle = ov.color || "#ffffff";
-    ctx.fillText(visibleText, pillX + 16 * scaleFactor, ty);
-    if (hasSub) {
-      ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
-      ctx.fillText(ov.subtext!, pillX + 16 * scaleFactor, ty + fontPx * 0.85);
-    }
-    ctx.restore();
-    return hitBox;
-  }
-
-  if (ov.kind === "subtitle") {
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,0.45)";
-    ctx.shadowBlur = 20 * scaleFactor;
-    ctx.shadowOffsetY = 5 * scaleFactor;
-    ctx.fillStyle = "rgba(10,12,16,0.68)";
-    ctx.beginPath();
-    ctx.roundRect(rx, ry, rw, rh, Math.min(14 * scaleFactor, rh * 0.3));
-    ctx.fill();
-    ctx.restore();
-
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.roundRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1, Math.min(14 * scaleFactor, rh * 0.3));
-    ctx.stroke();
-
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    ctx.fillStyle = ov.color || "#ffffff";
-    ctx.fillText(visibleText, cx, ry + rh / 2);
-    ctx.restore();
-    return hitBox;
-  }
-
-  if (ov.kind === "title") {
-    const scrimR = Math.max(rw * 0.68, rh * 1.45);
-    const scrim = ctx.createRadialGradient(cx, ry + rh * 0.5, scrimR * 0.12, cx, ry + rh * 0.5, scrimR);
-    scrim.addColorStop(0, "rgba(6, 8, 12, 0.48)");
-    scrim.addColorStop(0.65, "rgba(6, 8, 12, 0.18)");
-    scrim.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = scrim;
-    ctx.fillRect(cx - scrimR, ry + rh * 0.5 - scrimR, scrimR * 2, scrimR * 2);
-
-    const ruleP = 1 - Math.pow(1 - Math.min(1, elapsed / 0.42), 3);
-    const halfRule = Math.min(contentW * 0.32, 90 * scaleFactor) * ruleP;
-    const ruleY = ty + fontPx * 0.54;
-    ctx.fillStyle = accent;
-    ctx.globalAlpha *= 0.85;
-    ctx.fillRect(cx - halfRule, ruleY, halfRule * 2, Math.max(1.5, 2 * scaleFactor));
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-
-    ctx.save();
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-    ctx.shadowBlur = 18 * scaleFactor;
-    ctx.shadowOffsetY = 3 * scaleFactor;
-    ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif`;
-    ctx.fillStyle = ov.color || "#ffffff";
-    ctx.fillText(visibleText, cx, ty);
-
-    if (hasSub) {
-      ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.76)";
-      ctx.fillText(ov.subtext!, cx, ty + fontPx * 0.94);
-    }
-    ctx.restore();
-    ctx.restore();
-    return hitBox;
-  }
-
-  ctx.save();
-  ctx.shadowColor = "rgba(0,0,0,0.42)";
-  ctx.shadowBlur = 20 * scaleFactor;
-  ctx.shadowOffsetY = 6 * scaleFactor;
-  ctx.fillStyle = ov.bg_color || "rgba(10,12,18,0.68)";
-  ctx.beginPath();
-  ctx.roundRect(rx, ry, rw, rh, 11 * scaleFactor);
-  ctx.fill();
-  ctx.restore();
-
-  ctx.strokeStyle = "rgba(255,255,255,0.12)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.roundRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1, 11 * scaleFactor);
-  ctx.stroke();
-
-  ctx.textBaseline = "middle";
-  if (ov.kind === "lower_third") {
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.roundRect(
-      rx + 4 * scaleFactor,
-      ry + 8 * scaleFactor,
-      Math.max(3, 3.5 * scaleFactor),
-      Math.max(8, (rh - 16 * scaleFactor) * Math.min(1, elapsed / 0.28)),
-      2
-    );
-    ctx.fill();
-
-    const textLeft = rx + stripeW + stripeGap;
-    ctx.textAlign = "left";
-    ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    ctx.fillStyle = ov.color || "#ffffff";
-    ctx.fillText(visibleText, textLeft, ty);
-
-    if (hasSub) {
-      ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
-      ctx.fillText(ov.subtext!, textLeft, ty + fontPx * 0.85);
-    }
-  } else {
-    if (ov.kind === "stat_counter") {
-      const ruleP = 1 - Math.pow(1 - Math.min(1, elapsed / 0.4), 3);
-      const halfRule = contentW * 0.36 * ruleP;
-      const ruleY = ty + fontPx * 0.56;
+      ctx.save();
+      ctx.globalAlpha = clamp01(outP);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 7.5 * scaleFactor * dotSpring, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = accent;
-      ctx.fillRect(cx - halfRule, ruleY, halfRule * 2, Math.max(2, 2 * scaleFactor));
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 4 * scaleFactor * dotSpring, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
 
-    ctx.textAlign = "center";
-    ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    ctx.fillStyle = ov.color || "#ffffff";
-    ctx.fillText(visibleText, cx, ty);
-
-    if (hasSub) {
-      ctx.font = `500 ${subPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
-      ctx.fillText(ov.subtext!, cx, ty + fontPx * 0.92);
+    // Animated leader line drawing cleanly to the card
+    if (lineDrawP > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = clamp01(outP);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.52)";
+      ctx.lineWidth = 1.5 * scaleFactor;
+      ctx.beginPath();
+      ctx.moveTo(dotX + 7.5 * scaleFactor, dotY);
+      ctx.lineTo(dotX + 7.5 * scaleFactor + (pillX - dotX - 7.5 * scaleFactor) * lineDrawP, dotY);
+      ctx.stroke();
+      ctx.restore();
     }
+
+    if (cardP > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = cardP;
+      drawElevatedCard(ctx, pillX, ry, pillW, rh, 12 * scaleFactor, ov.bg_color || "rgba(12, 15, 23, 0.84)", scaleFactor);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.font = `600 ${fontPx}px ${GOOGLE_SANS}`;
+      ctx.fillStyle = ov.color || "#ffffff";
+      for (let i = 0; i < mainLines.length; i++) {
+        const ly = ry + padY + i * lineH + lineH * 0.48;
+        drawMaskedLine(ctx, mainLines[i]!, pillX + 18 * scaleFactor, ly, pillX, pillW, fontPx, cardP, outP, {
+          riseScale: 0.65,
+        });
+      }
+      if (subLines.length > 0) {
+        ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+        ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+        const sy = ry + padY + mainLines.length * lineH + subPx * 0.78;
+        drawMaskedLine(ctx, subLines[0]!, pillX + 18 * scaleFactor, sy, pillX, pillW, subPx, cardP, outP, {
+          riseScale: 0.6,
+        });
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+    return hitBox;
   }
+
+  // Default / stat_counter card
+  const cardAlpha = inP * outP;
+  ctx.save();
+  if (isPop) {
+    ctx.translate(cx, ry + rh / 2);
+    ctx.scale(popScale, popScale);
+    ctx.translate(-cx, -(ry + rh / 2));
+  }
+  ctx.globalAlpha = cardAlpha;
+  if (ov.bg_color !== "transparent") {
+    drawElevatedCard(
+      ctx,
+      rx,
+      ry,
+      rw,
+      rh,
+      14 * scaleFactor,
+      ov.bg_color || "rgba(12, 15, 23, 0.82)",
+      scaleFactor
+    );
+  }
+  if (ov.kind === "stat_counter") {
+    const ruleP = easeEditorial(elapsed / 0.5) * outP;
+    const ruleW = Math.min(widest * 0.44, rw * 0.5) * ruleP;
+    const ruleY = ry + padY + mainLines.length * lineH + 5 * scaleFactor;
+    ctx.fillStyle = accent;
+    ctx.fillRect(cx - ruleW / 2, ruleY, ruleW, Math.max(2, 2.2 * scaleFactor));
+  }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `800 ${fontPx}px ${GOOGLE_SANS}`;
+  ctx.fillStyle = ov.color || "#ffffff";
+  for (let i = 0; i < mainLines.length; i++) {
+    const ly = ry + padY + i * lineH + lineH * 0.48;
+    drawMaskedLine(ctx, mainLines[i]!, cx, ly, rx, rw, fontPx, inP, outP, { riseScale: 0.72 });
+  }
+  if (subLines.length > 0) {
+    ctx.font = `500 ${subPx}px ${GOOGLE_SANS}`;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.74)";
+    const sy = ry + padY + mainLines.length * lineH + statRuleExtra + subPx * 0.82;
+    const sp = easeEditorial((elapsed - 0.12) / 0.36);
+    drawMaskedLine(ctx, subLines[0]!, cx, sy, rx, rw, subPx, sp, outP, { riseScale: 0.65 });
+  }
+  ctx.restore();
   ctx.restore();
   return hitBox;
 }

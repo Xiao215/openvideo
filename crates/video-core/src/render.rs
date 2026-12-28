@@ -1613,6 +1613,77 @@ fn escape_ffmpeg_filter_path(path: &str) -> String {
         .replace('\'', "'\\''")
 }
 
+/// Helper for plane-aware pixel sampling inside FFmpeg `xfade=transition=custom`
+/// (stateless with zero `st()`/`ld()` registers so parallel FFmpeg slice threads never race,
+/// and dispatching `a0`/`a1`/`a2` by `PLANE` so `yuv420p` chroma planes stay bit-exact).
+fn xfade_sample_plane(prefix: char, x_expr: &str, y_expr: &str) -> String {
+    format!(
+        "if(eq(PLANE,0),{prefix}0({x_expr},{y_expr}),if(eq(PLANE,1),{prefix}1({x_expr},{y_expr}),{prefix}2({x_expr},{y_expr})))"
+    )
+}
+
+fn build_xfade_filter(kind: TransitionKind, duration: f64, offset: f64) -> String {
+    // Pure stateless cubic S-curve ease-in-out (zero `st()`/`ld()` thread-safety issues, no linear Google-Slides feel)
+    const E: &str = "(if(lt(P,0.5),4*P*P*P,1-0.5*(2-2*P)*(2-2*P)*(2-2*P)))";
+    let custom_expr: Option<String> = match kind {
+        TransitionKind::SlideLeft => {
+            let a = xfade_sample_plane('a', &format!("clip(X+W*{E},0,W-1)"), "Y");
+            let b = xfade_sample_plane('b', &format!("clip(X-W*(1-{E}),0,W-1)"), "Y");
+            Some(format!("if(lt(X,W*(1-{E})),{a},{b})"))
+        }
+        TransitionKind::SlideRight => {
+            let b = xfade_sample_plane('b', &format!("clip(X+W*(1-{E}),0,W-1)"), "Y");
+            let a = xfade_sample_plane('a', &format!("clip(X-W*{E},0,W-1)"), "Y");
+            Some(format!("if(lt(X,W*{E}),{b},{a})"))
+        }
+        TransitionKind::SlideUp => {
+            let a = xfade_sample_plane('a', "X", &format!("clip(Y+H*{E},0,H-1)"));
+            let b = xfade_sample_plane('b', "X", &format!("clip(Y-H*(1-{E}),0,H-1)"));
+            Some(format!("if(lt(Y,H*(1-{E})),{a},{b})"))
+        }
+        TransitionKind::SlideDown => {
+            let b = xfade_sample_plane('b', "X", &format!("clip(Y+H*(1-{E}),0,H-1)"));
+            let a = xfade_sample_plane('a', "X", &format!("clip(Y-H*{E},0,H-1)"));
+            Some(format!("if(lt(Y,H*{E}),{b},{a})"))
+        }
+        TransitionKind::WhipPan => {
+            // Cubic S-curve + 3-tap horizontal directional motion blur peaking at midpoint
+            let blur = "sin(PI*P)*W*0.022";
+            let a_m = xfade_sample_plane('a', &format!("clip(X+W*{E}-{blur},0,W-1)"), "Y");
+            let a_c = xfade_sample_plane('a', &format!("clip(X+W*{E},0,W-1)"), "Y");
+            let a_p = xfade_sample_plane('a', &format!("clip(X+W*{E}+{blur},0,W-1)"), "Y");
+            let b_m = xfade_sample_plane('b', &format!("clip(X-W*(1-{E})-{blur},0,W-1)"), "Y");
+            let b_c = xfade_sample_plane('b', &format!("clip(X-W*(1-{E}),0,W-1)"), "Y");
+            let b_p = xfade_sample_plane('b', &format!("clip(X-W*(1-{E})+{blur},0,W-1)"), "Y");
+            Some(format!(
+                "if(lt(X,W*(1-{E})),({a_m}+{a_c}+{a_p})/3,({b_m}+{b_c}+{b_p})/3)"
+            ))
+        }
+        TransitionKind::WipeRight => {
+            // Cubic S-curve wipe with soft 3.5% feathered leading edge
+            let mask = format!("clip(({E}*W-X)/(W*0.035),0,1)");
+            Some(format!("A*(1-{mask})+B*{mask}"))
+        }
+        TransitionKind::ZoomIn => {
+            // Dual-clip optical zoom punch: outgoing zooms 1.0->1.22 while incoming settles 0.86->1.0
+            let ax = format!("clip((X-W/2)/(1+0.22*{E})+W/2,0,W-1)");
+            let ay = format!("clip((Y-H/2)/(1+0.22*{E})+H/2,0,H-1)");
+            let bx = format!("clip((X-W/2)/(0.86+0.14*{E})+W/2,0,W-1)");
+            let by = format!("clip((Y-H/2)/(0.86+0.14*{E})+H/2,0,H-1)");
+            let a = xfade_sample_plane('a', &ax, &ay);
+            let b = xfade_sample_plane('b', &bx, &by);
+            Some(format!("{a}*(1-{E})+{b}*{E}"))
+        }
+        _ => None,
+    };
+    if let Some(expr) = custom_expr {
+        format!("xfade=transition=custom:duration={duration:.3}:offset={offset:.3}:expr='{expr}'")
+    } else {
+        let name = xfade_name(kind);
+        format!("xfade=transition={name}:duration={duration:.3}:offset={offset:.3}")
+    }
+}
+
 fn xfade_name(kind: TransitionKind) -> &'static str {
     match kind {
         TransitionKind::Cut | TransitionKind::Crossfade => "fade",
@@ -2067,16 +2138,14 @@ fn stitch_segments(
             .min(running_dur * 0.4)
             .min(seg_dur * 0.4)
             .max(0.04);
-        let xfade_type = xfade_name(clip.transition_in);
         let offset = (running_dur - trans_d).max(0.05);
+        let xfade_filter = build_xfade_filter(clip.transition_in, trans_d, offset);
         let out_label = if i + 1 == segments.len() {
             "[vxf]".to_string()
         } else {
             format!("[x{i}]")
         };
-        filters.push(format!(
-            "{prev_label}[s{i}]xfade=transition={xfade_type}:duration={trans_d:.3}:offset={offset:.3}{out_label}"
-        ));
+        filters.push(format!("{prev_label}[s{i}]{xfade_filter}{out_label}"));
         prev_label = out_label;
         running_dur = offset + seg_dur;
     }
@@ -3284,11 +3353,17 @@ mod tests {
         assert!(VOICE_ENHANCE_FILTER.contains("afftdn="));
         assert!(VOICE_ENHANCE_FILTER.contains("equalizer="));
 
-        // P4: symmetric & editorial transitions
+        // P4: symmetric & eased custom editorial transitions
         assert_eq!(xfade_name(TransitionKind::SlideRight), "slideright");
         assert_eq!(xfade_name(TransitionKind::SlideDown), "slidedown");
         assert_eq!(xfade_name(TransitionKind::BlurDissolve), "hblur");
         assert_eq!(xfade_name(TransitionKind::WhipPan), "smoothleft");
+        assert!(build_xfade_filter(TransitionKind::SlideLeft, 0.35, 2.0).contains("transition=custom"));
+        assert!(build_xfade_filter(TransitionKind::SlideLeft, 0.35, 2.0).contains("eq(PLANE,0)"));
+        assert!(!build_xfade_filter(TransitionKind::SlideLeft, 0.35, 2.0).contains("st("));
+        assert!(build_xfade_filter(TransitionKind::WhipPan, 0.24, 2.0).contains("sin(PI*P)"));
+        assert!(build_xfade_filter(TransitionKind::ZoomIn, 0.35, 2.0).contains("1+0.22*"));
+        assert!(build_xfade_filter(TransitionKind::BlurDissolve, 0.4, 2.0).contains("transition=hblur"));
 
         // P4: opt-in smooth slow-mo frame blending
         let mut clip = VideoClip::default();
