@@ -12,7 +12,10 @@ import {
   normalizeVideoToH264,
   resolveYtDlpVideoWindow,
   scoreYouTubeCandidate,
+  tokenizeQuery,
+  ESTIMATED_SIGNALS_TAG as SERVER_ESTIMATED_SIGNALS_TAG,
 } from "./resourceScout.mjs";
+import { ESTIMATED_SIGNALS_TAG } from "@video-editor/shared";
 
 describe("Server Resource Scout search mode inference & smart clip slicing", () => {
   it("distinguishes named_subject vs stock_broll cleanly across genres and respects explicit overrides", () => {
@@ -113,6 +116,19 @@ describe("Server Resource Scout search mode inference & smart clip slicing", () 
     // Portrait welcomes vertical/Shorts instead of penalizing them
     const portShorts = scoreYouTubeCandidate(shortsEntry, { ...optsBase, orientation: "portrait" });
     expect(portShorts).toBeGreaterThan(landShorts + 80);
+
+    // "short film" is a craft term, not a YouTube Short — it must not be penalized in landscape
+    const shortFilm = { ...wideEntry, title: "Neon Tokyo Rain short film 4K Cinematic" };
+    expect(scoreYouTubeCandidate(shortFilm, { ...optsBase, orientation: "landscape" })).toBe(landWide);
+  });
+
+  it("tokenizes queries with shared stopword handling and keeps the estimated-signals tag in sync with shared", () => {
+    expect(tokenizeQuery("Kyoto temple 4K cinematic footage", new Set(["cinematic", "footage"]))).toEqual([
+      "kyoto",
+      "temple",
+    ]);
+    expect(tokenizeQuery("拉萨 布达拉宫 drone", new Set(["drone"]))).toEqual(["布达拉宫"]);
+    expect(SERVER_ESTIMATED_SIGNALS_TAG).toBe(ESTIMATED_SIGNALS_TAG);
   });
 
   it("falls back to bounded 6s..22s clip window when yt-dlp --dump-json fails for unsliced videos", async () => {

@@ -82,6 +82,29 @@ async function downloadFileDirect(url, destPath, maxBytes = 120 * 1024 * 1024, t
   };
 }
 
+// ── Query Tokenization ─────────────────────────────────────────────────────
+
+const BASE_STOPWORDS = ["the", "and", "for", "with", "from", "video", "clip", "clips", "footage", "cinematic", "broll", "scene", "scenes"];
+/** Generic media words that never identify the subject of a YouTube search. */
+const SEARCH_TOKEN_STOPWORDS = new Set([
+  ...BASE_STOPWORDS,
+  "drone", "aerial", "roll", "official", "trailer", "cutscene", "gameplay", "showcase", "walkthrough",
+  "no", "commentary", "story", "quest", "music", "ost", "soundtrack", "theme", "instrumental",
+]);
+/** Generic role words that never identify a specific chapter. */
+const CHAPTER_HINT_STOPWORDS = new Set([
+  ...BASE_STOPWORDS,
+  "shot", "scenery", "intro", "outro", "establishing", "overview",
+]);
+
+/** Lowercased latin/CJK tokens (>=3 chars) minus the given stopwords. */
+export function tokenizeQuery(text, stopwords) {
+  return String(text || "")
+    .toLowerCase()
+    .split(/[^a-z0-9\u4e00-\u9fff]+/)
+    .filter((t) => t.length >= 3 && !stopwords.has(t));
+}
+
 // ── Provider Search Functions ────────────────────────────────────────────────
 
 /** Tag marking assets whose signals are neutral placeholders (Rust analysis unavailable), not measurements. */
@@ -756,32 +779,7 @@ export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = DEFAUL
 
   // 1. Chapter title match against roleHint tokens
   const chapters = Array.isArray(info?.chapters) ? info.chapters : [];
-  const hintTokens = String(roleHint || "")
-    .toLowerCase()
-    .split(/[^a-z0-9\u4e00-\u9fff]+/)
-    .filter(
-      (t) =>
-        t.length >= 3 &&
-        ![
-          "the",
-          "and",
-          "for",
-          "with",
-          "from",
-          "video",
-          "clip",
-          "shot",
-          "scene",
-          "scenery",
-          "footage",
-          "cinematic",
-          "broll",
-          "intro",
-          "outro",
-          "establishing",
-          "overview",
-        ].includes(t)
-    );
+  const hintTokens = tokenizeQuery(roleHint, CHAPTER_HINT_STOPWORDS);
   if (chapters.length > 0 && hintTokens.length > 0) {
     let bestChap = null;
     let bestHits = 0;
@@ -928,6 +926,16 @@ export const BGM_AUDIO_CAP_SEC = 150;
 export const DEFAULT_SOURCE_WINDOW_SEC = 16;
 export const LONG_SOURCE_WINDOW_SEC = 30;
 
+const LOW_CRAFT_NOISE_RE =
+  /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated/i;
+const PURE_BROLL_RE =
+  /\b(?:4k|8k|uhd|hdr|60fps|cinematic|timelapse|time[\s-]?lapse|scenic|aerial|drone|ambient|film|relaxing)\b/i;
+const CLEAN_SUBJECT_MEDIA_RE =
+  /\b(?:cutscene|trailer|teaser|showcase|scenery|cinematic|no\s*commentary|official|ost|theme|4k|8k|uhd|60fps|hdr|all\s*cutscenes)\b/i;
+/** YouTube Shorts marker ("#shorts" / "shorts") — deliberately not matching "short film". */
+const SHORTS_TITLE_RE = /(?:^|[\s#|])shorts\b/i;
+const PORTRAIT_SIGNAL_RE = /\b(?:vertical|9[:x]16|portrait)\b/i;
+
 /**
  * Score a YouTube search entry by subject fidelity, production craft (views + verified/official),
  * low-craft noise filtering, and orientation match (landscape penalizes Shorts; portrait welcomes vertical/Shorts).
@@ -937,14 +945,6 @@ export function scoreYouTubeCandidate(
   { qTokens = [], isNamedSubject = false, orientation = "landscape" } = {}
 ) {
   const isPortrait = orientation === "portrait";
-  const lowCraftNoiseRe = isPortrait
-    ? /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated/i
-    : /\btop\s*\d+\b|places\s+to\s+visit|travel\s+guide|itinerary|things\s+to\s+do|\bvlog\b|reaction|reacts\s+to|podcast|interview|unboxing|tier\s*list|pulling|gacha|summon|build\s+guide|let'?s\s*play|stream\s*vod|twitch|fps\s*test|benchmark|mobile\s*gameplay|phone\s*test|how\s+to\b|tutorial|explained|ambient\s+relaxation|sleep\s+music|study\s+music|relaxing\s+loop|hd\s+loop|4k\s+loop|ai\s+generated|shorts?\b/i;
-  const pureBrollRe =
-    /\b(?:4k|8k|uhd|hdr|60fps|cinematic|timelapse|time[\s-]?lapse|scenic|aerial|drone|ambient|film|relaxing)\b/i;
-  const cleanSubjectMediaRe =
-    /\b(?:cutscene|trailer|teaser|showcase|scenery|cinematic|no\s*commentary|official|ost|theme|4k|8k|uhd|60fps|hdr|all\s*cutscenes)\b/i;
-  const portraitSignalRe = /\b(?:shorts?|vertical|9[:x]16|portrait)\b/i;
 
   const title = String(e?.title || "").toLowerCase();
   const uploader = String(e?.uploader || e?.channel || "").toLowerCase();
@@ -972,18 +972,19 @@ export function scoreYouTubeCandidate(
     sc += 22;
   }
   if (isNamedSubject) {
-    if (cleanSubjectMediaRe.test(title)) sc += 20;
+    if (CLEAN_SUBJECT_MEDIA_RE.test(title)) sc += 20;
     // Penalize unrelated real-world stock/drone clips on named-subject queries
     if (/\b(stock\s*footage|royalty\s*free|dji\s*phantom|mavic)\b/i.test(title)) sc -= 35;
   } else {
-    if (pureBrollRe.test(title)) sc += 20;
+    if (PURE_BROLL_RE.test(title)) sc += 20;
   }
+  const isShort = SHORTS_TITLE_RE.test(title) || entryUrl.includes("/shorts/");
   if (isPortrait) {
-    if (portraitSignalRe.test(title) || entryUrl.includes("/shorts/")) sc += 18;
-  } else if (entryUrl.includes("/shorts/")) {
-    sc -= 40;
+    if (isShort || PORTRAIT_SIGNAL_RE.test(title)) sc += 18;
+  } else if (isShort) {
+    sc -= 66;
   }
-  if (lowCraftNoiseRe.test(title)) sc -= 46;
+  if (LOW_CRAFT_NOISE_RE.test(title)) sc -= 46;
   const dur = Number(e?.duration) || 0;
   if (dur >= 15 && dur <= 360) sc += 12;
   else if (dur > 1200) sc -= 12;
@@ -1031,46 +1032,7 @@ async function searchYouTubeWithYtDlp(
     const watermarkedRe =
       /motionplaces|shutterstock|getty\s*images?|istock|pond5|storyblocks|adobe\s*stock|alamy|envato|vecteezy|videezy|123rf|depositphotos|dreamstime|artgrid|filmpac|criticalpast|british\s*path[eé]|ap\s*archive|reuters\s*archive|periscopefilm|motionelements|footage\s*island|\bb[\s-]?roll\s*[-:]|watermark\s*preview|preview\s*only|promo\s*video/i;
 
-    const qTokens = String(qStr || "")
-      .toLowerCase()
-      .split(/[^a-z0-9\u4e00-\u9fff]+/)
-      .filter(
-        (t) =>
-          t.length >= 3 &&
-          ![
-            "the",
-            "and",
-            "for",
-            "with",
-            "from",
-            "drone",
-            "aerial",
-            "video",
-            "clip",
-            "clips",
-            "footage",
-            "cinematic",
-            "broll",
-            "roll",
-            "official",
-            "trailer",
-            "cutscene",
-            "gameplay",
-            "showcase",
-            "walkthrough",
-            "no",
-            "commentary",
-            "scene",
-            "scenes",
-            "story",
-            "quest",
-            "music",
-            "ost",
-            "soundtrack",
-            "theme",
-            "instrumental",
-          ].includes(t)
-      );
+    const qTokens = tokenizeQuery(qStr, SEARCH_TOKEN_STOPWORDS);
 
     const filtered = entries.filter((e) => {
       if (!e || !e.id) return false;

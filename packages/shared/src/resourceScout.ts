@@ -578,6 +578,8 @@ export const ESTIMATED_SIGNALS_TAG = "signals_estimated";
 export const SOURCED_MIN_SHORT_SIDE = 720;
 /** Rust center-weighted Laplacian sharpness (0..100) below which footage reads as soft/blurry. */
 export const SOURCED_SOFT_SHARPNESS = 10;
+/** Quality score reported when the measured technical gate fails (below the hard-fail threshold of 5). */
+const TECHNICAL_FAIL_QUALITY_SCORE = 4;
 
 type SourcedAssetLike = Pick<MediaAsset, "id" | "filename" | "kind"> &
   Partial<Pick<MediaAsset, "width" | "height" | "signals" | "keyframes" | "thumb_path">>;
@@ -656,7 +658,7 @@ export function enrichSourcedAssetWithQc(asset: MediaAsset, qc: SourcedQualityCh
 
 /** True when the brief explicitly asks for sung/vocal music rather than an instrumental bed. */
 export function wantsVocalMusic(text: string): boolean {
-  return /\b(vocals?|songs?|lyrics?|sing(?:er|ing)?|a\s*cappella|acapella|karaoke|cover\s+version)\b|歌曲|歌词|人声|演唱|唱/i.test(
+  return /\b(vocals?|songs?|lyrics?|sing(?:er|ing)?|a\s*cappella|acapella|karaoke|cover\s+version)\b|歌曲|歌词|人声|唱/i.test(
     text
   );
 }
@@ -722,7 +724,7 @@ export async function inspectSourcedAssetQuality(
       hasSubtleBars: false,
       hasClutter: false,
       matchesBrief: true,
-      qualityScore: 4,
+      qualityScore: TECHNICAL_FAIL_QUALITY_SCORE,
       technicalIssue: tech.reason,
       reason: tech.reason || "Failed technical quality gate",
     };

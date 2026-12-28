@@ -37,13 +37,6 @@ import {
   generateSourceCreditOverlays,
   generateWordCaptions,
   getActiveConversationHistory,
-  inspectSourcedAssetQuality,
-  isSourcedQcHardFail,
-  enrichSourcedAssetWithQc,
-  pickSourcedQcFramePaths,
-  summarizeSourcedAudio,
-  wantsVocalMusic,
-  type SourcedQualityCheck,
   listOpenAiModels,
   logVideoDailiesContactSheet,
   materializeDiff,
@@ -64,7 +57,6 @@ import {
   runDirectorAgentLoop,
   sanitizeAppSettings,
   sanitizeProjectSettingsOverride,
-  selectBestResourceCandidate,
   selectMessagesForCompaction,
   setHunkStatus,
   settingsToOpenAiConfig,
@@ -179,6 +171,14 @@ import {
 } from "./hooks/useProjectHistory";
 import { useClipAttributes } from "./hooks/useClipAttributes";
 import { webAudioPreviewBus } from "./utils/webAudioPreviewBus";
+import { createScoutMediaHost } from "./scout/scoutMediaHost";
+import {
+  buildSourcedResourceSummary,
+  describeSourcedSummary,
+  importCandidatesWithQc,
+  type ProgressReporter,
+  type SourcedImportContext,
+} from "./scout/sourcedImport";
 import {
   createAppUpdaterController,
   type AppUpdateState,
@@ -418,6 +418,72 @@ export function swapAssetReferencesInTimeline(
       swappedCount > 0
         ? { ...tl, video_clips: nextVideoClips, audio_clips: nextAudioClips }
         : tl,
+    swappedCount,
+    lockedTracks: Array.from(lockedSet),
+  };
+}
+
+/**
+ * Swaps asset references in BOTH the accepted base timeline and any pending AI diff hunks, leaving
+ * the pending diff (and each hunk's review status) intact so a swap never silently accepts proposals.
+ * Lock state is read from the accepted base timeline.
+ */
+export function swapAssetReferencesInProject(
+  project: Project,
+  oldAssetId: string,
+  newAsset: MediaAsset,
+  label: string
+): { project: Project; swappedCount: number; lockedTracks: string[] } {
+  const baseTl = project.branches[project.active_branch];
+  if (!baseTl) return { project, swappedCount: 0, lockedTracks: [] };
+  const baseRes = swapAssetReferencesInTimeline(baseTl, oldAssetId, newAsset, label);
+  let swappedCount = baseRes.swappedCount;
+  const lockedSet = new Set(baseRes.lockedTracks);
+
+  const swapVideo = (c: VideoClip | null | undefined, count: boolean): VideoClip | null | undefined => {
+    if (!c || c.asset_id !== oldAssetId) return c;
+    const trackKey = `V${c.track}`;
+    if (isTrackLocked(baseTl, trackKey)) {
+      lockedSet.add(trackKey);
+      return c;
+    }
+    if (count) swappedCount += 1;
+    return { ...c, asset_id: newAsset.id, label };
+  };
+  const swapAudio = (a: AudioClip | null | undefined): AudioClip | null | undefined => {
+    if (!a || a.asset_id !== oldAssetId) return a;
+    const trackKey = `A${a.track}`;
+    if (isTrackLocked(baseTl, trackKey)) {
+      lockedSet.add(trackKey);
+      return a;
+    }
+    swappedCount += 1;
+    return { ...a, asset_id: newAsset.id, source_in: 0 };
+  };
+
+  const pending = project.pending_diff;
+  const nextPending = pending
+    ? {
+        ...pending,
+        hunks: pending.hunks.map((h) => ({
+          ...h,
+          // before_clip mirrors the (already swapped) base clip, so it isn't counted twice
+          before_clip: swapVideo(h.before_clip, false),
+          after_clip: swapVideo(h.after_clip, true),
+          after_audio: swapAudio(h.after_audio),
+        })),
+      }
+    : pending;
+
+  if (swappedCount === 0) {
+    return { project, swappedCount: 0, lockedTracks: Array.from(lockedSet) };
+  }
+  return {
+    project: {
+      ...project,
+      branches: { ...project.branches, [project.active_branch]: baseRes.timeline },
+      pending_diff: nextPending,
+    },
     swappedCount,
     lockedTracks: Array.from(lockedSet),
   };
@@ -985,6 +1051,38 @@ export default function App() {
     thinkingRef.current = null;
     setLiveThinking(null);
   }, [setBusy, setBusyLabel, setLiveThinking, thinkingRef]);
+  /** Delete a rejected sourced download from disk and drop it from live state (null when project switched). */
+  const discardSourcedAsset = useCallback(
+    async (targetDir: string, assetId: string): Promise<Project | null> => {
+      try {
+        await removeProjectAsset({ projectDir: targetDir, assetId });
+      } catch {
+        // non-fatal cleanup
+      }
+      const live = projectRef.current;
+      return shouldApplyAsyncProjectMutation(live, targetDir) ? removeAssetFromProject(live, assetId) : null;
+    },
+    []
+  );
+  /** Shared download → QC → enrich context for every sourced-media entry point in this project. */
+  const buildSourcedImportContext = (p: {
+    targetDir: string;
+    signal: AbortSignal;
+    briefContext: string;
+    progress: ProgressReporter;
+  }): SourcedImportContext => ({
+    projectDir: p.targetDir,
+    aiConfig,
+    aiConnected,
+    signal: p.signal,
+    briefContext: p.briefContext,
+    progress: p.progress,
+    api: { importOnlineResource, readThumbBase64 },
+    discardAsset: async (assetId) => {
+      await discardSourcedAsset(p.targetDir, assetId);
+    },
+    isStale: () => !shouldApplyAsyncProjectMutation(projectRef.current, p.targetDir),
+  });
   const createOpThinking = useCallback(
     (opSeq: number, targetDir?: string | null): ScopedThinkingCallbacks =>
       createScopedThinkingCallbacks(
@@ -3859,357 +3957,34 @@ export default function App() {
             },
             scoutMedia:
               sourcingPolicy !== "local_only"
-                ? async (tasks) => {
-                    let latestProj = shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
+                ? createScoutMediaHost({
+                    projectDir: targetDir,
+                    aiConfig,
+                    aiConnected,
+                    signal: controller.signal,
+                    briefContext: prompt,
+                    progress: { step: (l) => opThinking.step(l), reasoning: opThinking.reasoning },
+                    api: {
+                      searchOnlineResources,
+                      fetchCandidateThumbnails,
+                      importOnlineResource,
+                      readThumbBase64,
+                    },
+                    isStale: () => !shouldApplyAsyncProjectMutation(projectRef.current, targetDir),
+                    initialProject: shouldApplyAsyncProjectMutation(projectRef.current, targetDir)
                       ? projectRef.current
-                      : projForHost;
-                    const pexelsKey = effectiveSettingsRef.current.integrations.pexelsApiKey || "";
-                    const pixabayKey = effectiveSettingsRef.current.integrations.pixabayApiKey || "";
-
-                    // Deduplicate URLs across already-imported Media Bin assets AND concurrent tasks in this batch
-                    const normUrl = (u?: string | null) =>
-                      String(u || "")
-                        .trim()
-                        .toLowerCase()
-                        .replace(/\/+$/, "");
-                    const claimedUrls = new Set<string>();
-                    for (const a of latestProj.assets) {
-                      const existingUrl = normUrl(a.attribution?.url);
-                      if (existingUrl) claimedUrls.add(existingUrl);
-                    }
-                    const isUrlClaimed = (c: { downloadUrl?: string; pageUrl?: string }) => {
-                      const d = normUrl(c.downloadUrl);
-                      const p = normUrl(c.pageUrl);
-                      return Boolean((d && claimedUrls.has(d)) || (p && claimedUrls.has(p)));
-                    };
-                    const claimCandidateUrls = (c: { downloadUrl?: string; pageUrl?: string }) => {
-                      const d = normUrl(c.downloadUrl);
-                      const p = normUrl(c.pageUrl);
-                      if (d) claimedUrls.add(d);
-                      if (p) claimedUrls.add(p);
-                    };
-
-                    // Serialize projectRef mutations so parallel downloads never overwrite each other's assets
-                    let mutationQueue: Promise<void> = Promise.resolve();
-                    const enqueueProjectMutation = (fn: () => Promise<void>): Promise<void> => {
-                      const next = mutationQueue.then(fn, fn);
-                      mutationQueue = next.catch(() => {});
+                      : projForHost,
+                    pexelsKey: effectiveSettingsRef.current.integrations.pexelsApiKey || "",
+                    pixabayKey: effectiveSettingsRef.current.integrations.pixabayApiKey || "",
+                    commitAsset: async (asset) => {
+                      const live = projectRef.current;
+                      if (!shouldApplyAsyncProjectMutation(live, targetDir)) return null;
+                      const next = { ...live, assets: appendAssetIfMissing(live.assets, asset) };
+                      await persistProject(next, false);
                       return next;
-                    };
-
-                    const taskResults: Array<{
-                      imported?: SourcedResourceSummary;
-                      notes: string[];
-                    }> = tasks.map(() => ({ notes: [] }));
-
-                    const processTask = async (taskIdx: number) => {
-                      const t = tasks[taskIdx]!;
-                      const bucket = taskResults[taskIdx]!;
-                      if (controller.signal.aborted) return;
-                      if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
-                      try {
-                        let activeQuery = t.query;
-                        let activeMode: "stock_broll" | "named_subject" | "auto" =
-                          t.search_mode ?? "auto";
-                        let searchRes = await searchOnlineResources({
-                          kind: t.kind,
-                          query: activeQuery,
-                          orientation: t.orientation,
-                          limit: 6,
-                          searchMode: activeMode,
-                          pexelsKey,
-                          pixabayKey,
-                        });
-                        if (searchRes.candidates.length === 0) {
-                          bucket.notes.push(`No matching online candidates found for "${activeQuery}".`);
-                          return;
-                        }
-                        const buildRankTask = (qStr: string, modeVal: "stock_broll" | "named_subject" | undefined) => ({
-                          kind: t.kind,
-                          query: qStr,
-                          role: t.role,
-                          targetSlot: (
-                            t.kind === "audio_bgm"
-                              ? "soundtrack"
-                              : t.kind === "audio_sfx"
-                              ? "sfx"
-                              : t.kind === "photo"
-                              ? "photo_insert"
-                              : "v1_broll"
-                          ) as "soundtrack" | "sfx" | "photo_insert" | "v1_broll",
-                          orientation: t.orientation,
-                          searchMode: modeVal,
-                        });
-                        const resolvedMode1 =
-                          searchRes.searchMode === "named_subject" || searchRes.searchMode === "stock_broll"
-                            ? searchRes.searchMode
-                            : t.search_mode;
-                        const isVisualTask = t.kind === "video" || t.kind === "photo";
-                        // Prefer unused candidates first when ranking so sibling tasks never converge on the same clip
-                        const freshCands1 = searchRes.candidates.filter((c) => !isUrlClaimed(c));
-                        const rankPool1 = freshCands1.length > 0 ? freshCands1 : searchRes.candidates;
-                        const thumbs1 =
-                          isVisualTask && aiConnected
-                            ? await fetchCandidateThumbnails(
-                                rankPool1.slice(0, 6).map((c) => c.thumbnailUrl || "")
-                              )
-                            : undefined;
-                        let picked = await selectBestResourceCandidate(
-                          aiConfig,
-                          buildRankTask(activeQuery, resolvedMode1),
-                          rankPool1,
-                          controller.signal,
-                          prompt,
-                          thumbs1
-                        );
-
-                        // Auto-retry ONCE with refined subject-preserving query when initial candidates were all off-topic
-                        if (
-                          picked?.rejectedAll &&
-                          picked.retryQuery &&
-                          picked.retryQuery.toLowerCase() !== activeQuery.toLowerCase() &&
-                          !controller.signal.aborted
-                        ) {
-                          opThinking.reasoning(
-                            `Initial search for "${activeQuery}" was off-topic (${picked.reason}) — retrying with "${picked.retryQuery}".`
-                          );
-                          activeQuery = picked.retryQuery;
-                          activeMode = "named_subject";
-                          opThinking.step(`Scouting: retrying "${activeQuery.slice(0, 32)}"...`);
-                          searchRes = await searchOnlineResources({
-                            kind: t.kind,
-                            query: activeQuery,
-                            orientation: t.orientation,
-                            limit: 6,
-                            searchMode: activeMode,
-                            pexelsKey,
-                            pixabayKey,
-                          });
-                          if (searchRes.candidates.length > 0) {
-                            const freshCands2 = searchRes.candidates.filter((c) => !isUrlClaimed(c));
-                            const rankPool2 = freshCands2.length > 0 ? freshCands2 : searchRes.candidates;
-                            const thumbs2 =
-                              isVisualTask && aiConnected
-                                ? await fetchCandidateThumbnails(
-                                    rankPool2.slice(0, 6).map((c) => c.thumbnailUrl || "")
-                                  )
-                                : undefined;
-                            picked = await selectBestResourceCandidate(
-                              aiConfig,
-                              buildRankTask(activeQuery, "named_subject"),
-                              rankPool2,
-                              controller.signal,
-                              prompt,
-                              thumbs2
-                            );
-                          }
-                        }
-
-                        if (!picked || picked.rejectedAll || !picked.best) {
-                          const why = picked?.reason || "candidates did not match the requested subject";
-                          opThinking.reasoning(
-                            `Skipped "${t.role}" (${why}) — avoided importing unrelated footage.`
-                          );
-                          bucket.notes.push(
-                            `No authentic online footage matched "${t.query}" (${why}). Consider pasting a direct YouTube/Bilibili URL or uploading local clips.`
-                          );
-                          return;
-                        }
-
-                        const rawOrder = [
-                          picked.best,
-                          ...picked.alternates,
-                          ...searchRes.candidates.filter(
-                            (c) =>
-                              c.id !== picked!.best!.id &&
-                              !picked!.alternates.some((a) => a.id === c.id)
-                          ),
-                        ];
-                        // Claim up to 3 unused candidates atomically before downloading so parallel workers never duplicate
-                        const tryOrder = rawOrder.filter((c) => !isUrlClaimed(c)).slice(0, 3);
-                        if (tryOrder.length === 0) {
-                          bucket.notes.push(
-                            `Skipped duplicate download for "${t.role}" — matching clip already in Media Bin.`
-                          );
-                          return;
-                        }
-
-                        let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
-                        let chosenCand = tryOrder[0]!;
-                        let qcReason = picked.reason || "Best match for role";
-                        let acceptedQc: SourcedQualityCheck | null = null;
-                        const rejectedIds = new Set<string>();
-                        const discardImportedAsset = async (assetId: string) => {
-                          try {
-                            await removeProjectAsset({ projectDir: targetDir, assetId });
-                            await enqueueProjectMutation(async () => {
-                              const liveAfterRm = projectRef.current;
-                              if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
-                                latestProj = removeAssetFromProject(liveAfterRm, assetId);
-                              }
-                            });
-                          } catch {
-                            // non-fatal cleanup
-                          }
-                        };
-                        const allowVocalBgm = wantsVocalMusic(`${t.role} ${t.query} ${prompt}`);
-
-                        for (let ci = 0; ci < tryOrder.length; ci++) {
-                          const cand = tryOrder[ci]!;
-                          if (controller.signal.aborted) break;
-                          if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) break;
-                          if (isUrlClaimed(cand)) continue;
-                          claimCandidateUrls(cand);
-                          opThinking.step(`Scouting: downloading "${cand.title.slice(0, 30)}"...`);
-                          try {
-                            const attempt = await importOnlineResource({
-                              projectDir: targetDir,
-                              url: cand.downloadUrl,
-                              kind: cand.kind,
-                              title: cand.title,
-                              source: cand.source,
-                              creator: cand.creator,
-                              license: cand.license,
-                              pageUrl: cand.pageUrl,
-                              startSec: cand.clipStartSec,
-                              endSec: cand.clipEndSec,
-                              roleHint: `${t.role} ${activeQuery}`,
-                            });
-
-                            // VLM Watermark, Clutter, Subject-Relevance Gatekeeper + Zero-Extra-Cost Visual Captioning!
-                            if (
-                              aiConnected &&
-                              (attempt.asset.kind === "video" || attempt.asset.kind === "photo")
-                            ) {
-                              opThinking.step(
-                                `Checking "${cand.title.slice(0, 26)}" for quality & subject match...`
-                              );
-                              const b64Frames = (
-                                await Promise.all(
-                                  pickSourcedQcFramePaths(attempt.asset).map((fp) =>
-                                    readThumbBase64(fp).catch(() => "")
-                                  )
-                                )
-                              ).filter(Boolean);
-
-                              const qc = await inspectSourcedAssetQuality(
-                                aiConfig,
-                                attempt.asset,
-                                b64Frames,
-                                t.role,
-                                controller.signal,
-                                prompt
-                              );
-                              if (!qc.passed && (ci < tryOrder.length - 1 || isSourcedQcHardFail(qc))) {
-                                opThinking.reasoning(
-                                  `Rejected "${cand.title}" (${qc.technicalIssue ? "technical: " : qc.hasWatermark ? "watermark: " : qc.hasClutter ? "clutter/HUD: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
-                                );
-                                rejectedIds.add(cand.id);
-                                await discardImportedAsset(attempt.asset.id);
-                                continue;
-                              }
-                              qcReason = qc.passed
-                                ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
-                                : qc.reason;
-                              acceptedQc = qc;
-                            }
-
-                            // Background-music audit: prefer instrumental beds unless the brief asks for a song
-                            if (
-                              t.kind === "audio_bgm" &&
-                              attempt.asset.kind === "audio" &&
-                              attempt.asset.signals.bgm_has_vocals === true &&
-                              !allowVocalBgm &&
-                              ci < tryOrder.length - 1
-                            ) {
-                              opThinking.reasoning(
-                                `"${cand.title}" contains vocals that would compete with narration/dialogue — trying an instrumental alternate.`
-                              );
-                              rejectedIds.add(cand.id);
-                              await discardImportedAsset(attempt.asset.id);
-                              continue;
-                            }
-
-                            importedResult = attempt;
-                            chosenCand = cand;
-                            break;
-                          } catch {
-                            // Try next alternate candidate
-                          }
-                        }
-
-                        if (!importedResult?.asset) {
-                          bucket.notes.push(
-                            `No clean watermark-free candidate passed QC for "${t.query}".`
-                          );
-                          return;
-                        }
-
-                        // Enrich asset signals with zero-extra-cost VLM visual caption, lighting & subtle letterbox tag
-                        const enrichedAsset = enrichSourcedAssetWithQc(importedResult.asset, acceptedQc);
-                        const audioSummary = summarizeSourcedAudio(enrichedAsset);
-
-                        await enqueueProjectMutation(async () => {
-                          const liveProj = projectRef.current;
-                          if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
-                          latestProj = {
-                            ...liveProj,
-                            assets: appendAssetIfMissing(liveProj.assets, enrichedAsset),
-                          };
-                          await persistProject(latestProj, false);
-                        });
-
-                        const remainingAlts = searchRes.candidates
-                          .filter((c) => c.id !== chosenCand.id && !rejectedIds.has(c.id))
-                          .slice(0, 3);
-                        bucket.imported = {
-                          assetId: enrichedAsset.id,
-                          kind: chosenCand.kind,
-                          role: t.role,
-                          title: chosenCand.title,
-                          source: chosenCand.source,
-                          license: chosenCand.license,
-                          reason: qcReason,
-                          visualCaption: acceptedQc?.visualCaption,
-                          lighting: acceptedQc?.lighting,
-                          hasSubtleBars: acceptedQc?.hasSubtleBars || undefined,
-                          ...audioSummary,
-                          thumbnailUrl: chosenCand.thumbnailUrl,
-                          durationSec: enrichedAsset.duration_sec,
-                          alternates: remainingAlts,
-                        };
-                        bucket.notes.push(
-                          `Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s) for "${t.role}"${acceptedQc?.visualCaption ? ` — ${acceptedQc.visualCaption}` : ""}${acceptedQc?.hasSubtleBars ? " [subtle cinema letterbox bars]" : ""}${audioSummary.hasVocals ? " [contains vocals]" : ""}${audioSummary.suggestedSourceInSec ? ` [music starts ~${audioSummary.suggestedSourceInSec}s — consider source_in]` : ""}.`
-                        );
-                      } catch (err) {
-                        bucket.notes.push(
-                          `Scout failed for "${t.query}": ${err instanceof Error ? err.message : String(err)}`
-                        );
-                      }
-                    };
-
-                    // Bounded concurrency (up to 3 tasks in flight) for 2-3x faster multi-clip scouting
-                    let nextIdx = 0;
-                    const workerCount = Math.min(3, Math.max(1, tasks.length));
-                    await Promise.all(
-                      Array.from({ length: workerCount }, async () => {
-                        while (!controller.signal.aborted) {
-                          const idx = nextIdx++;
-                          if (idx >= tasks.length) break;
-                          await processTask(idx);
-                        }
-                      })
-                    );
-                    await mutationQueue;
-
-                    const imported: SourcedResourceSummary[] = [];
-                    const notes: string[] = [];
-                    for (const r of taskResults) {
-                      if (r.imported) imported.push(r.imported);
-                      notes.push(...r.notes);
-                    }
-                    return { project: latestProj, imported, notes };
-                  }
+                    },
+                    discardAsset: (assetId) => discardSourcedAsset(targetDir, assetId),
+                  })
                 : undefined,
             mcpConnectors: connectors,
             callMcpTool: async (conn, toolName, args) => {
@@ -6108,66 +5883,40 @@ export default function App() {
       try {
         await projectSaverRef.current?.flush();
         if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
-        const imported = await importOnlineResource({
-          projectDir: targetDir,
-          url: candidate.downloadUrl,
-          kind: candidate.kind,
-          title: candidate.title,
-          source: candidate.source,
-          creator: candidate.creator,
-          license: candidate.license,
-          pageUrl: candidate.pageUrl,
-          startSec: candidate.clipStartSec,
-          endSec: candidate.clipEndSec,
-        });
+        // Explicit user swap: run the shared QC for captions/lighting/resolution facts but keep the pick
+        const { accepted, lastError } = await importCandidatesWithQc(
+          buildSourcedImportContext({
+            targetDir,
+            signal: new AbortController().signal,
+            briefContext: candidate.title,
+            progress: { step: () => {}, reasoning: () => {} },
+          }),
+          { candidates: [candidate], role: candidate.title, policy: "lenient" }
+        );
+        if (!accepted) throw new Error(lastError || "Swap failed");
         const liveProj = projectRef.current;
         if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
-        const newAsset = imported.asset;
-        const nextAssets = appendAssetIfMissing(liveProj.assets, newAsset);
-        const baseTl = liveProj.branches[liveProj.active_branch];
-        if (!baseTl) {
-          await persistProject({ ...liveProj, assets: nextAssets });
-          flashToast(`Imported ${newAsset.filename} (${newAsset.id})`);
-          return;
-        }
-        const activeTl = liveProj.pending_diff
-          ? materializeDiff(baseTl, liveProj.pending_diff, true)
-          : baseTl;
-        const swapRes = swapAssetReferencesInTimeline(
-          activeTl,
+        const newAsset = accepted.asset;
+        const swapRes = swapAssetReferencesInProject(
+          { ...liveProj, assets: appendAssetIfMissing(liveProj.assets, newAsset) },
           oldAssetId,
           newAsset,
           candidate.title.slice(0, 28)
         );
-        if (swapRes.swappedCount === 0 && swapRes.lockedTracks.length > 0) {
-          await persistProject({
-            ...liveProj,
-            assets: nextAssets,
-          });
+        await persistProject(swapRes.project);
+        const qcWarning = accepted.qc && !accepted.qc.passed ? ` — QC warning: ${accepted.qc.reason}` : "";
+        if (swapRes.swappedCount === 0) {
           flashToast(
-            `Saved "${newAsset.filename}" to Media Bin — Track ${swapRes.lockedTracks.join(", ")} is locked (unlock header to swap clip)`
+            swapRes.lockedTracks.length > 0
+              ? `Saved "${newAsset.filename}" to Media Bin — Track ${swapRes.lockedTracks.join(", ")} is locked (unlock header to swap clip)`
+              : `Imported ${newAsset.filename} (${newAsset.id})${qcWarning}`
           );
-          return;
-        }
-        const updatedProj: Project =
-          swapRes.swappedCount > 0
-            ? {
-                ...liveProj,
-                assets: nextAssets,
-                pending_diff: null,
-                branches: { ...liveProj.branches, [liveProj.active_branch]: swapRes.timeline },
-              }
-            : {
-                ...liveProj,
-                assets: nextAssets,
-              };
-        await persistProject(updatedProj);
-        if (swapRes.lockedTracks.length > 0) {
+        } else if (swapRes.lockedTracks.length > 0) {
           flashToast(
-            `Swapped ${oldAssetId} → ${newAsset.id} (skipped locked ${swapRes.lockedTracks.join(", ")})`
+            `Swapped ${oldAssetId} → ${newAsset.id} (skipped locked ${swapRes.lockedTracks.join(", ")})${qcWarning}`
           );
         } else {
-          flashToast(`Swapped ${oldAssetId} → ${newAsset.id} (${candidate.title.slice(0, 24)})`);
+          flashToast(`Swapped ${oldAssetId} → ${newAsset.id} (${candidate.title.slice(0, 24)})${qcWarning}`);
         }
       } catch (err) {
         if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
@@ -6205,133 +5954,51 @@ export default function App() {
       abortRef.current = controller;
 
       try {
-        let workingProjInit = curProj;
         const sourcedResources: SourcedResourceSummary[] = [];
         const scoutNotes: string[] = [];
         const isZh = /[\u4e00-\u9fff]/.test(picker.prompt);
+        const importCtx = buildSourcedImportContext({
+          targetDir,
+          signal: controller.signal,
+          briefContext: picker.prompt,
+          progress: { step: (l) => opThinking.step(l), reasoning: opThinking.reasoning },
+        });
 
         for (const grp of picker.groups) {
           if (controller.signal.aborted) break;
           if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
           const chosen = selections[grp.id];
           if (!chosen) continue;
-          const fallbacks = grp.candidates.filter((c) => c.id !== chosen.id).slice(0, 2);
-          const tryOrder = [chosen, ...fallbacks];
-          let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
-          let finalCand = chosen;
-          let qcReason = grp.recommendedReason || "User-selected pick";
-          let acceptedQc: SourcedQualityCheck | null = null;
-
-          for (let ci = 0; ci < tryOrder.length; ci++) {
-            const cand = tryOrder[ci]!;
-            if (controller.signal.aborted) break;
-            if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
-            opThinking.step(`Downloading "${cand.title.slice(0, 30)}"...`);
-            try {
-              const attempt = await importOnlineResource({
-                projectDir: targetDir,
-                url: cand.downloadUrl,
-                kind: cand.kind,
-                title: cand.title,
-                source: cand.source,
-                creator: cand.creator,
-                license: cand.license,
-                pageUrl: cand.pageUrl,
-                startSec: cand.clipStartSec,
-                endSec: cand.clipEndSec,
-                roleHint: `${grp.role} ${grp.query}`,
-              });
-
-              if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
-                opThinking.step(`Checking "${cand.title.slice(0, 26)}" for quality...`);
-                const b64Frames = (
-                  await Promise.all(
-                    pickSourcedQcFramePaths(attempt.asset).map((fp) =>
-                      readThumbBase64(fp).catch(() => "")
-                    )
-                  )
-                ).filter(Boolean);
-                const qc = await inspectSourcedAssetQuality(
-                  aiConfig,
-                  attempt.asset,
-                  b64Frames,
-                  grp.role,
-                  controller.signal,
-                  picker.prompt
-                );
-                // Same hard-fail bar as automatic scouting; on the last candidate keep the user's pick but flag it
-                if (isSourcedQcHardFail(qc) && ci < tryOrder.length - 1) {
-                  opThinking.reasoning(
-                    `"${cand.title}" failed QC (${qc.reason}) — switching to the next alternate.`
-                  );
-                  try {
-                    await removeProjectAsset({
-                      projectDir: targetDir,
-                      assetId: attempt.asset.id,
-                    });
-                    const liveAfterRm = projectRef.current;
-                    if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
-                      workingProjInit = removeAssetFromProject(liveAfterRm, attempt.asset.id);
-                    }
-                  } catch {
-                    // ignore
-                  }
-                  continue;
-                }
-                qcReason = qc.passed
-                  ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
-                  : `Kept your pick despite QC warning (${qc.qualityScore}/10 · ${qc.reason})`;
-                acceptedQc = qc;
-              }
-
-              importedResult = attempt;
-              finalCand = cand;
-              break;
-            } catch {
-              // try fallback
-            }
-          }
-
-          if (importedResult?.asset) {
-            const liveProj = projectRef.current;
-            if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
-            const enrichedAsset = enrichSourcedAssetWithQc(importedResult.asset, acceptedQc);
-            const audioSummary = summarizeSourcedAudio(enrichedAsset);
-            workingProjInit = {
-              ...liveProj,
-              assets: appendAssetIfMissing(liveProj.assets, enrichedAsset),
-            };
-            await persistProject(workingProjInit, false);
-            const creditText = formatAssetAttribution(
-              enrichedAsset,
-              isZh ? "zh" : "en"
-            );
-            sourcedResources.push({
-              assetId: enrichedAsset.id,
-              kind: finalCand.kind,
-              role: grp.role,
-              title: finalCand.title,
-              source: finalCand.source,
-              license: finalCand.license,
-              reason: qcReason,
-              visualCaption: acceptedQc?.visualCaption,
-              lighting: acceptedQc?.lighting,
-              hasSubtleBars: acceptedQc?.hasSubtleBars || undefined,
-              ...audioSummary,
-              thumbnailUrl: finalCand.thumbnailUrl,
-              durationSec: enrichedAsset.duration_sec,
-              alternates: grp.candidates.filter((c) => c.id !== finalCand.id).slice(0, 3),
-            });
-            scoutNotes.push(
-              `- Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${acceptedQc?.visualCaption ? ` — visual: ${acceptedQc.visualCaption}` : ""}${audioSummary.hasVocals ? " [contains vocals]" : ""}${audioSummary.suggestedSourceInSec ? ` [music starts ~${audioSummary.suggestedSourceInSec}s — consider source_in]` : ""}${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
-            );
-          }
+          // User's explicit pick first; alternates only replace it on a hard QC failure
+          const { accepted } = await importCandidatesWithQc(importCtx, {
+            candidates: [chosen, ...grp.candidates.filter((c) => c.id !== chosen.id).slice(0, 2)],
+            role: grp.role,
+            roleHint: `${grp.role} ${grp.query}`,
+            policy: "lenient",
+          });
+          if (!accepted) continue;
+          const liveProj = projectRef.current;
+          if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
+          await persistProject(
+            { ...liveProj, assets: appendAssetIfMissing(liveProj.assets, accepted.asset) },
+            false
+          );
+          const summary = buildSourcedResourceSummary(
+            accepted.qc ? accepted : { ...accepted, reason: grp.recommendedReason || "User-selected pick" },
+            grp.role,
+            grp.candidates.filter((c) => c.id !== accepted.candidate.id).slice(0, 3)
+          );
+          sourcedResources.push(summary);
+          const creditText = formatAssetAttribution(accepted.asset, isZh ? "zh" : "en");
+          scoutNotes.push(
+            `- Imported ${accepted.asset.id} (${accepted.asset.kind}, ${accepted.asset.duration_sec.toFixed(1)}s, "${accepted.candidate.title}" from ${accepted.candidate.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${describeSourcedSummary(summary)}${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
+          );
         }
 
         if (controller.signal.aborted) return;
         const liveBeforeDir = projectRef.current;
         if (!shouldApplyAsyncProjectMutation(liveBeforeDir, targetDir)) return;
-        workingProjInit = liveBeforeDir;
+        const workingProjInit = liveBeforeDir;
 
         opThinking.step("Directing timeline with your picked media...");
         const baseTl = workingProjInit.branches[workingProjInit.active_branch]!;

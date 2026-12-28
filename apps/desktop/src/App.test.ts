@@ -23,6 +23,7 @@ import {
   shouldPersistActiveRunSnapshot,
   shouldReleaseBusyOp,
   swapAssetReferencesInTimeline,
+  swapAssetReferencesInProject,
 } from "./App";
 
 function makeAudioClip(overrides: Partial<AudioClip> & { id: string; track: number }): AudioClip {
@@ -451,6 +452,56 @@ describe("Async project mutation merge helpers", () => {
     expect(res.timeline.video_clips.find((c) => c.id === "c-v1")?.asset_id).toBe("asset-old");
     expect(res.timeline.video_clips.find((c) => c.id === "c-v2")?.asset_id).toBe("asset-new");
     expect(res.timeline.audio_clips.find((c) => c.id === "c-a2")?.asset_id).toBe("asset-old");
+  });
+
+  it("swaps references in base AND pending diff hunks without discarding the pending review", () => {
+    const newAsset = makeAsset({ id: "asset-new", filename: "clean_broll.mp4" });
+    const baseClip = makeVideoClip({ id: "c-base", asset_id: "asset-old", track: 1 });
+    const proposedClip = makeVideoClip({ id: "c-new", asset_id: "asset-old", track: 2 });
+    const tl = { ...makeTimeline({}), video_clips: [baseClip], audio_clips: [] };
+    const pending = {
+      id: "d1",
+      prompt: "p",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h1",
+          kind: "add_clip",
+          summary: "",
+          reason: "",
+          time_range: { start: 0, end: 4 },
+          status: "pending",
+          after_clip: proposedClip,
+        },
+        {
+          id: "h2",
+          kind: "modify_clip",
+          summary: "",
+          reason: "",
+          time_range: { start: 0, end: 4 },
+          status: "accepted",
+          target_id: "c-base",
+          before_clip: baseClip,
+          after_clip: { ...baseClip, speed: 1.5 },
+        },
+      ],
+    } as unknown as TimelineDiff;
+    const project = {
+      project_dir: "/p",
+      active_branch: "main",
+      branches: { main: tl },
+      assets: [newAsset],
+      pending_diff: pending,
+    } as unknown as Project;
+
+    const res = swapAssetReferencesInProject(project, "asset-old", newAsset, "Clean");
+    expect(res.swappedCount).toBe(3);
+    expect(res.project.pending_diff).not.toBeNull();
+    expect(res.project.pending_diff?.hunks.map((h) => h.status)).toEqual(["pending", "accepted"]);
+    expect(res.project.pending_diff?.hunks[0]?.after_clip?.asset_id).toBe("asset-new");
+    expect(res.project.pending_diff?.hunks[1]?.before_clip?.asset_id).toBe("asset-new");
+    expect(res.project.pending_diff?.hunks[1]?.after_clip?.speed).toBe(1.5);
+    expect(res.project.branches.main?.video_clips[0]?.asset_id).toBe("asset-new");
   });
 });
 
