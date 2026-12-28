@@ -258,11 +258,16 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
             let mut width: u32 = 1920;
             let mut height: u32 = 1080;
             let mut fps: u32 = 30;
-            let poster_path = pdir.join("thumbs").join("poster.jpg");
-            let has_poster = fs::metadata(&poster_path)
+            let thumbs_dir = pdir.join("thumbs");
+            let poster_path = thumbs_dir.join("poster.jpg");
+            let has_poster = fs::symlink_metadata(&thumbs_dir)
                 .ok()
-                .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false);
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+                && fs::symlink_metadata(&poster_path)
+                    .ok()
+                    .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+                    .unwrap_or(false);
             let mut thumb_path: Option<String> = if has_poster {
                 Some(poster_path.to_string_lossy().to_string())
             } else {
@@ -1903,10 +1908,9 @@ const MAX_REVIEW_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INLINE_DATA_URI_CHARS: usize = 2048;
 
 fn parse_inline_image_data_uri(raw_url: &str) -> Option<(&'static str, &str)> {
-    let rest = if raw_url.len() >= 11 && raw_url[..11].eq_ignore_ascii_case("data:image/") {
-        &raw_url[11..]
-    } else {
-        return None;
+    let rest = match raw_url.as_bytes().get(..11) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(b"data:image/") => &raw_url[11..],
+        _ => return None,
     };
     let semi = rest.find(';')?;
     let subtype = &rest[..semi];
@@ -1920,10 +1924,9 @@ fn parse_inline_image_data_uri(raw_url: &str) -> Option<(&'static str, &str)> {
         return None;
     };
     let after_semi = &rest[semi + 1..];
-    if after_semi.len() >= 7 && after_semi[..7].eq_ignore_ascii_case("base64,") {
-        Some((ext, &after_semi[7..]))
-    } else {
-        None
+    match after_semi.as_bytes().get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(b"base64,") => Some((ext, &after_semi[7..])),
+        _ => None,
     }
 }
 
@@ -2221,9 +2224,38 @@ fn save_project_poster_blocking(project_dir: String, data_url: String) -> Result
         return Err("Poster image exceeds maximum size (600 KB)".to_string());
     }
     let thumbs_dir = safe_dir.join("thumbs");
+    match fs::symlink_metadata(&thumbs_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("Invalid thumbs directory".to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Failed inspecting thumbs directory: {err}"));
+        }
+    }
     fs::create_dir_all(&thumbs_dir)
         .map_err(|e| format!("Failed creating thumbs directory: {e}"))?;
+    let canon_safe = fs::canonicalize(&safe_dir)
+        .map_err(|e| format!("Failed resolving project directory: {e}"))?;
+    let canon_thumbs = fs::canonicalize(&thumbs_dir)
+        .map_err(|e| format!("Failed resolving thumbs directory: {e}"))?;
+    if !canon_thumbs.starts_with(&canon_safe) || canon_thumbs == canon_safe {
+        return Err("Invalid thumbs directory".to_string());
+    }
     let poster_path = thumbs_dir.join("poster.jpg");
+    match fs::symlink_metadata(&poster_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() || !meta.is_file() {
+                return Err("Invalid poster path".to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Failed inspecting poster path: {err}"));
+        }
+    }
     write_bytes_atomic(&poster_path, &buf, None, None)?;
     Ok(poster_path.to_string_lossy().to_string())
 }
@@ -6281,6 +6313,95 @@ mod tests {
         save_project(&blank_proj).unwrap();
         assert!(discard_empty_project_blocking(empty_dir.to_string_lossy().to_string()).unwrap());
         assert!(!empty_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_inline_image_data_uri_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 straddling byte index 11 (10 ASCII bytes + 2-byte 'é')
+        assert_eq!(parse_inline_image_data_uri("aaaaaaaaaaé"), None);
+        // Multi-byte UTF-8 straddling byte index 7 after ';' (6 ASCII bytes + 2-byte 'é')
+        assert_eq!(parse_inline_image_data_uri("data:image/png;base64é"), None);
+        assert_eq!(parse_inline_image_data_uri("🎉🎉🎉🎉"), None);
+        assert_eq!(parse_inline_image_data_uri("data:image/jpeg;base64🎉"), None);
+        assert_eq!(parse_inline_image_data_uri("data:image/png;base64"), None);
+        assert_eq!(
+            parse_inline_image_data_uri("DATA:IMAGE/PNG;BASE64,iVBORw=="),
+            Some(("png", "iVBORw=="))
+        );
+        assert_eq!(
+            parse_inline_image_data_uri("data:image/jpeg;base64,/9j/"),
+            Some(("jpg", "/9j/"))
+        );
+        assert_eq!(
+            parse_inline_image_data_uri("data:image/webp;base64,UklGR=="),
+            Some(("webp", "UklGR=="))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poster_save_and_list_reject_symlinked_thumbs_and_poster() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("ov_poster_symlink_test_{}", now_millis()));
+        let outside_dir = base.join("outside_target");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_poster = outside_dir.join("poster.jpg");
+        fs::write(&outside_poster, b"outside-sentinel").unwrap();
+
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=";
+
+        // 1. Project with symlinked thumbs directory
+        let sym_thumbs_dir = base.join("sym_thumbs.vproj");
+        fs::create_dir_all(&sym_thumbs_dir).unwrap();
+        let p1 = Project::new(
+            "Sym Thumbs".to_string(),
+            sym_thumbs_dir.to_string_lossy().to_string(),
+            sym_thumbs_dir.to_string_lossy().to_string(),
+        );
+        save_project(&p1).unwrap();
+        symlink(&outside_dir, sym_thumbs_dir.join("thumbs")).unwrap();
+
+        let err_thumbs = save_project_poster_blocking(
+            sym_thumbs_dir.to_string_lossy().to_string(),
+            valid_png.to_string(),
+        )
+        .unwrap_err();
+        assert!(err_thumbs.contains("Invalid thumbs directory"), "unexpected err: {err_thumbs}");
+        assert_eq!(fs::read(&outside_poster).unwrap(), b"outside-sentinel");
+
+        // 2. Project with symlinked poster.jpg file
+        let sym_poster_dir = base.join("sym_poster.vproj");
+        fs::create_dir_all(sym_poster_dir.join("thumbs")).unwrap();
+        let p2 = Project::new(
+            "Sym Poster".to_string(),
+            sym_poster_dir.to_string_lossy().to_string(),
+            sym_poster_dir.to_string_lossy().to_string(),
+        );
+        save_project(&p2).unwrap();
+        symlink(&outside_poster, sym_poster_dir.join("thumbs").join("poster.jpg")).unwrap();
+
+        let err_poster = save_project_poster_blocking(
+            sym_poster_dir.to_string_lossy().to_string(),
+            valid_png.to_string(),
+        )
+        .unwrap_err();
+        assert!(err_poster.contains("Invalid poster path"), "unexpected err: {err_poster}");
+        assert_eq!(fs::read(&outside_poster).unwrap(), b"outside-sentinel");
+
+        // 3. list_projects_in must ignore both symlinked thumbs and symlinked poster.jpg
+        let listed = list_projects_in(&base);
+        assert_eq!(listed.len(), 2);
+        for item in &listed {
+            assert!(!item.has_poster, "project {} must not report has_poster", item.name);
+            assert!(
+                item.thumb_path.is_none(),
+                "project {} must not surface symlinked poster as thumb_path",
+                item.name
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

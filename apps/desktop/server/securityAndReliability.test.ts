@@ -2208,6 +2208,203 @@ describe("Security & Reliability Backend Suite", () => {
       }),
     });
     expect(badFormatRes.status).toBe(400);
+
+    // Pre-decode base64 size guard (> 600 KB encoded payload)
+    const oversizedBase64 = `data:image/jpeg;base64,${"A".repeat(820_000)}`;
+    const oversizedRes = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: sampleProjectDir,
+        dataUrl: oversizedBase64,
+      }),
+    });
+    expect(oversizedRes.status).toBe(413);
+  });
+
+  it("POST /api/project/poster rejects symlinked thumbs/poster.jpg and listAvailableProjects ignores symlinked posters", async () => {
+    const validPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=";
+
+    const outsideDir = path.join(tmpRoot, `outside_poster_dir_${Date.now()}`);
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsidePosterFile = path.join(outsideDir, "poster.jpg");
+    fs.writeFileSync(outsidePosterFile, "original-outside-bytes", "utf8");
+
+    // 1. Symlinked thumbs directory in tmpRoot project
+    const symThumbsProj = path.join(tmpRoot, `sym_thumbs_${Date.now()}.vproj`);
+    fs.mkdirSync(symThumbsProj, { recursive: true });
+    writeJsonAtomic(path.join(symThumbsProj, "project.json"), {
+      version: 1,
+      id: "proj_sym_thumbs",
+      name: "Symlink Thumbs Test",
+      root_dir: symThumbsProj,
+      project_dir: symThumbsProj,
+      assets: [],
+      branches: {
+        main: {
+          id: "tl-main",
+          name: "main",
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [],
+          markers: [],
+        },
+      },
+      active_branch: "main",
+    });
+    fs.symlinkSync(outsideDir, path.join(symThumbsProj, "thumbs"));
+
+    const symThumbsWrite = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: symThumbsProj,
+        dataUrl: validPng,
+      }),
+    });
+    expect(symThumbsWrite.status).toBe(403);
+    expect(fs.readFileSync(outsidePosterFile, "utf8")).toBe("original-outside-bytes");
+
+    // 2. Symlinked poster.jpg file in tmpRoot project
+    const symPosterProj = path.join(tmpRoot, `sym_poster_${Date.now()}.vproj`);
+    fs.mkdirSync(path.join(symPosterProj, "thumbs"), { recursive: true });
+    writeJsonAtomic(path.join(symPosterProj, "project.json"), {
+      version: 1,
+      id: "proj_sym_poster",
+      name: "Symlink Poster Test",
+      root_dir: symPosterProj,
+      project_dir: symPosterProj,
+      assets: [],
+      branches: {
+        main: {
+          id: "tl-main",
+          name: "main",
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          video_clips: [],
+          audio_clips: [],
+          overlays: [],
+          markers: [],
+        },
+      },
+      active_branch: "main",
+    });
+    fs.symlinkSync(outsidePosterFile, path.join(symPosterProj, "thumbs", "poster.jpg"));
+
+    const symPosterWrite = await rawHttpRequest({
+      port,
+      method: "POST",
+      reqPath: "/api/project/poster",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        projectDir: symPosterProj,
+        dataUrl: validPng,
+      }),
+    });
+    expect(symPosterWrite.status).toBe(403);
+    expect(fs.readFileSync(outsidePosterFile, "utf8")).toBe("original-outside-bytes");
+
+    // 3. listAvailableProjects (GET /api/health) ignores symlinked thumbs & symlinked poster.jpg
+    const createdDirs: string[] = [];
+    try {
+      const createProj = async (name: string) => {
+        const res = await rawHttpRequest({
+          port,
+          method: "POST",
+          reqPath: "/api/project/create-blank",
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ name }),
+        });
+        expect(res.status).toBe(200);
+        const proj = JSON.parse(res.body.toString("utf8"));
+        createdDirs.push(proj.project_dir);
+        return proj.project_dir as string;
+      };
+
+      const managedSymThumbs = await createProj("Managed Sym Thumbs");
+      fs.symlinkSync(outsideDir, path.join(managedSymThumbs, "thumbs"));
+
+      const managedSymPoster = await createProj("Managed Sym Poster");
+      fs.mkdirSync(path.join(managedSymPoster, "thumbs"), { recursive: true });
+      fs.symlinkSync(outsidePosterFile, path.join(managedSymPoster, "thumbs", "poster.jpg"));
+
+      const healthRes = await rawHttpRequest({
+        port,
+        method: "GET",
+        reqPath: "/api/health",
+        headers: { Host: `127.0.0.1:${port}` },
+      });
+      expect(healthRes.status).toBe(200);
+      const healthJson = JSON.parse(healthRes.body.toString("utf8"));
+      const symThumbsEntry = healthJson.projects.find(
+        (p: { projectDir: string }) => p.projectDir === managedSymThumbs
+      );
+      const symPosterEntry = healthJson.projects.find(
+        (p: { projectDir: string }) => p.projectDir === managedSymPoster
+      );
+      expect(symThumbsEntry).toBeTruthy();
+      expect(symThumbsEntry.hasPoster).toBe(false);
+      expect(symThumbsEntry.thumbPath).toBeNull();
+      expect(symPosterEntry).toBeTruthy();
+      expect(symPosterEntry.hasPoster).toBe(false);
+      expect(symPosterEntry.thumbPath).toBeNull();
+
+      // After removing the symlink and saving a genuine poster, listAvailableProjects surfaces it
+      fs.unlinkSync(path.join(managedSymPoster, "thumbs", "poster.jpg"));
+      const realSave = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/project/poster",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          projectDir: managedSymPoster,
+          dataUrl: validPng,
+        }),
+      });
+      expect(realSave.status).toBe(200);
+
+      const healthAfter = await rawHttpRequest({
+        port,
+        method: "GET",
+        reqPath: "/api/health",
+        headers: { Host: `127.0.0.1:${port}` },
+      });
+      expect(healthAfter.status).toBe(200);
+      const afterEntry = JSON.parse(healthAfter.body.toString("utf8")).projects.find(
+        (p: { projectDir: string }) => p.projectDir === managedSymPoster
+      );
+      expect(afterEntry).toBeTruthy();
+      expect(afterEntry.hasPoster).toBe(true);
+      expect(afterEntry.thumbPath).toBe(path.join(managedSymPoster, "thumbs", "poster.jpg"));
+    } finally {
+      for (const dir of createdDirs) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 
   it("POST /api/project/discard-if-empty removes untouched empty drafts and preserves non-empty projects", async () => {

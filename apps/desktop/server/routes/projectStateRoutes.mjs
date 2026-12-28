@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../jsonAtomic.mjs";
@@ -172,6 +173,11 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       return true;
     }
     const MAX_POSTER_BYTES = 600 * 1024;
+    const maxBase64Chars = Math.ceil((MAX_POSTER_BYTES * 4) / 3) + 8;
+    if (match[1].length > maxBase64Chars) {
+      sendJson(res, 413, { error: "Poster image exceeds maximum size (600 KB)" }, req);
+      return true;
+    }
     const buf = Buffer.from(match[1], "base64");
     if (!buf.length || buf.length > MAX_POSTER_BYTES) {
       sendJson(res, 413, { error: "Poster image exceeds maximum size (600 KB)" }, req);
@@ -180,12 +186,55 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     const safeDir = resolveRealPathSafe(rawDir);
     const thumbsDir = path.join(safeDir, "thumbs");
     const posterPath = path.join(thumbsDir, "poster.jpg");
-    await withProjectLock(safeDir, async () => {
+    const writeErr = await withProjectLock(safeDir, async () => {
+      try {
+        const tStat = fs.lstatSync(thumbsDir);
+        if (tStat.isSymbolicLink() || !tStat.isDirectory()) {
+          return { status: 403, error: "Invalid thumbs directory" };
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          return { status: 403, error: "Invalid thumbs directory" };
+        }
+      }
       fs.mkdirSync(thumbsDir, { recursive: true });
-      const tmpPath = `${posterPath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmpPath, buf);
-      fs.renameSync(tmpPath, posterPath);
+      const realSafeDir = resolveRealPathSafe(safeDir);
+      const realThumbsDir = resolveRealPathSafe(thumbsDir);
+      const relThumbs = path.relative(realSafeDir, realThumbsDir);
+      if (!relThumbs || relThumbs.startsWith("..") || path.isAbsolute(relThumbs)) {
+        return { status: 403, error: "Invalid thumbs directory" };
+      }
+      try {
+        const pStat = fs.lstatSync(posterPath);
+        if (pStat.isSymbolicLink() || pStat.isDirectory() || !pStat.isFile()) {
+          return { status: 403, error: "Invalid poster path" };
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          return { status: 403, error: "Invalid poster path" };
+        }
+      }
+      const tmpPath = path.join(
+        thumbsDir,
+        `.poster.jpg.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`
+      );
+      try {
+        fs.writeFileSync(tmpPath, buf, { flag: "wx", mode: 0o600 });
+        fs.renameSync(tmpPath, posterPath);
+      } catch (err) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+      return null;
     });
+    if (writeErr) {
+      sendJson(res, writeErr.status, { error: writeErr.error }, req);
+      return true;
+    }
     sendJson(res, 200, { ok: true, thumbPath: posterPath }, req);
     return true;
   }

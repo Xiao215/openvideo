@@ -978,11 +978,17 @@ function listAvailableProjects() {
         const st = fs.statSync(pfile);
         if (!st.isFile()) continue;
         seenFiles.add(pfile);
-        const posterPath = path.join(pdir, "thumbs", "poster.jpg");
+        const thumbsDir = path.join(pdir, "thumbs");
+        const posterPath = path.join(thumbsDir, "poster.jpg");
         let posterMtimeMs = 0;
         try {
-          const pst = fs.statSync(posterPath);
-          if (pst.isFile() && pst.size > 0) posterMtimeMs = pst.mtimeMs;
+          const tst = fs.lstatSync(thumbsDir);
+          if (!tst.isSymbolicLink() && tst.isDirectory()) {
+            const pst = fs.lstatSync(posterPath);
+            if (!pst.isSymbolicLink() && pst.isFile() && pst.size > 0) {
+              posterMtimeMs = pst.mtimeMs;
+            }
+          }
         } catch {
           posterMtimeMs = 0;
         }
