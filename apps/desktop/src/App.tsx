@@ -111,6 +111,8 @@ import {
   buildAssetContactSheet,
   callMcpToolApi,
   createBlankProject,
+  deleteProject,
+  duplicateProject,
   exportFcpxml,
   getHealth,
   getStudioSettings,
@@ -126,6 +128,7 @@ import {
   readProjectDataAsset,
   readThumbBase64,
   removeProjectAsset,
+  renameProject,
   renderMp4,
   saveProject,
   saveProjectWorkspaceState,
@@ -145,6 +148,7 @@ import {
   ShortcutsModal,
 } from "./components/Modals";
 import { PreviewCanvas, type PinnedTarget, type PreviewCanvasHandle } from "./components/PreviewCanvas";
+import { ProjectGallery } from "./components/ProjectGallery";
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar } from "./components/TopBar";
@@ -176,6 +180,25 @@ function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
 export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
+  const [studioView, setStudioView] = useState<"gallery" | "editor">(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get("view") === "editor" || params.has("project") ? "editor" : "gallery";
+    } catch {
+      return "gallery";
+    }
+  });
+  const studioViewRef = useRef<"gallery" | "editor">(studioView);
+  studioViewRef.current = studioView;
+  const [galleryLoading, setGalleryLoading] = useState(true);
+  const [openingProjectDir, setOpeningProjectDir] = useState<string | null>(null);
+  const [lastActiveProjectDir, setLastActiveProjectDir] = useState<string>(() => {
+    try {
+      return localStorage.getItem("cutgraph.lastProjectDir") || "";
+    } catch {
+      return "";
+    }
+  });
   const projectHistory = useProjectHistory(project?.project_dir);
   const clipAttrs = useClipAttributes();
   const [rippleEnabled, setRippleEnabled] = useState<boolean>(() => {
@@ -724,32 +747,49 @@ export default function App() {
     void getHealth()
       .then(async (h) => {
         if (h.projects) setAvailableProjects(h.projects);
+        setGalleryLoading(false);
         if (h.ffmpegAvailable === false) {
           pushMsg(
             "assistant",
             "**FFmpeg not detected on this machine.** Video indexing and MP4 export require FFmpeg & FFprobe.\n\n- **macOS:** `brew install ffmpeg`\n- **Windows:** `winget install Gyan.FFmpeg`\n- **Linux:** `sudo apt install ffmpeg`\n\nRestart OpenVideo after installing."
           );
         }
-        const lastDir = (() => {
+        const params = (() => {
           try {
-            return localStorage.getItem("cutgraph.lastProjectDir") || "";
+            return new URLSearchParams(window.location.search);
           } catch {
-            return "";
+            return new URLSearchParams();
           }
         })();
-        const listedDirs = new Set((h.projects ?? []).map((p) => p.projectDir));
-        const initialDir =
-          (lastDir && listedDirs.has(lastDir) ? lastDir : null) ??
-          h.defaultProjectDir ??
-          h.projects?.[0]?.projectDir ??
-          null;
-        if (initialDir) {
-          const loaded = normalizeProjectDetachedAudioTracks(await loadProject(initialDir));
-          projectRef.current = loaded;
-          setProject(loaded);
+        const requestedProject = params.get("project");
+        const openEditorDirect = params.get("view") === "editor" || Boolean(requestedProject);
+        if (openEditorDirect) {
+          const lastDir = (() => {
+            try {
+              return localStorage.getItem("cutgraph.lastProjectDir") || "";
+            } catch {
+              return "";
+            }
+          })();
+          const listedDirs = new Set((h.projects ?? []).map((p) => p.projectDir));
+          const initialDir =
+            (requestedProject && listedDirs.has(requestedProject) ? requestedProject : null) ??
+            (lastDir && listedDirs.has(lastDir) ? lastDir : null) ??
+            h.defaultProjectDir ??
+            h.projects?.[0]?.projectDir ??
+            null;
+          if (initialDir) {
+            const loaded = normalizeProjectDetachedAudioTracks(await loadProject(initialDir));
+            projectRef.current = loaded;
+            setProject(loaded);
+            setLastActiveProjectDir(initialDir);
+            setStudioView("editor");
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setGalleryLoading(false);
+      });
   }, [pushMsg]);
 
   const persistProject = useCallback(
@@ -926,6 +966,15 @@ export default function App() {
       if (mod && e.key === "/") {
         e.preventDefault();
         setShowShortcutsModal((v) => !v);
+        return;
+      }
+
+      // When viewing the Projects Gallery, skip editor-specific timeline & playback hotkeys
+      if (studioViewRef.current === "gallery") {
+        if (!mod && !isInput && e.key === "?") {
+          e.preventDefault();
+          setShowShortcutsModal((v) => !v);
+        }
         return;
       }
 
@@ -1308,11 +1357,30 @@ export default function App() {
         fps: eff.studio.defaultFps,
       });
       setProject(proj);
+      setLastActiveProjectDir(proj.project_dir);
+      try {
+        localStorage.setItem("cutgraph.lastProjectDir", proj.project_dir);
+      } catch {
+        // ignore
+      }
+      setStudioView("editor");
       setCurrentTime(0);
       setSelectedClipId(null);
       projectHistory.resetHistory(proj.project_dir);
       setAvailableProjects((prev) => [
-        { name: proj.name, projectDir: proj.project_dir, assetCount: 0 },
+        {
+          name: proj.name,
+          projectDir: proj.project_dir,
+          assetCount: 0,
+          clipCount: 0,
+          durationSec: 0,
+          width: dims.width,
+          height: dims.height,
+          fps: eff.studio.defaultFps,
+          branchCount: 1,
+          updatedAt: Date.now(),
+          thumbPath: null,
+        },
         ...prev.filter((p) => p.projectDir !== proj.project_dir),
       ]);
       setMessages([]);
@@ -1341,7 +1409,15 @@ export default function App() {
         fps: eff.studio.defaultFps,
       });
       setProject(proj);
+      setLastActiveProjectDir(proj.project_dir);
+      try {
+        localStorage.setItem("cutgraph.lastProjectDir", proj.project_dir);
+      } catch {
+        // ignore
+      }
+      setStudioView("editor");
       setCurrentTime(0);
+      refreshAvailableProjects();
       const kept = proj.assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
       const culled = proj.assets.filter((a) => a.kind !== "audio" && a.signals.culled).length;
       pushMsg(
@@ -3876,8 +3952,13 @@ export default function App() {
   const stableCritiqueCut = useStableCallback(() => handleCritiqueCut());
   const stableRefineFromReview = useStableCallback((report: VisualReviewReport, origPrompt?: string) => handleRefineFromReview(report, origPrompt));
 
-  const stableSwitchProject = useStableCallback((dir: string) => {
+  const stableSwitchProject = useStableCallback(async (dir: string) => {
+    if (projectRef.current?.project_dir === dir) {
+      setStudioView("editor");
+      return;
+    }
     abortRef.current?.abort();
+    setOpeningProjectDir(dir);
     setIsPlaying(false);
     setPlaybackRate(1);
     setCurrentTime(0);
@@ -3885,13 +3966,91 @@ export default function App() {
     projectHistory.resetHistory(dir);
     setSelectedClipId(null);
     setVlmCritique(null);
-    void loadProject(dir).then((loaded) => {
+    try {
+      const loaded = await loadProject(dir);
       const normalized = normalizeProjectDetachedAudioTracks(loaded);
       projectRef.current = normalized;
       setProject(normalized);
+      setLastActiveProjectDir(dir);
+      try {
+        localStorage.setItem("cutgraph.lastProjectDir", dir);
+      } catch {
+        // ignore
+      }
       setIsPlaying(false);
       setCurrentTime(0);
+      setStudioView("editor");
+    } catch (err) {
+      flashToast(`Failed to open project: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOpeningProjectDir(null);
+    }
+  });
+  const stableOpenGallery = useStableCallback(() => {
+    setIsPlaying(false);
+    setPlaybackRate(1);
+    setStudioView("gallery");
+    refreshAvailableProjects();
+  });
+  const stableRenameCurrentProject = useStableCallback((nextName: string) => {
+    const cur = projectRef.current;
+    const trimmed = nextName.trim();
+    if (!cur || !trimmed || trimmed === cur.name) return;
+    void persistProject({ ...cur, name: trimmed }, false).then(() => {
+      refreshAvailableProjects();
+      flashToast(`Renamed project to "${trimmed}"`);
     });
+  });
+  const stableRenameProjectByDir = useStableCallback(async (dir: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    try {
+      if (projectRef.current?.project_dir === dir) {
+        await persistProject({ ...projectRef.current, name: trimmed }, false);
+      } else {
+        await renameProject(dir, trimmed);
+      }
+      setAvailableProjects((prev) =>
+        prev.map((p) => (p.projectDir === dir ? { ...p, name: trimmed, updatedAt: Date.now() } : p))
+      );
+      refreshAvailableProjects();
+      flashToast(`Renamed to "${trimmed}"`);
+    } catch (err) {
+      flashToast(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  const stableDuplicateProjectByDir = useStableCallback(async (dir: string) => {
+    try {
+      const copied = await duplicateProject(dir);
+      refreshAvailableProjects();
+      flashToast(`Duplicated "${copied.name}"`);
+    } catch (err) {
+      flashToast(`Duplicate failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  const stableDeleteProjectByDir = useStableCallback(async (dir: string) => {
+    try {
+      await deleteProject(dir);
+      setAvailableProjects((prev) => prev.filter((p) => p.projectDir !== dir));
+      if (projectRef.current?.project_dir === dir) {
+        projectRef.current = null;
+        setProject(null);
+        setSelectedClipId(null);
+        setMessages([]);
+      }
+      if (lastActiveProjectDir === dir) {
+        setLastActiveProjectDir("");
+        try {
+          localStorage.removeItem("cutgraph.lastProjectDir");
+        } catch {
+          // ignore
+        }
+      }
+      refreshAvailableProjects();
+      flashToast("Project deleted");
+    } catch (err) {
+      flashToast(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   });
   const stableCreateBlankProject = useStableCallback(() => void handleCreateBlankProject("Untitled Cut"));
   const stableSwitchBranch = useStableCallback((b: string) => {
@@ -5558,6 +5717,104 @@ export default function App() {
     };
   }, []);
 
+  const sharedModalsEl = (
+    <>
+      {showOpenModal && (
+        <OpenFolderModal
+          onClose={() => setShowOpenModal(false)}
+          onIndex={handleIndexFolder}
+          onCreateBlank={handleCreateBlankProject}
+          busy={busy}
+        />
+      )}
+
+      {settingsModalTab && (
+        <SettingsModal
+          settings={appSettings}
+          projectOverride={projectSettingsOverride}
+          projectName={project?.name}
+          projectDir={project?.project_dir}
+          settingsPath={settingsPath}
+          projectSettingsPath={projectSettingsPath}
+          connectors={connectors}
+          initialTab={settingsModalTab}
+          updateState={updateState}
+          onCheckForUpdates={handleCheckForUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onRestartToUpdate={handleRestartToUpdate}
+          onOpenReleasePage={handleOpenReleasePage}
+          onSave={handleSaveSettings}
+          onOpenConnectors={stableOpenConnectors}
+          onClose={() => setSettingsModalTab(null)}
+        />
+      )}
+
+      {showUpdateModal && updateState.update && (
+        <UpdateModal
+          updateState={updateState}
+          hasActiveProject={Boolean(project)}
+          onDownload={handleDownloadUpdate}
+          onRestartToUpdate={handleRestartToUpdate}
+          onOpenReleasePage={handleOpenReleasePage}
+          onDismiss={handleDismissUpdate}
+          onClose={() => setShowUpdateModal(false)}
+        />
+      )}
+
+      {showShortcutsModal && (
+        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
+      )}
+
+      {connectorsModalTab && (
+        <ConnectorsModal
+          connectors={connectors}
+          initialTab={connectorsModalTab}
+          projectDir={project?.project_dir ?? null}
+          onConnectorsChange={setConnectors}
+          onImportedProject={(nextProj, summary) => {
+            setProject(nextProj);
+            setStudioView("editor");
+            refreshAvailableProjects();
+            pushMsg("assistant", summary);
+          }}
+          onClose={() => setConnectorsModalTab(null)}
+        />
+      )}
+    </>
+  );
+
+  if (studioView === "gallery") {
+    return (
+      <>
+        <ProjectGallery
+          projects={availableProjects}
+          activeProjectDir={project?.project_dir ?? (lastActiveProjectDir || null)}
+          loading={galleryLoading}
+          openingProjectDir={openingProjectDir}
+          aiConnected={aiConnected}
+          aiModel={activeModelInfo.name || aiConfig.model}
+          updateState={updateState}
+          onOpenProject={stableSwitchProject}
+          onCreateBlankProject={stableCreateBlankProject}
+          onOpenFolder={stableOpenFolder}
+          onRenameProject={stableRenameProjectByDir}
+          onDuplicateProject={stableDuplicateProjectByDir}
+          onDeleteProject={stableDeleteProjectByDir}
+          onOpenAiSettings={stableOpenAiSettings}
+          onOpenSettings={stableOpenStudioSettings}
+          onOpenShortcuts={stableOpenShortcuts}
+          onClickUpdate={stableOpenUpdateModal}
+        />
+        {sharedModalsEl}
+        {shortcutToast && (
+          <div className="shortcut-toast" role="status" data-testid="shortcut-toast">
+            {shortcutToast}
+          </div>
+        )}
+      </>
+    );
+  }
+
   return (
     <div
       className={`studio-shell layout-${layoutMode}`}
@@ -5569,21 +5826,8 @@ export default function App() {
     >
       <TopBar
         project={project}
-        availableProjects={availableProjects}
-        onRefreshProjects={refreshAvailableProjects}
-        onSwitchProject={stableSwitchProject}
-        onOpenFolder={stableOpenFolder}
-        onCreateBlankProject={stableCreateBlankProject}
-        onRenameProject={() => {
-          const cur = projectRef.current;
-          if (!cur) return;
-          const nextName = window.prompt("Rename project:", cur.name)?.trim();
-          if (!nextName || nextName === cur.name) return;
-          void persistProject({ ...cur, name: nextName }, false).then(() => {
-            refreshAvailableProjects();
-            flashToast(`Renamed project to "${nextName}"`);
-          });
-        }}
+        onOpenGallery={stableOpenGallery}
+        onRenameProject={stableRenameCurrentProject}
         onSwitchBranch={stableSwitchBranch}
         onCreateVerticalBranch={stableCreateVerticalBranch}
         onOpenAiSettings={stableOpenAiSettings}
@@ -5742,65 +5986,7 @@ export default function App() {
         </>
       )}
 
-      {showOpenModal && (
-        <OpenFolderModal
-          onClose={() => setShowOpenModal(false)}
-          onIndex={handleIndexFolder}
-          onCreateBlank={handleCreateBlankProject}
-          busy={busy}
-        />
-      )}
-
-      {settingsModalTab && (
-        <SettingsModal
-          settings={appSettings}
-          projectOverride={projectSettingsOverride}
-          projectName={project?.name}
-          projectDir={project?.project_dir}
-          settingsPath={settingsPath}
-          projectSettingsPath={projectSettingsPath}
-          connectors={connectors}
-          initialTab={settingsModalTab}
-          updateState={updateState}
-          onCheckForUpdates={handleCheckForUpdates}
-          onDownloadUpdate={handleDownloadUpdate}
-          onRestartToUpdate={handleRestartToUpdate}
-          onOpenReleasePage={handleOpenReleasePage}
-          onSave={handleSaveSettings}
-          onOpenConnectors={stableOpenConnectors}
-          onClose={() => setSettingsModalTab(null)}
-        />
-      )}
-
-      {showUpdateModal && updateState.update && (
-        <UpdateModal
-          updateState={updateState}
-          hasActiveProject={Boolean(project)}
-          onDownload={handleDownloadUpdate}
-          onRestartToUpdate={handleRestartToUpdate}
-          onOpenReleasePage={handleOpenReleasePage}
-          onDismiss={handleDismissUpdate}
-          onClose={() => setShowUpdateModal(false)}
-        />
-      )}
-
-      {showShortcutsModal && (
-        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
-      )}
-
-      {connectorsModalTab && (
-        <ConnectorsModal
-          connectors={connectors}
-          initialTab={connectorsModalTab}
-          projectDir={project?.project_dir ?? null}
-          onConnectorsChange={setConnectors}
-          onImportedProject={(nextProj, summary) => {
-            setProject(nextProj);
-            pushMsg("assistant", summary);
-          }}
-          onClose={() => setConnectorsModalTab(null)}
-        />
-      )}
+      {sharedModalsEl}
 
       {showExportModal && project && (
         <ExportModal

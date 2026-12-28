@@ -66,6 +66,14 @@ export interface ProjectSummary {
   name: string;
   projectDir: string;
   assetCount: number;
+  clipCount?: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  branchCount?: number;
+  updatedAt?: number;
+  thumbPath?: string | null;
 }
 
 export async function getHealth(): Promise<{
@@ -139,6 +147,42 @@ export async function saveProject(project: Project): Promise<void> {
     return;
   }
   await postJson("/api/project/save", { project });
+}
+
+export async function renameProject(
+  projectDir: string,
+  name: string
+): Promise<Project> {
+  if (isTauri()) {
+    return invoke<Project>("rename_project", { projectDir, name });
+  }
+  const res = await postJson<{ ok: boolean; project: Project }>("/api/project/rename", {
+    projectDir,
+    name,
+  });
+  return res.project;
+}
+
+export async function duplicateProject(
+  projectDir: string,
+  name?: string
+): Promise<Project> {
+  if (isTauri()) {
+    return invoke<Project>("duplicate_project", { projectDir, name: name ?? null });
+  }
+  const res = await postJson<{ ok: boolean; project: Project }>("/api/project/duplicate", {
+    projectDir,
+    name,
+  });
+  return res.project;
+}
+
+export async function deleteProject(projectDir: string): Promise<void> {
+  if (isTauri()) {
+    await invoke("delete_project", { projectDir });
+    return;
+  }
+  await postJson("/api/project/delete", { projectDir });
 }
 
 export async function addAudioUrl(

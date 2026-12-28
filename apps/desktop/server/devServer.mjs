@@ -568,10 +568,61 @@ function listAvailableProjects() {
           continue;
         }
         const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+        const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
+        const activeBranch = parsed.active_branch || "main";
+        const tl = parsed.branches?.[activeBranch] || Object.values(parsed.branches || {})[0] || null;
+        const vClips = Array.isArray(tl?.video_clips) ? tl.video_clips : [];
+        const aClips = Array.isArray(tl?.audio_clips) ? tl.audio_clips : [];
+        const v1Sorted = vClips
+          .filter((c) => (c?.track ?? 1) === 1)
+          .sort((a, b) => (a?.timeline_start ?? 0) - (b?.timeline_start ?? 0));
+        let durationSec = 0;
+        for (const c of vClips) {
+          const end = Number(c?.timeline_start || 0) + Number(c?.duration || 0);
+          if (end > durationSec) durationSec = end;
+        }
+        if (durationSec <= 0) {
+          for (const a of aClips) {
+            const end = Number(a?.timeline_start || 0) + Number(a?.duration || 0);
+            if (end > durationSec) durationSec = end;
+          }
+        }
+        const assetMap = new Map(assets.map((a) => [a?.id, a]));
+        const resolveValidThumb = (candidate) => {
+          if (!candidate || typeof candidate !== "string") return null;
+          return fs.existsSync(candidate) ? candidate : null;
+        };
+        let thumbPath = null;
+        for (const c of v1Sorted) {
+          const a = assetMap.get(c?.asset_id);
+          const hit = resolveValidThumb(a?.thumb_path) || resolveValidThumb(a?.keyframes?.[0]?.thumb_path);
+          if (hit) {
+            thumbPath = hit;
+            break;
+          }
+        }
+        if (!thumbPath) {
+          for (const a of assets) {
+            if (a?.kind === "audio") continue;
+            const hit = resolveValidThumb(a?.thumb_path) || resolveValidThumb(a?.keyframes?.[0]?.thumb_path);
+            if (hit) {
+              thumbPath = hit;
+              break;
+            }
+          }
+        }
         const summary = {
           name: parsed.name || entry.replace(/\.vproj$/, ""),
           projectDir: pdir,
-          assetCount: Array.isArray(parsed.assets) ? parsed.assets.length : 0,
+          assetCount: assets.length,
+          clipCount: vClips.length,
+          durationSec: Math.round(durationSec * 10) / 10,
+          width: Number(tl?.width) || 1920,
+          height: Number(tl?.height) || 1080,
+          fps: Number(tl?.fps) || 30,
+          branchCount: parsed.branches && typeof parsed.branches === "object" ? Object.keys(parsed.branches).length : 1,
+          updatedAt: Math.round(st.mtimeMs),
+          thumbPath,
         };
         projectMetaCache.set(pfile, { mtimeMs: st.mtimeMs, size: st.size, summary });
         found.push(summary);
@@ -583,6 +634,7 @@ function listAvailableProjects() {
   for (const key of projectMetaCache.keys()) {
     if (!seenFiles.has(key)) projectMetaCache.delete(key);
   }
+  found.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return found;
 }
 

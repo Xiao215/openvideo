@@ -1,27 +1,23 @@
-import { memo } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ArrowUpCircle,
+  ChevronLeft,
   Download,
-  FolderOpen,
   HelpCircle,
   Loader2,
+  Pencil,
   RotateCw,
   Settings,
 } from "lucide-react";
 import type { Project } from "@video-editor/shared";
-import type { ProjectSummary } from "../api/studioApi";
 import type { AppUpdateState } from "../utils/appUpdater";
 import { OpenVideoLogo } from "./OpenVideoLogo";
 import { StudioSelect } from "./StudioSelect";
 
 interface TopBarProps {
   project: Project | null;
-  availableProjects: ProjectSummary[];
-  onRefreshProjects?: () => void;
-  onSwitchProject: (projectDir: string) => void;
-  onOpenFolder: () => void;
-  onCreateBlankProject: () => void;
-  onRenameProject?: () => void;
+  onOpenGallery: () => void;
+  onRenameProject?: (nextName: string) => void;
   onSwitchBranch: (name: string) => void;
   onCreateVerticalBranch: () => void;
   onOpenAiSettings: () => void;
@@ -36,11 +32,7 @@ interface TopBarProps {
 
 export const TopBar = memo(function TopBar({
   project,
-  availableProjects,
-  onRefreshProjects,
-  onSwitchProject,
-  onOpenFolder,
-  onCreateBlankProject,
+  onOpenGallery,
   onRenameProject,
   onSwitchBranch,
   onCreateVerticalBranch,
@@ -55,6 +47,29 @@ export const TopBar = memo(function TopBar({
 }: TopBarProps) {
   const branches = project ? Object.keys(project.branches) : [];
   const activeTl = project?.branches[project.active_branch];
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [project?.project_dir]);
+
+  useEffect(() => {
+    if (editingTitle) {
+      requestAnimationFrame(() => {
+        titleInputRef.current?.focus();
+        titleInputRef.current?.select();
+      });
+    }
+  }, [editingTitle]);
+
+  const commitTitle = () => {
+    const next = titleDraft.trim();
+    setEditingTitle(false);
+    if (!project || !next || next === project.name) return;
+    onRenameProject?.(next);
+  };
 
   const showUpdatePill =
     !!updateState?.update &&
@@ -67,52 +82,66 @@ export const TopBar = memo(function TopBar({
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand">
+        <button
+          type="button"
+          className="brand topbar-brand-btn"
+          onClick={onOpenGallery}
+          title="Back to Projects Library"
+          aria-label="OpenVideo — Back to Projects Library"
+        >
           <span className="brand-mark" aria-hidden="true">
             <OpenVideoLogo size={19} />
           </span>
           <span>OpenVideo</span>
-        </div>
+        </button>
 
-        {availableProjects.length > 0 ? (
-          <StudioSelect
-            ariaLabel="Switch project"
-            value={project?.project_dir ?? availableProjects[0]!.projectDir}
-            options={availableProjects.map((p) => ({
-              value: p.projectDir,
-              label: p.name,
-              meta: `${p.assetCount}`,
-            }))}
-            onChange={onSwitchProject}
-            onOpen={onRefreshProjects}
-            footerActions={[
-              {
-                label: "+ New Project",
-                onClick: onCreateBlankProject,
-                testId: "topbar-new-project-btn",
-              },
-              ...(project && onRenameProject
-                ? [
-                    {
-                      label: "Rename Current Project…",
-                      onClick: onRenameProject,
-                      testId: "topbar-rename-project-btn",
-                    },
-                  ]
-                : []),
-              {
-                label: "+ Open Local Folder...",
-                onClick: onOpenFolder,
-              },
-            ]}
-            minMenuWidth={220}
-          />
-        ) : (
-          <button className="btn btn-sm" onClick={onOpenFolder} data-testid="open-folder-btn">
-            <FolderOpen size={13} />
-            {project ? project.name : "Open Media Folder"}
-          </button>
-        )}
+        <button
+          type="button"
+          className="topbar-projects-btn"
+          onClick={onOpenGallery}
+          title="Back to Projects Library"
+          data-testid="topbar-projects-btn"
+        >
+          <ChevronLeft size={14} strokeWidth={2.2} />
+          <span>Projects</span>
+        </button>
+
+        {project &&
+          (editingTitle ? (
+            <input
+              ref={titleInputRef}
+              type="text"
+              className="topbar-project-title-input"
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={commitTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitTitle();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditingTitle(false);
+                }
+              }}
+              aria-label="Project title"
+              data-testid="topbar-project-title-input"
+            />
+          ) : (
+            <button
+              type="button"
+              className="topbar-project-title-btn"
+              onClick={() => {
+                setTitleDraft(project.name);
+                setEditingTitle(true);
+              }}
+              title={`${project.name} — click to rename`}
+              data-testid="topbar-project-title"
+            >
+              <span className="topbar-project-title-text">{project.name}</span>
+              <Pencil size={11} className="topbar-project-title-edit-icon" />
+            </button>
+          ))}
 
         {project && (
           <StudioSelect

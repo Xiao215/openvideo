@@ -171,7 +171,27 @@ async function run() {
       });
 
       await page.goto(STUDIO_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.waitForSelector('[data-testid="project-gallery"]', { timeout: 15_000 });
+      await page.waitForSelector('[data-testid="gallery-new-project-tile"]', { timeout: 5_000 });
+
+      const galleryCards = page.locator('[data-testid="project-gallery-card"]');
+      const cardCount = await galleryCards.count();
+      if (cardCount > 0) {
+        // Prefer the first project card that already has clips so multi-clip E2E checks run too
+        const cardWithClips = galleryCards.filter({ hasText: "clips" }).first();
+        if (await cardWithClips.count()) {
+          await cardWithClips.click();
+        } else {
+          await galleryCards.first().click();
+        }
+      } else {
+        // Clean CI runner with zero existing projects: create a blank project straight from the Gallery
+        await page.locator('[data-testid="gallery-new-project-tile"]').click();
+      }
       await page.waitForSelector('[data-testid="transport-vu-meter"]', { timeout: 15_000 });
+      await page.locator('[data-testid="topbar-projects-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="topbar-project-title"]').waitFor({ state: "visible", timeout: 5_000 });
+      console.log(`✓ Projects Gallery start screen loaded (${cardCount} existing project${cardCount === 1 ? "" : "s"}) and navigated cleanly into Editor`);
 
       // Check live dBFS audio meter readout, Cover Frame PNG, Export button label, & non-overlapping transport bar
       const dbText = await page.locator('[data-testid="transport-vu-db"]').textContent();
@@ -190,14 +210,9 @@ async function run() {
       console.log(`✓ Studio loaded cleanly with non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
       // Check Export modal: -14 LUFS mastering switch + Export .srt button
-      // On a clean CI runner with no pre-existing projects, create a blank project + title overlay so Export is enabled
+      // On a clean CI runner with an empty project, press T to add a title overlay so Export is enabled
       const exportBtn = page.locator('[data-testid="export-mp4-btn"]');
       if (await exportBtn.isDisabled()) {
-        const newProjBtn = page.locator('[data-testid="topbar-new-project-btn"]');
-        if (await newProjBtn.isVisible()) {
-          await newProjBtn.click();
-          await page.waitForTimeout(400);
-        }
         await page.keyboard.press("t");
         await page.waitForFunction(
           () => {
@@ -297,6 +312,11 @@ async function run() {
       if (a2Count > 0) {
         console.log(`✓ A2 soundtrack badge containment verified (${a2Count} clip${a2Count === 1 ? "" : "s"})`);
       }
+
+      // Verify '< Projects' back button returns smoothly to the Projects Gallery
+      await page.locator('[data-testid="topbar-projects-btn"]').click();
+      await page.locator('[data-testid="project-gallery"]').waitFor({ state: "visible", timeout: 5_000 });
+      console.log("✓ TopBar '< Projects' navigation back to Projects Gallery verified");
 
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
       assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")} | HTTP>=400: ${failedRequests.join("; ")}`);

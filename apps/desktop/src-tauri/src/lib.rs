@@ -27,6 +27,14 @@ struct ProjectSummary {
     name: String,
     project_dir: String,
     asset_count: usize,
+    clip_count: usize,
+    duration_sec: f64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    branch_count: usize,
+    updated_at: u64,
+    thumb_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,15 +234,208 @@ fn list_projects_in(root: &Path) -> Vec<ProjectSummary> {
             continue;
         }
         if let Ok(proj) = load_project(&pdir) {
+            let pfile = pdir.join("project.json");
+            let updated_at = fs::metadata(&pfile)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let tl = proj
+                .branches
+                .get(&proj.active_branch)
+                .or_else(|| proj.branches.values().next());
+            let mut duration_sec: f64 = 0.0;
+            let mut clip_count: usize = 0;
+            let mut width: u32 = 1920;
+            let mut height: u32 = 1080;
+            let mut fps: u32 = 30;
+            let mut thumb_path: Option<String> = None;
+
+            if let Some(tl) = tl {
+                clip_count = tl.video_clips.len();
+                width = tl.width;
+                height = tl.height;
+                fps = tl.fps;
+                for c in &tl.video_clips {
+                    let end = c.timeline_start + c.duration;
+                    if end > duration_sec {
+                        duration_sec = end;
+                    }
+                }
+                if duration_sec <= 0.0 {
+                    for a in &tl.audio_clips {
+                        let end = a.timeline_start + a.duration;
+                        if end > duration_sec {
+                            duration_sec = end;
+                        }
+                    }
+                }
+                let mut v1_clips: Vec<_> = tl.video_clips.iter().filter(|c| c.track == 1).collect();
+                v1_clips.sort_by(|a, b| {
+                    a.timeline_start
+                        .partial_cmp(&b.timeline_start)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for c in v1_clips {
+                    if let Some(asset) = proj.assets.iter().find(|a| a.id == c.asset_id) {
+                        if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
+                            thumb_path = Some(asset.thumb_path.clone());
+                            break;
+                        }
+                        if let Some(kf) = asset
+                            .keyframes
+                            .iter()
+                            .find(|k| !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists())
+                        {
+                            thumb_path = Some(kf.thumb_path.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if thumb_path.is_none() {
+                for asset in &proj.assets {
+                    if matches!(asset.kind, MediaKind::Audio) {
+                        continue;
+                    }
+                    if !asset.thumb_path.is_empty() && Path::new(&asset.thumb_path).exists() {
+                        thumb_path = Some(asset.thumb_path.clone());
+                        break;
+                    }
+                    if let Some(kf) = asset
+                        .keyframes
+                        .iter()
+                        .find(|k| !k.thumb_path.is_empty() && Path::new(&k.thumb_path).exists())
+                    {
+                        thumb_path = Some(kf.thumb_path.clone());
+                        break;
+                    }
+                }
+            }
+
             found.push(ProjectSummary {
                 name: proj.name,
                 project_dir: pdir.to_string_lossy().to_string(),
                 asset_count: proj.assets.len(),
+                clip_count,
+                duration_sec: (duration_sec * 10.0).round() / 10.0,
+                width,
+                height,
+                fps,
+                branch_count: proj.branches.len().max(1),
+                updated_at,
+                thumb_path,
             });
         }
     }
-    found.sort_by_key(|a| a.name.to_lowercase());
+    found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     found
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), &dst_path)
+                .map_err(|e| format!("Failed copying {}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_project(project_dir: String, name: String) -> Result<Project, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    let pdir = PathBuf::from(&project_dir);
+    let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
+    proj.name = trimmed.to_string();
+    save_project(&proj).map_err(|e| e.to_string())?;
+    Ok(proj)
+}
+
+#[tauri::command]
+fn duplicate_project(
+    app: tauri::AppHandle,
+    project_dir: String,
+    name: Option<String>,
+) -> Result<Project, String> {
+    let src_dir = PathBuf::from(&project_dir);
+    let mut proj = load_project(&src_dir).map_err(|e| e.to_string())?;
+    let copy_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} Copy", proj.name));
+    let slug: String = copy_name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let safe_slug = if slug.is_empty() { "project_copy".to_string() } else { slug };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let root = projects_root_dir(&app);
+    let dst_dir = root.join(format!("{safe_slug}_{ts}.vproj"));
+    copy_dir_recursive(&src_dir, &dst_dir)?;
+
+    let src_prefix = src_dir.to_string_lossy().to_string();
+    let dst_prefix = dst_dir.to_string_lossy().to_string();
+    let rewrite = |val: &str| -> String {
+        if val == src_prefix || val.starts_with(&format!("{src_prefix}/")) || val.starts_with(&format!("{src_prefix}\\")) {
+            format!("{dst_prefix}{}", &val[src_prefix.len()..])
+        } else {
+            val.to_string()
+        }
+    };
+    proj.name = copy_name;
+    proj.project_dir = dst_prefix.clone();
+    proj.root_dir = rewrite(&proj.root_dir);
+    for asset in &mut proj.assets {
+        asset.path = rewrite(&asset.path);
+        if !asset.proxy_path.is_empty() {
+            asset.proxy_path = rewrite(&asset.proxy_path);
+        }
+        if !asset.thumb_path.is_empty() {
+            asset.thumb_path = rewrite(&asset.thumb_path);
+        }
+        for kf in &mut asset.keyframes {
+            if !kf.thumb_path.is_empty() {
+                kf.thumb_path = rewrite(&kf.thumb_path);
+            }
+        }
+    }
+    save_project(&proj).map_err(|e| e.to_string())?;
+    Ok(proj)
+}
+
+#[tauri::command]
+fn delete_project(app: tauri::AppHandle, project_dir: String) -> Result<(), String> {
+    let target = fs::canonicalize(&project_dir)
+        .map_err(|e| format!("Invalid project directory: {e}"))?;
+    let root = fs::canonicalize(projects_root_dir(&app))
+        .map_err(|e| format!("Invalid projects root: {e}"))?;
+    let is_vproj = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".vproj"))
+        .unwrap_or(false);
+    if target.parent() != Some(root.as_path()) || !is_vproj || !target.join("project.json").is_file() {
+        return Err("Only managed .vproj projects can be deleted".to_string());
+    }
+    fs::remove_dir_all(&target).map_err(|e| format!("Failed to delete project: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1749,6 +1950,9 @@ pub fn run() {
             index_folder,
             open_project,
             write_project,
+            rename_project,
+            duplicate_project,
+            delete_project,
             read_file_base64,
             build_asset_contact_sheet,
             read_project_data_asset,

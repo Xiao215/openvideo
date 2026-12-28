@@ -95,6 +95,103 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
     return true;
   }
 
+  if (req.method === "POST" && pathname === "/api/project/rename") {
+    const body = await readJsonBody(req);
+    const rawDir = String(body.projectDir || "").trim();
+    const nextName = String(body.name || "").trim();
+    if (!rawDir || !nextName) {
+      sendJson(res, 400, { error: "Missing projectDir or name" }, req);
+      return true;
+    }
+    if (!isAllowedProjectDir(rawDir, true)) {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
+    const safeDir = resolveRealPathSafe(rawDir);
+    const pfile = path.join(safeDir, "project.json");
+    if (!fs.existsSync(pfile)) {
+      sendJson(res, 404, { error: "project.json not found" }, req);
+      return true;
+    }
+    const parsed = JSON.parse(fs.readFileSync(pfile, "utf8"));
+    parsed.name = nextName;
+    fs.writeFileSync(pfile, safeJsonStringify(parsed, 2));
+    sendJson(res, 200, { ok: true, project: parsed }, req);
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/project/duplicate") {
+    const body = await readJsonBody(req);
+    const rawDir = String(body.projectDir || "").trim();
+    if (!rawDir || !isAllowedProjectDir(rawDir, true)) {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
+    const srcDir = resolveRealPathSafe(rawDir);
+    const srcFile = path.join(srcDir, "project.json");
+    if (!fs.existsSync(srcFile)) {
+      sendJson(res, 404, { error: "project.json not found" }, req);
+      return true;
+    }
+    const parsed = JSON.parse(fs.readFileSync(srcFile, "utf8"));
+    const copyName = String(body.name || `${parsed.name || "Project"} Copy`).trim() || "Project Copy";
+    const slug =
+      copyName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "project_copy";
+    const dstDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${Date.now()}.vproj`);
+    fs.cpSync(srcDir, dstDir, { recursive: true });
+    const rewritePath = (val) =>
+      typeof val === "string" && (val === srcDir || val.startsWith(srcDir + path.sep))
+        ? dstDir + val.slice(srcDir.length)
+        : val;
+    const nextProj = {
+      ...parsed,
+      id: `proj_${Date.now()}`,
+      name: copyName,
+      project_dir: dstDir,
+      root_dir: rewritePath(parsed.root_dir),
+      assets: Array.isArray(parsed.assets)
+        ? parsed.assets.map((a) => ({
+            ...a,
+            path: rewritePath(a.path),
+            proxy_path: rewritePath(a.proxy_path),
+            thumb_path: rewritePath(a.thumb_path),
+            keyframes: Array.isArray(a.keyframes)
+              ? a.keyframes.map((kf) => ({ ...kf, thumb_path: rewritePath(kf.thumb_path) }))
+              : a.keyframes,
+          }))
+        : [],
+    };
+    fs.writeFileSync(path.join(dstDir, "project.json"), safeJsonStringify(nextProj, 2));
+    sendJson(res, 200, { ok: true, project: nextProj }, req);
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/project/delete") {
+    const body = await readJsonBody(req);
+    const rawDir = String(body.projectDir || "").trim();
+    if (!rawDir || !isAllowedProjectDir(rawDir, true)) {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
+    const safeDir = resolveRealPathSafe(rawDir);
+    const managedRoot = resolveRealPathSafe(path.join(REPO_ROOT, "eval", "output"));
+    // Strictly allow deleting managed *.vproj directories directly inside eval/output
+    if (
+      path.dirname(safeDir) !== managedRoot ||
+      !path.basename(safeDir).endsWith(".vproj") ||
+      !fs.existsSync(path.join(safeDir, "project.json"))
+    ) {
+      sendJson(res, 403, { error: "Only managed .vproj projects can be deleted" }, req);
+      return true;
+    }
+    fs.rmSync(safeDir, { recursive: true, force: true });
+    sendJson(res, 200, { ok: true }, req);
+    return true;
+  }
+
   if (req.method === "GET" && pathname === "/api/project/state") {
     const projectDir = String(url.searchParams.get("projectDir") || "").trim();
     if (!projectDir) {
