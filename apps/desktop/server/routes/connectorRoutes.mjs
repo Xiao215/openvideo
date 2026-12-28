@@ -178,10 +178,14 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       if (!c || typeof c !== "object") return c;
       const prev = existingById.get(c.id);
       const { hasAuthToken: _ha, hasRefreshToken: _hr, ...clean } = c;
+      const sameMcpUrl =
+        String(clean.mcpUrl || "").trim() === String(prev?.mcpUrl || "").trim();
       return {
         ...clean,
-        authToken: String(clean.authToken || "").trim() || prev?.authToken || "",
-        refreshToken: String(clean.refreshToken || "").trim() || prev?.refreshToken || "",
+        authToken:
+          String(clean.authToken || "").trim() || (sameMcpUrl ? prev?.authToken || "" : ""),
+        refreshToken:
+          String(clean.refreshToken || "").trim() || (sameMcpUrl ? prev?.refreshToken || "" : ""),
       };
     });
     const saved = saveConnectorConfigs(merged);
@@ -228,30 +232,12 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
     }
     const projectDir = rawProjectDir ? resolveRealPathSafe(rawProjectDir) : "";
 
-    const savedConns = loadConnectorConfigs();
-    const savedConn = savedConns.find((c) => c.kind === (isGmail ? "gmail" : "gdrive"));
-    if (!authToken && savedConn?.authToken) {
-      authToken = savedConn.authToken;
-      if (
-        savedConn.refreshToken &&
-        savedConn.expiresAt &&
-        Date.now() > Number(savedConn.expiresAt) - 60_000
-      ) {
-        const refreshed = await refreshGoogleAccessToken(savedConn.refreshToken);
-        authToken = refreshed.accessToken;
-        saveConnectorConfigs(
-          savedConns.map((c) =>
-            c.id === savedConn.id
-              ? { ...c, authToken: refreshed.accessToken, expiresAt: refreshed.expiresAt }
-              : c
-          )
-        );
-      }
-    }
-
     let imported;
     if (mcpUrl) {
-      const listed = await testMcpServer(mcpUrl, authToken);
+      // Never hydrate Google OAuth tokens (whose saved mcpUrl is empty) onto arbitrary MCP servers;
+      // only resolve a token explicitly provided or saved for this exact mcpUrl.
+      const mcpToken = resolveSavedMcpToken(mcpUrl, authToken, loadConnectorConfigs);
+      const listed = await testMcpServer(mcpUrl, mcpToken);
       const preferred = listed.tools.find((t) =>
         isGmail
           ? /search|list|message|email|gmail/i.test(t.name)
@@ -260,16 +246,38 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       if (!preferred) {
         throw new Error(`No matching search/read tool found on MCP server (${listed.tools.length} tools).`);
       }
-      const callRes = await callMcpTool(mcpUrl, preferred.name, { query, q: query }, authToken);
+      const callRes = await callMcpTool(mcpUrl, preferred.name, { query, q: query }, mcpToken);
       imported = {
         filename: `${isGmail ? "gmail" : "gdrive"}_mcp_${Date.now()}.md`,
         content: callRes.text,
         matchCount: 1,
       };
-    } else if (isGmail) {
-      imported = await queryGmailDirect(query, authToken);
     } else {
-      imported = await queryGoogleDriveDirect(query, authToken);
+      const savedConns = loadConnectorConfigs();
+      const savedConn = savedConns.find((c) => c.kind === (isGmail ? "gmail" : "gdrive"));
+      if (!authToken && savedConn?.authToken) {
+        authToken = savedConn.authToken;
+        if (
+          savedConn.refreshToken &&
+          savedConn.expiresAt &&
+          Date.now() > Number(savedConn.expiresAt) - 60_000
+        ) {
+          const refreshed = await refreshGoogleAccessToken(savedConn.refreshToken);
+          authToken = refreshed.accessToken;
+          saveConnectorConfigs(
+            savedConns.map((c) =>
+              c.id === savedConn.id
+                ? { ...c, authToken: refreshed.accessToken, expiresAt: refreshed.expiresAt }
+                : c
+            )
+          );
+        }
+      }
+      if (isGmail) {
+        imported = await queryGmailDirect(query, authToken);
+      } else {
+        imported = await queryGoogleDriveDirect(query, authToken);
+      }
     }
 
     if (projectDir && fs.existsSync(path.join(projectDir, "project.json"))) {
@@ -334,7 +342,7 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       sendJson(res, 200, { ok: true, asset, project, content: imported.content }, req);
       return true;
     }
-    sendJson(res, 200, { ok: true, ...imported });
+    sendJson(res, 200, { ok: true, ...imported }, req);
     return true;
   }
 

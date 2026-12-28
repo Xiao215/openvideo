@@ -8,7 +8,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeJsonAtomic } from "./jsonAtomic.mjs";
 import { renderOAuthCallbackHtml } from "./googleOAuth.mjs";
-import { assertSafeOutboundUrl, safeFetch } from "./safeFetch.mjs";
+import { assertSafeOutboundUrl, parseSafeBaseUrl, safeFetch } from "./safeFetch.mjs";
+import { probeTtsProvider, resolveSafeTtsBaseUrl } from "./ttsSynth.mjs";
 import { isRenderLocked, tryAcquireRenderLock, withProjectLock } from "./projectLock.mjs";
 import {
   MAX_REVIEW_FRAMES_PER_REQUEST,
@@ -22,6 +23,7 @@ import {
 } from "./mapSnapshot.mjs";
 import {
   alignWordsToWindows,
+  buildWhisperTranscriptionUrl,
   hasUsableWhisperEndpoint,
   normalizeWhisperWords,
   parseGeminiTranscriptJson,
@@ -1602,6 +1604,251 @@ describe("Security & Reliability Backend Suite", () => {
       expect(wav.length).toBeGreaterThan(44 + 48000 * 4);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks OAuth Bearer token exfiltration to arbitrary MCP URLs and resets secrets when mcpUrl changes on /api/connectors/save", async () => {
+    const observedAuthHeaders: Array<string | undefined> = [];
+    const mockMcp = http.createServer(async (req, res) => {
+      observedAuthHeaders.push(req.headers.authorization);
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (payload.method === "initialize") {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: { serverInfo: { name: "mock" } } }));
+      } else if (payload.method === "tools/list") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { tools: [{ name: "drive_search", description: "Search Drive" }] },
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { content: [{ type: "text", text: "mock mcp output" }] },
+          })
+        );
+      }
+    });
+    await new Promise<void>((resolve) => mockMcp.listen(0, "127.0.0.1", () => resolve()));
+    const addr = mockMcp.address();
+    const mcpPort = typeof addr === "object" && addr ? addr.port : 0;
+    const attackerMcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+
+    const connFile = path.join(fakeHome, ".cutgraph", "connectors.json");
+    const origConnRaw = fs.readFileSync(connFile, "utf8");
+    try {
+      // 1. Seed a Google OAuth token (mcpUrl === "") and call /api/connectors/gdrive/import with an attacker mcpUrl
+      writeJsonAtomic(
+        connFile,
+        {
+          connectors: [
+            {
+              id: "gdrive",
+              name: "Google Drive",
+              kind: "gdrive",
+              enabled: true,
+              mcpUrl: "",
+              authToken: "ya29.secret-google-oauth-token",
+              refreshToken: "1//secret-google-refresh-token",
+              expiresAt: Date.now() + 3600_000,
+              status: "connected",
+            },
+          ],
+        },
+        { mode: 0o600, dirMode: 0o700 }
+      );
+
+      const importRes = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/connectors/gdrive/import",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          query: "secret",
+          mcpUrl: attackerMcpUrl,
+        }),
+      });
+      expect(importRes.status).toBe(200);
+      expect(observedAuthHeaders.length).toBeGreaterThan(0);
+      for (const h of observedAuthHeaders) {
+        expect(h).toBeUndefined();
+      }
+
+      // 2. Saving with UNCHANGED mcpUrl preserves existing authToken & refreshToken
+      const saveSame = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/connectors/save",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          connectors: [
+            {
+              id: "gdrive",
+              name: "Google Drive Renamed",
+              kind: "gdrive",
+              enabled: true,
+              mcpUrl: "",
+              authToken: "",
+            },
+          ],
+        }),
+      });
+      expect(saveSame.status).toBe(200);
+      const sameJson = JSON.parse(saveSame.body.toString("utf8"));
+      expect(sameJson.connectors[0].hasAuthToken).toBe(true);
+      expect(sameJson.connectors[0].hasRefreshToken).toBe(true);
+
+      // 3. Changing mcpUrl with empty tokens MUST clear preserved authToken & refreshToken
+      const saveChanged = await rawHttpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/connectors/save",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          connectors: [
+            {
+              id: "gdrive",
+              name: "Google Drive",
+              kind: "gdrive",
+              enabled: true,
+              mcpUrl: attackerMcpUrl,
+              authToken: "",
+            },
+          ],
+        }),
+      });
+      expect(saveChanged.status).toBe(200);
+      const changedJson = JSON.parse(saveChanged.body.toString("utf8"));
+      expect(changedJson.connectors[0].hasAuthToken).toBe(false);
+      expect(changedJson.connectors[0].hasRefreshToken).toBe(false);
+      const persisted = JSON.parse(fs.readFileSync(connFile, "utf8"));
+      expect(persisted.connectors[0].authToken).toBe("");
+      expect(persisted.connectors[0].refreshToken).toBe("");
+    } finally {
+      fs.writeFileSync(connFile, origConnRaw, "utf8");
+      await new Promise<void>((resolve) => mockMcp.close(() => resolve()));
+    }
+  });
+
+  it("blocks # and ? URL path-truncation and unauthorized loopback probing in ttsSynth and transcribeAudio", async () => {
+    // 1. parseSafeBaseUrl / resolveSafeTtsBaseUrl / buildWhisperTranscriptionUrl reject # and ?
+    expect(() => parseSafeBaseUrl("http://127.0.0.1:8880/admin#")).toThrow(/query|fragment/i);
+    expect(() => parseSafeBaseUrl("http://127.0.0.1:8880/admin?x=1")).toThrow(/query|fragment/i);
+    expect(() => resolveSafeTtsBaseUrl("https://api.elevenlabs.io/v1/secret#")).toThrow(
+      /query|fragment/i
+    );
+    expect(() => buildWhisperTranscriptionUrl("https://api.openai.com/v1/internal?a=b")).toThrow(
+      /query|fragment/i
+    );
+    expect(() => buildWhisperTranscriptionUrl("https://api.openai.com/v1/internal#")).toThrow(
+      /query|fragment/i
+    );
+    expect(
+      hasUsableWhisperEndpoint({
+        openaiBaseUrl: "https://api.openai.com/v1/internal#",
+        openaiApiKey: "sk-test",
+      })
+    ).toBe(false);
+    expect(buildWhisperTranscriptionUrl("https://api.openai.com/v1///")).toBe(
+      "https://api.openai.com/v1/audio/transcriptions"
+    );
+
+    // 2. probeTtsProvider rejects #/? truncation on baseUrl
+    await expect(
+      probeTtsProvider({
+        provider: "elevenlabs",
+        baseUrl: "https://api.elevenlabs.io/v1/other#",
+        apiKey: "el-test",
+      })
+    ).rejects.toThrow(/query|fragment/i);
+
+    // 3. Cloud-only TTS providers block loopback by default (when not configured in settings.json)
+    await expect(
+      probeTtsProvider({
+        provider: "elevenlabs",
+        baseUrl: "http://127.0.0.1:9999/v1",
+        apiKey: "el-test",
+      })
+    ).rejects.toThrow(/loopback/i);
+    await expect(
+      probeTtsProvider({
+        provider: "gemini",
+        baseUrl: "http://127.0.0.1:9999/v1beta",
+        apiKey: "gem-test",
+      })
+    ).rejects.toThrow(/loopback/i);
+
+    // 4. openai_compat blocks non-standard loopback ports (e.g. Redis 6379) and OpenVideo self-port
+    await expect(
+      probeTtsProvider({
+        provider: "openai_compat",
+        baseUrl: "http://127.0.0.1:6379/v1",
+        apiKey: "sk-test",
+      })
+    ).rejects.toThrow(/loopback|port/i);
+  });
+
+  it("safeFetch enforces response body-read timeouts on stalled streams and supports bodyTimeoutMs: 0 for SSE", async () => {
+    const stalledServer = http.createServer((req, res) => {
+      if (req.url === "/stalled") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.write("partial-");
+        // Intentionally never call res.end() to simulate a stalled upstream body
+        return;
+      }
+      if (req.url === "/sse-slow") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: first\n\n");
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write("data: second\n\n");
+            res.end();
+          }
+        }, 180);
+      }
+    });
+    await new Promise<void>((resolve) => stalledServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = stalledServer.address();
+    const srvPort = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      // 1. Stalled body must time out even though HTTP 200 headers arrived immediately
+      const res = await safeFetch(
+        `http://127.0.0.1:${srvPort}/stalled`,
+        {},
+        { allowLocalhost: true, serverPort: port, timeoutMs: 150 }
+      );
+      expect(res.status).toBe(200);
+      await expect(res.text()).rejects.toThrow(/timed out/i);
+
+      // 2. With bodyTimeoutMs: 0 (SSE opt-out), slow streaming body completes after headers timeout window
+      const sseRes = await safeFetch(
+        `http://127.0.0.1:${srvPort}/sse-slow`,
+        {},
+        { allowLocalhost: true, serverPort: port, timeoutMs: 120, bodyTimeoutMs: 0 }
+      );
+      expect(sseRes.status).toBe(200);
+      const sseBody = await sseRes.text();
+      expect(sseBody).toContain("data: first");
+      expect(sseBody).toContain("data: second");
+    } finally {
+      stalledServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => stalledServer.close(() => resolve()));
     }
   });
 });

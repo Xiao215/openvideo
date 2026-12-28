@@ -5,7 +5,99 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
-import { safeFetch } from "./safeFetch.mjs";
+import { parseSafeBaseUrl, safeFetch } from "./safeFetch.mjs";
+import { loadUserSettingsRaw } from "./settingsStore.mjs";
+
+const STANDARD_LOCAL_TTS_PORTS = new Set([
+  "11434",
+  "1234",
+  "8317",
+  "8000",
+  "8080",
+  "8787",
+  "8880",
+  "11435",
+  "5002",
+  "9000",
+]);
+
+function collectConfiguredTtsLocalOrigins(provider) {
+  const origins = new Set();
+  try {
+    const settings = loadUserSettingsRaw();
+    const candidates = [
+      settings?.audio?.ttsBaseUrl,
+      settings?.audio?.ttsProviders?.[provider]?.baseUrl,
+    ];
+    if (provider === "openai_compat") {
+      candidates.push(settings?.ai?.baseUrl, process.env.OPENAI_BASE_URL);
+    }
+    for (const c of candidates) {
+      if (typeof c !== "string" || !c.trim()) continue;
+      try {
+        origins.add(new URL(c.trim()).origin.toLowerCase());
+      } catch {
+        // ignore invalid configured URL
+      }
+    }
+  } catch {
+    // ignore settings read errors
+  }
+  return origins;
+}
+
+export function resolveSafeTtsBaseUrl(rawUrl, defaultUrl) {
+  const info = parseSafeBaseUrl(rawUrl, defaultUrl);
+  if (!info) return null;
+  return info;
+}
+
+function buildTtsFetchOpts(provider, baseInfo, { timeoutMs, maxBytes }) {
+  const serverPort = Number(process.env.STUDIO_API_PORT || 4242);
+  const configuredOrigins = collectConfiguredTtsLocalOrigins(provider);
+
+  if (provider === "openai_compat") {
+    return {
+      allowLocalhost: true,
+      serverPort,
+      timeoutMs,
+      maxBytes,
+      validateHop: (hopCheck) => {
+        if (hopCheck.isLoopback) {
+          const isStdPort = STANDARD_LOCAL_TTS_PORTS.has(String(hopCheck.port));
+          if (!configuredOrigins.has(hopCheck.parsed.origin.toLowerCase()) && !isStdPort) {
+            const err = new Error(
+              `Blocked loopback target on non-standard port ${hopCheck.port} (configure this origin in Settings to allow it)`
+            );
+            err.statusCode = 403;
+            err.code = "SSRF_LOOPBACK_PORT";
+            throw err;
+          }
+        }
+      },
+    };
+  }
+
+  // Cloud-only providers (gemini, elevenlabs, fish_audio): disallow loopback unless the origin
+  // explicitly matches a user-configured local origin in settings.json.
+  const allowConfiguredLocal = configuredOrigins.has(baseInfo.origin);
+  return {
+    allowLocalhost: allowConfiguredLocal,
+    serverPort,
+    timeoutMs,
+    maxBytes,
+    validateHop: (hopCheck) => {
+      if (hopCheck.isLoopback && !configuredOrigins.has(hopCheck.parsed.origin.toLowerCase())) {
+        const err = new Error(
+          `Blocked loopback outbound target for ${provider} (configure this origin in Settings to allow it)`
+        );
+        err.statusCode = 403;
+        err.code = "SSRF_LOOPBACK";
+        throw err;
+      }
+    },
+  };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -215,13 +307,8 @@ export function pcm16ToWavBuffer(pcmBuffer, sampleRate = 24000, numChannels = 1)
   return Buffer.concat([header, pcmBuffer]);
 }
 
-function normalizeBaseUrl(rawUrl, defaultUrl) {
-  const s = String(rawUrl || defaultUrl || "").trim().replace(/\/+$/, "");
-  return s;
-}
-
 function isLocalhostUrl(url) {
-  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(String(url || "").trim());
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(String(url || "").trim());
 }
 
 /**
@@ -450,7 +537,7 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
       400
     );
   }
-  const base = normalizeBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+  const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
   const modelId = String(model || "gemini-2.5-flash-preview-tts").trim().replace(/^models\//, "");
   const voiceName = String(voice || "Kore").trim() || "Kore";
   const cleanStyle = String(style || "").trim();
@@ -458,7 +545,7 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
     ? `Speak in the following style (${cleanStyle}). Read the exact text below aloud naturally:\n${text}`
     : text;
 
-  const url = `${base}/models/${encodeURIComponent(modelId)}:generateContent`;
+  const url = `${baseInfo.base}/models/${encodeURIComponent(modelId)}:generateContent`;
   let res;
   try {
     res = await safeFetch(
@@ -481,13 +568,13 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
           },
         }),
       },
-      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+      buildTtsFetchOpts("gemini", baseInfo, { timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 })
     );
   } catch (err) {
     throw makeProviderError(
       "gemini",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      err?.statusCode === 403 ? 403 : 502
+      err?.statusCode === 403 || err?.statusCode === 400 ? err.statusCode : 502
     );
   }
 
@@ -526,25 +613,26 @@ async function synthGemini(text, tmpDir, prefix, { baseUrl, apiKey, model, voice
 }
 
 async function synthOpenAiCompat(text, tmpDir, prefix, { baseUrl, apiKey, model, voice, speed, style }) {
-  const base = normalizeBaseUrl(baseUrl, "https://api.openai.com/v1");
-  if (!base) {
+  const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.openai.com/v1");
+  if (!baseInfo) {
     throw makeProviderError(
       "openai_compat",
       "Base URL is required (e.g. https://api.openai.com/v1 or http://127.0.0.1:8880/v1).",
       400
     );
   }
+  const base = baseInfo.base;
   const key = String(apiKey || "").trim();
-  if (/api\.openai\.com/i.test(base) && !key) {
+  if (/api\.openai\.com/i.test(baseInfo.parsed.hostname) && !key) {
     throw makeProviderError(
       "openai_compat",
       "API key is required for api.openai.com. Add it in Settings → Voice & Captions.",
       400
     );
   }
-  const url = base.endsWith("/audio/speech")
+  const url = baseInfo.pathname.endsWith("/audio/speech")
     ? base
-    : base.endsWith("/v1")
+    : baseInfo.pathname.endsWith("/v1")
     ? `${base}/audio/speech`
     : `${base}/v1/audio/speech`;
   const modelId = String(model || "gpt-4o-mini-tts").trim() || "gpt-4o-mini-tts";
@@ -574,13 +662,13 @@ async function synthOpenAiCompat(text, tmpDir, prefix, { baseUrl, apiKey, model,
         headers,
         body: JSON.stringify(payload),
       },
-      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+      buildTtsFetchOpts("openai_compat", baseInfo, { timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 })
     );
   } catch (err) {
     throw makeProviderError(
       "openai_compat",
       `Could not reach ${url} (${err instanceof Error ? err.message : String(err)})`,
-      err?.statusCode === 403 ? 403 : 502
+      err?.statusCode === 403 || err?.statusCode === 400 ? err.statusCode : 502
     );
   }
 
@@ -613,10 +701,10 @@ async function synthElevenLabs(text, tmpDir, prefix, { baseUrl, apiKey, model, v
   if (!voiceId) {
     throw makeProviderError("elevenlabs", "Select or enter an ElevenLabs Voice ID.", 400);
   }
-  const base = normalizeBaseUrl(baseUrl, "https://api.elevenlabs.io/v1");
+  const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.elevenlabs.io/v1");
   const modelId = String(model || "eleven_multilingual_v2").trim() || "eleven_multilingual_v2";
   const clampedSpeed = Math.max(0.7, Math.min(1.2, Number(speed) || 1.0));
-  const url = `${base}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
+  const url = `${baseInfo.base}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`;
 
   let res;
   try {
@@ -638,13 +726,13 @@ async function synthElevenLabs(text, tmpDir, prefix, { baseUrl, apiKey, model, v
           },
         }),
       },
-      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+      buildTtsFetchOpts("elevenlabs", baseInfo, { timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 })
     );
   } catch (err) {
     throw makeProviderError(
       "elevenlabs",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      err?.statusCode === 403 ? 403 : 502
+      err?.statusCode === 403 || err?.statusCode === 400 ? err.statusCode : 502
     );
   }
 
@@ -671,8 +759,13 @@ async function synthFishAudio(text, tmpDir, prefix, { baseUrl, apiKey, model, vo
       400
     );
   }
-  const base = normalizeBaseUrl(baseUrl, "https://api.fish.audio");
-  const url = base.endsWith("/v1/tts") ? base : base.endsWith("/v1") ? `${base}/tts` : `${base}/v1/tts`;
+  const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.fish.audio");
+  const base = baseInfo.base;
+  const url = baseInfo.pathname.endsWith("/v1/tts")
+    ? base
+    : baseInfo.pathname.endsWith("/v1")
+    ? `${base}/tts`
+    : `${base}/v1/tts`;
   const modelId = String(model || "s3-pro").trim() || "s3-pro";
   const voiceId = String(voice || "").trim();
   const clampedSpeed = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
@@ -699,13 +792,13 @@ async function synthFishAudio(text, tmpDir, prefix, { baseUrl, apiKey, model, vo
         },
         body: JSON.stringify(body),
       },
-      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 }
+      buildTtsFetchOpts("fish_audio", baseInfo, { timeoutMs: 45_000, maxBytes: 50 * 1024 * 1024 })
     );
   } catch (err) {
     throw makeProviderError(
       "fish_audio",
       `Request failed (${err instanceof Error ? err.message : String(err)})`,
-      err?.statusCode === 403 ? 403 : 502
+      err?.statusCode === 403 || err?.statusCode === 400 ? err.statusCode : 502
     );
   }
 
@@ -949,11 +1042,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
           voices: GEMINI_TTS_VOICES,
         };
       }
-      const base = normalizeBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
+      const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://generativelanguage.googleapis.com/v1beta");
       const res = await safeFetch(
-        `${base}/models?pageSize=100`,
+        `${baseInfo.base}/models?pageSize=100`,
         { headers: { "x-goog-api-key": key } },
-        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+        buildTtsFetchOpts("gemini", baseInfo, { timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 })
       );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
@@ -985,8 +1078,8 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
     }
 
     if (resolved === "openai_compat") {
-      const base = normalizeBaseUrl(baseUrl, "https://api.openai.com/v1");
-      if (!base) {
+      const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.openai.com/v1");
+      if (!baseInfo) {
         return {
           ok: true,
           connected: false,
@@ -997,6 +1090,7 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
           voices: OPENAI_TTS_VOICES,
         };
       }
+      const base = baseInfo.base;
       const key = String(apiKey || "").trim();
       if (!isLocalhostUrl(base) && !key) {
         return {
@@ -1011,11 +1105,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       }
       const headers = {};
       if (key) headers.Authorization = `Bearer ${key}`;
-      const modelsUrl = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+      const modelsUrl = baseInfo.pathname.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
       const res = await safeFetch(
         modelsUrl,
         { headers },
-        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+        buildTtsFetchOpts("openai_compat", baseInfo, { timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 })
       );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
@@ -1047,11 +1141,13 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       // Best-effort discovery of /audio/voices (supported by Kokoro-FastAPI & mlx-audio servers)
       let voices = OPENAI_TTS_VOICES;
       try {
-        const voicesUrl = base.endsWith("/v1") ? `${base}/audio/voices` : `${base}/v1/audio/voices`;
+        const voicesUrl = baseInfo.pathname.endsWith("/v1")
+          ? `${base}/audio/voices`
+          : `${base}/v1/audio/voices`;
         const vRes = await safeFetch(
           voicesUrl,
           { headers },
-          { allowLocalhost: true, timeoutMs: 5_000, maxBytes: 5 * 1024 * 1024 }
+          buildTtsFetchOpts("openai_compat", baseInfo, { timeoutMs: 5_000, maxBytes: 5 * 1024 * 1024 })
         );
         if (vRes.ok) {
           const vData = await vRes.json();
@@ -1102,11 +1198,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
           voices: [],
         };
       }
-      const base = normalizeBaseUrl(baseUrl, "https://api.elevenlabs.io/v1");
+      const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.elevenlabs.io/v1");
       const res = await safeFetch(
-        `${base}/voices`,
+        `${baseInfo.base}/voices`,
         { headers: { "xi-api-key": key } },
-        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+        buildTtsFetchOpts("elevenlabs", baseInfo, { timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 })
       );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
@@ -1133,9 +1229,9 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       let models = ELEVENLABS_DEFAULT_MODELS;
       try {
         const mRes = await safeFetch(
-          `${base}/models`,
+          `${baseInfo.base}/models`,
           { headers: { "xi-api-key": key } },
-          { allowLocalhost: true, timeoutMs: 8_000, maxBytes: 5 * 1024 * 1024 }
+          buildTtsFetchOpts("elevenlabs", baseInfo, { timeoutMs: 8_000, maxBytes: 5 * 1024 * 1024 })
         );
         if (mRes.ok) {
           const mData = await mRes.json();
@@ -1172,11 +1268,11 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
           voices: [],
         };
       }
-      const base = normalizeBaseUrl(baseUrl, "https://api.fish.audio");
+      const baseInfo = resolveSafeTtsBaseUrl(baseUrl, "https://api.fish.audio");
       const res = await safeFetch(
-        `${base}/model?page_size=24&sort_by=score`,
+        `${baseInfo.base}/model?page_size=24&sort_by=score`,
         { headers: { Authorization: `Bearer ${key}` } },
-        { allowLocalhost: true, timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 }
+        buildTtsFetchOpts("fish_audio", baseInfo, { timeoutMs: 12_000, maxBytes: 10 * 1024 * 1024 })
       );
       if (!res.ok) {
         const detail = await readHttpErrorMessage(res);
@@ -1295,6 +1391,15 @@ export async function probeTtsProvider({ provider, baseUrl = "", apiKey = "" }) 
       voices: [],
     };
   } catch (err) {
+    if (
+      err?.statusCode === 400 ||
+      err?.statusCode === 403 ||
+      String(err?.code || "").startsWith("SSRF_") ||
+      err?.code === "INVALID_BASE_URL" ||
+      err?.code === "INVALID_URL"
+    ) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: true,

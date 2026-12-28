@@ -434,54 +434,165 @@ export async function readResponseText(res, maxBytes) {
   return buf.toString("utf8");
 }
 
-function wrapResponseWithByteCap(res, maxBytes) {
-  const cap = Number(maxBytes);
-  if (!Number.isFinite(cap) || cap <= 0) return res;
-
-  const cl = Number(res.headers.get("content-length") || 0);
-  if (Number.isFinite(cl) && cl > cap) {
-    res.body?.cancel?.().catch(() => {});
+/**
+ * Parse and validate an API provider base URL before appending endpoint paths.
+ * Rejects non-http(s) protocols, embedded credentials, and any query (`?`) or fragment (`#`)
+ * that could truncate or rewrite appended paths (e.g. `/v1/models`, `/voices`).
+ */
+export function parseSafeBaseUrl(rawUrl, defaultUrl = "") {
+  const raw = String(rawUrl || defaultUrl || "").trim();
+  if (!raw) return null;
+  if (/[\u0000-\u001f\u007f\s]/.test(raw)) {
+    throw makeError("Invalid base URL", 400, "INVALID_URL");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw makeError("Invalid base URL", 400, "INVALID_URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw makeError("Only http:// and https:// base URLs are allowed", 403, "SSRF_PROTOCOL");
+  }
+  if (parsed.username || parsed.password) {
     throw makeError(
-      `Response size (${cl} bytes) exceeds maximum allowed (${cap} bytes)`,
-      413,
-      "RESPONSE_TOO_LARGE"
+      "Base URLs with embedded credentials are not allowed",
+      403,
+      "SSRF_CREDENTIALS"
     );
   }
+  if (parsed.search || parsed.hash || raw.includes("?") || raw.includes("#")) {
+    throw makeError(
+      "Base URL must not contain query parameters (?) or fragments (#)",
+      400,
+      "INVALID_BASE_URL"
+    );
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  const base = `${parsed.origin}${pathname}`;
+  return {
+    parsed,
+    origin: parsed.origin.toLowerCase(),
+    pathname,
+    base,
+  };
+}
 
-  if (!res.body || NULL_BODY_STATUSES.has(res.status)) return res;
+function attachFinalUrl(res, finalUrl) {
+  if (!finalUrl || res.url === finalUrl) return res;
+  try {
+    Object.defineProperty(res, "url", {
+      value: finalUrl,
+      enumerable: true,
+      configurable: true,
+    });
+  } catch {
+    // non-configurable response mock
+  }
+  return res;
+}
+
+function wrapResponseStream(res, { maxBytes, finalUrl, signal, onDone } = {}) {
+  const cap = Number(maxBytes);
+  const hasCap = Number.isFinite(cap) && cap > 0;
+  if (hasCap) {
+    const cl = Number(res.headers.get("content-length") || 0);
+    if (Number.isFinite(cl) && cl > cap) {
+      onDone?.();
+      res.body?.cancel?.().catch(() => {});
+      throw makeError(
+        `Response size (${cl} bytes) exceeds maximum allowed (${cap} bytes)`,
+        413,
+        "RESPONSE_TOO_LARGE"
+      );
+    }
+  }
+
+  if (!res.body || NULL_BODY_STATUSES.has(res.status)) {
+    onDone?.();
+    return attachFinalUrl(res, finalUrl);
+  }
+
+  if (!hasCap && !onDone) {
+    return attachFinalUrl(res, finalUrl);
+  }
+
+  let finished = false;
+  let onAbort = null;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    }
+    onDone?.();
+  };
 
   let seen = 0;
   const limiter = new TransformStream({
+    start(controller) {
+      if (signal) {
+        onAbort = () => {
+          const reason =
+            signal.reason instanceof Error
+              ? signal.reason
+              : makeError("Outbound response body timed out", 504, "ETIMEDOUT");
+          finish();
+          try {
+            controller.error(reason);
+          } catch {
+            // stream already errored/closed
+          }
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    },
     transform(chunk, controller) {
-      const len = chunk?.byteLength ?? chunk?.length ?? 0;
-      seen += len;
-      if (seen > cap) {
-        controller.error(
-          makeError(
-            `Response body exceeded maximum allowed (${cap} bytes)`,
-            413,
-            "RESPONSE_TOO_LARGE"
-          )
-        );
-        return;
+      if (hasCap) {
+        const len = chunk?.byteLength ?? chunk?.length ?? 0;
+        seen += len;
+        if (seen > cap) {
+          finish();
+          controller.error(
+            makeError(
+              `Response body exceeded maximum allowed (${cap} bytes)`,
+              413,
+              "RESPONSE_TOO_LARGE"
+            )
+          );
+          return;
+        }
       }
       controller.enqueue(chunk);
     },
+    flush() {
+      finish();
+    },
+    cancel() {
+      finish();
+    },
   });
 
-  const limitedBody = res.body.pipeThrough(limiter);
-  return new Response(limitedBody, {
+  res.body.pipeTo(limiter.writable).then(finish, finish);
+  const wrapped = new Response(limiter.readable, {
     status: res.status,
     statusText: res.statusText,
     headers: new Headers(res.headers),
   });
+  return attachFinalUrl(wrapped, finalUrl);
 }
 
 /**
  * SSRF-hardened fetch wrapper:
  * - Validates initial URL and EVERY redirect hop (max 5 redirects via `redirect: "manual"`).
  * - Strips sensitive auth headers across cross-origin redirects.
- * - Enforces configurable `timeoutMs` (combined cleanly with any caller `init.signal`).
+ * - Enforces configurable `timeoutMs` and `bodyTimeoutMs` (keeping the abort timer armed until the
+ *   response body completes/errors/cancels, unless `bodyTimeoutMs: 0` is passed for SSE streams).
  * - Enforces optional `maxBytes` response body cap.
  */
 export async function safeFetch(rawUrl, init = {}, opts = {}) {
@@ -491,6 +602,7 @@ export async function safeFetch(rawUrl, init = {}, opts = {}) {
     lookupFn,
     maxRedirects = 5,
     timeoutMs = 30_000,
+    bodyTimeoutMs,
     maxBytes,
     fetchImpl = globalThis.fetch,
     validateHop,
@@ -529,13 +641,60 @@ export async function safeFetch(rawUrl, init = {}, opts = {}) {
   }
 
   let timer = null;
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      timeoutController.abort(
-        makeError(`Outbound request timed out after ${timeoutMs}ms`, 504, "ETIMEDOUT")
-      );
-    }, timeoutMs);
-  }
+  const armTimer = (ms) => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (Number.isFinite(ms) && ms > 0) {
+      timer = setTimeout(() => {
+        timeoutController.abort(
+          makeError(`Outbound request timed out after ${ms}ms`, 504, "ETIMEDOUT")
+        );
+      }, ms);
+    }
+  };
+  armTimer(timeoutMs);
+
+  let cleaned = false;
+  const cleanupTimers = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+      onExternalAbort = null;
+    }
+  };
+
+  let handedOffToBody = false;
+  const finalizeResponse = (res) => {
+    const effectiveBodyTimeout = bodyTimeoutMs === undefined ? timeoutMs : bodyTimeoutMs;
+    const keepBodyTimer =
+      Number.isFinite(effectiveBodyTimeout) &&
+      effectiveBodyTimeout > 0 &&
+      Boolean(res.body) &&
+      !NULL_BODY_STATUSES.has(res.status);
+
+    if (!keepBodyTimer) {
+      cleanupTimers();
+      return wrapResponseStream(res, { maxBytes, finalUrl: currentUrl });
+    }
+
+    if (bodyTimeoutMs !== undefined && bodyTimeoutMs !== timeoutMs) {
+      armTimer(effectiveBodyTimeout);
+    }
+    handedOffToBody = true;
+    return wrapResponseStream(res, {
+      maxBytes,
+      finalUrl: currentUrl,
+      signal: combinedSignal,
+      onDone: cleanupTimers,
+    });
+  };
 
   try {
     let hops = 0;
@@ -553,7 +712,7 @@ export async function safeFetch(rawUrl, init = {}, opts = {}) {
       if (REDIRECT_STATUSES.has(res.status)) {
         const location = res.headers.get("location");
         if (!location) {
-          return wrapResponseWithByteCap(res, maxBytes);
+          return finalizeResponse(res);
         }
         // Drain/cancel redirect response body before hopping
         res.body?.cancel?.().catch(() => {});
@@ -599,12 +758,11 @@ export async function safeFetch(rawUrl, init = {}, opts = {}) {
         continue;
       }
 
-      return wrapResponseWithByteCap(res, maxBytes);
+      return finalizeResponse(res);
     }
   } finally {
-    if (timer) clearTimeout(timer);
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener("abort", onExternalAbort);
+    if (!handedOffToBody) {
+      cleanupTimers();
     }
   }
 }

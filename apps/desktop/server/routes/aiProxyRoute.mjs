@@ -128,6 +128,7 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
         serverPort,
         maxRedirects: 5,
         timeoutMs: AI_PROXY_TIMEOUT_MS,
+        bodyTimeoutMs: 0,
         validateHop: (hopCheck, hopIdx) => {
           if (hopIdx > 0) {
             assertAiProxyPolicy(hopCheck, method, allowedLocalOrigins);

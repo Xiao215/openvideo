@@ -69,6 +69,7 @@ function resolveCliBinary() {
 }
 
 const activeRenderChildren = new Set();
+const activeRenderAbortControllers = new Set();
 
 function killChildGracefully(child) {
   if (!child || child.exitCode !== null || child.killed) return;
@@ -221,9 +222,21 @@ function streamRequestToFile(req, destPath, maxBytes) {
       req.off("end", onEnd);
       req.off("error", onReqError);
       req.off("aborted", onAborted);
-      ws.destroy();
-      cleanupFile();
-      reject(err);
+      req.off("close", onReqClose);
+      if (ws.closed) {
+        cleanupFile();
+        reject(err);
+      } else {
+        let finalized = false;
+        const finishFail = () => {
+          if (finalized) return;
+          finalized = true;
+          cleanupFile();
+          reject(err);
+        };
+        ws.once("close", finishFail);
+        ws.destroy();
+      }
     };
 
     const onData = (chunk) => {
@@ -253,11 +266,19 @@ function streamRequestToFile(req, destPath, maxBytes) {
       err.statusCode = 499;
       fail(err);
     };
+    const onReqClose = () => {
+      if (!settled && !req.complete) onAborted();
+    };
 
     ws.on("error", fail);
     ws.on("finish", () => {
       if (settled) return;
       settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onReqError);
+      req.off("aborted", onAborted);
+      req.off("close", onReqClose);
       resolve(totalBytes);
     });
 
@@ -265,6 +286,7 @@ function streamRequestToFile(req, destPath, maxBytes) {
     req.on("end", onEnd);
     req.on("error", onReqError);
     req.on("aborted", onAborted);
+    req.on("close", onReqClose);
   });
 }
 
@@ -315,6 +337,7 @@ sys.stdout.write(txt)
     const extractTjText = (str) => {
       const literalMatches = str.match(/\((?:\\.|[^\\()])+\)/g) || [];
       for (const m of literalMatches) {
+        if (extractedRuns.length >= 2500) break;
         const inner = m
           .slice(1, -1)
           .replace(/\\n/g, "\n")
@@ -326,10 +349,17 @@ sys.stdout.write(txt)
         if (/[a-zA-Z0-9\u4e00-\u9fff]{2}/.test(inner)) extractedRuns.push(inner);
       }
     };
+    const MAX_PDF_STREAM_INFLATE_BYTES = 4 * 1024 * 1024;
+    const MAX_PDF_CUMULATIVE_INFLATE_BYTES = 16 * 1024 * 1024;
+    let cumulativeInflatedBytes = 0;
     let pos = 0;
     const streamToken = Buffer.from("stream");
     const endStreamToken = Buffer.from("endstream");
-    while (pos < buf.length && extractedRuns.length < 2500) {
+    while (
+      pos < buf.length &&
+      extractedRuns.length < 2500 &&
+      cumulativeInflatedBytes < MAX_PDF_CUMULATIVE_INFLATE_BYTES
+    ) {
       const sIdx = buf.indexOf(streamToken, pos);
       if (sIdx < 0) break;
       let dataStart = sIdx + streamToken.length;
@@ -338,13 +368,20 @@ sys.stdout.write(txt)
       const eIdx = buf.indexOf(endStreamToken, dataStart);
       if (eIdx < 0) break;
       const slice = buf.subarray(dataStart, eIdx);
+      const streamCap = Math.min(
+        MAX_PDF_STREAM_INFLATE_BYTES,
+        MAX_PDF_CUMULATIVE_INFLATE_BYTES - cumulativeInflatedBytes
+      );
+      if (streamCap <= 0) break;
       try {
-        const inflated = zlib.inflateSync(slice).toString("latin1");
+        const inflatedBuf = zlib.inflateSync(slice, { maxOutputLength: streamCap });
+        cumulativeInflatedBytes += inflatedBuf.byteLength;
+        const inflated = inflatedBuf.toString("latin1");
         if (inflated.includes("BT") || inflated.includes("Tj") || inflated.includes("TJ")) {
           extractTjText(inflated);
         }
       } catch {
-        // non-deflate or image stream
+        // non-deflate, image stream, or exceeded zip-bomb output cap
       }
       pos = eIdx + endStreamToken.length;
     }
@@ -405,7 +442,12 @@ function isPathInside(childPath, rootDir, allowSelf = false) {
 
 function isBlockedSensitivePath(targetPath) {
   if (!targetPath || typeof targetPath !== "string") return true;
-  const candidates = [path.resolve(targetPath), resolveRealPathSafe(targetPath)];
+  const expanded = expandHomePath(targetPath);
+  const candidates = [
+    path.resolve(targetPath),
+    path.resolve(expanded),
+    resolveRealPathSafe(expanded),
+  ];
   const home = os.homedir().toLowerCase();
   const realHome = resolveRealPathSafe(os.homedir()).toLowerCase();
   const homes = home === realHome ? [home] : [home, realHome];
@@ -433,7 +475,13 @@ function isBlockedSensitivePath(targetPath) {
       path.join(h, ".netrc"),
       path.join(h, ".pypirc"),
       path.join(h, ".git-credentials"),
-      path.join(h, "library", "keychains")
+      path.join(h, ".zshrc"),
+      path.join(h, ".bashrc"),
+      path.join(h, ".profile"),
+      path.join(h, ".bash_profile"),
+      path.join(h, ".zprofile"),
+      path.join(h, "library", "keychains"),
+      path.join(h, "library", "launchagents")
     );
   }
   const blockedBasenames = new Set([
@@ -1014,6 +1062,73 @@ function discoverDefaultProject() {
   return available.length > 0 ? available[0].projectDir : null;
 }
 
+async function preResolveYtDlpUrl(rawUrl) {
+  const checked = await assertSafeOutboundUrl(rawUrl, {
+    allowLocalhost: false,
+    serverPort: PORT,
+  });
+  let finalUrl = checked.url;
+  const isSecurityErr = (err) =>
+    err?.statusCode === 400 ||
+    err?.statusCode === 403 ||
+    String(err?.code || "").startsWith("SSRF_") ||
+    err?.code === "TOO_MANY_REDIRECTS";
+
+  const runGetRangeProbe = async (targetUrl) => {
+    const getProbe = await safeFetch(
+      targetUrl,
+      { method: "GET", headers: { Range: "bytes=0-0" } },
+      {
+        allowLocalhost: false,
+        serverPort: PORT,
+        maxRedirects: 5,
+        timeoutMs: 8_000,
+        maxBytes: 64 * 1024,
+        validateHop: (hopCheck) => {
+          finalUrl = hopCheck.url;
+        },
+      }
+    );
+    getProbe.body?.cancel?.().catch(() => {});
+    if (getProbe.url) finalUrl = getProbe.url;
+  };
+
+  try {
+    const headProbe = await safeFetch(
+      checked.url,
+      { method: "HEAD" },
+      {
+        allowLocalhost: false,
+        serverPort: PORT,
+        maxRedirects: 5,
+        timeoutMs: 8_000,
+        validateHop: (hopCheck) => {
+          finalUrl = hopCheck.url;
+        },
+      }
+    );
+    headProbe.body?.cancel?.().catch(() => {});
+    if (headProbe.status === 405 || headProbe.status === 501) {
+      await runGetRangeProbe(finalUrl);
+    } else if (headProbe.url) {
+      finalUrl = headProbe.url;
+    }
+  } catch (headErr) {
+    if (isSecurityErr(headErr)) throw headErr;
+    try {
+      await runGetRangeProbe(checked.url);
+    } catch (getErr) {
+      if (isSecurityErr(getErr)) throw getErr;
+    }
+  }
+
+  const finalCheck = await assertSafeOutboundUrl(finalUrl, {
+    allowLocalhost: false,
+    serverPort: PORT,
+  });
+  return finalCheck.url;
+}
+
 const server = http.createServer(async (req, res) => {
   // DNS rebinding protection: strictly require a local Host matching this server port
   if (!isAllowedHost(req.headers.host)) {
@@ -1164,16 +1279,13 @@ const server = http.createServer(async (req, res) => {
       if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true)) {
         return sendJson(res, 403, { error: "Forbidden or invalid projectDir" }, req);
       }
-      const checked = await assertSafeOutboundUrl(body.url, {
-        allowLocalhost: false,
-        serverPort: PORT,
-      });
+      const resolvedUrl = await preResolveYtDlpUrl(body.url);
       const projectDir = resolveRealPathSafe(rawProjectDir);
       const added = await withProjectLock(projectDir, async () =>
         runCli([
           "fetch-audio",
           "--url",
-          checked.url,
+          resolvedUrl,
           "--project",
           projectDir,
         ])
@@ -1284,7 +1396,7 @@ const server = http.createServer(async (req, res) => {
         plat === "darwin"
           ? spawn("open", ["-R", "--", realTarget], { detached: true, stdio: "ignore" })
           : plat === "win32"
-          ? spawn("explorer", [`/select,${winTarget}`], { detached: true, stdio: "ignore" })
+          ? spawn("explorer", ["/select,", winTarget], { detached: true, stdio: "ignore" })
           : spawn("xdg-open", [path.dirname(realTarget)], { detached: true, stdio: "ignore" });
       child.on("error", (err) => {
         console.warn("[reveal-file spawn error]", err instanceof Error ? err.message : String(err));
@@ -1318,6 +1430,7 @@ const server = http.createServer(async (req, res) => {
 
       const renderAbort = new AbortController();
       const renderChildren = new Set();
+      activeRenderAbortControllers.add(renderAbort);
       const onClientAbort = () => {
         if (!res.writableEnded && !renderAbort.signal.aborted) {
           renderAbort.abort(new Error("Render cancelled: client disconnected"));
@@ -1354,7 +1467,7 @@ const server = http.createServer(async (req, res) => {
           if (/fx\.stinger\s*\(/.test(code)) return 4;
           if (/fx\.(subtitleBar|wordCaption|wordPop)\s*\(/.test(code)) return 3;
           if (/fx\.(sourceCredit|docHeader|chapterRail)\s*\(/.test(code)) return 2;
-          if (/fx\.(paperBg|auroraBg)\s*\(/.test(code)) return 0;
+          if (/fx\.(paperBg|auroraBg|ambientField)\s*\(/.test(code)) return 0;
         }
         return 1;
       };
@@ -1662,6 +1775,9 @@ const server = http.createServer(async (req, res) => {
             fps,
             assetUrls,
             concurrency: 4,
+            signal: renderAbort.signal,
+            childSet: renderChildren,
+            globalChildSet: activeRenderChildren,
             onProgress: ({ completedFrames, totalFrames, completedOverlays, totalOverlays, currentLabel }) => {
               const frac = Math.max(0, Math.min(1, completedFrames / Math.max(1, totalFrames)));
               const pct = Math.min(60, Math.round(25 + frac * 35));
@@ -1777,6 +1893,7 @@ const server = http.createServer(async (req, res) => {
         }
         throw renderErr;
       } finally {
+        activeRenderAbortControllers.delete(renderAbort);
         res.off("close", onClientAbort);
         req.off("aborted", onClientAbort);
         for (const ch of renderChildren) killChildGracefully(ch);
@@ -2662,11 +2779,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/reference/analyze") {
       const body = await readJsonBody(req);
-      const checked = await assertSafeOutboundUrl(body.url, {
-        allowLocalhost: false,
-        serverPort: PORT,
-      });
-      const rawUrl = checked.url;
+      const rawUrl = await preResolveYtDlpUrl(body.url);
       try {
         const { stdout } = await execFileAsync(
           "yt-dlp",
@@ -2777,6 +2890,11 @@ let shuttingDown = false;
 function shutdownServer() {
   if (shuttingDown) return;
   shuttingDown = true;
+  for (const ctrl of activeRenderAbortControllers) {
+    if (!ctrl.signal.aborted) {
+      ctrl.abort(new Error("Render cancelled: server shutting down"));
+    }
+  }
   for (const child of activeRenderChildren) {
     killChildGracefully(child);
   }

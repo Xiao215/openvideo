@@ -3,7 +3,58 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { safeFetch } from "./safeFetch.mjs";
+import { parseSafeBaseUrl, safeFetch } from "./safeFetch.mjs";
+import { loadUserSettingsRaw } from "./settingsStore.mjs";
+
+const STANDARD_LOCAL_ASR_PORTS = new Set([
+  "11434",
+  "1234",
+  "8317",
+  "8000",
+  "8080",
+  "8787",
+  "8880",
+  "11435",
+  "5002",
+  "9000",
+]);
+
+function collectConfiguredAsrLocalOrigins() {
+  const origins = new Set();
+  try {
+    const settings = loadUserSettingsRaw();
+    const candidates = [
+      settings?.ai?.baseUrl,
+      settings?.audio?.asrBaseUrl,
+      settings?.audio?.ttsBaseUrl,
+      process.env.OPENAI_BASE_URL,
+    ];
+    for (const c of candidates) {
+      if (typeof c !== "string" || !c.trim()) continue;
+      try {
+        origins.add(new URL(c.trim()).origin.toLowerCase());
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return origins;
+}
+
+export function buildWhisperTranscriptionUrl(openaiBaseUrl) {
+  const info = parseSafeBaseUrl(openaiBaseUrl);
+  if (!info) {
+    const err = new Error("Missing OpenAI base URL");
+    err.statusCode = 400;
+    err.code = "INVALID_BASE_URL";
+    throw err;
+  }
+  if (info.pathname.endsWith("/audio/transcriptions")) return info.base;
+  if (info.pathname.endsWith("/v1")) return `${info.base}/audio/transcriptions`;
+  return `${info.base}/v1/audio/transcriptions`;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -153,9 +204,20 @@ export function hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey } = {}) {
   const base = String(openaiBaseUrl || "").trim();
   const key = String(openaiApiKey || "").trim();
   if (!base || !key) return false;
-  if (/127\.0\.0\.1:8787|localhost:8787/i.test(base)) return false;
+  let info;
+  try {
+    info = parseSafeBaseUrl(base);
+  } catch {
+    return false;
+  }
+  if (!info) return false;
+  const host = info.parsed.hostname.toLowerCase();
+  const port = String(info.parsed.port || (info.parsed.protocol === "https:" ? 443 : 80));
+  if ((host === "127.0.0.1" || host === "localhost" || host === "[::1]") && port === "8787") {
+    return false;
+  }
   // Google's OpenAI-compat endpoint does not serve /audio/transcriptions; route it to Gemini native audio instead
-  if (/generativelanguage\.googleapis\.com/i.test(base)) return false;
+  if (/generativelanguage\.googleapis\.com/i.test(host)) return false;
   return true;
 }
 
@@ -287,10 +349,9 @@ export function normalizeWhisperWords(rawWords) {
 async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
   if (!hasUsableWhisperEndpoint({ openaiBaseUrl, openaiApiKey })) return null;
   try {
-    const base = String(openaiBaseUrl).trim().replace(/\/+$/, "");
-    const url = base.endsWith("/v1")
-      ? `${base}/audio/transcriptions`
-      : `${base}/v1/audio/transcriptions`;
+    const url = buildWhisperTranscriptionUrl(openaiBaseUrl);
+    const configuredOrigins = collectConfiguredAsrLocalOrigins();
+    const serverPort = Number(process.env.STUDIO_API_PORT || 4242);
     const fileBuf = fs.readFileSync(audioMp3Path);
     const form = new FormData();
     form.append("file", new Blob([fileBuf], { type: "audio/mpeg" }), "clip.mp3");
@@ -304,7 +365,25 @@ async function tryOpenAiWhisper(audioMp3Path, { openaiBaseUrl, openaiApiKey }) {
         headers: { Authorization: `Bearer ${openaiApiKey}` },
         body: form,
       },
-      { allowLocalhost: true, timeoutMs: 45_000, maxBytes: 10 * 1024 * 1024 }
+      {
+        allowLocalhost: true,
+        serverPort,
+        timeoutMs: 45_000,
+        maxBytes: 10 * 1024 * 1024,
+        validateHop: (hopCheck) => {
+          if (hopCheck.isLoopback) {
+            const isStdPort = STANDARD_LOCAL_ASR_PORTS.has(String(hopCheck.port));
+            if (!configuredOrigins.has(hopCheck.parsed.origin.toLowerCase()) && !isStdPort) {
+              const err = new Error(
+                `Blocked loopback ASR target on non-standard port ${hopCheck.port}`
+              );
+              err.statusCode = 403;
+              err.code = "SSRF_LOOPBACK_PORT";
+              throw err;
+            }
+          }
+        },
+      }
     );
     if (!res.ok) return null;
     const json = await res.json();

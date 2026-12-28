@@ -2,11 +2,13 @@ use base64::Engine;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 #[cfg(desktop)]
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 #[cfg(all(desktop, target_os = "macos"))]
 use tauri::menu::AboutMetadata;
@@ -16,8 +18,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri_plugin_updater::UpdaterExt;
 use video_core::linter::{auto_fix_timeline, lint_timeline};
 use video_core::media::{
-    build_contact_sheet_jpeg, extract_video_contact_sheet, fetch_audio_from_url,
-    ingest_media_batch, IndexOptions,
+    build_contact_sheet_jpeg, extract_video_contact_sheet, ingest_media_batch, IndexOptions,
 };
 use video_core::render::{export_fcpxml, render_timeline_to_mp4, RenderOptions};
 use video_core::schema::{AssetSignals, LintReport, MediaAsset, MediaKind, Project};
@@ -357,7 +358,7 @@ fn rename_project(project_dir: String, name: String) -> Result<Project, String> 
     if trimmed.is_empty() {
         return Err("Project name cannot be empty".to_string());
     }
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     proj.name = trimmed.to_string();
     save_project(&proj).map_err(|e| e.to_string())?;
@@ -369,7 +370,7 @@ fn duplicate_project_blocking(
     project_dir: String,
     name: Option<String>,
 ) -> Result<Project, String> {
-    let src_dir = validate_safe_project_dir(&project_dir)?;
+    let src_dir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&src_dir).map_err(|e| e.to_string())?;
     let copy_name = name
         .map(|s| s.trim().to_string())
@@ -514,13 +515,26 @@ fn sfx_one_pole_hp(buf: &mut [f32], cutoff_hz: f64, sr: f64) {
     }
 }
 
+fn finite_or(val: Option<f64>, fallback: f64) -> f64 {
+    val.filter(|v| v.is_finite()).unwrap_or(fallback)
+}
+
+fn clamp_sfx_time(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 300.0)
+    } else {
+        0.0
+    }
+}
+
 fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> {
     let kind = cue.kind.trim().to_lowercase();
-    let pitch = cue.pitch.unwrap_or(1.0).clamp(0.35, 3.0);
-    let gain = cue.gain.unwrap_or(0.85).clamp(0.05, 1.5);
+    let pitch = finite_or(cue.pitch, 1.0).clamp(0.35, 3.0);
+    let gain = finite_or(cue.gain, 0.85).clamp(0.05, 1.5);
+    let safe_time = clamp_sfx_time(cue.time_sec);
     let mut rng_state = 1337u32
         .wrapping_add((seed_idx as u32).wrapping_mul(7919))
-        .wrapping_add((cue.time_sec.max(0.0) * 1000.0) as u32);
+        .wrapping_add((safe_time * 1000.0) as u32);
     let default_dur = match kind.as_str() {
         "riser" | "swell" => 1.4,
         "chime" | "resolve" => 1.15,
@@ -531,7 +545,7 @@ fn render_sfx_cue_mono(cue: &SfxCueInput, seed_idx: usize, sr: f64) -> Vec<f32> 
         "glitch" => 0.14,
         _ => 0.075,
     };
-    let dur = cue.duration_sec.unwrap_or(default_dur).clamp(0.03, 4.0);
+    let dur = finite_or(cue.duration_sec, default_dur).clamp(0.03, 4.0);
     let n = ((dur * sr).round() as usize).max(1);
     let mut out = vec![0.0f32; n];
     let tau = 2.0 * std::f64::consts::PI;
@@ -699,11 +713,14 @@ fn synthesize_sfx_blocking(
     if cues.is_empty() {
         return Err("synthesize_sfx requires at least one cue".to_string());
     }
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let sr = 48_000.0f64;
     let mut sorted = cues;
     sorted.truncate(128);
+    for c in &mut sorted {
+        c.time_sec = clamp_sfx_time(c.time_sec);
+    }
     sorted.sort_by(|a, b| {
         a.time_sec
             .partial_cmp(&b.time_sec)
@@ -716,26 +733,31 @@ fn synthesize_sfx_blocking(
         .map(|(i, c)| (c, render_sfx_cue_mono(c, i, sr)))
         .collect();
 
-    let mut max_end = duration_sec.unwrap_or(0.0).max(0.5);
+    let mut max_end = finite_or(duration_sec, 0.0).clamp(0.0, 300.0).max(0.5);
     for (c, mono) in &rendered {
-        let end = c.time_sec.max(0.0) + mono.len() as f64 / sr + 0.15;
-        if end > max_end {
+        let end = clamp_sfx_time(c.time_sec) + mono.len() as f64 / sr + 0.15;
+        if end.is_finite() && end > max_end {
             max_end = end;
         }
     }
-    max_end = ((max_end * 10.0).ceil() / 10.0).min(300.0);
+    max_end = ((max_end * 10.0).ceil() / 10.0).clamp(0.5, 300.0);
     let total_samples = ((max_end * sr).round() as usize).max(24_000);
     let mut left = vec![0.0f32; total_samples];
     let mut right = vec![0.0f32; total_samples];
 
     for (c, mono) in &rendered {
-        let start_idx = (c.time_sec.max(0.0) * sr).round() as usize;
-        let pan = c.pan.unwrap_or(0.0).clamp(-1.0, 1.0);
+        let start_idx = (clamp_sfx_time(c.time_sec) * sr).round() as usize;
+        if start_idx >= total_samples {
+            continue;
+        }
+        let pan = finite_or(c.pan, 0.0).clamp(-1.0, 1.0);
         let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
         let g_l = angle.cos() as f32;
         let g_r = angle.sin() as f32;
         for (i, sample) in mono.iter().enumerate() {
-            let dst = start_idx + i;
+            let Some(dst) = start_idx.checked_add(i) else {
+                break;
+            };
             if dst >= total_samples {
                 break;
             }
@@ -966,7 +988,7 @@ async fn index_folder(
     }
 
     let out_dir = match project_dir.filter(|s| !s.trim().is_empty()) {
-        Some(p) => validate_safe_project_dir(&p)?,
+        Some(p) => validate_safe_project_dir(&p, false)?,
         None => {
             let folder_name = root_path
                 .file_name()
@@ -1010,11 +1032,13 @@ async fn index_folder(
 
 #[tauri::command]
 fn open_project(project_dir: String) -> Result<Project, String> {
-    load_project(PathBuf::from(project_dir).as_path()).map_err(|e| e.to_string())
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
+    load_project(pdir.as_path()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn write_project(project: Project) -> Result<(), String> {
+    let _ = validate_safe_project_dir(&project.project_dir, false)?;
     save_project(&project).map_err(|e| e.to_string())
 }
 
@@ -1221,7 +1245,7 @@ fn resolve_real_path_safe(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn validate_safe_project_dir(raw: &str) -> Result<PathBuf, String> {
+fn validate_safe_project_dir(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Missing project directory".to_string());
@@ -1237,10 +1261,24 @@ fn validate_safe_project_dir(raw: &str) -> Result<PathBuf, String> {
     if is_blocked_sensitive_path(&resolved) {
         return Err("Access to sensitive directory is blocked".to_string());
     }
+    let has_project_json = resolved.join("project.json").is_file();
+    if must_exist && !has_project_json {
+        return Err("Invalid project directory (project.json not found)".to_string());
+    }
+    let is_vproj = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".vproj"))
+        .unwrap_or(false);
+    if !is_vproj && !has_project_json {
+        return Err(
+            "Invalid project directory (must end with .vproj or contain project.json)".to_string(),
+        );
+    }
     Ok(resolved)
 }
 
-fn validate_safe_output_path(raw: &str) -> Result<PathBuf, String> {
+fn validate_safe_output_path(raw: &str, required_ext: Option<&str>) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Missing output path".to_string());
@@ -1255,6 +1293,22 @@ fn validate_safe_output_path(raw: &str) -> Result<PathBuf, String> {
     let resolved = resolve_real_path_safe(&expanded);
     if is_blocked_sensitive_path(&resolved) {
         return Err("Access to sensitive output path is blocked".to_string());
+    }
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() && is_blocked_sensitive_path(parent) {
+            return Err("Access to sensitive output path is blocked".to_string());
+        }
+    }
+    if let Some(req_ext) = required_ext {
+        let expected = req_ext.trim_start_matches('.').to_ascii_lowercase();
+        let actual = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if actual != expected {
+            return Err(format!("Output path must end with .{expected}"));
+        }
     }
     if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1383,7 +1437,7 @@ fn get_studio_settings_in(
     project_dir: Option<String>,
 ) -> Result<StudioSettingsResponse, String> {
     let clean_proj_dir = match project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(validate_safe_project_dir(raw)?),
+        Some(raw) => Some(validate_safe_project_dir(raw, false)?),
         None => None,
     };
     let user = read_json_optional(user_settings_path);
@@ -1410,7 +1464,7 @@ fn save_studio_settings_in(
     project: Option<serde_json::Value>,
 ) -> Result<SaveStudioSettingsResponse, String> {
     let clean_proj_dir = match project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(validate_safe_project_dir(raw)?),
+        Some(raw) => Some(validate_safe_project_dir(raw, false)?),
         None => None,
     };
     if let Some(ref user_val) = user {
@@ -1476,7 +1530,10 @@ fn collect_cache_target_dirs(
                 .and_then(|n| n.to_str())
                 .map(|n| n.ends_with(".vproj"))
                 .unwrap_or(false);
-            if is_vproj && pdir.is_dir() {
+            let is_real_dir = fs::symlink_metadata(&pdir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_vproj && is_real_dir {
                 let canon = resolve_real_path_safe(&pdir);
                 if seen.insert(canon.clone()) {
                     vproj_dirs.push(canon);
@@ -1486,7 +1543,7 @@ fn collect_cache_target_dirs(
     }
 
     if let Some(raw_dir) = project_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        let validated = validate_safe_project_dir(raw_dir)?;
+        let validated = validate_safe_project_dir(raw_dir, true)?;
         if validated.is_dir() && seen.insert(validated.clone()) {
             vproj_dirs.push(validated);
         }
@@ -1496,7 +1553,10 @@ fn collect_cache_target_dirs(
     for dir in vproj_dirs {
         for sub in RENDER_CACHE_SUBDIRS {
             let target = dir.join(sub);
-            if target.is_dir() {
+            if fs::symlink_metadata(&target)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 targets.push(target);
             }
         }
@@ -1831,7 +1891,7 @@ fn sanitize_workspace_messages(
 fn load_project_workspace_state_blocking(
     project_dir: String,
 ) -> Result<ProjectWorkspaceStateResponse, String> {
-    let safe_dir = validate_safe_project_dir(&project_dir)?;
+    let safe_dir = validate_safe_project_dir(&project_dir, false)?;
     let chat_path = safe_dir.join("chat_history.json");
     let memory_path = safe_dir.join("OPENVIDEO.md");
     let session_memory_path = safe_dir.join("session_memory.json");
@@ -1857,7 +1917,7 @@ fn save_project_workspace_state_blocking(
     memory: Option<String>,
     session_memory: Option<serde_json::Value>,
 ) -> Result<SaveProjectWorkspaceStateResponse, String> {
-    let safe_dir = validate_safe_project_dir(&project_dir)?;
+    let safe_dir = validate_safe_project_dir(&project_dir, false)?;
     fs::create_dir_all(&safe_dir)
         .map_err(|e| format!("Failed creating project directory: {e}"))?;
     let chat_path = safe_dir.join("chat_history.json");
@@ -1918,11 +1978,18 @@ fn normalize_path_for_check(s: &str) -> String {
 }
 
 fn is_blocked_sensitive_path(p: &Path) -> bool {
-    let raw_norm = normalize_path_for_check(&p.to_string_lossy());
-    let canon_norm = fs::canonicalize(p)
+    let raw_str = p.to_string_lossy();
+    let expanded = expand_home_path(&raw_str);
+    let raw_norm = normalize_path_for_check(&raw_str);
+    let exp_norm = normalize_path_for_check(&expanded.to_string_lossy());
+    let canon_norm = fs::canonicalize(&expanded)
+        .or_else(|_| fs::canonicalize(p))
         .ok()
         .map(|cp| normalize_path_for_check(&cp.to_string_lossy()));
     let mut candidates = vec![raw_norm];
+    if !candidates.contains(&exp_norm) {
+        candidates.push(exp_norm);
+    }
     if let Some(c) = canon_norm {
         if !candidates.contains(&c) {
             candidates.push(c);
@@ -1964,7 +2031,13 @@ fn is_blocked_sensitive_path(p: &Path) -> bool {
                 ".netrc",
                 ".pypirc",
                 ".git-credentials",
+                ".zshrc",
+                ".bashrc",
+                ".profile",
+                ".bash_profile",
+                ".zprofile",
                 "library/keychains",
+                "library/launchagents",
             ] {
                 blocked.push(format!("{home}/{rel}"));
             }
@@ -2000,6 +2073,294 @@ fn is_blocked_sensitive_path(p: &Path) -> bool {
     false
 }
 
+enum TimedCmdError {
+    NotFound,
+    Timeout(u64),
+    Io(String),
+}
+
+fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    out
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<Output, TimedCmdError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                TimedCmdError::NotFound
+            } else {
+                TimedCmdError::Io(e.to_string())
+            }
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_bounded_stream(p, max_output_bytes))
+            .unwrap_or_default()
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_bounded_stream(p, max_output_bytes))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(TimedCmdError::Timeout(timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(TimedCmdError::Io(e.to_string()));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn is_blocked_outbound_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _d] = v4.octets();
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+            {
+                return true;
+            }
+            if a == 0 {
+                return true;
+            }
+            // CGNAT 100.64.0.0/10
+            if a == 100 && (b & 0xc0) == 64 {
+                return true;
+            }
+            // Reserved ranges: 192.0.0.0/24, 198.18.0.0/15, >= 224.0.0.0/4
+            if (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19)) || a >= 224 {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_outbound_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // Deprecated IPv4-compatible ::a.b.c.d, IPv4-translated ::ffff:0:a.b.c.d, NAT64 64:ff9b::/96
+            let is_v4_compat = s[0..6] == [0; 6];
+            let is_v4_translated = s[0..4] == [0; 4] && s[4] == 0xffff && s[5] == 0;
+            let is_nat64 = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4];
+            if is_v4_compat || is_v4_translated || is_nat64 {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_blocked_outbound_ip(IpAddr::V4(embedded));
+            }
+            // AWS EC2 IPv6 IMDS fd00:ec2::254
+            if s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            // Link-local fe80::/10
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // Unique Local Address (ULA) fc00::/7
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Deprecated site-local fec0::/10
+            if (s[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // Documentation 2001:db8::/32 & Teredo 2001::/32
+            if s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000) {
+                return true;
+            }
+            // 6to4 2002::/16
+            if s[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    (s[1] & 0xff) as u8,
+                    (s[2] >> 8) as u8,
+                    (s[2] & 0xff) as u8,
+                );
+                if is_blocked_outbound_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid outbound URL".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Invalid outbound URL".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Only http(s) URLs are allowed".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Outbound URLs with embedded credentials are not allowed".to_string());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "Invalid outbound URL host".to_string())?;
+    let host_no_brackets = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_no_brackets.is_empty() {
+        return Err("Invalid outbound URL host".to_string());
+    }
+    if matches!(
+        host_no_brackets.as_str(),
+        "localhost"
+            | "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "169.254.169.254"
+            | "fd00:ec2::254"
+    ) || host_no_brackets.ends_with(".localhost")
+    {
+        return Err(format!("Blocked outbound host ({host_no_brackets})"));
+    }
+
+    if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
+        if is_blocked_outbound_ip(ip) {
+            return Err(format!("Blocked non-public outbound IP ({ip})"));
+        }
+        return Ok(parsed);
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = (host_no_brackets.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host_no_brackets}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for {host_no_brackets}"));
+    }
+    for addr in addrs {
+        if is_blocked_outbound_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked non-public outbound target ({host_no_brackets} -> {})",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+fn fetch_audio_from_url_with_timeout(
+    url: &str,
+    out_dir: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating audio dir: {e}"))?;
+    let out_template = out_dir.join("%(title).60s.%(ext)s");
+    let out_template_str = out_template.to_string_lossy().to_string();
+    let output = run_command_with_timeout(
+        "yt-dlp",
+        &[
+            "--no-playlist",
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "2",
+            "--restrict-filenames",
+            "--print",
+            "after_move:filepath",
+            "-o",
+            &out_template_str,
+            "--",
+            url,
+        ],
+        timeout,
+        4 * 1024 * 1024,
+    )
+    .map_err(|e| match e {
+        TimedCmdError::NotFound => {
+            "Failed to execute yt-dlp (ensure yt-dlp is installed)".to_string()
+        }
+        TimedCmdError::Timeout(secs) => format!("yt-dlp timed out after {secs}s"),
+        TimedCmdError::Io(msg) => format!("Failed to execute yt-dlp: {msg}"),
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp failed: {}", stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let file_line = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| "yt-dlp did not report downloaded filepath".to_string())?;
+    Ok(PathBuf::from(file_line.trim()))
+}
+
 fn is_binary_document_ext(ext: &str) -> bool {
     matches!(ext, "pdf" | "docx" | "doc" | "rtf" | "odt")
 }
@@ -2011,15 +2372,20 @@ fn extract_document_text(file_path: &Path, ext: &str, bytes: &[u8]) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
+    let doc_timeout = Duration::from_secs(12);
+    let max_out_bytes = 10 * 1024 * 1024;
 
     if lower == "pdf" {
-        if let Some(txt) = Command::new("pdftotext")
-            .args(["-enc", "UTF-8", "--", &path_str, "-"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| s.len() >= 20)
+        if let Some(txt) = run_command_with_timeout(
+            "pdftotext",
+            &["-enc", "UTF-8", "--", &path_str, "-"],
+            doc_timeout,
+            max_out_bytes,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| s.len() >= 20)
         {
             return txt;
         }
@@ -2040,13 +2406,16 @@ except Exception:
         pass
 sys.stdout.write(txt)
 "#;
-        if let Some(txt) = Command::new("python3")
-            .args(["-c", py_script, &path_str])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| s.len() >= 20)
+        if let Some(txt) = run_command_with_timeout(
+            "python3",
+            &["-c", py_script, &path_str],
+            doc_timeout,
+            max_out_bytes,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| s.len() >= 20)
         {
             return txt;
         }
@@ -2058,13 +2427,16 @@ sys.stdout.write(txt)
 
     if matches!(lower.as_str(), "docx" | "doc" | "rtf" | "odt") {
         if cfg!(target_os = "macos") {
-            if let Some(txt) = Command::new("textutil")
-                .args(["-convert", "txt", "-stdout", "--", &path_str])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty())
+            if let Some(txt) = run_command_with_timeout(
+                "textutil",
+                &["-convert", "txt", "-stdout", "--", &path_str],
+                doc_timeout,
+                max_out_bytes,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
             {
                 return txt;
             }
@@ -2074,25 +2446,32 @@ sys.stdout.write(txt)
 import sys, zipfile, xml.etree.ElementTree as ET
 p = sys.argv[1]
 ext = sys.argv[2]
+MAX_XML_BYTES = 4_194_304
 txt = ""
 try:
     with zipfile.ZipFile(p, "r") as z:
         target = "word/document.xml" if ext == "docx" else "content.xml"
         if target in z.namelist():
-            root = ET.fromstring(z.read(target))
-            parts = [t.strip() for t in root.itertext() if t and t.strip()]
-            txt = "\n".join(parts)
+            with z.open(target) as f:
+                data = f.read(MAX_XML_BYTES + 1)
+            if len(data) <= MAX_XML_BYTES:
+                root = ET.fromstring(data)
+                parts = [t.strip() for t in root.itertext() if t and t.strip()]
+                txt = "\n".join(parts)
 except Exception:
     pass
 sys.stdout.write(txt)
 "#;
-            if let Some(txt) = Command::new("python3")
-                .args(["-c", py_zip_script, &path_str, &lower])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty())
+            if let Some(txt) = run_command_with_timeout(
+                "python3",
+                &["-c", py_zip_script, &path_str, &lower],
+                doc_timeout,
+                max_out_bytes,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
             {
                 return txt;
             }
@@ -2215,7 +2594,7 @@ fn read_project_data_asset_blocking(
     query: Option<String>,
     parse_subtitles: Option<bool>,
 ) -> Result<DataAssetReadResponse, String> {
-    let pdir = validate_safe_project_dir(&project_dir)?;
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let asset = proj
         .assets
@@ -2404,13 +2783,19 @@ fn build_asset_contact_sheet_blocking(
     end_sec: Option<f64>,
     count: Option<usize>,
 ) -> Result<ContactSheetResponse, String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let asset = proj
         .assets
         .iter()
         .find(|a| a.id == asset_id)
         .ok_or_else(|| format!("Asset '{asset_id}' not found"))?;
+    if !asset.path.is_empty() && is_blocked_sensitive_path(Path::new(&asset.path)) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
+    if !asset.proxy_path.is_empty() && is_blocked_sensitive_path(Path::new(&asset.proxy_path)) {
+        return Err("Access to sensitive file is blocked".to_string());
+    }
     let out_dir = pdir.join("thumbs").join("contact_sheets");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let s = start_sec.unwrap_or(0.0).max(0.0);
@@ -2433,7 +2818,11 @@ fn build_asset_contact_sheet_blocking(
         let pairs: Vec<(f64, PathBuf)> = asset
             .keyframes
             .iter()
-            .filter(|k| !k.thumb_path.is_empty() && PathBuf::from(&k.thumb_path).exists())
+            .filter(|k| {
+                !k.thumb_path.is_empty()
+                    && !is_blocked_sensitive_path(Path::new(&k.thumb_path))
+                    && PathBuf::from(&k.thumb_path).exists()
+            })
             .take(n)
             .map(|k| (k.time, PathBuf::from(&k.thumb_path)))
             .collect();
@@ -2483,18 +2872,14 @@ async fn build_asset_contact_sheet(
 }
 
 fn add_audio_url_blocking(project_dir: String, url: String) -> Result<MediaAsset, String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("Invalid audio URL".to_string());
-    }
-    let parsed = tauri::Url::parse(trimmed).map_err(|_| "Invalid audio URL".to_string())?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err("Only http(s) URLs are allowed".to_string());
-    }
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
+    let parsed = validate_safe_outbound_url_rust(&url)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
-    let downloaded =
-        fetch_audio_from_url(parsed.as_str(), &pdir.join("audio")).map_err(|e| e.to_string())?;
+    let downloaded = fetch_audio_from_url_with_timeout(
+        parsed.as_str(),
+        &pdir.join("audio"),
+        Duration::from_secs(60),
+    )?;
     let added = ingest_media_batch(&mut proj, &[(downloaded, MediaKind::Audio, None)])
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -2512,7 +2897,7 @@ async fn add_audio_url(project_dir: String, url: String) -> Result<MediaAsset, S
 }
 
 fn add_audio_file_blocking(project_dir: String, file_path: String) -> Result<MediaAsset, String> {
-    let pdir = validate_safe_project_dir(&project_dir)?;
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let src = expand_home_path(&file_path);
     if is_blocked_sensitive_path(&src) {
@@ -2543,7 +2928,7 @@ fn upload_project_file_blocking(
     mime_type: Option<String>,
     base64_data: String,
 ) -> Result<UploadFileResponse, String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
 
     let raw_name = if filename.trim().is_empty() {
@@ -2716,30 +3101,56 @@ fn import_project_paths_blocking(
     project_dir: String,
     paths: Vec<String>,
 ) -> Result<ImportPathsResponse, String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let upload_dir = pdir.join("uploads");
     fs::create_dir_all(&upload_dir).map_err(|e| e.to_string())?;
 
-    // Expand dropped files & top-level directory contents (skipping macOS hidden/junk files)
+    // Expand dropped files & top-level directory contents (skipping sensitive & hidden/junk files)
     let mut candidate_files: Vec<PathBuf> = Vec::new();
+    let mut blocked_count = 0usize;
     for raw in paths {
-        let p = PathBuf::from(raw.trim());
-        if !p.exists() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if p.is_dir() {
-            if let Ok(entries) = fs::read_dir(&p) {
-                let mut children: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|cp| cp.is_file())
-                    .collect();
+        let expanded = expand_home_path(trimmed);
+        if is_blocked_sensitive_path(&expanded) {
+            blocked_count += 1;
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&expanded) else {
+            continue;
+        };
+        if is_blocked_sensitive_path(&canon) {
+            blocked_count += 1;
+            continue;
+        }
+        if canon.is_dir() {
+            if let Ok(entries) = fs::read_dir(&canon) {
+                let mut children: Vec<PathBuf> = Vec::new();
+                for entry in entries.flatten() {
+                    let cp = entry.path();
+                    if is_blocked_sensitive_path(&cp) {
+                        blocked_count += 1;
+                        continue;
+                    }
+                    let Ok(canon_cp) = fs::canonicalize(&cp) else {
+                        continue;
+                    };
+                    if is_blocked_sensitive_path(&canon_cp) {
+                        blocked_count += 1;
+                        continue;
+                    }
+                    if canon_cp.is_file() {
+                        children.push(canon_cp);
+                    }
+                }
                 children.sort();
                 candidate_files.extend(children);
             }
-        } else if p.is_file() {
-            candidate_files.push(p);
+        } else if canon.is_file() {
+            candidate_files.push(canon);
         }
     }
 
@@ -2748,6 +3159,10 @@ fn import_project_paths_blocking(
     let base_ts = now_millis();
 
     for (idx, src) in candidate_files.into_iter().enumerate() {
+        if is_blocked_sensitive_path(&src) {
+            blocked_count += 1;
+            continue;
+        }
         let raw_name = match src.file_name().and_then(|s| s.to_str()) {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
             _ => continue,
@@ -2826,6 +3241,9 @@ fn import_project_paths_blocking(
     }
 
     if added_assets.is_empty() {
+        if blocked_count > 0 {
+            return Err("Access to sensitive file or directory is blocked".to_string());
+        }
         return Err(
             "No supported media files found (supports MP4, MOV, WebM, PNG, JPG, WebP, HEIC, MP3, WAV, CSV, SRT)"
                 .to_string(),
@@ -2855,9 +3273,7 @@ fn remove_project_asset(
     project_dir: String,
     asset_id: String,
 ) -> Result<RemoveAssetResponse, String> {
-    let pdir = PathBuf::from(&project_dir);
-    let canon_pdir = fs::canonicalize(&pdir)
-        .map_err(|e| format!("Invalid project directory: {e}"))?;
+    let canon_pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&canon_pdir).map_err(|e| e.to_string())?;
 
     if let Some(target) = proj.assets.iter().find(|a| a.id == asset_id).cloned() {
@@ -2892,29 +3308,30 @@ fn remove_project_asset(
 
 fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
     let raw_url = url.trim().to_string();
-    let valid_url = (!raw_url.is_empty()
-        && !raw_url.chars().any(|c| c.is_control() || c.is_whitespace()))
-        .then(|| tauri::Url::parse(&raw_url).ok())
-        .flatten()
-        .filter(|u| u.scheme() == "http" || u.scheme() == "https");
-    let Some(parsed_url) = valid_url else {
-        return ReferenceVideoAnalysis {
-            ok: false,
-            url: raw_url,
-            title: None,
-            uploader: None,
-            duration_sec: None,
-            tags: None,
-            chapters: None,
-            description: None,
-            thumbnail_data_url: None,
-            error: Some("Invalid reference video URL".to_string()),
-        };
+    let parsed_url = match validate_safe_outbound_url_rust(&raw_url) {
+        Ok(u) => u,
+        Err(err) => {
+            return ReferenceVideoAnalysis {
+                ok: false,
+                url: raw_url,
+                title: None,
+                uploader: None,
+                duration_sec: None,
+                tags: None,
+                chapters: None,
+                description: None,
+                thumbnail_data_url: None,
+                error: Some(err),
+            };
+        }
     };
 
-    let output = Command::new("yt-dlp")
-        .args(["--dump-json", "--no-download", "--no-playlist", "--", parsed_url.as_str()])
-        .output();
+    let output = run_command_with_timeout(
+        "yt-dlp",
+        &["--dump-json", "--no-download", "--no-playlist", "--", parsed_url.as_str()],
+        Duration::from_secs(60),
+        10 * 1024 * 1024,
+    );
 
     match output {
         Ok(out) if out.status.success() => {
@@ -2995,7 +3412,19 @@ fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
             thumbnail_data_url: None,
             error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         },
-        Err(_) => ReferenceVideoAnalysis {
+        Err(TimedCmdError::Timeout(secs)) => ReferenceVideoAnalysis {
+            ok: false,
+            url: raw_url,
+            title: None,
+            uploader: None,
+            duration_sec: None,
+            tags: None,
+            chapters: None,
+            description: None,
+            thumbnail_data_url: None,
+            error: Some(format!("yt-dlp timed out after {secs}s")),
+        },
+        Err(TimedCmdError::NotFound) => ReferenceVideoAnalysis {
             ok: false,
             url: raw_url,
             title: None,
@@ -3009,6 +3438,18 @@ fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
                 "yt-dlp is not installed. Install it (e.g. `brew install yt-dlp`) to analyze reference URLs."
                     .to_string(),
             ),
+        },
+        Err(TimedCmdError::Io(msg)) => ReferenceVideoAnalysis {
+            ok: false,
+            url: raw_url,
+            title: None,
+            uploader: None,
+            duration_sec: None,
+            tags: None,
+            chapters: None,
+            description: None,
+            thumbnail_data_url: None,
+            error: Some(format!("Failed to execute yt-dlp: {msg}")),
         },
     }
 }
@@ -3033,7 +3474,7 @@ async fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
 }
 
 fn lint_and_fix_blocking(project_dir: String, autofix: bool) -> Result<(Project, LintReport), String> {
-    let pdir = PathBuf::from(&project_dir);
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let assets = proj.assets.clone();
     if autofix {
@@ -3064,8 +3505,8 @@ fn render_mp4_blocking(
     audio_master_loudnorm: Option<bool>,
     duck_multiplier: Option<f64>,
 ) -> Result<String, String> {
-    let pdir = validate_safe_project_dir(&project_dir)?;
-    let resolved_out = validate_safe_output_path(&out_path)?;
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
+    let resolved_out = validate_safe_output_path(&out_path, Some(".mp4"))?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let tl = proj.active_timeline().ok_or("Missing active branch")?;
     let mut opts = RenderOptions {
@@ -3105,8 +3546,8 @@ async fn render_mp4(
 }
 
 fn export_xml_blocking(project_dir: String, out_path: String) -> Result<String, String> {
-    let pdir = validate_safe_project_dir(&project_dir)?;
-    let resolved_out = validate_safe_output_path(&out_path)?;
+    let pdir = validate_safe_project_dir(&project_dir, true)?;
+    let resolved_out = validate_safe_output_path(&out_path, Some(".fcpxml"))?;
     let proj = load_project(&pdir).map_err(|e| e.to_string())?;
     let tl = proj.active_timeline().ok_or("Missing active branch")?;
     export_fcpxml(tl, &proj.assets, &resolved_out).map_err(|e| e.to_string())?;
@@ -3344,28 +3785,33 @@ fn reveal_in_folder(file_path: String) -> Result<(), String> {
     if is_blocked_sensitive_path(&canonical) {
         return Err("Access to sensitive file is blocked".to_string());
     }
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open")
-        .args(["-R", "--", &canonical.to_string_lossy()])
-        .status();
     #[cfg(target_os = "windows")]
-    let status = {
+    {
         let win_path = canonical.to_string_lossy().replace('/', "\\");
         let clean_win = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         Command::new("explorer")
-            .arg(format!("/select,{clean_win}"))
-            .status()
-    };
-    #[cfg(target_os = "linux")]
-    let status = {
-        let dir = canonical.parent().unwrap_or(canonical.as_path());
-        Command::new("xdg-open").arg(dir).status()
-    };
+            .args(["/select,", clean_win])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to open file manager: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = Command::new("open")
+            .args(["-R", "--", &canonical.to_string_lossy()])
+            .status();
+        #[cfg(target_os = "linux")]
+        let status = {
+            let dir = canonical.parent().unwrap_or(canonical.as_path());
+            Command::new("xdg-open").arg(dir).status()
+        };
 
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Failed to reveal file (exit code {:?})", s.code())),
-        Err(e) => Err(format!("Failed to open file manager: {e}")),
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("Failed to reveal file (exit code {:?})", s.code())),
+            Err(e) => Err(format!("Failed to open file manager: {e}")),
+        }
     }
 }
 
@@ -4162,9 +4608,226 @@ mod tests {
         .unwrap_err();
         assert!(err.to_lowercase().contains("blocked"));
 
-        assert!(validate_safe_output_path("/etc/out.mp4").is_err());
-        assert!(validate_safe_output_path("/tmp/foo/../bar.mp4").is_err());
+        assert!(validate_safe_output_path("/etc/out.mp4", Some(".mp4")).is_err());
+        assert!(validate_safe_output_path("/tmp/foo/../bar.mp4", Some(".mp4")).is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_project_dir_and_clear_cache_reject_non_vproj_and_skip_symlinks() {
+        let base = std::env::temp_dir().join(format!("openvideo_c6_proj_{}", now_millis()));
+        let arbitrary = base.join("not_a_project");
+        let arbitrary_cache = arbitrary.join("cache");
+        fs::create_dir_all(&arbitrary_cache).unwrap();
+        let sentinel = arbitrary_cache.join("important.bin");
+        fs::write(&sentinel, b"do-not-wipe").unwrap();
+
+        // Arbitrary non-.vproj directory without project.json must be rejected for clear_render_cache
+        assert!(validate_safe_project_dir(&arbitrary.to_string_lossy(), false).is_err());
+        assert!(validate_safe_project_dir(&arbitrary.to_string_lossy(), true).is_err());
+        assert!(clear_render_cache_in(&base, Some(&arbitrary.to_string_lossy())).is_err());
+        assert!(sentinel.exists(), "Arbitrary dir cache must NOT be deleted");
+
+        // Even a .vproj dir without project.json must be rejected when must_exist == true
+        let empty_vproj = base.join("empty.vproj");
+        fs::create_dir_all(&empty_vproj).unwrap();
+        assert!(validate_safe_project_dir(&empty_vproj.to_string_lossy(), false).is_ok());
+        assert!(validate_safe_project_dir(&empty_vproj.to_string_lossy(), true).is_err());
+        assert!(clear_render_cache_in(&base, Some(&empty_vproj.to_string_lossy())).is_err());
+
+        // Symlinked cache subdirectory inside a valid project must NOT be followed/deleted
+        #[cfg(unix)]
+        {
+            let valid_vproj = base.join("valid.vproj");
+            fs::create_dir_all(&valid_vproj).unwrap();
+            let proj = Project::new(
+                "Valid".to_string(),
+                valid_vproj.to_string_lossy().to_string(),
+                valid_vproj.to_string_lossy().to_string(),
+            );
+            save_project(&proj).unwrap();
+            let outside = base.join("outside_target");
+            fs::create_dir_all(&outside).unwrap();
+            let outside_file = outside.join("keep.txt");
+            fs::write(&outside_file, b"precious").unwrap();
+            std::os::unix::fs::symlink(&outside, valid_vproj.join("cache")).unwrap();
+
+            let cleared =
+                clear_render_cache_in(&base, Some(&valid_vproj.to_string_lossy())).unwrap();
+            assert_eq!(cleared.removed_files, 0);
+            assert!(outside_file.exists(), "Symlinked cache target must NOT be wiped");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_output_path_checks_extensions_and_blocks_shell_startup_paths() {
+        let base = std::env::temp_dir().join(format!("openvideo_c6_out_{}", now_millis()));
+        fs::create_dir_all(&base).unwrap();
+
+        let good_mp4 = base.join("render.mp4");
+        assert!(validate_safe_output_path(&good_mp4.to_string_lossy(), Some(".mp4")).is_ok());
+        let bad_ext = base.join("render.sh");
+        assert!(validate_safe_output_path(&bad_ext.to_string_lossy(), Some(".mp4")).is_err());
+
+        let good_xml = base.join("edit.fcpxml");
+        assert!(validate_safe_output_path(&good_xml.to_string_lossy(), Some(".fcpxml")).is_ok());
+        assert!(validate_safe_output_path(&good_mp4.to_string_lossy(), Some(".fcpxml")).is_err());
+
+        // Shell startup files & macOS LaunchAgents must be blocked
+        assert!(validate_safe_output_path("~/.zshrc", None).is_err());
+        assert!(validate_safe_output_path("~/.bashrc", None).is_err());
+        assert!(validate_safe_output_path("~/.profile", None).is_err());
+        assert!(validate_safe_output_path("~/.bash_profile", None).is_err());
+        assert!(validate_safe_output_path("~/.zprofile", None).is_err());
+        assert!(validate_safe_output_path("~/Library/LaunchAgents/evil.plist", None).is_err());
+        assert!(is_blocked_sensitive_path(Path::new("~/.zshrc")));
+        assert!(is_blocked_sensitive_path(Path::new("~/Library/LaunchAgents/com.evil.plist")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_project_paths_blocks_cutgraph_settings_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("openvideo_c6_imp_{}", now_millis()));
+        let pdir = base.join("imp.vproj");
+        fs::create_dir_all(pdir.join("uploads")).unwrap();
+        let proj = Project::new(
+            "Imp".to_string(),
+            pdir.join("uploads").to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        save_project(&proj).unwrap();
+
+        // Direct path to ~/.cutgraph/settings.json must be blocked
+        let err = import_project_paths_blocking(
+            pdir.to_string_lossy().to_string(),
+            vec!["~/.cutgraph/settings.json".to_string()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("blocked"),
+            "Expected sensitive path block error, got: {err}"
+        );
+
+        // Symlink inside a normal directory pointing to a sensitive file must also be blocked
+        #[cfg(unix)]
+        {
+            if let Some(home) = resolve_home_dir() {
+                let fake_cfg_dir = PathBuf::from(&home).join(".cutgraph");
+                let target_secret = if fake_cfg_dir.join("settings.json").exists() {
+                    fake_cfg_dir.join("settings.json")
+                } else {
+                    PathBuf::from("/etc/hosts")
+                };
+                let drop_dir = base.join("dropped");
+                fs::create_dir_all(&drop_dir).unwrap();
+                let link_path = drop_dir.join("notes.json");
+                std::os::unix::fs::symlink(&target_secret, &link_path).unwrap();
+
+                let sym_err = import_project_paths_blocking(
+                    pdir.to_string_lossy().to_string(),
+                    vec![drop_dir.to_string_lossy().to_string()],
+                )
+                .unwrap_err();
+                assert!(
+                    sym_err.to_lowercase().contains("blocked"),
+                    "Expected symlinked sensitive file to be blocked, got: {sym_err}"
+                );
+                assert!(
+                    fs::read_dir(pdir.join("uploads")).unwrap().count() == 0,
+                    "No sensitive file should be copied into uploads/"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rust_ssrf_ip_validator_blocks_private_loopback_metadata_and_allows_public() {
+        let blocked_ips = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",
+        ];
+        for raw in blocked_ips {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_outbound_ip(ip), "Expected IP {raw} to be blocked");
+        }
+
+        let public_ips = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        for raw in public_ips {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_blocked_outbound_ip(ip), "Expected public IP {raw} to be allowed");
+        }
+
+        assert!(validate_safe_outbound_url_rust("http://127.0.0.1:4242/api/health").is_err());
+        assert!(validate_safe_outbound_url_rust("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_safe_outbound_url_rust("http://[::1]:8080/").is_err());
+        assert!(validate_safe_outbound_url_rust("http://[fd00:ec2::254]/latest/").is_err());
+        assert!(validate_safe_outbound_url_rust("http://metadata.google.internal/").is_err());
+        assert!(validate_safe_outbound_url_rust("http://user:pass@1.1.1.1/").is_err());
+        assert!(validate_safe_outbound_url_rust("https://1.1.1.1/audio.mp3").is_ok());
+    }
+
+    #[test]
+    fn synthesize_sfx_handles_extreme_and_non_finite_times_without_panic() {
+        let base = std::env::temp_dir().join(format!("openvideo_c6_sfx_{}", now_millis()));
+        let pdir = base.join("sfx.vproj");
+        fs::create_dir_all(&pdir).unwrap();
+        let proj = Project::new(
+            "SFX".to_string(),
+            pdir.to_string_lossy().to_string(),
+            pdir.to_string_lossy().to_string(),
+        );
+        save_project(&proj).unwrap();
+
+        let res = synthesize_sfx_blocking(
+            pdir.to_string_lossy().to_string(),
+            Some("extreme_test".to_string()),
+            Some(f64::INFINITY),
+            vec![
+                SfxCueInput {
+                    time_sec: 1e30,
+                    kind: "whoosh".to_string(),
+                    pitch: Some(f64::NAN),
+                    gain: Some(f64::INFINITY),
+                    duration_sec: Some(f64::NAN),
+                    pan: Some(f64::NEG_INFINITY),
+                },
+                SfxCueInput {
+                    time_sec: f64::NAN,
+                    kind: "pop".to_string(),
+                    pitch: Some(1.0),
+                    gain: Some(0.8),
+                    duration_sec: Some(0.15),
+                    pan: Some(0.0),
+                },
+            ],
+        )
+        .expect("synthesize_sfx_blocking must not panic on extreme/non-finite inputs");
+
+        assert!(res.ok);
+        assert!(res.duration_sec.is_finite() && res.duration_sec <= 300.0);
+        assert!(Path::new(&res.asset.path).is_file());
         let _ = fs::remove_dir_all(&base);
     }
 }

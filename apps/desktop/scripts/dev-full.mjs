@@ -33,6 +33,7 @@ const vite = fs.existsSync(viteBin)
       {
         cwd: desktopDir,
         stdio: "inherit",
+        shell: process.platform === "win32",
       }
     );
 
@@ -40,10 +41,31 @@ let shuttingDown = false;
 function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  if (!api.killed) api.kill("SIGTERM");
-  if (!vite.killed) vite.kill("SIGTERM");
-  // Give child processes a brief window to release ports cleanly before exiting
-  setTimeout(() => process.exit(code), 150).unref();
+  process.exitCode = code;
+  const children = [api, vite];
+  for (const child of children) {
+    if (child.exitCode === null && !child.killed) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // already exited
+      }
+    }
+  }
+  // Give child processes a brief window to release ports cleanly, then escalate to SIGKILL
+  const forceTimer = setTimeout(() => {
+    for (const child of children) {
+      if (child.exitCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+    }
+    process.exit(code);
+  }, 1500);
+  forceTimer.unref();
 }
 
 process.on("SIGINT", () => shutdown(0));

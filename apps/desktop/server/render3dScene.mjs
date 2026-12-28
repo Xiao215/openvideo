@@ -77,6 +77,82 @@ async function writeFrameToFfmpeg(ff, ffDone, buf) {
   }
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    const err =
+      signal.reason instanceof Error
+        ? signal.reason
+        : new Error(String(signal.reason || "Render cancelled"));
+    err.code = err.code || "ABORT_ERR";
+    throw err;
+  }
+}
+
+function formatConcatListPath(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/'/g, "'\\''");
+}
+
+function trackFfmpegChild(child, childSets = []) {
+  for (const s of childSets) {
+    if (s) s.add(child);
+  }
+  const untrack = () => {
+    for (const s of childSets) {
+      if (s) s.delete(child);
+    }
+  };
+  child.once("close", untrack);
+  child.once("error", untrack);
+  return untrack;
+}
+
+function runCancellableFfmpeg(args, { signal, childSets = [] } = {}) {
+  return new Promise((resolve, reject) => {
+    try {
+      throwIfAborted(signal);
+    } catch (abortErr) {
+      reject(abortErr);
+      return;
+    }
+    const child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+    const untrack = trackFfmpegChild(child, childSets);
+    let stderrBuf = "";
+    let settled = false;
+    const onAbort = () => cleanupFfmpegChild(child);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      untrack();
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    child.stderr.on("data", (c) => {
+      stderrBuf += c.toString("utf8");
+      if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192);
+    });
+    child.on("error", finish);
+    child.on("close", (code) => {
+      if (signal?.aborted) {
+        finish(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error(String(signal.reason || "Render cancelled"))
+        );
+      } else if (code === 0) {
+        finish(null);
+      } else {
+        finish(
+          new Error(
+            `ffmpeg concat exited with code ${code}${stderrBuf ? `: ${stderrBuf.trim().slice(-300)}` : ""}`
+          )
+        );
+      }
+    });
+  });
+}
+
 function cleanupFfmpegChild(ff) {
   if (!ff) return;
   try {
@@ -281,7 +357,7 @@ export async function render3dSceneToMp4({
     const listFile = path.join(tmpDir, "concat.txt");
     fs.writeFileSync(
       listFile,
-      segPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
+      segPaths.map((p) => `file '${formatConcatListPath(p)}'`).join("\n")
     );
     await execFileAsync(
       "ffmpeg",
@@ -525,22 +601,40 @@ async function renderOverlayFrameShard({
   endFrame,
   opaque,
   onFramesDelta,
+  signal,
+  childSets = [],
 }) {
+  throwIfAborted(signal);
   const page = await browser.newPage({
     viewport: { width, height },
     deviceScaleFactor: 1,
   });
   let ff = null;
   let ffDone = null;
+  let untrack = null;
+  const onAbort = () => {
+    cleanupFfmpegChild(ff);
+    page.close().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throwIfAborted(signal);
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     await page.goto(viteUrl, { waitUntil: "networkidle" });
+    throwIfAborted(signal);
     await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
       timeout: 30_000,
     });
+    throwIfAborted(signal);
     await page.evaluate(
       async ({ ov, w, h, urls }) => await window.__initCutGraphOverlay(ov, w, h, urls),
       { ov: overlay, w: width, h: height, urls: assetUrls }
     );
+    throwIfAborted(signal);
 
     const ffArgs = opaque
       ? [
@@ -585,18 +679,30 @@ async function renderOverlayFrameShard({
         ];
 
     ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "inherit"] });
+    untrack = trackFfmpegChild(ff, childSets);
     ff.stdin.on("error", () => {});
     ffDone = new Promise((resolve, reject) => {
       ff.on("error", reject);
       ff.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
+        if (signal?.aborted) {
+          reject(
+            signal.reason instanceof Error
+              ? signal.reason
+              : new Error(String(signal.reason || "Render cancelled"))
+          );
+        } else if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(`ffmpeg custom overlay exited with code ${code}`));
+        }
       });
     });
     ffDone.catch(() => {});
+    throwIfAborted(signal);
 
     let pendingDelta = 0;
     for (let f = startFrame; f < endFrame; f++) {
+      throwIfAborted(signal);
       const localT = f / fps;
       const b64 = await page.evaluate(
         ({ ts, useJpeg }) => {
@@ -607,6 +713,7 @@ async function renderOverlayFrameShard({
         },
         { ts: localT, useJpeg: opaque }
       );
+      throwIfAborted(signal);
       const buf = Buffer.from(b64, "base64");
       await writeFrameToFfmpeg(ff, ffDone, buf);
       pendingDelta++;
@@ -619,8 +726,10 @@ async function renderOverlayFrameShard({
     ff.stdin.end();
     await ffDone;
   } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
     cleanupFfmpegChild(ff);
-    await page.close();
+    if (untrack) untrack();
+    await page.close().catch(() => {});
   }
 }
 
@@ -638,7 +747,10 @@ async function renderOneOverlayOnBrowser({
   hasUnderlyingVideo,
   hasLowerOverlay = false,
   onFramesDelta,
+  signal,
+  childSets = [],
 }) {
+  throwIfAborted(signal);
   fs.mkdirSync(path.dirname(outMov), { recursive: true });
   const dur = Math.max(0.5, Number(overlay.duration) || 3.0);
 
@@ -648,27 +760,37 @@ async function renderOneOverlayOnBrowser({
       viewport: { width, height },
       deviceScaleFactor: 1,
     });
+    const onAbort = () => {
+      page.close().catch(() => {});
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
     try {
+      throwIfAborted(signal);
       await page.goto(viteUrl, { waitUntil: "networkidle" });
+      throwIfAborted(signal);
       await page.waitForFunction(() => Boolean(window.__cutgraphHarnessMounted), {
         timeout: 30_000,
       });
+      throwIfAborted(signal);
       await page.evaluate(
         async ({ ov, w, h, urls }) => await window.__initCutGraphOverlay(ov, w, h, urls),
         { ov: overlay, w: width, h: height, urls: assetUrls }
       );
+      throwIfAborted(signal);
       const b64 = await page.evaluate((ts) => {
         window.__renderCutGraphOverlayFrame(ts);
         const c = document.getElementById("render-canvas");
         const url = c.toDataURL("image/png");
         return url.slice(url.indexOf(",") + 1);
       }, dur * 0.5);
+      throwIfAborted(signal);
       const pngPath = outMov.replace(/\.mov$/i, ".png");
       fs.writeFileSync(pngPath, Buffer.from(b64, "base64"));
       if (onFramesDelta) onFramesDelta(1);
       return { outMov: pngPath, isStaticPng: true, totalFrames: 1, durationSec: dur };
     } finally {
-      await page.close();
+      if (signal) signal.removeEventListener("abort", onAbort);
+      await page.close().catch(() => {});
     }
   }
 
@@ -696,6 +818,8 @@ async function renderOneOverlayOnBrowser({
       endFrame: totalFrames,
       opaque,
       onFramesDelta,
+      signal,
+      childSets,
     });
     return { outMov: targetPath, isStaticPng: false, totalFrames, durationSec: dur };
   }
@@ -725,21 +849,23 @@ async function renderOneOverlayOnBrowser({
         endFrame,
         opaque,
         onFramesDelta,
+        signal,
+        childSets,
       })
     );
   }
   await Promise.all(jobs);
+  throwIfAborted(signal);
 
   const listPath = targetPath.replace(/\.(mov|mp4)$/i, "_concat.txt");
   fs.writeFileSync(
     listPath,
-    shardPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")
+    shardPaths.map((p) => `file '${formatConcatListPath(p)}'`).join("\n")
   );
   try {
-    await execFileAsync(
-      "ffmpeg",
+    await runCancellableFfmpeg(
       ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", targetPath],
-      { maxBuffer: 10 * 1024 * 1024 }
+      { signal, childSets }
     );
   } finally {
     fs.rmSync(listPath, { force: true });
@@ -763,13 +889,30 @@ export async function renderCustomCanvasOverlayMov({
   videoClips = null,
   hasUnderlyingVideo,
   hasLowerOverlay = false,
+  signal,
+  childSet = null,
+  globalChildSet = null,
 }) {
+  throwIfAborted(signal);
+  const localChildren = new Set();
+  const childSets = [localChildren, childSet, globalChildSet].filter(Boolean);
   const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
     ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
     args: ["--no-sandbox", `--window-size=${width},${height}`],
   });
+  const onAbort = () => {
+    for (const ch of localChildren) cleanupFfmpegChild(ch);
+    browser.close().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throwIfAborted(signal);
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     return await renderOneOverlayOnBrowser({
       browser,
@@ -783,9 +926,13 @@ export async function renderCustomCanvasOverlayMov({
       videoClips,
       hasUnderlyingVideo,
       hasLowerOverlay,
+      signal,
+      childSets,
     });
   } finally {
-    await browser.close();
+    if (signal) signal.removeEventListener("abort", onAbort);
+    for (const ch of localChildren) cleanupFfmpegChild(ch);
+    await browser.close().catch(() => {});
   }
 }
 
@@ -805,8 +952,12 @@ export async function renderCustomCanvasBatchMovs({
   hasUnderlyingVideo,
   concurrency = 4,
   onProgress,
+  signal,
+  childSet = null,
+  globalChildSet = null,
 }) {
   if (!Array.isArray(overlays) || overlays.length === 0) return [];
+  throwIfAborted(signal);
   fs.mkdirSync(tmpDir, { recursive: true });
   const totalFrames = overlays.reduce((acc, ov) => {
     const dur = Math.max(0.5, Number(ov?.duration) || 3.0);
@@ -827,18 +978,32 @@ export async function renderCustomCanvasBatchMovs({
   };
   emitProgress();
 
+  const localChildren = new Set();
+  const childSets = [localChildren, childSet, globalChildSet].filter(Boolean);
   const chromePath = findChromeExecutable();
   const browser = await chromium.launch({
     ...(chromePath ? { executablePath: chromePath } : {}),
     headless: true,
     args: ["--no-sandbox", `--window-size=${width},${height}`],
   });
+  const onAbort = () => {
+    for (const ch of localChildren) cleanupFfmpegChild(ch);
+    browser.close().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throwIfAborted(signal);
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     const results = new Array(overlays.length);
     let nextIdx = 0;
     const workerCount = Math.max(1, Math.min(concurrency, overlays.length));
     const workers = Array.from({ length: workerCount }, async () => {
       while (true) {
+        throwIfAborted(signal);
         const idx = nextIdx++;
         if (idx >= overlays.length) break;
         const ov = overlays[idx];
@@ -861,6 +1026,8 @@ export async function renderCustomCanvasBatchMovs({
           videoClips,
           hasUnderlyingVideo,
           hasLowerOverlay,
+          signal,
+          childSets,
           onFramesDelta: (delta) => {
             completedFrames += delta;
             activeLabel = label;
@@ -875,7 +1042,9 @@ export async function renderCustomCanvasBatchMovs({
     await Promise.all(workers);
     return results;
   } finally {
-    await browser.close();
+    if (signal) signal.removeEventListener("abort", onAbort);
+    for (const ch of localChildren) cleanupFfmpegChild(ch);
+    await browser.close().catch(() => {});
   }
 }
 
