@@ -24,7 +24,6 @@ import {
   Snowflake,
   Sparkles,
   Square,
-  Trash2,
   Type,
   Unlink,
   Volume2,
@@ -793,11 +792,17 @@ export function TimelinePanel({
 
   useEffect(() => {
     if (!ctxMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 2 || (e.button === 0 && e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".clip-context-menu")) return;
+      setCtxMenu(null);
+    };
     const close = () => setCtxMenu(null);
-    window.addEventListener("mousedown", close);
+    window.addEventListener("mousedown", onMouseDown);
     window.addEventListener("scroll", close, true);
     return () => {
-      window.removeEventListener("mousedown", close);
+      window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("scroll", close, true);
     };
   }, [ctxMenu]);
@@ -1150,6 +1155,7 @@ export function TimelinePanel({
   };
 
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     scrubbingRef.current = true;
     setIsScrubbing(true);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1169,6 +1175,7 @@ export function TimelinePanel({
   // Click or drag ANY empty area on FX / V2 / V1 / A2 track lanes to scrub the red playhead!
   // Hold Shift + Drag on an empty lane area for marquee multi-clip range selection!
   const handleEmptyLanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     if (e.target !== e.currentTarget) return;
     if (e.shiftKey && timeline) {
       const rect = e.currentTarget.getBoundingClientRect();
@@ -2578,13 +2585,6 @@ export function TimelinePanel({
           </div>
 
           <button
-            className="btn btn-red btn-sm"
-            onClick={() => onDeleteClip(selectedClip.id)}
-            title="Remove clip (Delete)"
-          >
-            <Trash2 size={11} />
-          </button>
-          <button
             className="btn btn-sm"
             style={{ marginLeft: "auto" }}
             onClick={() => onSelectClip(null)}
@@ -2799,16 +2799,6 @@ export function TimelinePanel({
             })}
           </div>
           <button
-            className="btn btn-red btn-sm"
-            onClick={() => {
-              onDeleteOverlay(selectedOverlay.id);
-              setSelectedOverlayId(null);
-            }}
-            title="Delete graphic"
-          >
-            <Trash2 size={11} />
-          </button>
-          <button
             className="btn btn-sm"
             style={{ marginLeft: "auto" }}
             onClick={() => setSelectedOverlayId(null)}
@@ -2825,9 +2815,7 @@ export function TimelinePanel({
           audioAsset={audioAsset}
           extraAudioTracks={extraAudioTracks}
           contentDur={contentDur}
-          guardTrackLock={guardTrackLock}
           onUpdateAudio={onUpdateAudio}
-          onDeleteAudio={onDeleteAudio}
           onClearAudioSelection={() => {
             setAudioSelected(false);
             setSelectedAudioId(null);
@@ -3059,6 +3047,14 @@ export function TimelinePanel({
                           setSelectedOverlayId(ov.id);
                           onSeek(ov.timeline_start + Math.min(0.4, ov.duration * 0.35));
                         }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onSelectClip(null);
+                          setAudioSelected(false);
+                          setSelectedOverlayId(ov.id);
+                          setCtxMenu({ kind: "overlay", ov, x: e.clientX, y: e.clientY });
+                        }}
                       />
                     );
                   })
@@ -3135,6 +3131,7 @@ export function TimelinePanel({
                       setCtxMenu({ kind: "overlay", ov, x: e.clientX, y: e.clientY });
                     }}
                     onPointerDown={(e) => {
+                      if (e.button !== 0) return;
                       if ((e.target as HTMLElement).dataset.resize === "1") return;
                       e.stopPropagation();
                       setHoveredFx(null);
@@ -3179,6 +3176,7 @@ export function TimelinePanel({
                       className="fx-resize-handle"
                       onClick={(e) => e.stopPropagation()}
                       onPointerDown={(e) => {
+                        if (e.button !== 0) return;
                         e.stopPropagation();
                         setHoveredFx(null);
                         e.currentTarget.setPointerCapture(e.pointerId);
@@ -3348,6 +3346,7 @@ export function TimelinePanel({
                           title={`Drag right edge to resize ${tKey} clip duration`}
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            if (e.button !== 0) return;
                             e.stopPropagation();
                             if (guardTrackLock(tKey)) return;
                             e.currentTarget.setPointerCapture(e.pointerId);
@@ -3592,6 +3591,7 @@ export function TimelinePanel({
                           title="Drag right edge to resize V2 clip duration"
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            if (e.button !== 0) return;
                             e.stopPropagation();
                             if (guardTrackLock("V2")) return;
                             e.currentTarget.setPointerCapture(e.pointerId);
@@ -3997,6 +3997,7 @@ export function TimelinePanel({
                           data-testid={`v1-trim-left-${clip.id}`}
                           draggable={false}
                           onMouseDown={(e) => {
+                            if (e.button !== 0) return;
                             e.preventDefault();
                             e.stopPropagation();
                           }}
@@ -4006,6 +4007,7 @@ export function TimelinePanel({
                           }}
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            if (e.button !== 0) return;
                             e.preventDefault();
                             e.stopPropagation();
                             if (guardTrackLock("V1")) return;
@@ -4061,6 +4063,7 @@ export function TimelinePanel({
                           data-testid={`v1-trim-right-${clip.id}`}
                           draggable={false}
                           onMouseDown={(e) => {
+                            if (e.button !== 0) return;
                             e.preventDefault();
                             e.stopPropagation();
                           }}
@@ -4070,6 +4073,7 @@ export function TimelinePanel({
                           }}
                           onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => {
+                            if (e.button !== 0) return;
                             e.preventDefault();
                             e.stopPropagation();
                             if (guardTrackLock("V1")) return;
@@ -4484,6 +4488,7 @@ export function TimelinePanel({
                     mode: "fade_in" | "fade_out" | "volume",
                     e: React.PointerEvent<HTMLDivElement>
                   ) => {
+                    if (e.button !== 0) return;
                     e.stopPropagation();
                     e.preventDefault();
                     if (guardTrackLock("A2")) return;
@@ -4602,6 +4607,7 @@ export function TimelinePanel({
                         setCtxMenu({ kind: "audio", audio: a2Clip, x: e.clientX, y: e.clientY });
                       }}
                       onPointerDown={(e) => {
+                        if (e.button !== 0) return;
                         if ((e.target as HTMLElement).closest("[data-a2-handle='1']")) return;
                         e.stopPropagation();
                         a2PointerRef.current = { id: a2Clip.id, startX: e.clientX, moved: false };
@@ -4765,6 +4771,7 @@ export function TimelinePanel({
                         title="Drag right edge to trim or extend soundtrack length"
                         onClick={(e) => e.stopPropagation()}
                         onPointerDown={(e) => {
+                          if (e.button !== 0) return;
                           e.stopPropagation();
                           e.preventDefault();
                           if (guardTrackLock("A2")) return;
@@ -5070,6 +5077,7 @@ export function TimelinePanel({
                 className="playhead-handle"
                 title="Drag playhead to scrub"
                 onPointerDown={(e) => {
+                  if (e.button !== 0) return;
                   e.stopPropagation();
                   scrubbingRef.current = true;
                   setIsScrubbing(true);

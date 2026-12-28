@@ -1,4 +1,4 @@
-import { Mic, Music, Trash2, Volume2, X, Zap } from "lucide-react";
+import { Mic, Music, Volume2, X, Zap } from "lucide-react";
 import type { AudioClip, MediaAsset } from "@video-editor/shared";
 import { StudioSelect } from "../StudioSelect";
 import { StudioSwitch } from "../StudioSwitch";
@@ -8,9 +8,7 @@ export interface AudioInspectorBarProps {
   audioAsset: MediaAsset | undefined;
   extraAudioTracks: Array<{ track: number; clips: AudioClip[] }>;
   contentDur: number;
-  guardTrackLock: (trackKey: string) => boolean;
   onUpdateAudio: (audio: AudioClip) => void;
-  onDeleteAudio: (audioId: string) => void;
   onClearAudioSelection: () => void;
 }
 
@@ -19,9 +17,7 @@ export function AudioInspectorBar({
   audioAsset,
   extraAudioTracks,
   contentDur,
-  guardTrackLock,
   onUpdateAudio,
-  onDeleteAudio,
   onClearAudioSelection,
 }: AudioInspectorBarProps) {
   const isDetachedOrExtra =
@@ -180,46 +176,32 @@ export function AudioInspectorBar({
           <Zap size={11} color="var(--amber)" /> Jump to Peak Drop
         </button>
       )}
-      <label
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 6,
-          fontSize: 11.5,
-          color: "var(--text-2)",
-          padding: "0 4px",
-          cursor: "pointer",
-        }}
-      >
-        <span>Auto-Duck</span>
-        <StudioSwitch
-          checked={Boolean(primaryAudio.duck_under_speech)}
-          onChange={() =>
-            onUpdateAudio({
-              ...primaryAudio,
-              duck_under_speech: !primaryAudio.duck_under_speech,
-            })
-          }
-          ariaLabel="Auto-Duck under speech"
-        />
-      </label>
-      <button
-        className="btn btn-red btn-sm"
-        onClick={() => {
-          const matchedExtra = extraAudioTracks.find((t) =>
-            t.clips.some((c) => c.id === primaryAudio.id)
-          );
-          const resolvedTrackKey = matchedExtra
-            ? `A${matchedExtra.track}`
-            : `A${primaryAudio.track}`;
-          if (guardTrackLock(resolvedTrackKey)) return;
-          onDeleteAudio(primaryAudio.id);
-          onClearAudioSelection();
-        }}
-        title={isVoClip ? "Remove voiceover" : isDetachedOrExtra ? "Remove audio clip" : "Remove soundtrack"}
-      >
-        <Trash2 size={11} />
-      </button>
+      {!isVoClip && (
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 11.5,
+            color: "var(--text-2)",
+            padding: "0 4px",
+            cursor: "pointer",
+          }}
+          title="Automatically lower this track's volume whenever voiceover or dialogue speaks"
+        >
+          <span>Lower for Voice</span>
+          <StudioSwitch
+            checked={Boolean(primaryAudio.duck_under_speech)}
+            onChange={() =>
+              onUpdateAudio({
+                ...primaryAudio,
+                duck_under_speech: !primaryAudio.duck_under_speech,
+              })
+            }
+            ariaLabel="Lower music volume automatically during speech"
+          />
+        </label>
+      )}
       <button
         className="btn btn-sm"
         style={{ marginLeft: "auto" }}

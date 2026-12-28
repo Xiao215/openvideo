@@ -224,27 +224,31 @@ export function TimelineContextMenu({
         </>
       ) : (
         <>
-          <button
-            type="button"
-            className="clip-context-item"
-            onClick={() => {
-              const aKey = `A${ctxMenu.audio.track}`;
-              if (guardTrackLock(aKey)) {
+          {ctxMenu.audio.track >= 2 && (
+            <button
+              type="button"
+              className="clip-context-item"
+              onClick={() => {
+                const aKey = `A${ctxMenu.audio.track}`;
+                if (guardTrackLock(aKey)) {
+                  onClose();
+                  return;
+                }
+                onUpdateAudio({
+                  ...ctxMenu.audio,
+                  duck_under_speech: !ctxMenu.audio.duck_under_speech,
+                });
                 onClose();
-                return;
-              }
-              onUpdateAudio({
-                ...ctxMenu.audio,
-                duck_under_speech: !ctxMenu.audio.duck_under_speech,
-              });
-              onClose();
-            }}
-          >
-            <Volume2 size={12} />
-            <span>
-              {ctxMenu.audio.duck_under_speech ? "Disable Auto-Duck" : "Enable Auto-Duck"}
-            </span>
-          </button>
+              }}
+            >
+              <Volume2 size={12} />
+              <span>
+                {ctxMenu.audio.duck_under_speech
+                  ? "Don't Lower for Voice"
+                  : "Lower Volume for Voice"}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="clip-context-item"

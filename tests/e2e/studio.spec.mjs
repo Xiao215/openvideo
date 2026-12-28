@@ -338,6 +338,26 @@ async function run() {
       }
       if (a2Count > 0) {
         console.log(`✓ A2 soundtrack badge containment verified (${a2Count} clip${a2Count === 1 ? "" : "s"})`);
+        // Verify right-clicking the A2 soundtrack bar opens the context menu cleanly (including over volume handle)
+        await a2Clips.first().click({ button: "right" });
+        const a2Ctx = page.locator('[data-testid="timeline-context-menu"]');
+        await a2Ctx.waitFor({ state: "visible", timeout: 5_000 });
+        const a2CtxText = await a2Ctx.textContent();
+        assert.ok(a2CtxText?.includes("Remove") || a2CtxText?.includes("Delete"), `Expected Delete/Remove in A2 context menu, got: ${a2CtxText}`);
+        await page.keyboard.press("Escape");
+        await a2Ctx.waitFor({ state: "hidden", timeout: 5_000 });
+        console.log("✓ A2 soundtrack right-click context menu verified");
+      }
+
+      if (clipCount >= 1) {
+        await v1Clips.first().click({ button: "right" });
+        const v1Ctx = page.locator('[data-testid="timeline-context-menu"]');
+        await v1Ctx.waitFor({ state: "visible", timeout: 5_000 });
+        const v1CtxText = await v1Ctx.textContent();
+        assert.ok(v1CtxText?.includes("Delete Clip"), `Expected Delete Clip in V1 context menu, got: ${v1CtxText}`);
+        await page.keyboard.press("Escape");
+        await v1Ctx.waitFor({ state: "hidden", timeout: 5_000 });
+        console.log("✓ V1 clip right-click context menu verified");
       }
 
       // Verify '< Projects' back button returns smoothly to the Projects Gallery
