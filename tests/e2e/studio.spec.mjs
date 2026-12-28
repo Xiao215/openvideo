@@ -190,7 +190,23 @@ async function run() {
       console.log(`✓ Studio loaded cleanly with non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
       // Check Export modal: -14 LUFS mastering switch + Export .srt button
-      const exportBtn = page.getByRole("button", { name: /export/i }).first();
+      // On a clean CI runner with no pre-existing projects, create a blank project + title overlay so Export is enabled
+      const exportBtn = page.locator('[data-testid="export-mp4-btn"]');
+      if (await exportBtn.isDisabled()) {
+        const newProjBtn = page.locator('[data-testid="topbar-new-project-btn"]');
+        if (await newProjBtn.isVisible()) {
+          await newProjBtn.click();
+          await page.waitForTimeout(400);
+        }
+        await page.keyboard.press("t");
+        await page.waitForFunction(
+          () => {
+            const el = document.querySelector('[data-testid="export-mp4-btn"]');
+            return Boolean(el && !el.hasAttribute("disabled"));
+          },
+          { timeout: 10_000 }
+        );
+      }
       await exportBtn.click();
       const loudnormToggle = page.locator('[data-testid="export-loudnorm-toggle"]');
       await loudnormToggle.waitFor({ state: "visible", timeout: 5_000 });
