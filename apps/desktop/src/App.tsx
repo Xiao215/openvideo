@@ -146,6 +146,7 @@ import { AgentPanel } from "./components/AgentPanel";
 import { formatMentionTime } from "./components/composerCommands";
 import { ConnectorsModal } from "./components/ConnectorsModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { InspectorPanel } from "./components/InspectorPanel";
 import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
 import {
   defaultExportFileStem,
@@ -320,9 +321,15 @@ export default function App() {
   const handleRemovePinnedTarget = useCallback((id: string) => {
     setPinnedTargets((prev) => prev.filter((p) => p.id !== id));
   }, []);
+  const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
+  const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
   const selectedOverlayIdRef = useRef<string | null>(null);
   const handleSelectOverlayId = useCallback((id: string | null) => {
     selectedOverlayIdRef.current = id;
+    setSelectedOverlayId(id);
+  }, []);
+  const handleSelectAudioId = useCallback((id: string | null) => {
+    setSelectedAudioId(id);
   }, []);
   const [vlmCritique, setVlmCritique] = useState<VlmCritiqueResult | null>(null);
 
@@ -581,26 +588,44 @@ export default function App() {
       // ignore
     }
   }, [rightPanelWidth]);
-  const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media">("agent");
-  const mediumRightTabRef = useRef<"agent" | "media">("agent");
+  const [wideRightTab, setWideRightTab] = useState<"agent" | "inspector">("agent");
+  const [mediumRightTab, setMediumRightTab] = useState<"agent" | "media" | "inspector">("agent");
+  const mediumRightTabRef = useRef<"agent" | "media" | "inspector">("agent");
   mediumRightTabRef.current = mediumRightTab;
-  const [compactTab, setCompactTab] = useState<"agent" | "media" | "timeline">("agent");
+  const [compactTab, setCompactTab] = useState<"agent" | "media" | "inspector" | "timeline">("agent");
   const [compactTabDir, setCompactTabDir] = useState<"none" | "left" | "right">("none");
-  const compactTabRef = useRef<"agent" | "media" | "timeline">("agent");
+  const compactTabRef = useRef<"agent" | "media" | "inspector" | "timeline">("agent");
   compactTabRef.current = compactTab;
 
-  const selectMediumRightTab = useCallback((next: "agent" | "media") => {
+  const selectMediumRightTab = useCallback((next: "agent" | "media" | "inspector") => {
     const prev = mediumRightTabRef.current;
     if (prev === next) return;
     setMediumRightTab(next);
   }, []);
 
-  const selectCompactTab = useCallback((next: "agent" | "media" | "timeline") => {
-    const order = { agent: 0, media: 1, timeline: 2 } as const;
+  const selectCompactTab = useCallback((next: "agent" | "media" | "inspector" | "timeline") => {
+    const order = { agent: 0, media: 1, inspector: 2, timeline: 3 } as const;
     const prev = compactTabRef.current;
     if (prev === next) return;
     setCompactTabDir(order[next] > order[prev] ? "right" : "left");
     setCompactTab(next);
+  }, []);
+
+  // Automatically open Inspector tab when the user explicitly clicks + Text / presses T / double-clicks a graphic
+  useEffect(() => {
+    const onEditOverlayOpenInspector = (e: Event) => {
+      const ovId = (e as CustomEvent<string>).detail;
+      if (typeof ovId === "string" && ovId) {
+        selectedOverlayIdRef.current = ovId;
+        setSelectedOverlayId(ovId);
+        setSelectedClipId(null);
+        setSelectedAudioId(null);
+        setWideRightTab("inspector");
+        setMediumRightTab("inspector");
+      }
+    };
+    window.addEventListener("cutgraph:edit-overlay", onEditOverlayOpenInspector);
+    return () => window.removeEventListener("cutgraph:edit-overlay", onEditOverlayOpenInspector);
   }, []);
 
   useEffect(() => {
@@ -903,6 +928,7 @@ export default function App() {
   );
 
   const focusComposerWithContext = useCallback(() => {
+    setWideRightTab("agent");
     if (layoutMode === "medium") selectMediumRightTab("agent");
     else if (layoutMode === "compact") selectCompactTab("agent");
     let mention: string | undefined;
@@ -5210,6 +5236,98 @@ export default function App() {
   const projectAssets = project?.assets ?? EMPTY_ASSETS;
   const projectDuels = project?.duel_cards ?? EMPTY_DUELS;
 
+  const inspectedOverlay = useMemo(
+    () =>
+      selectedOverlayId && displayTimeline
+        ? displayTimeline.overlays.find((o) => o.id === selectedOverlayId) ?? null
+        : null,
+    [selectedOverlayId, displayTimeline]
+  );
+  const inspectedClip = useMemo(
+    () =>
+      !inspectedOverlay && selectedClipId && displayTimeline
+        ? displayTimeline.video_clips.find((c) => c.id === selectedClipId) ?? null
+        : null,
+    [inspectedOverlay, selectedClipId, displayTimeline]
+  );
+  const inspectedAudio = useMemo(
+    () =>
+      !inspectedOverlay && !inspectedClip && selectedAudioId && displayTimeline
+        ? displayTimeline.audio_clips.find((a) => a.id === selectedAudioId) ?? null
+        : null,
+    [inspectedOverlay, inspectedClip, selectedAudioId, displayTimeline]
+  );
+  const hasInspectorSelection = Boolean(inspectedOverlay || inspectedClip || inspectedAudio);
+
+  const inspectorEl = (
+    <InspectorPanel
+      selectedOverlay={inspectedOverlay}
+      selectedClip={inspectedClip}
+      selectedAudio={inspectedAudio}
+      assets={projectAssets}
+      onUpdateOverlay={(ov) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
+        }))
+      }
+      onDeleteOverlay={(overlayId) => {
+        setSelectedOverlayId(null);
+        selectedOverlayIdRef.current = null;
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.filter((o) => o.id !== overlayId),
+        }));
+      }}
+      onDuplicateOverlay={(overlayId) => {
+        void handleDuplicateOverlay(overlayId);
+      }}
+      onUpdateClip={(clip) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          video_clips: tl.video_clips.map((c) => (c.id === clip.id ? clip : c)),
+        }))
+      }
+      onDeleteClip={(clipId) => {
+        setSelectedClipId(null);
+        void updateActiveTimeline((tl) =>
+          deleteClipsFromTimeline(tl, [clipId], rippleEnabled)
+        );
+      }}
+      onDetachAudio={(clipId) => {
+        void updateActiveTimeline((tl) => {
+          const detached = detachAudioFromClip(tl, clipId, projectAssets);
+          return detached ? detached.timeline : tl;
+        });
+      }}
+      onUpdateAudio={(au) =>
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          audio_clips: tl.audio_clips.map((a) => (a.id === au.id ? au : a)),
+        }))
+      }
+      onDeleteAudio={(audioId) => {
+        setSelectedAudioId(null);
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
+        }));
+      }}
+      onAskAgent={(promptText) => {
+        setWideRightTab("agent");
+        setMediumRightTab("agent");
+        if (layoutMode === "compact") selectCompactTab("agent");
+        setComposerDraft({ id: Date.now(), text: promptText });
+      }}
+      onClearSelection={() => {
+        setSelectedOverlayId(null);
+        selectedOverlayIdRef.current = null;
+        setSelectedClipId(null);
+        setSelectedAudioId(null);
+      }}
+    />
+  );
+
   const mediaBinEl = (
     <MediaBin
       assets={projectAssets}
@@ -5257,6 +5375,7 @@ export default function App() {
       onDiffPreviewModeChange={setDiffPreviewMode}
       pinnedTargets={pinnedTargets}
       onAddPin={(pin) => {
+        setWideRightTab("agent");
         if (layoutMode === "medium") selectMediumRightTab("agent");
         else if (layoutMode === "compact") selectCompactTab("agent");
         handleAddPinnedTarget(pin);
@@ -5276,6 +5395,12 @@ export default function App() {
           overlays: tl.overlays.map((o) =>
             o.id === overlayId ? { ...o, font_size: fontSize } : o
           ),
+        }));
+      }}
+      onUpdateOverlay={(ov) => {
+        void updateActiveTimeline((tl) => ({
+          ...tl,
+          overlays: tl.overlays.map((o) => (o.id === ov.id ? ov : o)),
         }));
       }}
       onMovePip={(clipId, x, y) => {
@@ -6022,6 +6147,7 @@ export default function App() {
         });
       }}
       onSelectOverlayId={handleSelectOverlayId}
+      onSelectAudioId={handleSelectAudioId}
       busyAgent={busy}
       onResizeHeight={(deltaY, maxH) => {
         const cap = maxH ?? 440;
@@ -6528,7 +6654,7 @@ export default function App() {
         <>
           {previewEl}
           <div className="compact-tabs" role="tablist" aria-label="Studio sections">
-            {(["agent", "media", "timeline"] as const).map((t) => (
+            {(["agent", "media", "inspector", "timeline"] as const).map((t) => (
               <button
                 key={t}
                 role="tab"
@@ -6541,7 +6667,12 @@ export default function App() {
                   ? "Video Agent"
                   : t === "media"
                   ? `Media (${project?.assets.length ?? 0})`
+                  : t === "inspector"
+                  ? "Inspector"
                   : "Timeline"}
+                {t === "inspector" && hasInspectorSelection && (
+                  <span className="tab-active-dot" aria-hidden="true" />
+                )}
               </button>
             ))}
           </div>
@@ -6554,6 +6685,8 @@ export default function App() {
                 ? agentEl
                 : compactTab === "media"
                 ? mediaBinEl
+                : compactTab === "inspector"
+                ? inspectorEl
                 : timelineEl}
             </div>
           </div>
@@ -6603,6 +6736,7 @@ export default function App() {
                   className={`pill-btn ${mediumRightTab === "agent" ? "active" : ""}`}
                   style={{ flex: 1 }}
                   onClick={() => selectMediumRightTab("agent")}
+                  data-testid="right-tab-agent"
                 >
                   Video Agent
                 </button>
@@ -6613,12 +6747,26 @@ export default function App() {
                 >
                   Media ({project?.assets.length ?? 0})
                 </button>
+                <button
+                  className={`pill-btn ${mediumRightTab === "inspector" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => selectMediumRightTab("inspector")}
+                  data-testid="right-tab-inspector"
+                >
+                  Inspector
+                  {hasInspectorSelection && (
+                    <span className="tab-active-dot" aria-hidden="true" />
+                  )}
+                </button>
               </div>
               <div className="drawer-tab-pane" style={{ display: mediumRightTab === "agent" ? "flex" : "none", flexDirection: "column" }}>
                 {agentEl}
               </div>
               <div className="drawer-tab-pane" style={{ display: mediumRightTab === "media" ? "flex" : "none", flexDirection: "column" }}>
                 {mediaBinEl}
+              </div>
+              <div className="drawer-tab-pane" style={{ display: mediumRightTab === "inspector" ? "flex" : "none", flexDirection: "column" }}>
+                {inspectorEl}
               </div>
             </div>
           </main>
@@ -6664,7 +6812,41 @@ export default function App() {
                 setResizingRightPanel(false);
               }}
             />
-            {agentEl}
+            <div className="wide-right-drawer">
+              <div className="compact-tabs right-pane-tabs" role="tablist" aria-label="Right panel">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wideRightTab === "agent"}
+                  className={`pill-btn ${wideRightTab === "agent" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setWideRightTab("agent")}
+                  data-testid="right-tab-agent"
+                >
+                  Video Agent
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wideRightTab === "inspector"}
+                  className={`pill-btn ${wideRightTab === "inspector" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setWideRightTab("inspector")}
+                  data-testid="right-tab-inspector"
+                >
+                  Inspector
+                  {hasInspectorSelection && (
+                    <span className="tab-active-dot" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+              <div className="drawer-tab-pane" style={{ display: wideRightTab === "agent" ? "flex" : "none", flexDirection: "column" }}>
+                {agentEl}
+              </div>
+              <div className="drawer-tab-pane" style={{ display: wideRightTab === "inspector" ? "flex" : "none", flexDirection: "column" }}>
+                {inspectorEl}
+              </div>
+            </div>
           </main>
           {timelineEl}
         </>

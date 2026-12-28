@@ -39,12 +39,9 @@ import {
 import {
   assetById,
   buildSpeedRampSpec,
-  compileMotionTemplateToCode,
   evaluateKeyframeTrack,
   hasNonDefaultColorGrade,
-  isMotionTemplateId,
   LUT_PRESETS,
-  MOTION_TEMPLATES,
   resolveAudioTrackLanes,
   timelineDuration,
   upsertKeyframePoint,
@@ -59,9 +56,7 @@ import {
   type MaskShape,
   type MediaAsset,
   type MotionTemplateId,
-  type OverlayAnimation,
   type OverlayClip,
-  type OverlayKind,
   type SpeedRampPreset,
   type Timeline,
   type TimelineDiff,
@@ -170,6 +165,7 @@ interface TimelinePanelProps {
   onRejectAllDiff: () => void;
   onAutoFixLint: () => void;
   onSelectOverlayId?: (overlayId: string | null) => void;
+  onSelectAudioId?: (audioId: string | null) => void;
   busyAgent: boolean;
   onResizeHeight?: (deltaY: number, maxHeight?: number) => void;
   onClampMaxHeight?: (maxHeight: number) => void;
@@ -248,6 +244,7 @@ export function TimelinePanel({
   onRejectAllDiff,
   onAutoFixLint,
   onSelectOverlayId,
+  onSelectAudioId,
   busyAgent,
   onResizeHeight,
   onClampMaxHeight,
@@ -396,6 +393,9 @@ export function TimelinePanel({
   }, [multiSelectedClipIds, timeline]);
   const [audioSelected, setAudioSelected] = useState(false);
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
+  useEffect(() => {
+    onSelectAudioId?.(audioSelected ? selectedAudioId : null);
+  }, [audioSelected, selectedAudioId, onSelectAudioId]);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [reorderHover, setReorderHover] = useState<{
     clipId: string;
@@ -407,10 +407,8 @@ export function TimelinePanel({
   const [clipMoreOpen, setClipMoreOpen] = useState(false);
   const [clipColorOpen, setClipColorOpen] = useState(false);
   const [clipKfOpen, setClipKfOpen] = useState(false);
-  const [tplPropsOpen, setTplPropsOpen] = useState(false);
   const clipColorRef = useRef<HTMLDivElement | null>(null);
   const clipKfRef = useRef<HTMLDivElement | null>(null);
-  const tplPropsRef = useRef<HTMLDivElement | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   useEffect(() => {
     onScrubbingChange?.(isScrubbing);
@@ -539,7 +537,7 @@ export function TimelinePanel({
   const overlayDidDragRef = useRef(false);
   const a2ResizeDragRef = useRef<{ id: string; startX: number; baseDur: number; maxDur: number } | null>(null);
   const clipMoreRef = useRef<HTMLDivElement | null>(null);
-  const graphicTextInputRef = useRef<HTMLInputElement | null>(null);
+  // (Overlay text & properties now live in the dedicated right-side InspectorPanel + inline canvas editor)
   const resizeDragYRef = useRef<number | null>(null);
   const [binDropTarget, setBinDropTarget] = useState<{
     track: "v1" | "v2" | "a2";
@@ -649,7 +647,7 @@ export function TimelinePanel({
   }, [clipMoreOpen]);
 
   useEffect(() => {
-    if (!clipColorOpen && !clipKfOpen && !tplPropsOpen) return;
+    if (!clipColorOpen && !clipKfOpen) return;
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest?.("[data-studio-select-portal]")) return;
@@ -659,16 +657,12 @@ export function TimelinePanel({
       if (clipKfOpen && clipKfRef.current && !clipKfRef.current.contains(target)) {
         setClipKfOpen(false);
       }
-      if (tplPropsOpen && tplPropsRef.current && !tplPropsRef.current.contains(target)) {
-        setTplPropsOpen(false);
-      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (document.querySelector('[aria-modal="true"]')) return;
       if (e.key === "Escape") {
         setClipColorOpen(false);
         setClipKfOpen(false);
-        setTplPropsOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -677,9 +671,9 @@ export function TimelinePanel({
       document.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [clipColorOpen, clipKfOpen, tplPropsOpen]);
+  }, [clipColorOpen, clipKfOpen]);
 
-  // Clicking or double-clicking a graphic on the video preview opens (and optionally focuses) its Graphic Inspector!
+  // Clicking or double-clicking a graphic on the video preview selects it for the right-side Inspector & inline canvas editor
   useEffect(() => {
     const onSelectOv = (e: Event) => {
       const ovId = (e as CustomEvent<string>).detail;
@@ -695,15 +689,6 @@ export function TimelinePanel({
         onSelectClip(null);
         setAudioSelected(false);
         setSelectedOverlayId(ovId);
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            const inp = graphicTextInputRef.current;
-            if (inp) {
-              inp.focus();
-              inp.select();
-            }
-          });
-        });
       }
     };
     const onOpenTranscriptScript = () => {
@@ -2881,219 +2866,7 @@ export function TimelinePanel({
         </div>
       )}
 
-      {selectedOverlay && (
-        <div className="inspector-bar" data-testid="graphic-inspector-bar">
-          <span style={{ fontWeight: 600, color: "var(--accent)" }}>
-            {selectedOverlay.kind === "custom_canvas" ? "FX:" : "Text:"}
-          </span>
-          <input
-            ref={graphicTextInputRef}
-            data-testid="graphic-text-input"
-            aria-label="Overlay text"
-            value={selectedOverlay.text}
-            onChange={(e) =>
-              onUpdateOverlay({ ...selectedOverlay, text: e.target.value })
-            }
-            style={{ flex: "1 1 160px", maxWidth: 230, minWidth: 120, padding: "3px 7px", fontSize: 11.5 }}
-          />
-          <input
-            aria-label="Overlay subtitle"
-            placeholder="Subtitle..."
-            value={selectedOverlay.subtext ?? ""}
-            onChange={(e) =>
-              onUpdateOverlay({ ...selectedOverlay, subtext: e.target.value || null })
-            }
-            style={{ flex: "1 1 190px", maxWidth: 300, minWidth: 130, padding: "3px 7px", fontSize: 11.5 }}
-          />
-          <StudioSelect
-            ariaLabel="Text style"
-            direction="up"
-            value={selectedOverlay.kind}
-            options={(() => {
-              const basics: Array<{ value: string; label: string }> = [
-                { value: "title", label: "Title" },
-                { value: "subtitle", label: "Subtitle" },
-                { value: "lower_third", label: "Lower-Third" },
-              ];
-              if (!basics.some((b) => b.value === selectedOverlay.kind)) {
-                const customLabel =
-                  selectedOverlay.kind === "custom_canvas"
-                    ? "AI Graphic"
-                    : selectedOverlay.kind.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-                basics.push({ value: selectedOverlay.kind, label: customLabel });
-              }
-              return basics;
-            })()}
-            onChange={(v) => {
-              onUpdateOverlay({
-                ...selectedOverlay,
-                kind: v as OverlayKind,
-                template_id: null,
-                template_props: null,
-              });
-            }}
-          />
-          {selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id) && (
-            <div ref={tplPropsRef} style={{ position: "relative" }}>
-              <button
-                type="button"
-                className={`btn btn-sm ${tplPropsOpen ? "toolbar-btn-active" : ""}`}
-                onClick={() => setTplPropsOpen((v) => !v)}
-                title="Edit Motion Template properties"
-                data-testid="template-props-btn"
-              >
-                <SlidersHorizontal size={11} /> Props
-              </button>
-              {tplPropsOpen && (() => {
-                const tid = selectedOverlay.template_id!;
-                const def = MOTION_TEMPLATES[tid];
-                const curProps = { ...def.defaultProps, ...(selectedOverlay.template_props ?? {}) };
-                const patchProp = (key: string, val: unknown) => {
-                  const nextProps = { ...curProps, [key]: val };
-                  onUpdateOverlay({
-                    ...selectedOverlay,
-                    text:
-                      key === "title" || key === "headline" || key === "label"
-                        ? String(val || selectedOverlay.text).slice(0, 80)
-                        : selectedOverlay.text,
-                    template_props: nextProps,
-                    render_code: compileMotionTemplateToCode(tid, nextProps),
-                  });
-                };
-                return (
-                  <div className="clip-more-popover" style={{ minWidth: 250 }} data-testid="template-props-popover">
-                    <div className="popover-section-title">{def.label} Template</div>
-                    {def.fields.map((f) => (
-                      <div className="toggle-row" key={f.key} style={{ gap: 8 }}>
-                        <span style={{ minWidth: 74 }}>{f.label}</span>
-                        {f.type === "boolean" ? (
-                          <StudioSwitch
-                            checked={Boolean(curProps[f.key])}
-                            onChange={() => patchProp(f.key, !curProps[f.key])}
-                            ariaLabel={f.label}
-                          />
-                        ) : f.type === "select" && f.options ? (
-                          <StudioSelect
-                            ariaLabel={f.label}
-                            align="right"
-                            minMenuWidth={120}
-                            value={String(curProps[f.key] ?? f.options[0]!.value)}
-                            options={f.options}
-                            onChange={(nv) => patchProp(f.key, nv)}
-                          />
-                        ) : f.type === "number" ? (
-                          <input
-                            type="number"
-                            min={f.min}
-                            max={f.max}
-                            step={f.step ?? 1}
-                            value={Number(curProps[f.key] ?? 0)}
-                            onChange={(e) => patchProp(f.key, Number(e.target.value))}
-                            style={{ width: 78, padding: "2px 6px", fontSize: 11 }}
-                          />
-                        ) : f.type === "color" ? (
-                          <input
-                            type="color"
-                            value={String(curProps[f.key] || "#6ea8fe")}
-                            onChange={(e) => patchProp(f.key, e.target.value)}
-                            style={{ width: 32, height: 22, padding: 0, border: "none", background: "transparent" }}
-                          />
-                        ) : (
-                          <input
-                            type="text"
-                            value={String(curProps[f.key] ?? "")}
-                            onChange={(e) => patchProp(f.key, e.target.value)}
-                            style={{ flex: 1, minWidth: 110, padding: "2px 6px", fontSize: 11 }}
-                          />
-                        )}
-                      </div>
-                    ))}
-                    <div className="popover-divider" />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ width: "100%", justifyContent: "center" }}
-                      onClick={() => {
-                        onUpdateOverlay({
-                          ...selectedOverlay,
-                          template_id: null,
-                          template_props: null,
-                        });
-                        setTplPropsOpen(false);
-                      }}
-                    >
-                      Convert to Custom Code
-                    </button>
-                  </div>
-                );
-              })()}
-            </div>
-          )}
-          <StudioSelect
-            ariaLabel="Overlay animation"
-            direction="up"
-            value={selectedOverlay.animation ?? "slide_up"}
-            options={[
-              { value: "slide_up", label: "Slide Up" },
-              { value: "typewriter", label: "Typewriter" },
-              { value: "pop", label: "Pop" },
-              { value: "fade", label: "Fade" },
-            ]}
-            onChange={(v) =>
-              onUpdateOverlay({ ...selectedOverlay, animation: v as OverlayAnimation })
-            }
-          />
-          <div className="pill-group" title="Graphic font size" data-testid="graphic-size-group">
-            {(
-              [
-                ["S", 30],
-                ["M", 44],
-                ["L", 64],
-              ] as const
-            ).map(([lbl, px]) => {
-              const cur = selectedOverlay.font_size || 44;
-              const active =
-                (lbl === "S" && cur < 38) ||
-                (lbl === "M" && cur >= 38 && cur < 55) ||
-                (lbl === "L" && cur >= 55);
-              return (
-                <button
-                  key={lbl}
-                  type="button"
-                  className={`pill-btn ${active ? "active" : ""}`}
-                  style={{ padding: "2px 6px", fontSize: 10.5 }}
-                  onClick={() => onUpdateOverlay({ ...selectedOverlay, font_size: px })}
-                >
-                  {lbl}
-                </button>
-              );
-            })}
-          </div>
-          <div className="graphic-swatch-row" title="Accent color" data-testid="graphic-swatch-row">
-            {["#f4f4f6", "#6ea8fe", "#34d399", "#fbbf24", "#f87171"].map((hex) => {
-              const isSel = (selectedOverlay.accent_color || "#6ea8fe").toLowerCase() === hex;
-              return (
-                <button
-                  key={hex}
-                  type="button"
-                  className={`graphic-swatch-dot ${isSel ? "active" : ""}`}
-                  style={{ background: hex }}
-                  aria-label={`Set accent color ${hex}`}
-                  onClick={() => onUpdateOverlay({ ...selectedOverlay, accent_color: hex })}
-                />
-              );
-            })}
-          </div>
-          <button
-            className="btn btn-sm"
-            style={{ marginLeft: "auto" }}
-            onClick={() => setSelectedOverlayId(null)}
-            aria-label="Close graphic inspector"
-          >
-            <X size={11} />
-          </button>
-        </div>
-      )}
+      {/* Overlay / Text / AI Template properties now live cleanly in the right-side InspectorPanel + direct on-canvas text editor */}
 
       {audioSelected && primaryAudio && !selectedClip && !selectedOverlay && (
         <AudioInspectorBar
