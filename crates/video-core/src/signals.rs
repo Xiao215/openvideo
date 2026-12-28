@@ -201,7 +201,10 @@ pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
                 };
                 if asset.kind == MediaKind::Video {
                     if asset.has_audio {
-                        if asset.signals.audio_class.is_none() || asset.signals.energy_curve.is_empty() {
+                        if asset.signals.audio_class.is_none()
+                            || (asset.signals.audio_class.as_deref() != Some("silent")
+                                && asset.signals.energy_curve.is_empty())
+                        {
                             let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, false);
                         }
                     } else {
@@ -211,7 +214,11 @@ pub fn analyze_all_signals(assets: &mut [MediaAsset]) -> Result<()> {
                 (memoized, visual)
             }
             MediaKind::Audio => {
-                if asset.signals.audio_class.is_none() || asset.signals.beats.is_empty() {
+                let needs_audio_analysis = asset.signals.audio_class.is_none()
+                    || (asset.signals.audio_class.as_deref() == Some("music")
+                        && asset.signals.beats.is_empty()
+                        && asset.duration_sec > 1.2);
+                if needs_audio_analysis {
                     let _ = analyze_audio_signals(Path::new(&asset.path), &mut asset.signals, true);
                 }
                 (true, None)
@@ -495,15 +502,40 @@ pub fn analyze_audio_signals(
         .output()?;
 
     if !out.status.success() || out.stdout.len() < 1600 {
+        signals.audio_class = Some("silent".to_string());
+        signals.energy_curve = vec![0.0];
+        signals.speech_segments = Vec::new();
         return Ok(());
     }
 
-    let samples: Vec<f32> = out
-        .stdout
+    analyze_pcm_f32le(&out.stdout, signals, detect_beats);
+    Ok(())
+}
+
+fn analyze_pcm_f32le(
+    pcm_bytes: &[u8],
+    signals: &mut crate::schema::AssetSignals,
+    detect_beats: bool,
+) {
+    if pcm_bytes.len() < 1600 {
+        signals.audio_class = Some("silent".to_string());
+        signals.energy_curve = vec![0.0];
+        signals.speech_segments = Vec::new();
+        return;
+    }
+
+    let samples: Vec<f32> = pcm_bytes
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|&b| f32::from_le_bytes(b))
+        .map(|&b| {
+            let s = f32::from_le_bytes(b);
+            if s.is_finite() {
+                s.clamp(-10.0, 10.0)
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     let sr = 16_000usize;
@@ -513,16 +545,21 @@ pub fn analyze_audio_signals(
         .chunks(hop)
         .map(|ch| {
             let sq = ch.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
-            (sq / ch.len().max(1) as f64).sqrt()
+            let rms = (sq / ch.len().max(1) as f64).max(0.0).sqrt();
+            if rms.is_finite() { rms } else { 0.0 }
         })
         .collect();
 
-    let abs_max_env = raw_env.iter().copied().fold(0.0_f64, f64::max);
-    if abs_max_env < 0.008 {
+    let abs_max_env = raw_env
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    if !abs_max_env.is_finite() || abs_max_env < 0.008 {
         signals.energy_curve = vec![0.0; (raw_env.len() / 25).max(1)];
         signals.speech_segments = Vec::new();
         signals.audio_class = Some("silent".to_string());
-        return Ok(());
+        return;
     }
 
     // Lightweight DSP speech-vs-ambient-vs-music classifier (zero ML deps):
@@ -547,21 +584,28 @@ pub fn analyze_audio_signals(
 
     let max_env = abs_max_env.max(1e-6);
     for v in &mut raw_env {
-        *v /= max_env;
+        let norm = *v / max_env;
+        *v = if norm.is_finite() { norm } else { 0.0 };
     }
     let env = raw_env;
 
-    // 1. Per-second energy curve (rounded)
+    // 1. Per-second energy curve (rounded, finite-guarded)
     let frames_per_sec = frame_rate.round() as usize;
     signals.energy_curve = env
         .chunks(frames_per_sec.max(1))
-        .map(|chunk| round3(chunk.iter().sum::<f64>() / chunk.len().max(1) as f64))
+        .map(|chunk| {
+            let avg = chunk.iter().sum::<f64>() / chunk.len().max(1) as f64;
+            if avg.is_finite() { round3(avg) } else { 0.0 }
+        })
         .collect();
+    if signals.energy_curve.is_empty() {
+        signals.energy_curve = vec![0.0];
+    }
 
     // 2. Adaptive VAD speech / active audio intervals with 0.36s hangover (prevents chopping mid-word!)
     let mean_env = env.iter().sum::<f64>() / env.len().max(1) as f64;
     let var_env = env.iter().map(|&v| (v - mean_env).powi(2)).sum::<f64>() / env.len().max(1) as f64;
-    let env_cv = var_env.sqrt() / mean_env.max(1e-4);
+    let env_cv = var_env.max(0.0).sqrt() / mean_env.max(1e-4);
     let quiet_frac = env.iter().filter(|&&v| v < (mean_env * 0.45).max(0.04)).count() as f64
         / env.len().max(1) as f64;
     let active_thresh = (mean_env * 0.72).clamp(0.05, 0.14);
@@ -582,10 +626,11 @@ pub fn analyze_audio_signals(
                 if quiet_run >= hangover_frames {
                     let seg_end = (i.saturating_sub(quiet_run)) as f64 / frame_rate;
                     if seg_end - seg_start >= 0.3 {
-                        segs.push(TimeRange {
-                            start: round2(seg_start),
-                            end: round2(seg_end),
-                        });
+                        let start = round2(seg_start);
+                        let end = round2(seg_end);
+                        if start.is_finite() && end.is_finite() && end > start {
+                            segs.push(TimeRange { start, end });
+                        }
                     }
                     in_seg = false;
                     quiet_run = 0;
@@ -598,10 +643,11 @@ pub fn analyze_audio_signals(
     if in_seg {
         let end = env.len() as f64 / frame_rate;
         if end - seg_start >= 0.3 {
-            segs.push(TimeRange {
-                start: round2(seg_start),
-                end: round2(end),
-            });
+            let start = round2(seg_start);
+            let end_r = round2(end);
+            if start.is_finite() && end_r.is_finite() && end_r > start {
+                segs.push(TimeRange { start, end: end_r });
+            }
         }
     }
 
@@ -650,12 +696,12 @@ pub fn analyze_audio_signals(
             vb_sq += bp * bp;
         }
         vb_sq_total += vb_sq;
-        vb_env.push((vb_sq / ch.len().max(1) as f64).sqrt());
+        vb_env.push((vb_sq / ch.len().max(1) as f64).max(0.0).sqrt());
     }
-    let voice_band_ratio = (vb_sq_total / full_sq_total.max(1e-9)).sqrt();
+    let voice_band_ratio = (vb_sq_total / full_sq_total.max(1e-9)).max(0.0).sqrt();
     let vb_mean = vb_env.iter().sum::<f64>() / vb_env.len().max(1) as f64;
     let vb_var = vb_env.iter().map(|&v| (v - vb_mean).powi(2)).sum::<f64>() / vb_env.len().max(1) as f64;
-    let vb_cv = vb_var.sqrt() / vb_mean.max(1e-6);
+    let vb_cv = vb_var.max(0.0).sqrt() / vb_mean.max(1e-6);
 
     if audio_class == "music" {
         let has_vocals = voice_band_ratio > 0.62 && vb_cv > 0.34 && (0.05..=0.24).contains(&mean_zcr);
@@ -681,13 +727,17 @@ pub fn analyze_audio_signals(
             for i in 0..(flux.len() - lag) {
                 sum += flux[i] * flux[i + lag];
             }
-            if sum > best_corr {
+            if sum.is_finite() && sum > best_corr {
                 best_corr = sum;
                 best_lag = lag;
             }
         }
         let bpm = (60.0 * frame_rate / best_lag.max(1) as f64).clamp(70.0, 160.0);
-        signals.bpm = Some(round2(bpm));
+        signals.bpm = if bpm.is_finite() {
+            Some(round2(bpm))
+        } else {
+            None
+        };
 
         // Adaptive peak picking for real beat timestamps
         let min_gap = (best_lag as f64 * 0.72).max(7.0) as usize;
@@ -703,24 +753,33 @@ pub fn analyze_audio_signals(
                 && flux[i] > local_mean * 1.45
                 && flux[i] > 0.03;
             if is_peak && (beats.is_empty() || i >= last_beat + min_gap) {
-                beats.push(round2(i as f64 / frame_rate));
-                last_beat = i;
+                let ts = round2(i as f64 / frame_rate);
+                if ts.is_finite() {
+                    beats.push(ts);
+                    last_beat = i;
+                }
             }
         }
 
         // If track is very ambient/smooth with sparse peaks, synthesize steady phase-aligned beat grid
         let dur_sec = env.len() as f64 / frame_rate;
-        if (beats.len() as f64) < dur_sec * 0.4 {
+        if (beats.len() as f64) < dur_sec * 0.4 && bpm.is_finite() && bpm > 0.0 {
             let period = 60.0 / bpm;
-            let phase = beats.first().copied().unwrap_or(0.0) % period;
-            let mut grid = Vec::new();
-            let mut t = phase;
-            while t < dur_sec {
-                grid.push(round2(t));
-                t += period;
+            if period.is_finite() && period > 0.0 {
+                let phase = beats.first().copied().unwrap_or(0.0).rem_euclid(period);
+                let mut grid = Vec::new();
+                let mut t = phase;
+                while t < dur_sec {
+                    let ts = round2(t);
+                    if ts.is_finite() {
+                        grid.push(ts);
+                    }
+                    t += period;
+                }
+                beats = grid;
             }
-            beats = grid;
         }
+        beats.retain(|t| t.is_finite());
         signals.beats = beats;
 
         // Classify musical mood for smarter soundtrack selection & pacing
@@ -737,16 +796,22 @@ pub fn analyze_audio_signals(
         };
         signals.audio_mood = Some(mood.to_string());
     }
-
-    Ok(())
 }
 
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
 }
 
 fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -992,6 +1057,150 @@ mod tests {
         assert_ne!(
             assets[0].signals.scene_group, assets[2].signals.scene_group,
             "distinct new asset should get its own scene_group"
+        );
+    }
+
+    fn write_test_wav(path: &Path, duration_sec: f64, amplitude: f32) {
+        let sample_rate = 16_000u32;
+        let num_samples = (sample_rate as f64 * duration_sec) as usize;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let t = i as f32 / sample_rate as f32;
+            // Pulsed 440Hz tone at 120 BPM (2 Hz envelope)
+            let beat_env = if (t * 2.0).fract() < 0.25 { 1.0 } else { 0.2 };
+            let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * amplitude * beat_env;
+            let pcm = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            buf.extend_from_slice(&pcm.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn non_finite_pcm_samples_never_poison_signals_or_json() {
+        let sr = 16_000usize;
+        let total_samples = sr * 2; // 2 seconds
+        let mut pcm_bytes = Vec::with_capacity(total_samples * 4);
+        for i in 0..total_samples {
+            let s = match i % 257 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 1e35_f32,
+                4 => -1e35_f32,
+                _ => {
+                    let t = i as f32 / sr as f32;
+                    0.5 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                }
+            };
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut signals = AssetSignals::default();
+        analyze_pcm_f32le(&pcm_bytes, &mut signals, true);
+
+        assert!(signals.audio_class.is_some());
+        assert!(!signals.energy_curve.is_empty());
+        assert!(signals.energy_curve.iter().all(|v| v.is_finite()));
+        assert!(signals.bpm.is_some_and(|b| b.is_finite()));
+        assert!(signals.beats.iter().all(|t| t.is_finite()));
+
+        // Verify JSON serialization contains zero nulls in energy_curve / beats / bpm
+        let json = serde_json::to_value(&signals).unwrap();
+        let energy_arr = json["energy_curve"].as_array().unwrap();
+        assert!(!energy_arr.is_empty());
+        assert!(energy_arr.iter().all(|v| v.is_number()));
+        assert!(json["bpm"].is_number());
+        assert!(json["beats"].as_array().unwrap().iter().all(|v| v.is_number()));
+
+        // All-NaN/Inf buffer degrades gracefully to silent with finite 0.0 curve
+        let mut all_bad = Vec::with_capacity(sr * 4);
+        for i in 0..sr {
+            let s = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+            all_bad.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut bad_signals = AssetSignals::default();
+        analyze_pcm_f32le(&all_bad, &mut bad_signals, true);
+        assert_eq!(bad_signals.audio_class.as_deref(), Some("silent"));
+        assert!(!bad_signals.energy_curve.is_empty());
+        assert!(bad_signals.energy_curve.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn silent_corrupt_and_short_audio_are_classified_and_memoized() {
+        let dir = tempdir().unwrap();
+
+        // 1. Corrupt/0-byte audio file gets classified as silent with vec![0.0]
+        let corrupt_audio = dir.path().join("corrupt.mp3");
+        std::fs::write(&corrupt_audio, b"").unwrap();
+        let mut corrupt_signals = AssetSignals::default();
+        analyze_audio_signals(&corrupt_audio, &mut corrupt_signals, true).unwrap();
+        assert_eq!(corrupt_signals.audio_class.as_deref(), Some("silent"));
+        assert_eq!(corrupt_signals.energy_curve, vec![0.0]);
+
+        // 2. Memoization check: point already-classified audio assets at a real audible WAV;
+        //    only long music tracks with empty beats should be re-analyzed!
+        let loud_wav = dir.path().join("loud.wav");
+        write_test_wav(&loud_wav, 2.5, 0.7);
+
+        let mk_audio = |id: &str, dur: f64, class: Option<&str>, sentinel: f64| MediaAsset {
+            id: id.to_string(),
+            path: loud_wav.to_string_lossy().to_string(),
+            filename: format!("{id}.wav"),
+            kind: MediaKind::Audio,
+            width: 0,
+            height: 0,
+            duration_sec: dur,
+            fps: 0.0,
+            has_audio: true,
+            proxy_path: loud_wav.to_string_lossy().to_string(),
+            thumb_path: String::new(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                audio_class: class.map(|s| s.to_string()),
+                energy_curve: vec![sentinel],
+                beats: vec![],
+                ..Default::default()
+            },
+        };
+
+        let mut assets = vec![
+            mk_audio("a_silent", 10.0, Some("silent"), 0.42),
+            mk_audio("a_short_music", 0.9, Some("music"), 0.42),
+            mk_audio("a_speech", 8.0, Some("speech"), 0.42),
+            mk_audio("a_music_missing_beats", 2.5, Some("music"), 0.42),
+        ];
+
+        analyze_all_signals(&mut assets).unwrap();
+
+        // Silent, short music (<=1.2s), and speech must be memoized (sentinel untouched)
+        assert_eq!(assets[0].signals.audio_class.as_deref(), Some("silent"));
+        assert_eq!(assets[0].signals.energy_curve, vec![0.42]);
+        assert_eq!(assets[1].signals.audio_class.as_deref(), Some("music"));
+        assert_eq!(assets[1].signals.energy_curve, vec![0.42]);
+        assert_eq!(assets[2].signals.audio_class.as_deref(), Some("speech"));
+        assert_eq!(assets[2].signals.energy_curve, vec![0.42]);
+
+        // Long music track with empty beats must be re-analyzed to populate beats
+        assert!(
+            !assets[3].signals.beats.is_empty(),
+            "music track >1.2s with empty beats should be analyzed for beat grid"
         );
     }
 }

@@ -209,8 +209,12 @@ pub fn compute_timeline_diff(
         style_changes.push(format!("LUT {:?}", proposed.lut_preset));
     }
     if proposed.lut_path != base.lut_path {
-        patch.lut_path = proposed.lut_path.clone();
-        style_changes.push("custom LUT".to_string());
+        patch.lut_path = Some(proposed.lut_path.clone().unwrap_or_default());
+        style_changes.push(if proposed.lut_path.is_some() {
+            "custom LUT".to_string()
+        } else {
+            "clear custom LUT".to_string()
+        });
     }
     if proposed.letterbox != base.letterbox {
         patch.letterbox = Some(proposed.letterbox);
@@ -417,9 +421,18 @@ pub fn commit_pending_diff(project: &mut Project) -> Result<usize> {
         .pending_diff
         .take()
         .ok_or_else(|| anyhow!("No pending diff to commit"))?;
-    let base = project
-        .active_timeline()
-        .ok_or_else(|| anyhow!("Missing active branch"))?;
+    if diff.base_branch != project.active_branch {
+        let target_branch = diff.base_branch.clone();
+        project.pending_diff = Some(diff);
+        return Err(anyhow!(
+            "Cannot commit pending diff for branch '{target_branch}' while active branch is '{}'",
+            project.active_branch
+        ));
+    }
+    let Some(base) = project.active_timeline() else {
+        project.pending_diff = Some(diff);
+        return Err(anyhow!("Missing active branch '{}'", project.active_branch));
+    };
     let accepted_count = diff
         .hunks
         .iter()
@@ -457,6 +470,7 @@ pub fn create_branch(
     }
     project.branches.insert(new_name.clone(), cloned);
     project.active_branch = new_name;
+    project.pending_diff = None;
     Ok(())
 }
 
@@ -573,5 +587,91 @@ mod tests {
         assert_eq!(proj.active_branch, "shorts-9x16");
         assert_eq!(proj.active_timeline().unwrap().width, 1080);
         assert_eq!(proj.branches["main"].width, 1920);
+    }
+
+    #[test]
+    fn diff_clearing_custom_lut_path_roundtrips() {
+        let mut base = Timeline::new("main", 1920, 1080, 30);
+        base.lut_path = Some("film.cube".to_string());
+
+        let mut proposed = base.clone();
+        proposed.lut_path = None;
+
+        let diff = compute_timeline_diff("d-clear-lut", "Remove custom LUT", &base, &proposed);
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(diff.hunks[0].kind, DiffHunkKind::ModifyStyle);
+        assert_eq!(
+            diff.hunks[0]
+                .after_style
+                .as_ref()
+                .and_then(|s| s.lut_path.as_deref()),
+            Some(""),
+            "clearing lut_path must emit the empty-string clear sentinel"
+        );
+
+        let applied = materialize_diff(&base, &diff, true);
+        assert_eq!(applied.lut_path, None);
+
+        // Also verify setting a custom LUT from None -> Some works
+        let mut with_lut = applied.clone();
+        with_lut.lut_path = Some("kodak.cube".to_string());
+        let set_diff = compute_timeline_diff("d-set-lut", "Apply custom LUT", &applied, &with_lut);
+        let reapplied = materialize_diff(&applied, &set_diff, true);
+        assert_eq!(reapplied.lut_path.as_deref(), Some("kodak.cube"));
+    }
+
+    #[test]
+    fn commit_pending_diff_rejects_branch_mismatch_and_create_branch_clears_pending() {
+        let mut proj = Project::new("Trip", "/tmp", "/tmp/.vproj");
+        proj.active_timeline_mut()
+            .unwrap()
+            .video_clips
+            .push(sample_clip("c1", "m01", 0.0, 3.0));
+
+        let base = proj.active_timeline().unwrap().clone();
+        let mut proposed = base.clone();
+        proposed.video_clips.push(sample_clip("c2", "m02", 3.0, 4.0));
+        let mut diff = compute_timeline_diff("d-branch", "Add clip on main", &base, &proposed);
+        for h in &mut diff.hunks {
+            h.status = DiffHunkStatus::Accepted;
+        }
+        proj.pending_diff = Some(diff.clone());
+
+        // Switching to another branch must prevent committing a diff targeting 'main'
+        proj.branches.insert(
+            "alt".to_string(),
+            Timeline::new("alt", 1080, 1920, 30),
+        );
+        proj.active_branch = "alt".to_string();
+
+        let err = commit_pending_diff(&mut proj).unwrap_err();
+        assert!(
+            err.to_string().contains("main") && err.to_string().contains("alt"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            proj.pending_diff.is_some(),
+            "pending_diff must be restored when commit fails due to branch mismatch"
+        );
+        assert!(
+            proj.branches["alt"].video_clips.is_empty(),
+            "target branch must not be mutated on branch mismatch"
+        );
+
+        // Switching back to 'main' allows commit cleanly
+        proj.active_branch = "main".to_string();
+        assert_eq!(commit_pending_diff(&mut proj).unwrap(), 1);
+        assert!(proj.pending_diff.is_none());
+        assert_eq!(proj.branches["main"].video_clips.len(), 2);
+
+        // create_branch must clear any stale pending_diff
+        proj.pending_diff = Some(diff);
+        // Failed duplicate branch creation preserves pending_diff
+        assert!(create_branch(&mut proj, "alt", None, None).is_err());
+        assert!(proj.pending_diff.is_some());
+
+        create_branch(&mut proj, "shorts-9x16", Some(1080), Some(1920)).unwrap();
+        assert_eq!(proj.active_branch, "shorts-9x16");
+        assert!(proj.pending_diff.is_none());
     }
 }

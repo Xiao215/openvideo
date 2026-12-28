@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,24 @@ struct FfprobeOutput {
     format: Option<FfprobeFormat>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: i32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FfprobeStreamTags {
+    #[serde(default, alias = "ROTATE")]
+    rotate: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FfprobeSideData {
+    #[serde(default)]
+    rotation: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
@@ -101,12 +120,52 @@ struct FfprobeStream {
     height: Option<u32>,
     r_frame_rate: Option<String>,
     duration: Option<String>,
+    disposition: Option<FfprobeDisposition>,
+    tags: Option<FfprobeStreamTags>,
+    side_data_list: Option<Vec<FfprobeSideData>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
     tags: Option<serde_json::Value>,
+}
+
+fn parse_rotation_deg(val: &serde_json::Value) -> Option<i32> {
+    if let Some(i) = val.as_i64() {
+        i32::try_from(i).ok()
+    } else if let Some(f) = val.as_f64() {
+        if f.is_finite() {
+            Some(f.round() as i32)
+        } else {
+            None
+        }
+    } else if let Some(s) = val.as_str() {
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i32)
+    } else {
+        None
+    }
+}
+
+fn stream_rotation_deg(stream: &FfprobeStream) -> i32 {
+    let side_rot = stream.side_data_list.as_deref().and_then(|list| {
+        list.iter()
+            .filter_map(|sd| sd.rotation.as_ref().and_then(parse_rotation_deg))
+            .find(|&r| r != 0)
+    });
+    if let Some(rot) = side_rot {
+        return rot;
+    }
+    stream
+        .tags
+        .as_ref()
+        .and_then(|t| t.rotate.as_ref())
+        .and_then(parse_rotation_deg)
+        .unwrap_or(0)
 }
 
 fn parse_fps(rate: Option<&str>) -> f64 {
@@ -131,25 +190,7 @@ pub struct MediaProbeInfo {
     pub video_codec: Option<String>,
 }
 
-pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .context("Failed to execute ffprobe")?;
-
-    if !out.status.success() {
-        return Err(anyhow!("ffprobe failed for {}", path.display()));
-    }
-
-    let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)?;
+fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 30.0;
@@ -159,10 +200,20 @@ pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
 
     if let Some(streams) = parsed.streams {
         for s in streams {
+            // Skip embedded cover art (MP3/M4A/MP4 attached_pic) so it never hijacks video dimensions or fps.
+            if s.disposition.as_ref().is_some_and(|d| d.attached_pic == 1) {
+                continue;
+            }
             match s.codec_type.as_deref() {
                 Some("video") if width == 0 => {
-                    width = s.width.unwrap_or(0);
-                    height = s.height.unwrap_or(0);
+                    let mut w = s.width.unwrap_or(0);
+                    let mut h = s.height.unwrap_or(0);
+                    let rot = stream_rotation_deg(&s);
+                    if (rot.unsigned_abs() % 180) == 90 {
+                        std::mem::swap(&mut w, &mut h);
+                    }
+                    width = w;
+                    height = h;
                     fps = parse_fps(s.r_frame_rate.as_deref());
                     video_codec = s.codec_name.clone();
                     if let Some(d) = s.duration.and_then(|v| v.parse::<f64>().ok()) {
@@ -199,7 +250,7 @@ pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
                 .map(|s| s.to_string())
         });
 
-    Ok(MediaProbeInfo {
+    MediaProbeInfo {
         width,
         height,
         duration_sec: duration,
@@ -207,7 +258,29 @@ pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
         has_audio,
         captured_at,
         video_codec,
-    })
+    }
+}
+
+pub fn probe_media_detailed(path: &Path) -> Result<MediaProbeInfo> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .context("Failed to execute ffprobe")?;
+
+    if !out.status.success() {
+        return Err(anyhow!("ffprobe failed for {}", path.display()));
+    }
+
+    let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)?;
+    Ok(parse_ffprobe_output(parsed))
 }
 
 pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<String>)> {
@@ -222,21 +295,45 @@ pub fn probe_media(path: &Path) -> Result<(u32, u32, f64, f64, bool, Option<Stri
     ))
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn is_non_empty_file(path: &Path) -> bool {
+    path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+fn unique_sibling_tmp_path(target: &Path, tag: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    match target.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => parent.join(format!("{stem}.{pid}.{seq}.{tag}.{ext}")),
+        _ => parent.join(format!("{stem}.{pid}.{seq}.{tag}")),
+    }
+}
+
 /// Convert a photo (including macOS HEIC/HEIF) to an upright-baked JPEG proxy + 360px thumbnail.
 pub fn generate_photo_proxies(
     src: &Path,
     proxy_path: &Path,
     thumb_path: &Path,
 ) -> Result<(u32, u32)> {
-    if !proxy_path.exists() {
+    if !is_non_empty_file(proxy_path) {
+        if let Some(parent) = proxy_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let tmp_proxy = unique_sibling_tmp_path(proxy_path, "tmp");
 
         let used_sips = if cfg!(target_os = "macos") && (ext == "heic" || ext == "heif") {
-            let raw_tmp = proxy_path.with_extension("raw.jpg");
+            let raw_tmp = unique_sibling_tmp_path(proxy_path, "raw");
             let status = Command::new("sips")
                 .args(["-s", "format", "jpeg", "-s", "formatOptions", "90", "-Z", "1920"])
                 .arg(src)
@@ -245,19 +342,25 @@ pub fn generate_photo_proxies(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
-            if matches!(status, Ok(s) if s.success() && raw_tmp.exists()) {
+            let sips_ok = matches!(status, Ok(s) if s.success()) && is_non_empty_file(&raw_tmp);
+            let baked = if sips_ok {
                 // Bake EXIF orientation directly into pixel data so Rust image/FFmpeg/Canvas all agree!
                 let rot_ok = Command::new("ffmpeg")
                     .args(["-y", "-loglevel", "error", "-i"])
                     .arg(&raw_tmp)
                     .args(["-frames:v", "1", "-q:v", "2"])
-                    .arg(proxy_path)
+                    .arg(&tmp_proxy)
                     .status();
-                let _ = fs::remove_file(&raw_tmp);
-                matches!(rot_ok, Ok(s) if s.success() && proxy_path.exists())
+                matches!(rot_ok, Ok(s) if s.success()) && is_non_empty_file(&tmp_proxy)
             } else {
                 false
+            };
+            // Always clean up raw_tmp even if sips or ffmpeg failed.
+            let _ = fs::remove_file(&raw_tmp);
+            if !baked {
+                let _ = fs::remove_file(&tmp_proxy);
             }
+            baked
         } else {
             false
         };
@@ -274,20 +377,57 @@ pub fn generate_photo_proxies(
                     "-q:v",
                     "3",
                 ])
-                .arg(proxy_path)
-                .status()
-                .context("Failed to run ffmpeg for photo proxy")?;
-            if !status.success() {
+                .arg(&tmp_proxy)
+                .status();
+            let ok = match status {
+                Ok(s) if s.success() && is_non_empty_file(&tmp_proxy) => true,
+                Ok(_) => false,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_proxy);
+                    return Err(err).context("Failed to run ffmpeg for photo proxy");
+                }
+            };
+            if !ok {
+                let _ = fs::remove_file(&tmp_proxy);
                 return Err(anyhow!("Photo proxy generation failed for {}", src.display()));
             }
         }
+
+        if let Err(err) = fs::rename(&tmp_proxy, proxy_path) {
+            let _ = fs::remove_file(&tmp_proxy);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to finalize photo proxy {} -> {}",
+                    tmp_proxy.display(),
+                    proxy_path.display()
+                )
+            });
+        }
     }
 
-    if !thumb_path.exists() {
+    if !is_non_empty_file(thumb_path) {
+        if let Some(parent) = thumb_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let img = image::open(proxy_path)
             .with_context(|| format!("Opening proxy {}", proxy_path.display()))?;
         let thumb = img.thumbnail(360, 360);
-        thumb.save(thumb_path)?;
+        let tmp_thumb = unique_sibling_tmp_path(thumb_path, "tmp");
+        if let Err(err) = thumb.save(&tmp_thumb) {
+            let _ = fs::remove_file(&tmp_thumb);
+            return Err(err.into());
+        }
+        if !is_non_empty_file(&tmp_thumb) {
+            let _ = fs::remove_file(&tmp_thumb);
+            return Err(anyhow!(
+                "Photo thumbnail generation produced empty file for {}",
+                src.display()
+            ));
+        }
+        if let Err(err) = fs::rename(&tmp_thumb, thumb_path) {
+            let _ = fs::remove_file(&tmp_thumb);
+            return Err(err.into());
+        }
     }
 
     let dims = image::image_dimensions(proxy_path)?;
@@ -439,6 +579,7 @@ pub fn generate_video_proxies_smart(
     video_codec: Option<&str>,
 ) -> Result<(Vec<VideoKeyframe>, PathBuf)> {
     let thumb_dir = thumb_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(thumb_dir)?;
     let stem = thumb_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -448,15 +589,23 @@ pub fn generate_video_proxies_smart(
 
     for (idx, t) in timestamps.iter().enumerate() {
         let kf_path = thumb_dir.join(format!("{stem}_kf{idx}.jpg"));
-        if !kf_path.exists() {
-            let _ = Command::new("ffmpeg")
+        if !is_non_empty_file(&kf_path) {
+            let tmp_kf = unique_sibling_tmp_path(&kf_path, "tmp");
+            let status = Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "error", "-ss", &format!("{t:.2}"), "-i"])
                 .arg(src)
                 .args(["-vf", "scale='min(480,iw)':-2", "-frames:v", "1", "-q:v", "3"])
-                .arg(&kf_path)
+                .arg(&tmp_kf)
                 .status();
+            if matches!(status, Ok(s) if s.success()) && is_non_empty_file(&tmp_kf) {
+                if fs::rename(&tmp_kf, &kf_path).is_err() {
+                    let _ = fs::remove_file(&tmp_kf);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_kf);
+            }
         }
-        if kf_path.exists() {
+        if is_non_empty_file(&kf_path) {
             keyframes.push(VideoKeyframe {
                 time: (t * 10.0).round() / 10.0,
                 thumb_path: kf_path.to_string_lossy().to_string(),
@@ -468,16 +617,30 @@ pub fn generate_video_proxies_smart(
         }
     }
 
-    if !thumb_path.exists() {
+    if !is_non_empty_file(thumb_path) {
+        let tmp_thumb = unique_sibling_tmp_path(thumb_path, "tmp");
         if let Some(first) = keyframes.first() {
-            let _ = fs::copy(&first.thumb_path, thumb_path);
+            if fs::copy(&first.thumb_path, &tmp_thumb).is_ok() && is_non_empty_file(&tmp_thumb) {
+                if fs::rename(&tmp_thumb, thumb_path).is_err() {
+                    let _ = fs::remove_file(&tmp_thumb);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_thumb);
+            }
         } else {
-            let _ = Command::new("ffmpeg")
+            let status = Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(src)
                 .args(["-vf", "scale='min(480,iw)':-2", "-frames:v", "1", "-q:v", "3"])
-                .arg(thumb_path)
+                .arg(&tmp_thumb)
                 .status();
+            if matches!(status, Ok(s) if s.success()) && is_non_empty_file(&tmp_thumb) {
+                if fs::rename(&tmp_thumb, thumb_path).is_err() {
+                    let _ = fs::remove_file(&tmp_thumb);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_thumb);
+            }
         }
     }
 
@@ -485,16 +648,38 @@ pub fn generate_video_proxies_smart(
         return Ok((keyframes, src.to_path_buf()));
     }
 
-    if !proxy_path.exists() {
+    if !is_non_empty_file(proxy_path) {
+        if let Some(parent) = proxy_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_proxy = unique_sibling_tmp_path(proxy_path, "tmp");
         let status = Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-i"])
             .arg(src)
             .args(build_video_proxy_ffmpeg_args())
-            .arg(proxy_path)
-            .status()
-            .context("Failed to build video proxy")?;
-        if !status.success() {
+            .arg(&tmp_proxy)
+            .status();
+        let ok = match status {
+            Ok(s) if s.success() && is_non_empty_file(&tmp_proxy) => true,
+            Ok(_) => false,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_proxy);
+                return Err(err).context("Failed to build video proxy");
+            }
+        };
+        if !ok {
+            let _ = fs::remove_file(&tmp_proxy);
             return Err(anyhow!("Video proxy build failed for {}", src.display()));
+        }
+        if let Err(err) = fs::rename(&tmp_proxy, proxy_path) {
+            let _ = fs::remove_file(&tmp_proxy);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to finalize video proxy {} -> {}",
+                    tmp_proxy.display(),
+                    proxy_path.display()
+                )
+            });
         }
     }
     Ok((keyframes, proxy_path.to_path_buf()))
@@ -1088,6 +1273,7 @@ fn file_mtime_iso(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn video_proxy_ffmpeg_args_cap_libx264_threads_to_two() {
@@ -1099,5 +1285,219 @@ mod tests {
             pos.is_some(),
             "expected `-threads 2` in libx264 proxy args to avoid Rayon oversubscription: {args:?}"
         );
+    }
+
+    #[test]
+    fn ffprobe_skips_attached_pic_cover_art_on_audio_and_video() {
+        // MP3 with embedded 1000x1000 MJPEG album cover art (attached_pic == 1, 90000/1 fps)
+        let mp3_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "audio",
+                    "codec_name": "mp3",
+                    "duration": "182.4"
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 1000,
+                    "height": 1000,
+                    "r_frame_rate": "90000/1",
+                    "disposition": { "attached_pic": 1 }
+                }
+            ],
+            "format": { "duration": "182.4" }
+        }"#;
+        let parsed: FfprobeOutput = serde_json::from_str(mp3_json).unwrap();
+        let info = parse_ffprobe_output(parsed);
+        assert_eq!(info.width, 0);
+        assert_eq!(info.height, 0);
+        assert!(info.video_codec.is_none());
+        assert_eq!(info.fps, 30.0);
+        assert!(info.has_audio);
+        assert!((info.duration_sec - 182.4).abs() < 1e-6);
+
+        // MP4 where cover art precedes the real H.264 video stream
+        let mp4_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "png",
+                    "width": 600,
+                    "height": 600,
+                    "r_frame_rate": "90000/1",
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "24000/1001",
+                    "disposition": { "attached_pic": 0 }
+                }
+            ],
+            "format": { "duration": "12.5" }
+        }"#;
+        let parsed_mp4: FfprobeOutput = serde_json::from_str(mp4_json).unwrap();
+        let info_mp4 = parse_ffprobe_output(parsed_mp4);
+        assert_eq!(info_mp4.width, 1920);
+        assert_eq!(info_mp4.height, 1080);
+        assert_eq!(info_mp4.video_codec.as_deref(), Some("h264"));
+        assert!((info_mp4.fps - 23.976).abs() < 0.01);
+    }
+
+    #[test]
+    fn ffprobe_swaps_dims_for_portrait_rotation_display_matrix_and_tags() {
+        // iOS/Android portrait clip via Display Matrix rotation: -90
+        let side_data_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "60/1",
+                    "side_data_list": [
+                        { "side_data_type": "Display Matrix", "rotation": -90 }
+                    ]
+                }
+            ],
+            "format": { "duration": "8.0" }
+        }"#;
+        let info_dm = parse_ffprobe_output(serde_json::from_str(side_data_json).unwrap());
+        assert_eq!((info_dm.width, info_dm.height), (1080, 1920));
+        assert_eq!(
+            orientation_from_dims(info_dm.width, info_dm.height),
+            Orientation::Portrait
+        );
+
+        // Legacy tags.rotate = "90" and "270"
+        let tags_rot_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 3840,
+                    "height": 2160,
+                    "r_frame_rate": "30/1",
+                    "tags": { "rotate": "90" }
+                }
+            ],
+            "format": { "duration": "5.0" }
+        }"#;
+        let info_tag = parse_ffprobe_output(serde_json::from_str(tags_rot_json).unwrap());
+        assert_eq!((info_tag.width, info_tag.height), (2160, 3840));
+        assert_eq!(
+            orientation_from_dims(info_tag.width, info_tag.height),
+            Orientation::Portrait
+        );
+
+        // 180-degree rotation keeps landscape dimensions
+        let rot180_json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30/1",
+                    "side_data_list": [
+                        { "side_data_type": "Display Matrix", "rotation": 180 }
+                    ]
+                }
+            ],
+            "format": { "duration": "5.0" }
+        }"#;
+        let info_180 = parse_ffprobe_output(serde_json::from_str(rot180_json).unwrap());
+        assert_eq!((info_180.width, info_180.height), (1920, 1080));
+        assert_eq!(
+            orientation_from_dims(info_180.width, info_180.height),
+            Orientation::Landscape
+        );
+    }
+
+    #[test]
+    fn corrupt_zero_byte_photo_and_video_proxies_are_regenerated_atomically() {
+        let dir = tempdir().unwrap();
+        let src_png = dir.path().join("src.png");
+        let photo_proxy = dir.path().join("proxies").join("p01.jpg");
+        let photo_thumb = dir.path().join("thumbs").join("p01.jpg");
+        fs::create_dir_all(photo_proxy.parent().unwrap()).unwrap();
+        fs::create_dir_all(photo_thumb.parent().unwrap()).unwrap();
+
+        // Create a valid test photo
+        image::RgbImage::from_pixel(128, 96, image::Rgb([40, 140, 220]))
+            .save(&src_png)
+            .unwrap();
+
+        // Seed 0-byte corrupt proxy & thumb cache files
+        fs::write(&photo_proxy, b"").unwrap();
+        fs::write(&photo_thumb, b"").unwrap();
+        assert_eq!(fs::metadata(&photo_proxy).unwrap().len(), 0);
+
+        let (w, h) = generate_photo_proxies(&src_png, &photo_proxy, &photo_thumb).unwrap();
+        assert_eq!((w, h), (128, 96));
+        assert!(fs::metadata(&photo_proxy).unwrap().len() > 0);
+        assert!(fs::metadata(&photo_thumb).unwrap().len() > 0);
+
+        // Corrupt source photo must fail cleanly without leaving partial proxy or temp files
+        let bad_src = dir.path().join("corrupt.heic");
+        fs::write(&bad_src, b"not-a-valid-image").unwrap();
+        let bad_proxy = dir.path().join("proxies").join("p02.jpg");
+        let bad_thumb = dir.path().join("thumbs").join("p02.jpg");
+        assert!(generate_photo_proxies(&bad_src, &bad_proxy, &bad_thumb).is_err());
+        assert!(!bad_proxy.exists());
+
+        // Synthesize a tiny .mov so generate_video_proxies_smart must transcode a proxy
+        let src_mov = dir.path().join("src.mov");
+        let gen_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=navy:s=320x240:d=0.6",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&src_mov)
+            .status()
+            .unwrap();
+        assert!(gen_status.success(), "ffmpeg failed to synthesize test mov");
+
+        let vid_proxy = dir.path().join("proxies").join("v01.mp4");
+        let vid_thumb = dir.path().join("thumbs").join("v01.jpg");
+        // Seed 0-byte corrupt video proxy & thumb
+        fs::write(&vid_proxy, b"").unwrap();
+        fs::write(&vid_thumb, b"").unwrap();
+
+        let (kfs, effective_proxy) = generate_video_proxies_smart(
+            &src_mov,
+            &vid_proxy,
+            &vid_thumb,
+            0.6,
+            320,
+            240,
+            Some("mpeg4"),
+        )
+        .unwrap();
+        assert_eq!(effective_proxy, vid_proxy);
+        assert!(!kfs.is_empty());
+        assert!(fs::metadata(&vid_proxy).unwrap().len() > 0);
+        assert!(fs::metadata(&vid_thumb).unwrap().len() > 0);
+
+        // Ensure no leftover .tmp. or .raw. sibling files remain in proxies/ or thumbs/
+        for sub in [dir.path().join("proxies"), dir.path().join("thumbs")] {
+            for entry in fs::read_dir(&sub).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                assert!(
+                    !name.contains(".tmp.") && !name.contains(".raw."),
+                    "leftover temp file found: {name}"
+                );
+            }
+        }
     }
 }
