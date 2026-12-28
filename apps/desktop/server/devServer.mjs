@@ -26,7 +26,7 @@ import {
   renderOAuthCallbackHtml,
   saveGoogleOAuthApp,
 } from "./googleOAuth.mjs";
-import { renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
+import { hasChromeExecutable, renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 import { synthesizeSfxTrack } from "./sfxSynth.mjs";
 import {
@@ -1366,11 +1366,13 @@ const server = http.createServer(async (req, res) => {
         return true;
       });
       const hasCustomCanvas = allValidOverlays.some((o) => o.kind === "custom_canvas");
-      // Whenever custom_canvas layers exist OR the timeline is pure-motion (0 V1 clips),
-      // composite ALL overlays through the Canvas2D harness in exact PreviewCanvas Z-order
-      // (and pass --skip-overlays to Rust) so custom backdrops NEVER bury built-in titles/subtitles!
+      // Whenever custom_canvas layers exist, timeline is pure-motion, OR local Chrome is available,
+      // composite ALL overlays through the unified Canvas2D harness in exact PreviewCanvas Z-order
+      // so built-in titles/lower-thirds/chapter cards match live preview pixel-for-pixel on export
+      // (falling back to Rust graphics.rs only when Chrome is unavailable).
       const customOverlays =
-        hasCustomCanvas || (v1Clips.length === 0 && allValidOverlays.length > 0)
+        allValidOverlays.length > 0 &&
+        (hasCustomCanvas || v1Clips.length === 0 || hasChromeExecutable())
           ? [...allValidOverlays].sort((a, b) => overlayZRank(a) - overlayZRank(b))
           : [];
       const estimatedTotalDur = Math.max(
@@ -1709,6 +1711,14 @@ const server = http.createServer(async (req, res) => {
             String(body.crf ?? 19),
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-c:a",
             "copy",
             "-movflags",

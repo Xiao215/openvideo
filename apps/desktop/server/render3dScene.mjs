@@ -7,6 +7,10 @@ import { synthesizeTravelScoreWav } from "./synthScore.mjs";
 
 const execFileAsync = promisify(execFile);
 
+export function hasChromeExecutable() {
+  return Boolean(findChromeExecutable());
+}
+
 function findChromeExecutable() {
   const candidates = [
     process.env.CHROME_PATH,

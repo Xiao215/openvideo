@@ -843,7 +843,7 @@ pub fn render_timeline_to_mp4(
             let dur = (clip.duration + *j_lead).max(0.2);
             let speed = clip.speed.clamp(0.25, 4.0);
             let src_dur = dur * speed;
-            let fade = 0.10_f64.min(dur * 0.25);
+            let fade = 0.02_f64.min(dur * 0.25);
             let fade_out_st = (dur - fade).max(0.0);
             let delay_ms = ((clip.timeline_start - *j_lead).max(0.0) * 1000.0).round() as u64;
             let label = format!("d{i}");
@@ -995,6 +995,14 @@ pub fn render_timeline_to_mp4(
             &vt_q.to_string(),
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-r",
             &fps.to_string(),
             "-movflags",
@@ -1012,6 +1020,14 @@ pub fn render_timeline_to_mp4(
             &opts.crf.to_string(),
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-r",
             &fps.to_string(),
             "-movflags",

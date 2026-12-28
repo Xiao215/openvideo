@@ -30,6 +30,7 @@ import {
   type ChromaKeySpec,
   type InspectionMoment,
   type MediaAsset,
+  type OverlayClip,
   type RenderedFrameSample,
   type SpatialPin,
   type Timeline,
@@ -87,6 +88,7 @@ interface PreviewCanvasProps {
   onRemovePin?: (id: string) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
   onResizeOverlay?: (overlayId: string, fontSize: number) => void;
+  onUpdateOverlay?: (ov: OverlayClip) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onResizePip?: (clipId: string, scale: number) => void;
   onQuickUploadFiles?: (files: File[]) => Promise<void>;
@@ -221,6 +223,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onRemovePin,
     onMoveOverlay,
     onResizeOverlay,
+    onUpdateOverlay,
     onMovePip,
     onResizePip,
     onQuickUploadFiles,
@@ -326,6 +329,52 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const lastTickTimeRef = useRef(currentTime);
   const [masterVol, setMasterVol] = useState(0.85);
   const [draggingOverlayId, setDraggingOverlayId] = useState<string | null>(null);
+  const [inlineEditOverlayId, setInlineEditOverlayId] = useState<string | null>(null);
+  const inlineEditOverlayIdRef = useRef<string | null>(null);
+  inlineEditOverlayIdRef.current = inlineEditOverlayId;
+  const inlineTextRef = useRef<HTMLTextAreaElement | null>(null);
+  const timelineRef = useRef<Timeline | null>(timeline);
+  timelineRef.current = timeline;
+
+  // Trigger inline on-canvas typing whenever a plain text overlay is double-clicked or newly created
+  useEffect(() => {
+    const onEditOv = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (!id || !onUpdateOverlay) return;
+      // Wait 1 animation frame so newly created overlays are present in timelineRef.current
+      requestAnimationFrame(() => {
+        const ov = timelineRef.current?.overlays.find((o) => o.id === id);
+        if (ov && ov.kind !== "custom_canvas") {
+          setInlineEditOverlayId(id);
+          requestAnimationFrame(() => {
+            const ta = inlineTextRef.current;
+            if (ta) {
+              ta.focus();
+              if (ov.text === "Your Title" || ov.text === "Text") {
+                ta.select();
+              } else {
+                const len = ta.value.length;
+                ta.setSelectionRange(len, len);
+              }
+            }
+          });
+        } else {
+          setInlineEditOverlayId(null);
+        }
+      });
+    };
+    window.addEventListener("cutgraph:edit-overlay", onEditOv);
+    return () => window.removeEventListener("cutgraph:edit-overlay", onEditOv);
+  }, [onUpdateOverlay]);
+
+  // Trigger a clean canvas redraw when entering/exiting inline text edit mode so canvas text hides/reappears immediately
+  useEffect(() => {
+    const cv = canvasRef.current;
+    const tl = timelineRef.current;
+    if (cv && tl && renderSceneRef.current) {
+      renderSceneRef.current(cv, tl, currentTimeRef.current, false);
+    }
+  }, [inlineEditOverlayId]);
   const [liveOverlayPos, setLiveOverlayPos] = useState<{ id: string; x: number; y: number } | null>(null);
   const [liveOverlaySize, setLiveOverlaySize] = useState<{ id: string; size: number } | null>(null);
   const [draggingPipId, setDraggingPipId] = useState<string | null>(null);
@@ -904,10 +953,47 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     return Math.min(1, Math.max(0, baseGain * masterVol * duckFactor * env));
   };
 
+  // Smooth deterministic 0.32s attack/release speech ducking ramp matching Rust export
+  const computeSmoothDuckFactor = (t: number): number => {
+    if (!primaryAudio || !primaryAudio.duck_under_speech) return 1.0;
+    const ramp = 0.32;
+    let duckDepth = 0;
+
+    // 1. Voiceover track A1
+    if (!a1Muted && voiceAudio && voiceAudioAsset) {
+      const s = voiceAudio.timeline_start;
+      const e = s + voiceAudio.duration;
+      if (t >= s - ramp && t <= e + ramp) {
+        const up = t < s ? Math.max(0, 1 - (s - t) / ramp) : 1;
+        const down = t > e ? Math.max(0, 1 - (t - e) / ramp) : 1;
+        duckDepth = Math.max(duckDepth, Math.min(up, down));
+      }
+    }
+
+    // 2. Spoken V1 video clips with unmuted embedded audio
+    if (!v1Muted && timeline) {
+      for (const vc of timeline.video_clips) {
+        if (vc.track !== 1 || vc.volume <= 0.05) continue;
+        const va = assetById(assets, vc.asset_id);
+        if (!va || va.kind !== "video" || !va.has_audio) continue;
+        const s = vc.timeline_start;
+        const e = s + vc.duration;
+        if (t >= s - ramp && t <= e + ramp) {
+          const up = t < s ? Math.max(0, 1 - (s - t) / ramp) : 1;
+          const down = t > e ? Math.max(0, 1 - (t - e) / ramp) : 1;
+          duckDepth = Math.max(duckDepth, Math.min(up, down));
+        }
+      }
+    }
+
+    if (duckDepth <= 0.001) return 1.0;
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, duckDepth));
+    return 1.0 - (1.0 - duckMultiplier) * smooth;
+  };
+
   const computeLiveAudioGain = (t: number): number => {
     if (!primaryAudio || a2Muted) return 0;
-    const speechActive = v1HasLiveSpeech || computeVoiceActive(t);
-    const duckFactor = speechActive && primaryAudio.duck_under_speech ? duckMultiplier : 1.0;
+    const duckFactor = computeSmoothDuckFactor(t);
     return computeEnvelopeGain(primaryAudio, t, duckFactor);
   };
 
@@ -2199,6 +2285,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }
         }
       }
+      if (!captureMode && inlineEditOverlayIdRef.current === ov.id) {
+        continue;
+      }
       const hit = renderOverlayOnCanvas(ctx, ov, cw, ch, elapsed, currentTime, assetImgMap);
       if (hit) nextHits.push(hit);
     }
@@ -2947,8 +3036,50 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             />
           )}
 
+          {/* Direct On-Canvas Inline Text Editor (Premiere Pro / CapCut / Figma style) */}
+          {inlineEditOverlayId && onUpdateOverlay && (() => {
+            const editOv = timeline?.overlays.find((o) => o.id === inlineEditOverlayId);
+            if (!editOv || editOv.kind === "custom_canvas") return null;
+            const canvasRect = canvasRef.current?.getBoundingClientRect();
+            const displayScale =
+              canvasRect && timeline && timeline.height > 0
+                ? canvasRect.height / timeline.height
+                : 0.45;
+            const scaledFontPx = Math.max(14, Math.round((editOv.font_size || 52) * displayScale));
+            const hasBg = Boolean(editOv.bg_color && editOv.bg_color !== "transparent");
+            return (
+              <textarea
+                ref={inlineTextRef}
+                rows={Math.max(1, editOv.text.split("\n").length)}
+                className="canvas-inline-text-editor"
+                data-testid="canvas-inline-text-editor"
+                aria-label="Edit text directly on video canvas"
+                value={editOv.text}
+                style={{
+                  left: `${(editOv.x ?? 0.5) * 100}%`,
+                  top: `${(editOv.y ?? 0.5) * 100}%`,
+                  fontSize: `${scaledFontPx}px`,
+                  color: editOv.color || "#ffffff",
+                  background: hasBg ? editOv.bg_color : "rgba(10, 12, 18, 0.42)",
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onChange={(e) => onUpdateOverlay({ ...editOv, text: e.target.value })}
+                onBlur={() => setInlineEditOverlayId(null)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape" || ((e.metaKey || e.ctrlKey) && e.key === "Enter")) {
+                    e.preventDefault();
+                    setInlineEditOverlayId(null);
+                  }
+                }}
+              />
+            );
+          })()}
+
           {/* Direct Canvas Overlay / PiP Hover & Drag Bounding Guide */}
-          {(hoveredOverlayBox || hoveredPipBox) && !pinMode && (() => {
+          {(hoveredOverlayBox || hoveredPipBox) && !pinMode && !inlineEditOverlayId && (() => {
             const box = hoveredOverlayBox || hoveredPipBox!;
             const isPipGuide = !hoveredOverlayBox && Boolean(hoveredPipBox);
             const canResize = isPipGuide ? Boolean(onResizePip) : Boolean(onResizeOverlay);
