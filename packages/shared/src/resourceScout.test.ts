@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
-import { inspectSourcedAssetQuality, selectBestResourceCandidate } from "./resourceScout";
-import type { OpenAiConfig, ResourceCandidate } from "./types";
+import {
+  assessSourcedTechnicalQuality,
+  ESTIMATED_SIGNALS_TAG,
+  inspectSourcedAssetQuality,
+  isSourcedQcHardFail,
+  selectBestResourceCandidate,
+  suggestMusicStartSec,
+  summarizeSourcedAudio,
+  wantsVocalMusic,
+} from "./resourceScout";
+import type { AssetSignals, MediaAsset, OpenAiConfig, ResourceCandidate } from "./types";
 
 const DUMMY_CFG: OpenAiConfig = {
   baseUrl: "http://127.0.0.1:9",
@@ -353,5 +362,85 @@ describe("Entity-Aware Resource Scout Ranker", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+const baseSignals = (over: Partial<AssetSignals> = {}): AssetSignals => ({
+  sharpness: 60,
+  brightness: 0.5,
+  contrast: 0.5,
+  saturation: 0.5,
+  quality_score: 70,
+  orientation: "landscape",
+  scene_group: 1,
+  culled: false,
+  dominant_hex: "#000000",
+  beats: [],
+  energy_curve: [],
+  speech_segments: [],
+  tags: ["sourced"],
+  ...over,
+});
+
+describe("Sourced asset technical gate & music audit", () => {
+  it("rejects low-resolution and measured-blurry visuals before any VLM call, but trusts nothing from estimated signals", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const lowRes = { id: "v1", filename: "a.mp4", kind: "video" as const, width: 640, height: 360, signals: baseSignals() };
+      expect(assessSourcedTechnicalQuality(lowRes).ok).toBe(false);
+      const qc = await inspectSourcedAssetQuality(DUMMY_CFG, lowRes, ["FRAME"], "Hero shot");
+      expect(qc.passed).toBe(false);
+      expect(qc.technicalIssue).toContain("Low resolution");
+      expect(isSourcedQcHardFail(qc)).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Vertical 1080x1920 passes (short side 1080)
+      expect(
+        assessSourcedTechnicalQuality({ id: "v2", filename: "b.mp4", kind: "video", width: 1080, height: 1920, signals: baseSignals() }).ok
+      ).toBe(true);
+      // Measured blur fails; estimated placeholder signals are never treated as measurements
+      expect(
+        assessSourcedTechnicalQuality({ id: "v3", filename: "c.mp4", kind: "video", width: 1920, height: 1080, signals: baseSignals({ sharpness: 5 }) }).ok
+      ).toBe(false);
+      expect(
+        assessSourcedTechnicalQuality({
+          id: "v4",
+          filename: "d.mp4",
+          kind: "video",
+          width: 1920,
+          height: 1080,
+          signals: baseSignals({ sharpness: 5, tags: [ESTIMATED_SIGNALS_TAG] }),
+        }).ok
+      ).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("suggests skipping quiet intros, detects explicit vocal requests, and summarizes measured audio", () => {
+    expect(suggestMusicStartSec([0.9, 0.95, 0.9, 0.8, 0.9, 0.85, 0.9])).toBe(0);
+    expect(suggestMusicStartSec([0.05, 0.05, 0.08, 0.1, 0.06, 0.07, 0.8, 0.9, 0.85, 0.9, 0.88, 0.9])).toBe(6);
+    expect(suggestMusicStartSec([])).toBe(0);
+
+    expect(wantsVocalMusic("upbeat pop song with lyrics")).toBe(true);
+    expect(wantsVocalMusic("用一首流行歌曲做配乐")).toBe(true);
+    expect(wantsVocalMusic("warm acoustic instrumental bed")).toBe(false);
+
+    const audio = {
+      id: "a1",
+      kind: "audio",
+      signals: baseSignals({
+        bpm: 96,
+        bgm_has_vocals: true,
+        audio_mood: "uplifting",
+        energy_curve: [0.05, 0.05, 0.05, 0.05, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+      }),
+    } as unknown as MediaAsset;
+    expect(summarizeSourcedAudio(audio)).toEqual({
+      bpm: 96,
+      hasVocals: true,
+      audioMood: "uplifting",
+      suggestedSourceInSec: 4,
+    });
   });
 });

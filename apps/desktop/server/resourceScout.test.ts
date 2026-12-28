@@ -8,6 +8,7 @@ import {
   chooseSmartClipWindow,
   fetchCandidateThumbnailsDataUrls,
   inferResourceSearchMode,
+  LONG_SOURCE_WINDOW_SEC,
   normalizeVideoToH264,
   resolveYtDlpVideoWindow,
   scoreYouTubeCandidate,
@@ -79,6 +80,10 @@ describe("Server Resource Scout search mode inference & smart clip slicing", () 
     const shortWin = chooseSmartClipWindow({ duration: 15 }, "", 16);
     expect(shortWin.startSec).toBe(0);
     expect(shortWin.endSec).toBe(15);
+
+    // 5. Long sources get a wider window so several distinct shots can be cut from one import
+    const longWin = chooseSmartClipWindow({ duration: 1800 }, "", LONG_SOURCE_WINDOW_SEC);
+    expect(longWin.endSec - longWin.startSec).toBeCloseTo(LONG_SOURCE_WINDOW_SEC, 1);
   });
 
   it("caps BGM audio at 150s and scores YouTube candidates with orientation awareness", () => {

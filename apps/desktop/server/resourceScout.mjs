@@ -84,6 +84,9 @@ async function downloadFileDirect(url, destPath, maxBytes = 120 * 1024 * 1024, t
 
 // ── Provider Search Functions ────────────────────────────────────────────────
 
+/** Tag marking assets whose signals are neutral placeholders (Rust analysis unavailable), not measurements. */
+export const ESTIMATED_SIGNALS_TAG = "signals_estimated";
+
 async function searchOpenverseAudio(query, isSfx, limit = 6) {
   try {
     const u = `https://api.openverse.org/v1/audio/?q=${encodeURIComponent(query)}&page_size=${Math.min(12, limit * 2)}`;
@@ -376,8 +379,8 @@ async function searchFlickrPublicPhotos(query, limit = 6) {
         source: "flickr",
         license: "Flickr Public (check creator terms)",
         creator: authorClean.slice(0, 60),
-        width: 1024,
-        height: 683,
+        // Public feed exposes at most ~1024px renditions with no reliable size metadata; leave dimensions
+        // unknown so downstream resolution gates measure the real download instead of trusting fake values.
         downloadUrl: hiUrl,
         thumbnailUrl: mUrl,
         pageUrl: it.link || hiUrl,
@@ -498,11 +501,17 @@ async function searchPexels(query, kind, orientation, apiKey, limit = 6) {
     if (kind === "video") {
       return (data.videos || [])
         .map((v) => {
-          const files = Array.isArray(v.video_files) ? v.video_files : [];
+          const files = (Array.isArray(v.video_files) ? v.video_files : []).filter(
+            (f) => f?.link && f.file_type === "video/mp4"
+          );
+          // Pick the sharpest rendition whose short side is <=1080 (1080p landscape or 1080x1920 portrait)
+          const shortSide = (f) => Math.min(Number(f.width) || 0, Number(f.height) || 0);
           const pick =
-            files.find((f) => f.file_type === "video/mp4" && f.width >= 1280 && f.width <= 1920) ||
-            files.find((f) => f.file_type === "video/mp4") ||
-            files[0];
+            [...files]
+              .filter((f) => shortSide(f) > 0 && shortSide(f) <= 1080)
+              .sort((a, b) => shortSide(b) - shortSide(a))[0] ||
+            files[0] ||
+            (Array.isArray(v.video_files) ? v.video_files[0] : undefined);
           if (!pick?.link) return null;
           return {
             id: `pexels_v_${v.id}`,
@@ -553,7 +562,7 @@ async function searchPixabay(query, kind, apiKey, limit = 6) {
     if (kind === "video") {
       return (data.hits || [])
         .map((h) => {
-          const vid = h.videos?.medium || h.videos?.large || h.videos?.small;
+          const vid = h.videos?.large?.url ? h.videos.large : h.videos?.medium || h.videos?.small;
           if (!vid?.url) return null;
           return {
             id: `pixabay_v_${h.id}`,
@@ -740,7 +749,7 @@ export function inferResourceSearchMode(query, kind = "video", explicitMode = "a
  * 2. YouTube "Most Replayed" heatmap peak (excluding first 8% logo/intro and last 10% outro/end-screen).
  * 3. Golden-third fallback (~22% into the video, safely past studio intros & black fade-ins).
  */
-export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = 16) {
+export function chooseSmartClipWindow(info, roleHint = "", targetLenSec = DEFAULT_SOURCE_WINDOW_SEC) {
   const dur = Number(info?.duration) || 0;
   if (dur <= 22) return { startSec: 0, endSec: dur > 0 ? dur : undefined, reason: "short_full" };
   const clipLen = Math.min(targetLenSec, Math.max(10, dur * 0.45));
@@ -916,6 +925,8 @@ export async function fetchCandidateThumbnailsDataUrls(urls = [], fetchOpts = {}
 }
 
 export const BGM_AUDIO_CAP_SEC = 150;
+export const DEFAULT_SOURCE_WINDOW_SEC = 16;
+export const LONG_SOURCE_WINDOW_SEC = 30;
 
 /**
  * Score a YouTube search entry by subject fidelity, production craft (views + verified/official),
@@ -1168,24 +1179,26 @@ export async function searchOnlineResources({
       searchYouTubeWithYtDlp(q, "audio_sfx", Math.max(2, Math.floor(cap / 2)), "stock_broll"),
     ]);
   } else if (kind === "photo") {
+    // Flickr's public feed caps at ~1024px, so it only backfills when higher-resolution providers return nothing.
     if (resolvedMode === "named_subject") {
       batches = await Promise.all([
         wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
         searchWikipediaPageImages(q, Math.ceil(cap * 0.7)),
         searchWikimediaImages(q, Math.ceil(cap * 0.6)),
         searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
-        searchFlickrPublicPhotos(q, Math.ceil(cap * 0.5)),
       ]);
     } else {
       batches = await Promise.all([
         wantsSpace ? searchNasaImages(q, Math.ceil(cap * 0.7)) : Promise.resolve([]),
-        searchWikipediaPageImages(q, Math.ceil(cap * 0.6)),
-        searchFlickrPublicPhotos(q, Math.ceil(cap * 0.6)),
-        searchWikimediaImages(q, Math.ceil(cap * 0.6)),
         searchPexels(q, "photo", orientation, pexelsKey, Math.ceil(cap * 0.5)),
         searchPixabay(q, "photo", pixabayKey, Math.ceil(cap * 0.5)),
+        searchWikipediaPageImages(q, Math.ceil(cap * 0.6)),
+        searchWikimediaImages(q, Math.ceil(cap * 0.6)),
         searchOpenverseImages(q, orientation, Math.ceil(cap * 0.5)),
       ]);
+    }
+    if (batches.every((b) => b.length === 0)) {
+      batches = [await searchFlickrPublicPhotos(q, cap)];
     }
   } else if (resolvedMode === "named_subject") {
     // Named-subject video: skip generic stock agencies (Pexels/Pixabay) so authentic subject footage is never crowded out
@@ -1342,10 +1355,12 @@ export async function resolveYtDlpVideoWindow({
       if (!resolvedTitle && info.title) resolvedTitle = String(info.title);
       const dur = Number(info.duration) || 0;
       if (dur > 24) {
-        // Pick the highest-craft 16s visual window using chapter matching -> Most-Replayed heatmap -> golden third
-        const win = chooseSmartClipWindow(info, roleHint || title, 16);
+        // Pick the highest-craft visual window using chapter matching -> Most-Replayed heatmap -> golden third.
+        // Long sources yield a wider window so the editor can cut several distinct shots from one import.
+        const targetLen = dur >= 120 ? LONG_SOURCE_WINDOW_SEC : DEFAULT_SOURCE_WINDOW_SEC;
+        const win = chooseSmartClipWindow(info, roleHint || title, targetLen);
         effStart = win.startSec;
-        effEnd = win.endSec ?? Math.min(dur, win.startSec + 16);
+        effEnd = win.endSec ?? Math.min(dur, win.startSec + targetLen);
       }
     } catch {
       if (effStart == null && effEnd == null) {
@@ -1639,7 +1654,7 @@ export async function importOnlineResource({
           brightness: 0.5,
           contrast: 0.5,
           saturation: 0.4,
-          quality_score: 90,
+          quality_score: 50,
           orientation: "landscape",
           scene_group: 0,
           culled: false,
@@ -1651,7 +1666,7 @@ export async function importOnlineResource({
           speech_segments: [],
           transcript: null,
           visual_caption: `${finalTitle || path.basename(localAudioPath)} (${source}${license ? ` · ${license}` : ""})`,
-          tags: ["sourced", source, "audio"],
+          tags: ["sourced", source, "audio", ESTIMATED_SIGNALS_TAG],
         },
       };
       freshProject.assets = [...(freshProject.assets || []), asset];
@@ -1752,11 +1767,11 @@ export async function importOnlineResource({
         scene_config: null,
         attribution: buildAttribution(title || slug),
         signals: {
-          sharpness: 86,
-          brightness: 0.45,
+          sharpness: 50,
+          brightness: 0.5,
           contrast: 0.5,
           saturation: 0.5,
-          quality_score: 90,
+          quality_score: 50,
           orientation: h > w ? "portrait" : "landscape",
           scene_group: sceneNum,
           culled: false,
@@ -1769,7 +1784,7 @@ export async function importOnlineResource({
           transcript: null,
           visual_caption: null,
           visual_indexed: false,
-          tags: ["sourced", source, "photo"],
+          tags: ["sourced", source, "photo", ESTIMATED_SIGNALS_TAG],
         },
       };
       freshProject.assets = [...(freshProject.assets || []), asset];
@@ -1797,9 +1812,12 @@ export async function importOnlineResource({
     const args = [
       "--no-playlist",
       "--no-warnings",
-      // Prefer sharp 1080p60/1080p VP9 or H.264 (never downgrade to blurry 720p legacy MP4 when crisp 1080p VP9 exists)
+      // Prefer the sharpest stream whose SHORT side is <=1080 (so vertical 1080x1920 is kept instead of
+      // downgrading to 608x1080), avoiding AV1 when an equivalent VP9/H.264 stream exists.
       "-f",
-      "bestvideo[height<=1080][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+      "bv*[vcodec!*=av01]+ba/bv*+ba/b",
+      "-S",
+      "res:1080,fps",
       "--merge-output-format",
       "mp4",
       "-o",
@@ -1956,7 +1974,7 @@ export async function importOnlineResource({
         transcript: null,
         visual_caption: null,
         visual_indexed: false,
-        tags: ["sourced", source, "video", "broll"],
+        tags: ["sourced", source, "video", "broll", ESTIMATED_SIGNALS_TAG],
       },
     };
     freshProject.assets = [...(freshProject.assets || []), asset];

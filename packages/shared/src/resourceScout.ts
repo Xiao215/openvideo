@@ -4,7 +4,14 @@ import {
   type ChatContentPart,
   type ChatMessage,
 } from "./openaiClient";
-import type { AutonomyMode, MediaAsset, OpenAiConfig, Project, ResourceCandidate } from "./types";
+import type {
+  AutonomyMode,
+  MediaAsset,
+  OpenAiConfig,
+  Project,
+  ResourceCandidate,
+  SourcedResourceSummary,
+} from "./types";
 
 export type ResourceScoutTaskKind =
   | "audio_bgm"
@@ -560,24 +567,166 @@ export interface SourcedQualityCheck {
   qualityScore: number;
   visualCaption?: string;
   lighting?: "dark" | "balanced" | "bright";
+  /** Set when measured technical properties (resolution, blur) fail regardless of VLM judgement. */
+  technicalIssue?: string;
   reason: string;
+}
+
+/** Tag marking assets whose signals are neutral placeholders rather than real measurements. */
+export const ESTIMATED_SIGNALS_TAG = "signals_estimated";
+/** Minimum short-side resolution (px) for sourced footage/photos to hold up on a 1080p canvas. */
+export const SOURCED_MIN_SHORT_SIDE = 720;
+/** Rust center-weighted Laplacian sharpness (0..100) below which footage reads as soft/blurry. */
+export const SOURCED_SOFT_SHARPNESS = 10;
+
+type SourcedAssetLike = Pick<MediaAsset, "id" | "filename" | "kind"> &
+  Partial<Pick<MediaAsset, "width" | "height" | "signals" | "keyframes" | "thumb_path">>;
+
+export function hasMeasuredSignals(asset: Partial<Pick<MediaAsset, "signals">>): boolean {
+  return Boolean(asset.signals) && !(asset.signals?.tags ?? []).includes(ESTIMATED_SIGNALS_TAG);
+}
+
+/**
+ * Deterministic technical gate for sourced visuals using MEASURED properties (probed resolution and
+ * Rust sharpness/cull analysis). Runs before any VLM call so low-res or blurry downloads never pass
+ * on a small preview thumbnail alone.
+ */
+export function assessSourcedTechnicalQuality(asset: SourcedAssetLike): { ok: boolean; reason?: string } {
+  if (asset.kind !== "video" && asset.kind !== "photo") return { ok: true };
+  const w = Number(asset.width) || 0;
+  const h = Number(asset.height) || 0;
+  if (w > 0 && h > 0 && Math.min(w, h) < SOURCED_MIN_SHORT_SIDE) {
+    return { ok: false, reason: `Low resolution ${w}x${h} (short side < ${SOURCED_MIN_SHORT_SIDE}px)` };
+  }
+  if (hasMeasuredSignals(asset)) {
+    if (asset.signals!.culled && asset.signals!.cull_reason) {
+      return { ok: false, reason: `Measured defect: ${asset.signals!.cull_reason}` };
+    }
+    const sharp = Number(asset.signals!.sharpness);
+    if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_SOFT_SHARPNESS) {
+      return { ok: false, reason: `Soft/blurry footage (measured sharpness ${Math.round(sharp)}/100)` };
+    }
+  }
+  return { ok: true };
+}
+
+/** Pick up to 2 distinct, non-black keyframe thumbnails (or the photo thumb) for VLM inspection. */
+export function pickSourcedQcFramePaths(asset: SourcedAssetLike): string[] {
+  if (asset.kind === "video") {
+    const allKfs = asset.keyframes ?? [];
+    const visible = allKfs.filter((kf) => kf.thumb_path && (kf.brightness ?? 0.5) >= 0.04);
+    const pool = visible.length > 0 ? visible : allKfs;
+    if (pool.length > 0) {
+      return [pool[0]!.thumb_path, pool[Math.min(2, pool.length - 1)]!.thumb_path].filter(
+        (p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx
+      );
+    }
+  }
+  return asset.thumb_path ? [asset.thumb_path] : [];
+}
+
+/** True when a QC result should reject the asset outright (not merely fall short of the ideal bar). */
+export function isSourcedQcHardFail(qc: SourcedQualityCheck): boolean {
+  return (
+    Boolean(qc.technicalIssue) ||
+    qc.hasWatermark ||
+    qc.hasHeavyBars ||
+    Boolean(qc.hasClutter) ||
+    !qc.matchesBrief ||
+    qc.qualityScore <= 5
+  );
+}
+
+/** Merge VLM caption, lighting & subtle-letterbox findings into the asset's signals. */
+export function enrichSourcedAssetWithQc(asset: MediaAsset, qc: SourcedQualityCheck | null): MediaAsset {
+  if (!qc) return asset;
+  return {
+    ...asset,
+    signals: {
+      ...asset.signals,
+      visual_caption: qc.visualCaption || asset.signals.visual_caption,
+      lighting: qc.lighting ?? asset.signals.lighting,
+      visual_indexed: Boolean(qc.visualCaption) || asset.signals.visual_indexed,
+      tags: qc.hasSubtleBars
+        ? Array.from(new Set([...(asset.signals.tags || []), "letterboxed"]))
+        : asset.signals.tags,
+    },
+  };
+}
+
+/** True when the brief explicitly asks for sung/vocal music rather than an instrumental bed. */
+export function wantsVocalMusic(text: string): boolean {
+  return /\b(vocals?|songs?|lyrics?|sing(?:er|ing)?|a\s*cappella|acapella|karaoke|cover\s+version)\b|歌曲|歌词|人声|演唱|唱/i.test(
+    text
+  );
+}
+
+/**
+ * Suggest where the music actually starts by skipping quiet intros / spoken bumpers using the measured
+ * per-second energy curve. Returns 0 when the track opens strongly or the curve is unavailable.
+ */
+export function suggestMusicStartSec(energyCurve: number[] | undefined, maxSkipSec = 30): number {
+  const curve = (energyCurve ?? []).filter((v) => Number.isFinite(v));
+  if (curve.length < 6) return 0;
+  const peak = Math.max(...curve);
+  if (peak <= 0) return 0;
+  const threshold = peak * 0.45;
+  const limit = Math.min(maxSkipSec, curve.length - 4);
+  for (let i = 0; i <= limit; i++) {
+    // Require 2 consecutive seconds above threshold so a single transient doesn't count as the start
+    if (curve[i]! >= threshold && (curve[i + 1] ?? 0) >= threshold) {
+      return i <= 2 ? 0 : i;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Surface measured music properties (BPM, vocals, mood, and where the music actually starts) for a
+ * sourced audio asset so the Director can pick source_in and avoid vocal beds under narration.
+ */
+export function summarizeSourcedAudio(
+  asset: MediaAsset
+): Pick<SourcedResourceSummary, "bpm" | "hasVocals" | "audioMood" | "suggestedSourceInSec"> {
+  if (asset.kind !== "audio" || !hasMeasuredSignals(asset)) return {};
+  const start = suggestMusicStartSec(asset.signals.energy_curve);
+  return {
+    bpm: asset.signals.bpm ?? undefined,
+    hasVocals: asset.signals.bgm_has_vocals ?? undefined,
+    audioMood: asset.signals.audio_mood ?? undefined,
+    suggestedSourceInSec: start > 0 ? start : undefined,
+  };
 }
 
 /**
  * Resource Scout Agent — Pass 3 (Strict High-Craft VLM Quality Gatekeeper):
- * Inspects actual downloaded keyframe(s) / thumbnail pixels BEFORE accepting a sourced video or photo.
- * Rejects stock watermarks, heavy letterbox/pillarbox bars, burnt-in subtitles, messy HUD/UI clutter,
- * blurry/over-compressed captures, or off-topic clips — AND captures a concise visual caption,
- * lighting tag, and subtle-letterbox flag in the exact same VLM call (zero extra latency/cost).
+ * Runs the measured technical gate first (resolution, blur), then inspects actual downloaded keyframe(s)
+ * BEFORE accepting a sourced video or photo. Rejects stock watermarks, heavy letterbox/pillarbox bars,
+ * burnt-in subtitles, messy HUD/UI clutter, blurry/over-compressed captures, or off-topic clips — AND
+ * captures a concise visual caption, lighting tag, and subtle-letterbox flag in the same VLM call.
  */
 export async function inspectSourcedAssetQuality(
   cfg: OpenAiConfig,
-  asset: Pick<MediaAsset, "id" | "filename" | "kind">,
+  asset: SourcedAssetLike,
   framesBase64: string[],
   expectedRole: string,
   signal?: AbortSignal,
   userContext?: string
 ): Promise<SourcedQualityCheck> {
+  const tech = assessSourcedTechnicalQuality(asset);
+  if (!tech.ok) {
+    return {
+      passed: false,
+      hasWatermark: false,
+      hasHeavyBars: false,
+      hasSubtleBars: false,
+      hasClutter: false,
+      matchesBrief: true,
+      qualityScore: 4,
+      technicalIssue: tech.reason,
+      reason: tech.reason || "Failed technical quality gate",
+    };
+  }
   if (framesBase64.length === 0) {
     return {
       passed: true,
@@ -594,10 +743,12 @@ export async function inspectSourcedAssetQuality(
   const briefLine = userContext
     ? `\nOVERALL USER BRIEF: "${userContext.slice(0, 260)}"`
     : "";
+  const resLine =
+    asset.width && asset.height ? ` Source resolution: ${asset.width}x${asset.height} (frames shown are downscaled previews).` : "";
   const parts: ChatContentPart[] = [
     {
       type: "text",
-      text: `You are a demanding Cinema Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".${briefLine}
+      text: `You are a demanding Cinema Visual QC Gatekeeper inspecting a downloaded ${asset.kind} ("${asset.filename}") intended for: "${expectedRole}".${resLine}${briefLine}
 Hold a HIGH broadcast/cinema bar — reject mediocre, blurry, cluttered, or off-topic takes!
 Check EVERY frame carefully:
 1. "hasWatermark": true if ANY stock agency watermark/logo/slate/ID appears ANYWHERE (VideoHive, Envato, Shutterstock, Getty, Pond5, Storyblocks, Vecteezy, Alamy, iStock, TikTok/Douyin/Bilibili IDs, YouTube subscribe banners, channel intros, or black production slates).
@@ -641,7 +792,14 @@ Return ONLY valid JSON:
     const hasSubtleBars = !hasHeavyBars && Boolean(raw.hasSubtleBars);
     const hasClutter = Boolean(raw.hasClutter);
     const matchesBrief = raw.matchesBrief !== false;
-    const qualityScore = Math.max(1, Math.min(10, Math.round(Number(raw.qualityScore) || 7)));
+    let qualityScore = Math.max(1, Math.min(10, Math.round(Number(raw.qualityScore) || 7)));
+    // Blend measured sharpness: preview thumbnails hide softness, so cap the VLM score on soft-ish footage
+    if (hasMeasuredSignals(asset) && (asset.kind === "video" || asset.kind === "photo")) {
+      const sharp = Number(asset.signals!.sharpness);
+      if (Number.isFinite(sharp) && sharp > 0 && sharp < SOURCED_SOFT_SHARPNESS * 1.6) {
+        qualityScore = Math.min(qualityScore, 6);
+      }
+    }
     const lighting: "dark" | "balanced" | "bright" | undefined =
       raw.lighting === "dark" || raw.lighting === "balanced" || raw.lighting === "bright"
         ? raw.lighting

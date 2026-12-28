@@ -38,6 +38,12 @@ import {
   generateWordCaptions,
   getActiveConversationHistory,
   inspectSourcedAssetQuality,
+  isSourcedQcHardFail,
+  enrichSourcedAssetWithQc,
+  pickSourcedQcFramePaths,
+  summarizeSourcedAudio,
+  wantsVocalMusic,
+  type SourcedQualityCheck,
   listOpenAiModels,
   logVideoDailiesContactSheet,
   materializeDiff,
@@ -4031,10 +4037,22 @@ export default function App() {
                         let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
                         let chosenCand = tryOrder[0]!;
                         let qcReason = picked.reason || "Best match for role";
-                        let qcVisualCaption: string | undefined;
-                        let qcLighting: "dark" | "balanced" | "bright" | undefined;
-                        let qcHasSubtleBars = false;
+                        let acceptedQc: SourcedQualityCheck | null = null;
                         const rejectedIds = new Set<string>();
+                        const discardImportedAsset = async (assetId: string) => {
+                          try {
+                            await removeProjectAsset({ projectDir: targetDir, assetId });
+                            await enqueueProjectMutation(async () => {
+                              const liveAfterRm = projectRef.current;
+                              if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
+                                latestProj = removeAssetFromProject(liveAfterRm, assetId);
+                              }
+                            });
+                          } catch {
+                            // non-fatal cleanup
+                          }
+                        };
+                        const allowVocalBgm = wantsVocalMusic(`${t.role} ${t.query} ${prompt}`);
 
                         for (let ci = 0; ci < tryOrder.length; ci++) {
                           const cand = tryOrder[ci]!;
@@ -4066,23 +4084,11 @@ export default function App() {
                               opThinking.step(
                                 `Checking "${cand.title.slice(0, 26)}" for quality & subject match...`
                               );
-                              const allKfs = attempt.asset.keyframes ?? [];
-                              const visibleKfs = allKfs.filter(
-                                (kf) => kf.thumb_path && (kf.brightness ?? 0.5) >= 0.04
-                              );
-                              const kfPool = visibleKfs.length > 0 ? visibleKfs : allKfs;
-                              const framePaths =
-                                attempt.asset.kind === "video" && kfPool.length > 0
-                                  ? [
-                                      kfPool[0]!.thumb_path,
-                                      kfPool[Math.min(2, kfPool.length - 1)]!.thumb_path,
-                                    ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
-                                  : attempt.asset.thumb_path
-                                  ? [attempt.asset.thumb_path]
-                                  : [];
                               const b64Frames = (
                                 await Promise.all(
-                                  framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
+                                  pickSourcedQcFramePaths(attempt.asset).map((fp) =>
+                                    readThumbBase64(fp).catch(() => "")
+                                  )
                                 )
                               ).filter(Boolean);
 
@@ -4094,39 +4100,34 @@ export default function App() {
                                 controller.signal,
                                 prompt
                               );
-                              const hardFail =
-                                qc.hasWatermark ||
-                                qc.hasHeavyBars ||
-                                qc.hasClutter ||
-                                !qc.matchesBrief ||
-                                qc.qualityScore <= 5;
-                              if (!qc.passed && (ci < tryOrder.length - 1 || hardFail)) {
+                              if (!qc.passed && (ci < tryOrder.length - 1 || isSourcedQcHardFail(qc))) {
                                 opThinking.reasoning(
-                                  `Rejected "${cand.title}" (${qc.hasWatermark ? "watermark: " : qc.hasClutter ? "clutter/HUD: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
+                                  `Rejected "${cand.title}" (${qc.technicalIssue ? "technical: " : qc.hasWatermark ? "watermark: " : qc.hasClutter ? "clutter/HUD: " : !qc.matchesBrief ? "off-topic: " : ""}${qc.reason})${ci < tryOrder.length - 1 ? " — trying next clean take." : " — skipped to keep Media Bin clean."}`
                                 );
                                 rejectedIds.add(cand.id);
-                                try {
-                                  await removeProjectAsset({
-                                    projectDir: targetDir,
-                                    assetId: attempt.asset.id,
-                                  });
-                                  await enqueueProjectMutation(async () => {
-                                    const liveAfterRm = projectRef.current;
-                                    if (shouldApplyAsyncProjectMutation(liveAfterRm, targetDir)) {
-                                      latestProj = removeAssetFromProject(liveAfterRm, attempt.asset.id);
-                                    }
-                                  });
-                                } catch {
-                                  // non-fatal cleanup
-                                }
+                                await discardImportedAsset(attempt.asset.id);
                                 continue;
                               }
                               qcReason = qc.passed
                                 ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
                                 : qc.reason;
-                              qcVisualCaption = qc.visualCaption;
-                              qcLighting = qc.lighting;
-                              qcHasSubtleBars = Boolean(qc.hasSubtleBars);
+                              acceptedQc = qc;
+                            }
+
+                            // Background-music audit: prefer instrumental beds unless the brief asks for a song
+                            if (
+                              t.kind === "audio_bgm" &&
+                              attempt.asset.kind === "audio" &&
+                              attempt.asset.signals.bgm_has_vocals === true &&
+                              !allowVocalBgm &&
+                              ci < tryOrder.length - 1
+                            ) {
+                              opThinking.reasoning(
+                                `"${cand.title}" contains vocals that would compete with narration/dialogue — trying an instrumental alternate.`
+                              );
+                              rejectedIds.add(cand.id);
+                              await discardImportedAsset(attempt.asset.id);
+                              continue;
                             }
 
                             importedResult = attempt;
@@ -4145,22 +4146,8 @@ export default function App() {
                         }
 
                         // Enrich asset signals with zero-extra-cost VLM visual caption, lighting & subtle letterbox tag
-                        const enrichedAsset: MediaAsset = {
-                          ...importedResult.asset,
-                          signals: {
-                            ...importedResult.asset.signals,
-                            visual_caption:
-                              qcVisualCaption || importedResult.asset.signals.visual_caption,
-                            lighting: qcLighting ?? importedResult.asset.signals.lighting,
-                            visual_indexed:
-                              Boolean(qcVisualCaption) || importedResult.asset.signals.visual_indexed,
-                            tags: qcHasSubtleBars
-                              ? Array.from(
-                                  new Set([...(importedResult.asset.signals.tags || []), "letterboxed"])
-                                )
-                              : importedResult.asset.signals.tags,
-                          },
-                        };
+                        const enrichedAsset = enrichSourcedAssetWithQc(importedResult.asset, acceptedQc);
+                        const audioSummary = summarizeSourcedAudio(enrichedAsset);
 
                         await enqueueProjectMutation(async () => {
                           const liveProj = projectRef.current;
@@ -4183,15 +4170,16 @@ export default function App() {
                           source: chosenCand.source,
                           license: chosenCand.license,
                           reason: qcReason,
-                          visualCaption: qcVisualCaption,
-                          lighting: qcLighting,
-                          hasSubtleBars: qcHasSubtleBars || undefined,
+                          visualCaption: acceptedQc?.visualCaption,
+                          lighting: acceptedQc?.lighting,
+                          hasSubtleBars: acceptedQc?.hasSubtleBars || undefined,
+                          ...audioSummary,
                           thumbnailUrl: chosenCand.thumbnailUrl,
                           durationSec: enrichedAsset.duration_sec,
                           alternates: remainingAlts,
                         };
                         bucket.notes.push(
-                          `Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s) for "${t.role}"${qcVisualCaption ? ` — ${qcVisualCaption}` : ""}${qcHasSubtleBars ? " [subtle cinema letterbox bars]" : ""}.`
+                          `Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s) for "${t.role}"${acceptedQc?.visualCaption ? ` — ${acceptedQc.visualCaption}` : ""}${acceptedQc?.hasSubtleBars ? " [subtle cinema letterbox bars]" : ""}${audioSummary.hasVocals ? " [contains vocals]" : ""}${audioSummary.suggestedSourceInSec ? ` [music starts ~${audioSummary.suggestedSourceInSec}s — consider source_in]` : ""}.`
                         );
                       } catch (err) {
                         bucket.notes.push(
@@ -6227,14 +6215,12 @@ export default function App() {
           if (!shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) return;
           const chosen = selections[grp.id];
           if (!chosen) continue;
-          const fallbacks = grp.candidates.filter((c) => c.id !== chosen.id).slice(0, 1);
+          const fallbacks = grp.candidates.filter((c) => c.id !== chosen.id).slice(0, 2);
           const tryOrder = [chosen, ...fallbacks];
           let importedResult: { ok: boolean; asset: MediaAsset; project: Project } | null = null;
           let finalCand = chosen;
           let qcReason = grp.recommendedReason || "User-selected pick";
-          let qcVisualCaption: string | undefined;
-          let qcLighting: "dark" | "balanced" | "bright" | undefined;
-          let qcHasSubtleBars = false;
+          let acceptedQc: SourcedQualityCheck | null = null;
 
           for (let ci = 0; ci < tryOrder.length; ci++) {
             const cand = tryOrder[ci]!;
@@ -6258,23 +6244,11 @@ export default function App() {
 
               if (attempt.asset.kind === "video" || attempt.asset.kind === "photo") {
                 opThinking.step(`Checking "${cand.title.slice(0, 26)}" for quality...`);
-                const allKfs = attempt.asset.keyframes ?? [];
-                const visibleKfs = allKfs.filter(
-                  (kf) => kf.thumb_path && (kf.brightness ?? 0.5) >= 0.04
-                );
-                const kfPool = visibleKfs.length > 0 ? visibleKfs : allKfs;
-                const framePaths =
-                  attempt.asset.kind === "video" && kfPool.length > 0
-                    ? [
-                        kfPool[0]!.thumb_path,
-                        kfPool[Math.min(2, kfPool.length - 1)]!.thumb_path,
-                      ].filter((p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx)
-                    : attempt.asset.thumb_path
-                    ? [attempt.asset.thumb_path]
-                    : [];
                 const b64Frames = (
                   await Promise.all(
-                    framePaths.map((fp) => readThumbBase64(fp).catch(() => ""))
+                    pickSourcedQcFramePaths(attempt.asset).map((fp) =>
+                      readThumbBase64(fp).catch(() => "")
+                    )
                   )
                 ).filter(Boolean);
                 const qc = await inspectSourcedAssetQuality(
@@ -6285,9 +6259,10 @@ export default function App() {
                   controller.signal,
                   picker.prompt
                 );
-                if (!qc.passed && qc.hasWatermark && ci < tryOrder.length - 1) {
+                // Same hard-fail bar as automatic scouting; on the last candidate keep the user's pick but flag it
+                if (isSourcedQcHardFail(qc) && ci < tryOrder.length - 1) {
                   opThinking.reasoning(
-                    `Detected watermark on "${cand.title}" (${qc.reason}) — switching to clean alternate.`
+                    `"${cand.title}" failed QC (${qc.reason}) — switching to the next alternate.`
                   );
                   try {
                     await removeProjectAsset({
@@ -6303,10 +6278,10 @@ export default function App() {
                   }
                   continue;
                 }
-                qcReason = `QC ${qc.qualityScore}/10 · ${qc.reason}`;
-                qcVisualCaption = qc.visualCaption;
-                qcLighting = qc.lighting;
-                qcHasSubtleBars = Boolean(qc.hasSubtleBars);
+                qcReason = qc.passed
+                  ? `QC ${qc.qualityScore}/10 · ${qc.reason}`
+                  : `Kept your pick despite QC warning (${qc.qualityScore}/10 · ${qc.reason})`;
+                acceptedQc = qc;
               }
 
               importedResult = attempt;
@@ -6320,21 +6295,8 @@ export default function App() {
           if (importedResult?.asset) {
             const liveProj = projectRef.current;
             if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
-            const enrichedAsset: MediaAsset = {
-              ...importedResult.asset,
-              signals: {
-                ...importedResult.asset.signals,
-                visual_caption: qcVisualCaption || importedResult.asset.signals.visual_caption,
-                lighting: qcLighting ?? importedResult.asset.signals.lighting,
-                visual_indexed:
-                  Boolean(qcVisualCaption) || importedResult.asset.signals.visual_indexed,
-                tags: qcHasSubtleBars
-                  ? Array.from(
-                      new Set([...(importedResult.asset.signals.tags || []), "letterboxed"])
-                    )
-                  : importedResult.asset.signals.tags,
-              },
-            };
+            const enrichedAsset = enrichSourcedAssetWithQc(importedResult.asset, acceptedQc);
+            const audioSummary = summarizeSourcedAudio(enrichedAsset);
             workingProjInit = {
               ...liveProj,
               assets: appendAssetIfMissing(liveProj.assets, enrichedAsset),
@@ -6352,15 +6314,16 @@ export default function App() {
               source: finalCand.source,
               license: finalCand.license,
               reason: qcReason,
-              visualCaption: qcVisualCaption,
-              lighting: qcLighting,
-              hasSubtleBars: qcHasSubtleBars || undefined,
+              visualCaption: acceptedQc?.visualCaption,
+              lighting: acceptedQc?.lighting,
+              hasSubtleBars: acceptedQc?.hasSubtleBars || undefined,
+              ...audioSummary,
               thumbnailUrl: finalCand.thumbnailUrl,
               durationSec: enrichedAsset.duration_sec,
               alternates: grp.candidates.filter((c) => c.id !== finalCand.id).slice(0, 3),
             });
             scoutNotes.push(
-              `- Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${qcVisualCaption ? ` — visual: ${qcVisualCaption}` : ""}${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
+              `- Imported ${enrichedAsset.id} (${enrichedAsset.kind}, ${enrichedAsset.duration_sec.toFixed(1)}s, "${finalCand.title}" from ${finalCand.source}) for "${grp.role}" [slot: ${grp.targetSlot}]${acceptedQc?.visualCaption ? ` — visual: ${acceptedQc.visualCaption}` : ""}${audioSummary.hasVocals ? " [contains vocals]" : ""}${audioSummary.suggestedSourceInSec ? ` [music starts ~${audioSummary.suggestedSourceInSec}s — consider source_in]` : ""}${creditText ? ` — ${creditText} (add a subtle fx.sourceCredit corner citation on this clip!)` : ""}`
             );
           }
         }

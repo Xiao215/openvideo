@@ -713,6 +713,11 @@ export interface SourcedResourceSummary {
   visualCaption?: string;
   lighting?: "dark" | "balanced" | "bright";
   hasSubtleBars?: boolean;
+  bpm?: number;
+  hasVocals?: boolean;
+  audioMood?: string;
+  /** Measured second where the music's main body begins (skips quiet/spoken intros). */
+  suggestedSourceInSec?: number;
   thumbnailUrl?: string;
   durationSec?: number;
   alternates?: ResourceCandidate[];
