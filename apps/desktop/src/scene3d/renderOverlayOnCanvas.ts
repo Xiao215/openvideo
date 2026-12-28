@@ -186,13 +186,19 @@ export function renderOverlayOnCanvas(
   const remain = Math.max(0, safeDur - elapsed);
   const inP = easeEditorial(elapsed / 0.42);
   const outP = easeEditorial(remain / 0.26);
-  const scaleFactor = cw / 1280;
+  const scaleFactor = Math.min(cw, ch) / 720;
   const accent = ov.accent_color || "#6c8cff";
   const hasCustomAccent = Boolean(
     ov.accent_color && ov.accent_color.toLowerCase() !== "#6c8cff"
   );
   const safeText = typeof ov.text === "string" ? ov.text : ov.text == null ? "" : String(ov.text);
-  const safeSub = typeof ov.subtext === "string" ? ov.subtext.trim() : "";
+  const rawSub =
+    typeof ov.subtext === "string" && ov.subtext.trim()
+      ? ov.subtext
+      : typeof (ov as unknown as Record<string, unknown>).subtitle === "string"
+        ? String((ov as unknown as Record<string, unknown>).subtitle)
+        : "";
+  const safeSub = rawSub.trim();
   const hasSub = safeSub.length > 0;
   let hitBox: RenderedOverlayHitBox | null = null;
 

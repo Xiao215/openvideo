@@ -878,11 +878,13 @@ pub fn render_timeline_to_mp4(
         ));
         current_v = out_v;
     }
-    let video_map = if current_v == "[0:v]" {
-        "0:v"
-    } else {
-        current_v.as_str()
-    };
+    // Tag final frames explicitly with Rec.709 colorimetry so H.264 VUI primaries/transfer/matrix
+    // are always emitted (prevents QuickTime/browser gamma wash-out on macOS & web players).
+    filter_parts.push(format!(
+        "{current_v}format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v709]"
+    ));
+    current_v = "[v709]".to_string();
+    let video_map = current_v.as_str();
 
     // Audio Mix: V1 speech/dialogue (true J-cut pre-lap + synced atempo + optional studio voice EQ)
     //          + dynamically ducked A2 soundtrack (smooth attack/release around speech/VO windows)

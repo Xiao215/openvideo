@@ -574,12 +574,13 @@ export function compileMotionTemplateToCode(
           caption: pickStr(c.caption, c.subtitle) || undefined,
         };
       });
-      const opts = JSON.stringify({
-        cardW: 340,
-        cardH: 410,
-        spread: 210,
+      const optsObj: Record<string, unknown> = {
         showTape: props.showTape !== false,
-      });
+      };
+      if (coerceFiniteNum(raw.cardW) !== undefined) optsObj.cardW = coerceFiniteNum(raw.cardW);
+      if (coerceFiniteNum(raw.cardH) !== undefined) optsObj.cardH = coerceFiniteNum(raw.cardH);
+      if (coerceFiniteNum(raw.spread) !== undefined) optsObj.spread = coerceFiniteNum(raw.spread);
+      const opts = JSON.stringify(optsObj);
       return `fx.photoStack(${JSON.stringify(normalizedCards)}, w*0.5, h*0.5, p, ${opts});`;
     }
 

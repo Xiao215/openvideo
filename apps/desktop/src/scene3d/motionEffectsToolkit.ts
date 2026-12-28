@@ -632,33 +632,40 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     const prog = easeBack(clamp(opts.progress ?? 1, 0, 1));
     if (prog <= 0.01) return;
     const isLight = opts.theme === "light";
+    const isPortrait = h > w;
     const radius = 18 * s;
     const barH = 44 * s;
+    const pad = 22 * s;
+    // When rendering the built-in SaaS preview (no assetId), compact height cleanly to fit hero + metric cards
+    // so neither 9:16 portrait nor tall containers leave a dead blank footer strip.
+    const naturalFallbackH = barH + pad + 240 * s + 18 * s + 195 * s + pad;
+    const effCh = !opts.assetId ? Math.min(ch, Math.max(isPortrait ? 490 * s : 440 * s, naturalFallbackH)) : ch;
+    const effY = y + (ch - effCh) / 2;
     const tilt = ((opts.tiltDeg ?? 0) * Math.PI) / 180;
     const ac = opts.accentColor || accent;
 
     ctx.save();
-    ctx.translate(x + cw / 2, y + ch / 2 + (1 - prog) * 36 * s);
+    ctx.translate(x + cw / 2, effY + effCh / 2 + (1 - prog) * 36 * s);
     ctx.rotate(tilt);
     ctx.scale(lerp(0.92, 1, clamp(prog, 0, 1.06)), lerp(0.92, 1, clamp(prog, 0, 1.06)));
     ctx.globalAlpha = clamp(prog * 1.4, 0, 1);
 
     const lx = -cw / 2;
-    const ly = -ch / 2;
+    const ly = -effCh / 2;
 
     // Deep studio elevation shadow
     ctx.save();
     ctx.shadowColor = "rgba(0,0,0,0.62)";
     ctx.shadowBlur = 46 * s;
     ctx.shadowOffsetY = 24 * s;
-    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    drawRoundedRectPath(ctx, lx, ly, cw, effCh, radius);
     ctx.fillStyle = isLight ? "#ffffff" : "#11131b";
     ctx.fill();
     ctx.restore();
 
     // Clip to rounded window frame
     ctx.save();
-    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    drawRoundedRectPath(ctx, lx, ly, cw, effCh, radius);
     ctx.clip();
 
     // Window title bar
@@ -677,79 +684,142 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     });
 
     // URL pill
-    const pillW = Math.min(cw * 0.48, 340 * s);
-    const pillH = 24 * s;
-    drawRoundedRectPath(ctx, -pillW / 2, ly + (barH - pillH) / 2, pillW, pillH, 7 * s);
-    ctx.fillStyle = isLight ? "#e5e7eb" : "rgba(255,255,255,0.06)";
+    const pillW = Math.min(cw * 0.52, 420 * s);
+    const pillH = 26 * s;
+    drawRoundedRectPath(ctx, -pillW / 2, ly + (barH - pillH) / 2, pillW, pillH, 8 * s);
+    ctx.fillStyle = isLight ? "#e5e7eb" : "rgba(255,255,255,0.07)";
     ctx.fill();
-    ctx.font = `500 ${Math.round(12 * s)}px ${MONO_FONT}`;
+    ctx.font = `500 ${Math.round(15 * s)}px ${MONO_FONT}`;
     ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(opts.url || "app.openvideo.studio", 0, ly + barH / 2);
+    ctx.fillText(opts.url || "app.openvideo.studio", 0, ly + barH / 2, pillW - 20 * s);
 
-    // Viewport body: real screenshot assetId OR sleek generated studio UI skeleton
+    // Viewport body: real screenshot assetId OR sleek responsive SaaS UI preview
     const bodyY = ly + barH;
-    const bodyH = ch - barH;
+    const bodyH = effCh - barH;
     const img = opts.assetId ? assetImages?.get(opts.assetId) : undefined;
     if (img && img.complete && img.naturalWidth > 0) {
       drawCoverImage(ctx, img, lx, bodyY, cw, bodyH);
     } else {
       ctx.fillStyle = isLight ? "#f8fafc" : "#0c0e14";
       ctx.fillRect(lx, bodyY, cw, bodyH);
-      // Clean dark SaaS dashboard chrome preview inside
-      const sideW = cw * 0.22;
-      ctx.fillStyle = isLight ? "#eef2f6" : "#121520";
-      ctx.fillRect(lx, bodyY, sideW, bodyH);
-      for (let i = 0; i < 5; i++) {
-        drawRoundedRectPath(ctx, lx + 16 * s, bodyY + (22 + i * 32) * s, sideW - 32 * s, 16 * s, 5 * s);
-        ctx.fillStyle = i === 1 ? withAlpha(ac, 0.27) : isLight ? "#d8dee8" : "rgba(255,255,255,0.06)";
-        ctx.fill();
+      const showSidebar = !isPortrait && cw >= 620 * s;
+      const sideW = showSidebar ? Math.min(cw * 0.22, 220 * s) : 0;
+      if (showSidebar) {
+        ctx.fillStyle = isLight ? "#eef2f6" : "#121520";
+        ctx.fillRect(lx, bodyY, sideW, bodyH);
+        ctx.fillStyle = isLight ? "rgba(15,23,42,0.06)" : "rgba(255,255,255,0.06)";
+        ctx.fillRect(lx + sideW - 1, bodyY, 1, bodyH);
+        const navItems = ["Overview", "Workspace", "Analytics", "Library", "Settings"];
+        navItems.forEach((label, i) => {
+          const ny = bodyY + (22 + i * 38) * s;
+          drawRoundedRectPath(ctx, lx + 14 * s, ny, sideW - 28 * s, 28 * s, 7 * s);
+          ctx.fillStyle = i === 1 ? withAlpha(ac, isLight ? 0.14 : 0.22) : "transparent";
+          ctx.fill();
+          ctx.font = `${i === 1 ? 700 : 500} ${Math.round(14 * s)}px ${CJK_SANS}`;
+          ctx.fillStyle = i === 1 ? ac : isLight ? "#64748b" : "#94a3b8";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, lx + 26 * s, ny + 14 * s, sideW - 44 * s);
+        });
       }
       // Hero workspace card inside mockup
-      const mx = lx + sideW + 22 * s;
-      const mw = cw - sideW - 44 * s;
-      drawRoundedRectPath(ctx, mx, bodyY + 22 * s, mw, bodyH * 0.48, 12 * s);
-      const hg = ctx.createLinearGradient(mx, bodyY + 22 * s, mx + mw, bodyY + bodyH * 0.5);
-      hg.addColorStop(0, withAlpha(ac, 0.2));
-      hg.addColorStop(1, isLight ? "#e0e7ff" : "rgba(168,85,247,0.16)");
+      const mx = lx + sideW + pad;
+      const mw = cw - sideW - pad * 2;
+      const heroH = Math.min(bodyH * 0.48, 240 * s);
+      drawRoundedRectPath(ctx, mx, bodyY + pad, mw, heroH, 14 * s);
+      const hg = ctx.createLinearGradient(mx, bodyY + pad, mx + mw, bodyY + pad + heroH);
+      hg.addColorStop(0, withAlpha(ac, isLight ? 0.14 : 0.24));
+      hg.addColorStop(1, isLight ? "#eef2ff" : "rgba(18, 22, 36, 0.92)");
       ctx.fillStyle = hg;
       ctx.fill();
-      ctx.strokeStyle = withAlpha(ac, 0.4);
+      ctx.strokeStyle = withAlpha(ac, 0.35);
       ctx.lineWidth = 1.2 * s;
       ctx.stroke();
 
-      if (opts.title) {
-        ctx.font = `700 ${Math.round(24 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
-        ctx.textAlign = "left";
-        ctx.textBaseline = "top";
-        ctx.fillText(opts.title, mx + 22 * s, bodyY + 42 * s);
-      }
-      // Bottom 3 mini metric cards
-      const cardY = bodyY + bodyH * 0.58;
-      const cardH = bodyH * 0.32;
-      const cardW = (mw - 24 * s) / 3;
-      for (let c = 0; c < 3; c++) {
-        const cx = mx + c * (cardW + 12 * s);
-        drawRoundedRectPath(ctx, cx, cardY, cardW, cardH, 10 * s);
-        ctx.fillStyle = isLight ? "#ffffff" : "rgba(255,255,255,0.04)";
+      const heroTitle = opts.title || "Workspace";
+      ctx.font = `800 ${Math.round(28 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(heroTitle, mx + 24 * s, bodyY + pad + 26 * s, mw - 48 * s);
+
+      ctx.font = `500 ${Math.round(16 * s)}px ${CJK_SANS}`;
+      ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
+      ctx.fillText(opts.url || "Live production environment", mx + 24 * s, bodyY + pad + 64 * s, mw - 48 * s);
+
+      // Subtle primary CTA pill inside hero card
+      const ctaW = Math.min(138 * s, mw * 0.45);
+      const ctaH = 34 * s;
+      const ctaY = bodyY + pad + heroH - ctaH - 22 * s;
+      if (ctaY > bodyY + pad + 90 * s) {
+        drawRoundedRectPath(ctx, mx + 24 * s, ctaY, ctaW, ctaH, 9 * s);
+        ctx.fillStyle = ac;
         ctx.fill();
-        ctx.strokeStyle = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.08)";
-        ctx.stroke();
-        // Mini bar sparkline inside card
-        for (let b = 0; b < 5; b++) {
-          const bh = (12 + hash01(c * 13 + b * 7) * (cardH * 0.48));
-          ctx.fillStyle = b === 4 ? ac : withAlpha(ac, 0.33);
-          drawRoundedRectPath(ctx, cx + (14 + b * 14) * s, cardY + cardH - 14 * s - bh, 8 * s, bh, 3 * s);
+        ctx.font = `700 ${Math.round(14 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("Get Started →", mx + 24 * s + ctaW / 2, ctaY + ctaH / 2);
+      }
+
+      // Bottom responsive metric cards (2 cols on narrow portrait, 3 cols on landscape)
+      const cardY = bodyY + pad + heroH + 18 * s;
+      const cardH = Math.min(bodyH - heroH - pad * 2 - 18 * s, 210 * s);
+      if (cardH > 72 * s) {
+        const metricCols = mw < 420 * s ? 2 : 3;
+        const cardGap = 14 * s;
+        const cardW = (mw - cardGap * (metricCols - 1)) / metricCols;
+        const cardSpecs = [
+          { k: "Velocity", v: "99.4%", bars: [0.35, 0.55, 0.48, 0.72, 0.94] },
+          { k: "Latency", v: "12ms", bars: [0.62, 0.45, 0.52, 0.38, 0.86] },
+          { k: "Uptime", v: "60fps", bars: [0.42, 0.64, 0.78, 0.82, 0.96] },
+        ];
+        for (let c = 0; c < metricCols; c++) {
+          const spec = cardSpecs[c]!;
+          const cx = mx + c * (cardW + cardGap);
+          drawRoundedRectPath(ctx, cx, cardY, cardW, cardH, 12 * s);
+          ctx.fillStyle = isLight ? "#ffffff" : "rgba(255,255,255,0.045)";
           ctx.fill();
+          ctx.strokeStyle = isLight ? "rgba(15,23,42,0.09)" : "rgba(255,255,255,0.09)";
+          ctx.lineWidth = 1.1 * s;
+          ctx.stroke();
+
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.font = `600 ${Math.round(13 * s)}px ${CJK_SANS}`;
+          ctx.fillStyle = isLight ? "#64748b" : "#94a3b8";
+          ctx.fillText(spec.k, cx + 16 * s, cardY + 14 * s, cardW - 32 * s);
+          ctx.font = `800 ${Math.round(24 * s)}px ${CJK_SANS}`;
+          ctx.fillStyle = c === 0 ? ac : isLight ? "#0f172a" : "#f8fafc";
+          ctx.fillText(spec.v, cx + 16 * s, cardY + 34 * s, cardW - 32 * s);
+
+          // Proportional sparkbars filling card width cleanly
+          const barAreaW = cardW - 32 * s;
+          const barSlot = barAreaW / spec.bars.length;
+          const bw = Math.max(6 * s, barSlot * 0.58);
+          const maxBarH = Math.max(16 * s, cardH - 86 * s);
+          spec.bars.forEach((frac, b) => {
+            const bh = Math.max(8 * s, maxBarH * frac);
+            ctx.fillStyle = b === spec.bars.length - 1 ? ac : withAlpha(ac, isLight ? 0.25 : 0.34);
+            drawRoundedRectPath(
+              ctx,
+              cx + 16 * s + b * barSlot + (barSlot - bw) / 2,
+              cardY + cardH - 14 * s - bh,
+              bw,
+              bh,
+              3 * s
+            );
+            ctx.fill();
+          });
         }
       }
     }
     ctx.restore();
 
     // Specular 1px outer glass rim
-    drawRoundedRectPath(ctx, lx, ly, cw, ch, radius);
+    drawRoundedRectPath(ctx, lx, ly, cw, effCh, radius);
     ctx.strokeStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(255,255,255,0.16)";
     ctx.lineWidth = 1.4 * s;
     ctx.stroke();
@@ -785,7 +855,13 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     const cps = opts.charsPerSec ?? 34;
     const ac = opts.accentColor || "#38bdf8";
     const rad = 16 * s;
-    const barH = 38 * s;
+    const barH = 44 * s;
+    const fontSize = Math.round(26 * s);
+    const lineH = Math.round(42 * s);
+    // Compact window height cleanly around actual lines so short terminal sessions never sit in a giant hollow void
+    const idealH = barH + 56 * s + Math.max(2, lines.length) * lineH + 26 * s;
+    const effH = Math.min(ch, Math.max(230 * s, idealH));
+    const effY = y + (ch - effH) / 2;
 
     ctx.save();
     ctx.globalAlpha = prog;
@@ -796,77 +872,78 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     ctx.shadowColor = "rgba(0,0,0,0.58)";
     ctx.shadowBlur = 38 * s;
     ctx.shadowOffsetY = 18 * s;
-    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    drawRoundedRectPath(ctx, x, effY, cw, effH, rad);
     ctx.fillStyle = "rgba(11, 14, 22, 0.96)";
     ctx.fill();
     ctx.restore();
 
-    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    drawRoundedRectPath(ctx, x, effY, cw, effH, rad);
     ctx.strokeStyle = "rgba(255,255,255,0.14)";
     ctx.lineWidth = 1.2 * s;
     ctx.stroke();
 
     // Title bar
     ctx.save();
-    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    drawRoundedRectPath(ctx, x, effY, cw, effH, rad);
     ctx.clip();
     ctx.fillStyle = "#171b27";
-    ctx.fillRect(x, y, cw, barH);
+    ctx.fillRect(x, effY, cw, barH);
     ["#ff5f57", "#febc2e", "#28c840"].forEach((dc, i) => {
       ctx.fillStyle = dc;
       ctx.beginPath();
-      ctx.arc(x + (18 + i * 16) * s, y + barH / 2, 5 * s, 0, Math.PI * 2);
+      ctx.arc(x + (22 + i * 18) * s, effY + barH / 2, 5.5 * s, 0, Math.PI * 2);
       ctx.fill();
     });
-    ctx.font = `600 ${Math.round(12 * s)}px ${MONO_FONT}`;
+    ctx.font = `600 ${Math.round(15 * s)}px ${MONO_FONT}`;
     ctx.fillStyle = "#94a3b8";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(opts.title || "zsh — studio", x + cw / 2, y + barH / 2);
+    ctx.fillText(opts.title || "zsh — studio", x + cw / 2, effY + barH / 2);
 
     // Typed terminal lines
-    const fontSize = Math.round(17 * s);
-    const lineH = Math.round(28 * s);
     ctx.font = `500 ${fontSize}px ${MONO_FONT}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
 
+    const padL = 28 * s;
+    const maxLineW = cw - padL * 2 - 14 * s;
     let remainingChars = Math.max(0, Math.floor(t * cps));
-    let cursorX = x + 22 * s;
-    let cursorY = y + barH + 18 * s;
+    let cursorX = x + padL;
+    let cursorY = effY + barH + 26 * s;
 
     for (let i = 0; i < lines.length; i++) {
       const rawLine = lines[i]!;
-      const ly = y + barH + 18 * s + i * lineH;
-      if (ly > y + ch - 22 * s) break;
+      const ly = effY + barH + 26 * s + i * lineH;
+      if (ly > effY + effH - 26 * s) break;
       if (remainingChars <= 0) break;
 
       const shown = rawLine.slice(0, remainingChars);
       remainingChars -= rawLine.length + 6; // natural pause between lines
 
       if (rawLine.startsWith("$ ")) {
+        const promptW = ctx.measureText("$ ").width;
         ctx.fillStyle = ac;
-        ctx.fillText("$ ", x + 22 * s, ly);
+        ctx.fillText("$ ", x + padL, ly);
         ctx.fillStyle = "#f8fafc";
-        ctx.fillText(shown.slice(2), x + 22 * s + ctx.measureText("$ ").width, ly);
+        ctx.fillText(shown.slice(2), x + padL + promptW, ly, Math.max(40, maxLineW - promptW));
       } else if (rawLine.startsWith("✓")) {
         ctx.fillStyle = "#30d188";
-        ctx.fillText(shown, x + 22 * s, ly);
+        ctx.fillText(shown, x + padL, ly, maxLineW);
       } else if (rawLine.startsWith("▸")) {
         ctx.fillStyle = "#a5b4fc";
-        ctx.fillText(shown, x + 22 * s, ly);
+        ctx.fillText(shown, x + padL, ly, maxLineW);
       } else {
         ctx.fillStyle = "#cbd5e1";
-        ctx.fillText(shown, x + 22 * s, ly);
+        ctx.fillText(shown, x + padL, ly, maxLineW);
       }
-      cursorX = x + 22 * s + ctx.measureText(shown).width + 3 * s;
+      cursorX = Math.min(x + cw - 24 * s, x + padL + ctx.measureText(shown).width + 4 * s);
       cursorY = ly;
     }
 
     // Blinking terminal cursor
     if (Math.floor(t * 2.5) % 2 === 0) {
       ctx.fillStyle = ac;
-      ctx.fillRect(cursorX, cursorY + 2 * s, 9 * s, fontSize);
+      ctx.fillRect(cursorX, cursorY + 3 * s, 11 * s, fontSize);
     }
     ctx.restore();
     ctx.restore();
@@ -936,11 +1013,19 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     opts = {}
   ) => {
     if (!cards.length) return;
-    const cols = opts.cols ?? (cards.length <= 3 ? cards.length : cards.length === 4 ? 2 : 3);
+    const isPortrait = h > w;
+    // Automatically stack neatly on 9:16 portrait instead of crushing 3 tall skinny columns
+    const requestedCols = opts.cols ?? (cards.length <= 3 ? cards.length : cards.length === 4 ? 2 : 3);
+    const cols = isPortrait ? (cards.length >= 4 ? 2 : 1) : requestedCols;
     const rows = Math.ceil(cards.length / cols);
-    const gap = 18 * s;
+    const gap = (isPortrait ? 18 : 22) * s;
     const cellW = (cw - gap * (cols - 1)) / cols;
-    const cellH = (ch - gap * (rows - 1)) / rows;
+    const rawCellH = (ch - gap * (rows - 1)) / rows;
+    // Cap card height proportionally so 1-row grids never stretch into 70% hollow empty boxes
+    const maxRowH = isPortrait ? (rows >= 3 ? 250 : 320) * s : (rows === 1 ? 330 : 280) * s;
+    const cellH = Math.min(rawCellH, maxRowH);
+    const totalGridH = cellH * rows + gap * (rows - 1);
+    const startY = y + Math.max(0, (ch - totalGridH) / 2);
     const isLight = opts.theme === "light";
 
     ctx.save();
@@ -952,32 +1037,52 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       if (localP <= 0.01) return;
 
       const cx = x + colIdx * (cellW + gap);
-      const cy = y + rowIdx * (cellH + gap) + (1 - clamp(e, 0, 1)) * 28 * s;
+      const cy = startY + rowIdx * (cellH + gap) + (1 - clamp(e, 0, 1)) * 28 * s;
       const cardAccent = card.accent || accent;
 
       ctx.save();
       ctx.globalAlpha = clamp(localP * 1.6, 0, 1);
-      drawRoundedRectPath(ctx, cx, cy, cellW, cellH, 18 * s);
+      ctx.save();
+      ctx.shadowColor = isLight ? "rgba(15, 23, 42, 0.09)" : "rgba(0, 0, 0, 0.36)";
+      ctx.shadowBlur = 28 * s;
+      ctx.shadowOffsetY = 12 * s;
+      drawRoundedRectPath(ctx, cx, cy, cellW, cellH, 20 * s);
       if (card.highlight) {
-        const g = ctx.createLinearGradient(cx, cy, cx + cellW, cy + cellH);
-        g.addColorStop(0, isLight ? "#eef2ff" : withAlpha(cardAccent, 0.16));
-        g.addColorStop(1, isLight ? "#ffffff" : "rgba(18, 22, 34, 0.94)");
-        ctx.fillStyle = g;
+        if (isLight) {
+          const g = ctx.createLinearGradient(cx, cy, cx + cellW, cy + cellH);
+          g.addColorStop(0, "#eef2ff");
+          g.addColorStop(1, "#ffffff");
+          ctx.fillStyle = g;
+          ctx.fill();
+        } else {
+          // Solid dark frosted base first so bright underlying video never bleeds through highlighted cards
+          ctx.fillStyle = "rgba(15, 19, 30, 0.92)";
+          ctx.fill();
+          ctx.shadowColor = "transparent";
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetY = 0;
+          const g = ctx.createLinearGradient(cx, cy, cx + cellW, cy + cellH);
+          g.addColorStop(0, withAlpha(cardAccent, 0.24));
+          g.addColorStop(1, withAlpha(cardAccent, 0.04));
+          ctx.fillStyle = g;
+          ctx.fill();
+        }
       } else {
-        ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(18, 21, 32, 0.86)";
+        ctx.fillStyle = isLight ? "rgba(255,255,255,0.94)" : "rgba(18, 21, 32, 0.90)";
+        ctx.fill();
       }
-      ctx.fill();
+      ctx.restore();
 
+      drawRoundedRectPath(ctx, cx, cy, cellW, cellH, 20 * s);
       ctx.strokeStyle = card.highlight
-        ? withAlpha(cardAccent, 0.67)
+        ? withAlpha(cardAccent, 0.65)
         : isLight
         ? "rgba(15,23,42,0.09)"
-        : "rgba(255,255,255,0.11)";
+        : "rgba(255,255,255,0.12)";
       ctx.lineWidth = (card.highlight ? 1.8 : 1.1) * s;
       ctx.stroke();
 
-      const pad = 28 * s;
-      let cursorY = cy + pad;
+      const pad = (isPortrait ? 24 : 30) * s;
       const textMaxW = Math.max(80 * s, cellW - pad * 2);
 
       const cardAny = card as unknown as Record<string, unknown>;
@@ -986,39 +1091,47 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       const cardTitle = String(card.title ?? cardAny.label ?? cardAny.name ?? cardAny.heading ?? "").trim();
       const cardSubtitle = String(card.subtitle ?? cardAny.subtext ?? cardAny.desc ?? cardAny.description ?? "").trim();
 
+      // Vertically balance content cleanly inside the card
+      const estH =
+        (cardBadge ? 44 * s : 0) +
+        (cardMetric ? 68 * s : 0) +
+        (cardTitle ? 42 * s : 0) +
+        (cardSubtitle ? 30 * s : 0);
+      let cursorY = cy + Math.max(pad, (cellH - estH) / 2);
+
       if (cardBadge) {
-        ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
-        const bw = Math.min(textMaxW, ctx.measureText(cardBadge).width + 24 * s);
-        drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 32 * s, 14 * s);
-        ctx.fillStyle = withAlpha(cardAccent, 0.15);
+        ctx.font = `700 ${Math.round(16 * s)}px ${CJK_SANS}`;
+        const bw = Math.min(textMaxW, ctx.measureText(cardBadge).width + 22 * s);
+        drawRoundedRectPath(ctx, cx + pad, cursorY, bw, 28 * s, 12 * s);
+        ctx.fillStyle = withAlpha(cardAccent, 0.16);
         ctx.fill();
         ctx.fillStyle = cardAccent;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(cardBadge, cx + pad + 12 * s, cursorY + 16 * s, bw - 20 * s);
-        cursorY += 50 * s;
+        ctx.fillText(cardBadge, cx + pad + 11 * s, cursorY + 14 * s, bw - 18 * s);
+        cursorY += 44 * s;
       }
 
       if (cardMetric) {
-        ctx.font = `800 ${Math.round(54 * s)}px ${CJK_SANS}`;
+        ctx.font = `800 ${Math.round(52 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = card.highlight ? cardAccent : isLight ? "#0f172a" : "#ffffff";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
         ctx.fillText(cardMetric, cx + pad, cursorY, textMaxW);
-        cursorY += 74 * s;
+        cursorY += 68 * s;
       }
 
       if (cardTitle) {
-        ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
+        ctx.font = `700 ${Math.round(28 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isLight ? "#0f172a" : "#f8fafc";
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
         ctx.fillText(cardTitle, cx + pad, cursorY, textMaxW);
-        cursorY += 46 * s;
+        cursorY += 40 * s;
       }
 
       if (cardSubtitle) {
-        ctx.font = `500 ${Math.round(24 * s)}px ${CJK_SANS}`;
+        ctx.font = `500 ${Math.round(21 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isLight ? "#475569" : "#cbd5e1";
         ctx.fillText(cardSubtitle, cx + pad, cursorY, textMaxW);
       }
@@ -1161,21 +1274,29 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     opts = {}
   ) => {
     if (!items.length) return;
-    const cw = (opts.cardW ?? 340) * s;
-    const ch = (opts.cardH ?? 410) * s;
-    const spread = (opts.spread ?? 210) * s;
     const n = items.length;
+    const isPortrait = h > w;
+    const cw = (opts.cardW ?? (isPortrait ? 228 : 340)) * s;
+    const ch = (opts.cardH ?? (isPortrait ? 286 : 410)) * s;
+    // Use generous aspect-aware fan defaults when omitted, while respecting explicit caller spread >= 40
+    const rawSpread =
+      opts.spread !== undefined && opts.spread >= 40
+        ? opts.spread
+        : isPortrait
+        ? 196
+        : 320;
+    const spread = Math.min(rawSpread * s, n > 1 ? (w * (isPortrait ? 0.66 : 0.72)) / (n - 1) : rawSpread * s);
 
     ctx.save();
     items.forEach((item, idx) => {
-      const lp = clamp((progress - idx * 0.14) / 0.55, 0, 1);
+      const lp = clamp((progress - idx * 0.08) / 0.36, 0, 1);
       const e = easeBack(lp);
       if (lp <= 0.01) return;
 
       const rel = n === 1 ? 0 : idx - (n - 1) / 2;
       const targetX = cx + rel * spread * clamp(e, 0, 1.05);
-      const targetY = cy + Math.abs(rel) * 18 * s + (1 - clamp(e, 0, 1)) * 90 * s;
-      const deg = item.angleDeg ?? rel * 7.5;
+      const targetY = cy + Math.abs(rel) * (isPortrait ? 34 : 18) * s + (1 - clamp(e, 0, 1)) * 90 * s;
+      const deg = item.angleDeg ?? rel * (isPortrait ? 6.5 : 7.5);
 
       ctx.save();
       ctx.translate(targetX, targetY);
@@ -1210,8 +1331,25 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
       if (img && img.complete && img.naturalWidth > 0) {
         drawCoverImage(ctx, img, px, py, pw, ph);
       } else {
-        ctx.fillStyle = item.bg || "#1e293b";
+        // Warm curated tonal gradient placeholder (never a flat dead grey square)
+        const palettes: Array<[string, string]> = [
+          ["#1e293b", "#334155"],
+          ["#272038", "#3b2c4e"],
+          ["#1a2e2c", "#2c4a46"],
+          ["#2f241f", "#4c382c"],
+        ];
+        const pal = palettes[idx % palettes.length]!;
+        const pg = ctx.createLinearGradient(px, py, px + pw, py + ph);
+        pg.addColorStop(0, item.bg || pal[0]);
+        pg.addColorStop(1, pal[1]);
+        ctx.fillStyle = pg;
         ctx.fillRect(px, py, pw, ph);
+        // Subtle editorial frame cross-hair mark in center
+        ctx.strokeStyle = "rgba(255,255,255,0.12)";
+        ctx.lineWidth = 1.4 * s;
+        ctx.beginPath();
+        ctx.arc(px + pw / 2, py + ph / 2, Math.min(pw, ph) * 0.16, 0, Math.PI * 2);
+        ctx.stroke();
       }
       ctx.restore();
 

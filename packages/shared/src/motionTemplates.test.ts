@@ -311,5 +311,20 @@ describe("Phase 3 — Typed MOGRT Motion Templates, Speed Ramping & Stabilizatio
     expect(mapCode).toContain("lat: 35.6762");
     expect(mapCode).toContain("lon: 139.6503");
     expect(mapCode).toContain("zoom: 11");
+
+    // 5. photo_stack omits hardcoded 16:9 cardW/spread unless explicitly provided so 9:16 adapts cleanly
+    const psDefaultCode = compileMotionTemplateToCode("photo_stack", {
+      cards: [{ title: "A" }, { title: "B" }],
+    });
+    expect(psDefaultCode).toContain("fx.photoStack(");
+    expect(psDefaultCode).not.toContain('"cardW"');
+    expect(psDefaultCode).not.toContain('"spread"');
+    const psCustomCode = compileMotionTemplateToCode("photo_stack", {
+      cards: [{ title: "A" }],
+      cardW: 300,
+      spread: 240,
+    });
+    expect(psCustomCode).toContain('"cardW":300');
+    expect(psCustomCode).toContain('"spread":240');
   });
 });

@@ -498,10 +498,16 @@ function createToolkit(
         grain: "rgba(255,255,255,0.038)",
       },
       warm_paper: {
-        c0: "#f2ede2",
-        c1: "#dcd4c3",
-        grid: "rgba(35,30,22,0.048)",
-        grain: "rgba(30,24,18,0.04)",
+        c0: "#f4efe4",
+        c1: "#e2dac8",
+        grid: "rgba(35,30,22,0.045)",
+        grain: "rgba(30,24,18,0.036)",
+      },
+      light_paper: {
+        c0: "#f8fafc",
+        c1: "#e8edf5",
+        grid: "rgba(15,23,42,0.042)",
+        grain: "rgba(15,23,42,0.025)",
       },
       editorial_navy: {
         c0: "#1c283b",
@@ -516,7 +522,20 @@ function createToolkit(
         grain: "rgba(255,255,255,0.038)",
       },
     };
-    const pal = palettes[tone] ?? palettes.charcoal!;
+    const normTone = String(tone || "charcoal").trim().toLowerCase();
+    const resolvedKey =
+      normTone === "warm" || normTone === "cream" || normTone === "ivory" || normTone === "parchment" || normTone === "paper" || normTone === "warm_paper"
+        ? "warm_paper"
+        : normTone === "light" || normTone === "white" || normTone === "clean" || normTone === "light_paper"
+        ? "light_paper"
+        : normTone === "navy" || normTone === "editorial" || normTone === "editorial_navy"
+        ? "editorial_navy"
+        : normTone === "emerald" || normTone === "emerald_dark"
+        ? "emerald_dark"
+        : normTone === "crimson" || normTone === "noir" || normTone === "crimson_noir"
+        ? "crimson_noir"
+        : "charcoal";
+    const pal = palettes[resolvedKey] ?? palettes.charcoal!;
 
     const grad = ctx.createRadialGradient(
       w * 0.5,
@@ -930,14 +949,38 @@ function createToolkit(
     opts = {}
   ) => {
     const safeOpts = opts && typeof opts === "object" ? opts : {};
+    const safeOptsAny = safeOpts as Record<string, unknown>;
     const items = Array.isArray(safeOpts.items)
-      ? safeOpts.items.map((it) => ({
-          label: String(it?.label ?? ""),
-          value: Number.isFinite(Number(it?.value)) ? Number(it.value) : 0,
-          highlight: Boolean(it?.highlight),
-          note: it?.note,
-        }))
+      ? safeOpts.items.map((it) => {
+          const itAny = it as unknown as Record<string, unknown>;
+          return {
+            label: String(it?.label ?? itAny?.name ?? ""),
+            value: Number.isFinite(Number(it?.value)) ? Number(it.value) : 0,
+            highlight: Boolean(it?.highlight),
+            color: typeof itAny?.color === "string" && itAny.color.trim() ? itAny.color.trim() : undefined,
+            note: it?.note,
+          };
+        })
       : [];
+    const normalizedSeries = Array.isArray(safeOpts.series)
+      ? safeOpts.series.map((sr) => {
+          const srAny = sr as unknown as Record<string, unknown>;
+          const rawVals = Array.isArray(sr?.values)
+            ? sr.values
+            : Array.isArray(srAny?.data)
+            ? (srAny.data as unknown[])
+            : [];
+          return {
+            name: String(sr?.name ?? srAny?.label ?? ""),
+            color: typeof sr?.color === "string" ? sr.color : undefined,
+            values: rawVals.map(Number).filter(Number.isFinite),
+          };
+        })
+      : [];
+    const rawLabels = Array.isArray(safeOptsAny.labels)
+      ? (safeOptsAny.labels as unknown[]).map((l) => String(l ?? ""))
+      : [];
+    const maxSeriesLen = normalizedSeries.reduce((m, sr) => Math.max(m, sr.values.length), 0);
     const isPaper = safeOpts.theme === "paper" || safeOpts.theme === "light";
     const fg = isPaper ? "#18181b" : "#f4f4f5";
     const sub = isPaper ? "#52525b" : "#a1a1aa";
@@ -946,13 +989,21 @@ function createToolkit(
     const primaryAccent = safeOpts.highlightColor || accent || "#6ea8fe";
 
     ctx.save();
-    // Card container
-    ctx.fillStyle = isPaper ? "rgba(255,255,255,0.88)" : "rgba(15,18,24,0.82)";
-    ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.14)" : "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 1.5 * s;
+    // Card container with crisp subtle elevation
+    ctx.save();
+    ctx.shadowColor = isPaper ? "rgba(15,23,42,0.12)" : "rgba(0,0,0,0.38)";
+    ctx.shadowBlur = 28 * s;
+    ctx.shadowOffsetY = 12 * s;
+    ctx.fillStyle = isPaper ? "rgba(255,255,255,0.92)" : "rgba(15,18,24,0.86)";
     ctx.beginPath();
-    ctx.roundRect(x, y, cw, ch, 12 * s);
+    ctx.roundRect(x, y, cw, ch, 14 * s);
     ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 1.4 * s;
+    ctx.beginPath();
+    ctx.roundRect(x, y, cw, ch, 14 * s);
     ctx.stroke();
 
     const pad = 28 * s;
@@ -974,12 +1025,10 @@ function createToolkit(
     }
 
     const plotX = x + pad + (safeOpts.kind === "line" ? 56 * s : 0);
-    const plotY = y + topOffset + 16 * s;
+    const plotY = y + topOffset + 22 * s;
     const plotW = cw - pad * 2 - (safeOpts.kind === "line" ? 76 * s : 0);
-    const plotH = Math.max(60 * s, ch - topOffset - pad - 52 * s);
-    const allSeriesVals = Array.isArray(safeOpts.series)
-      ? safeOpts.series.flatMap((sr) => (Array.isArray(sr?.values) ? sr.values : []).map(Number).filter(Number.isFinite))
-      : [];
+    const plotH = Math.max(60 * s, ch - topOffset - pad - 60 * s);
+    const allSeriesVals = normalizedSeries.flatMap((sr) => sr.values);
     const allVals = [...items.map((it) => it.value), ...allSeriesVals];
     const minVal = Math.min(0, ...(allVals.length ? allVals : [0]));
     const maxVal = Math.max(minVal < 0 ? 0 : 1, ...(allVals.length ? allVals : [1]));
@@ -1000,7 +1049,7 @@ function createToolkit(
       ctx.stroke();
       if (safeOpts.kind === "line") {
         const tickVal = maxVal - (span * g) / 3;
-        ctx.font = `600 ${Math.round(15 * s)}px ${MONO_FONT}`;
+        ctx.font = `600 ${Math.round(16 * s)}px ${MONO_FONT}`;
         ctx.fillStyle = sub;
         ctx.textAlign = "right";
         ctx.textBaseline = "middle";
@@ -1016,18 +1065,21 @@ function createToolkit(
       ctx.stroke();
     }
 
-    const n = Math.max(1, items.length);
+    const n = Math.max(1, items.length, rawLabels.length, maxSeriesLen);
+    const axisLabels = Array.from({ length: n }, (_, i) =>
+      items[i]?.label || rawLabels[i] || `${i + 1}`
+    );
     const labelStride = n > 8 ? Math.ceil(n / 8) : 1;
 
     if (safeOpts.kind === "line" && n >= 2) {
       const xAt = (idx: number) => plotX + (plotW * idx) / (n - 1);
       const yAt = yAtVal;
       const linesToDraw =
-        Array.isArray(safeOpts.series) && safeOpts.series.length > 0
-          ? safeOpts.series.map((sr, i) => ({
-              name: String(sr?.name ?? ""),
-              color: sr?.color || (i === 0 ? primaryAccent : "#34d399"),
-              values: Array.isArray(sr?.values) ? sr.values : [],
+        normalizedSeries.length > 0
+          ? normalizedSeries.map((sr, i) => ({
+              name: sr.name,
+              color: sr.color || (i === 0 ? primaryAccent : "#34d399"),
+              values: sr.values,
               primary: i === 0,
             }))
           : [
@@ -1040,21 +1092,22 @@ function createToolkit(
             ];
 
       // Optional multi-series legend in top-right of card
-      if (Array.isArray(safeOpts.series) && safeOpts.series.length > 1) {
+      if (linesToDraw.length > 1) {
         let lx = x + cw - pad;
         ctx.textBaseline = "top";
         ctx.textAlign = "right";
-        ctx.font = `700 ${Math.round(16 * s)}px ${CJK_SANS}`;
+        ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
         for (let si = linesToDraw.length - 1; si >= 0; si--) {
           const sr = linesToDraw[si]!;
+          if (!sr.name) continue;
           const tw = ctx.measureText(sr.name).width;
           ctx.fillStyle = fg;
           ctx.fillText(sr.name, lx, y + pad + 4 * s);
           ctx.fillStyle = sr.color;
           ctx.beginPath();
-          ctx.arc(lx - tw - 12 * s, y + pad + 12 * s, 5 * s, 0, Math.PI * 2);
+          ctx.arc(lx - tw - 12 * s, y + pad + 13 * s, 5.5 * s, 0, Math.PI * 2);
           ctx.fill();
-          lx -= tw + 34 * s;
+          lx -= tw + 36 * s;
         }
       }
 
@@ -1154,59 +1207,65 @@ function createToolkit(
       }
 
       // X-axis labels (auto-thinned so dense time-series never collide)
-      ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
+      ctx.font = `700 ${Math.round(18 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = sub;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       const maxLabelW = (plotW / Math.min(n, 8)) * 0.92;
-      items.forEach((item, idx) => {
+      axisLabels.forEach((lbl, idx) => {
         if (idx % labelStride !== 0 && idx !== n - 1) return;
-        ctx.fillText(item.label, xAt(idx), plotY + plotH + 12 * s, maxLabelW);
+        ctx.fillText(lbl, xAt(idx), plotY + plotH + 12 * s, maxLabelW);
       });
     } else {
-      const slotW = plotW / n;
-      const barW = Math.min(slotW * 0.56, 78 * s);
+      const slotW = plotW / Math.max(1, items.length);
+      const barW = Math.min(slotW * 0.62, 108 * s);
 
       items.forEach((item, idx) => {
-        const bp = easeOut(clamp((prog * n - idx * 0.45) / 0.85));
+        const bp = easeOut(clamp((prog * items.length - idx * 0.45) / 0.85));
         const valY = yAtVal(item.value * bp);
         const isNeg = item.value < 0;
         const by = isNeg ? zeroY : valY;
         const bh = Math.max(4 * s, Math.abs(zeroY - valY));
         const bx = plotX + idx * slotW + (slotW - barW) / 2;
 
-        ctx.fillStyle = item.highlight
-          ? primaryAccent
-          : safeOpts.barColor || (isPaper ? "#475569" : "#64748b");
+        const baseCol =
+          item.color ||
+          (item.highlight
+            ? primaryAccent
+            : safeOpts.barColor || (isPaper ? "#475569" : "#64748b"));
+        const barGrad = ctx.createLinearGradient(0, by, 0, by + bh);
+        barGrad.addColorStop(0, baseCol);
+        barGrad.addColorStop(1, withAlpha(baseCol, isPaper ? 0.72 : 0.62));
+        ctx.fillStyle = barGrad;
         ctx.beginPath();
         ctx.roundRect(
           bx,
           by,
           barW,
           bh,
-          isNeg ? [0, 0, 5 * s, 5 * s] : [5 * s, 5 * s, 0, 0]
+          isNeg ? [0, 0, 7 * s, 7 * s] : [7 * s, 7 * s, 0, 0]
         );
         ctx.fill();
 
         // Live counting value above/below bar (preserving decimal precision!)
         const shownVal = fmtVal(item.value * bp, item.value);
-        ctx.font = `800 ${Math.round(21 * s)}px ${CJK_SANS}`;
-        ctx.fillStyle = item.highlight ? primaryAccent : fg;
+        ctx.font = `800 ${Math.round(23 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = item.color || (item.highlight ? primaryAccent : fg);
         ctx.textAlign = "center";
         ctx.textBaseline = isNeg ? "top" : "bottom";
         ctx.fillText(
           `${shownVal}${safeOpts.unit || ""}`,
           bx + barW / 2,
-          isNeg ? by + bh + 6 * s : by - 8 * s,
+          isNeg ? by + bh + 8 * s : by - 10 * s,
           slotW * 0.92
         );
 
         // X-axis label (auto-thinned when dense)
         if (idx % labelStride === 0 || idx === n - 1) {
-          ctx.font = `700 ${Math.round(17 * s)}px ${CJK_SANS}`;
-          ctx.fillStyle = sub;
+          ctx.font = `700 ${Math.round(19 * s)}px ${CJK_SANS}`;
+          ctx.fillStyle = isPaper ? "#475569" : "#cbd5e1";
           ctx.textBaseline = "top";
-          ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 10 * s, slotW * 0.92);
+          ctx.fillText(item.label, bx + barW / 2, plotY + plotH + 12 * s, slotW * 0.92);
         }
       });
     }
@@ -1362,17 +1421,17 @@ function createToolkit(
       ctx.fill();
 
       // Year badge above node
-      ctx.font = `800 ${Math.round((isHi ? 28 : 22) * s)}px ${CJK_SANS}`;
+      ctx.font = `800 ${Math.round((isHi ? 34 : 28) * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isHi ? acc : fg;
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillText(ev.year, nx, y - 20 * s);
+      ctx.fillText(ev.year, nx, y - 24 * s);
 
       // Event label below node
-      ctx.font = `600 ${Math.round(18 * s)}px ${CJK_SANS}`;
+      ctx.font = `600 ${Math.round(23 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isHi ? fg : sub;
       ctx.textBaseline = "top";
-      ctx.fillText(ev.label, nx, y + 20 * s);
+      ctx.fillText(ev.label, nx, y + 24 * s, Math.max(120 * s, step * 0.88));
       ctx.restore();
     });
     ctx.restore();
@@ -1572,7 +1631,7 @@ function createToolkit(
     ctx.font = `${weight} ${basePx}px ${CJK_SANS}`;
     ctx.textBaseline = "middle";
 
-    const spaceW = Math.round(basePx * 0.34);
+    const spaceW = Math.round(basePx * (styleMode === "pop" ? 0.42 : 0.34));
     const measured = words.map((item) => ({
       ...item,
       width: ctx.measureText(item.word).width,
@@ -1590,7 +1649,7 @@ function createToolkit(
         item.width = ctx.measureText(item.word).width;
       }
     }
-    const effSpaceW = Math.round(effPx * 0.34);
+    const effSpaceW = Math.round(effPx * (styleMode === "pop" ? 0.42 : 0.34));
     const totalW =
       measured.reduce((sum, item) => sum + item.width, 0) +
       Math.max(0, measured.length - 1) * effSpaceW;
@@ -1643,19 +1702,24 @@ function createToolkit(
 
       ctx.save();
       if (styleMode === "pop") {
-        const prog = isActive ? clamp((t - item.relStart) / 0.12, 0, 1) : 0;
-        const scale = isActive ? 1 + 0.07 * Math.sin(prog * Math.PI * 0.5) : 1;
+        const prog = isActive ? clamp((t - item.relStart) / 0.14, 0, 1) : 0;
+        const scale = isActive ? 1 + 0.11 * Math.sin(prog * Math.PI * 0.5) : 1;
         ctx.translate(wordCenterX, y);
         ctx.scale(scale, scale);
         ctx.textAlign = "center";
-        ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
-        ctx.shadowBlur = 14 * s;
+        ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+        ctx.shadowBlur = 16 * s;
         ctx.shadowOffsetY = 3 * s;
+        // Crisp subtle outline on pop words keeps contrast razor-sharp on bright footage without clipping neighbors
+        ctx.lineWidth = Math.max(2, effPx * 0.1);
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(8, 10, 16, 0.86)";
+        ctx.strokeText(item.word, 0, 0);
         ctx.fillStyle = isActive
           ? "#fde047"
           : isPast
           ? "#ffffff"
-          : "rgba(255, 255, 255, 0.72)";
+          : "rgba(255, 255, 255, 0.78)";
         ctx.fillText(item.word, 0, 0);
       } else if (styleMode === "cinema") {
         ctx.textAlign = "left";

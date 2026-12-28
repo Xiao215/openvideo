@@ -68,9 +68,15 @@ async function writeFrameToFfmpeg(ff, ffDone, buf) {
   if (!ff.stdin.write(buf)) {
     await Promise.race([
       new Promise((resolve) => {
-        ff.stdin.once("drain", resolve);
-        ff.stdin.once("close", resolve);
-        ff.stdin.once("error", resolve);
+        const done = () => {
+          ff.stdin.off("drain", done);
+          ff.stdin.off("close", done);
+          ff.stdin.off("error", done);
+          resolve();
+        };
+        ff.stdin.once("drain", done);
+        ff.stdin.once("close", done);
+        ff.stdin.once("error", done);
       }),
       ffDone.catch(() => {}),
     ]);

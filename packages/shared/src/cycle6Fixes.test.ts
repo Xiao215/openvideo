@@ -308,7 +308,7 @@ describe("Cycle 6 AI & Motion/Scene3D Bug Fixes", () => {
     });
     expect(code).not.toContain('"spread":1,');
     expect(code).not.toContain('"spread":1}');
-    expect(code).toContain('"spread":210');
+    expect(code).not.toContain('"spread"');
 
     // Verify scaling at 1920x1080 (s = 1.5)
     const { ctx, log } = createMockCanvasContext(1920, 1080);

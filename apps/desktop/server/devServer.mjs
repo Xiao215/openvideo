@@ -1812,6 +1812,10 @@ const server = http.createServer(async (req, res) => {
             );
             curV = outV;
           });
+          filters.push(
+            `${curV}format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v709]`
+          );
+          curV = "[v709]";
           ffArgs.push(
             "-filter_complex",
             filters.join(";"),

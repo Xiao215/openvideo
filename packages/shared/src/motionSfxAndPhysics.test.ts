@@ -409,6 +409,77 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
     expect(strokeCalls).toBeGreaterThan(0);
     expect(fillCalls).toBeGreaterThan(0);
   });
+
+  it("normalizes morphShape polygon aliases (hex/tri/sq/pentagon) and appMockup title/subtitle/badge without drawing undefined", () => {
+    const hexAlias = getMorphShapeRadii("hex" as unknown as "hexagon");
+    const hexagon = getMorphShapeRadii("hexagon");
+    expect(Array.from(hexAlias)).toEqual(Array.from(hexagon));
+    // Must not collapse to constant-radius circle (1.0 everywhere)
+    expect(Math.max(...hexAlias) - Math.min(...hexAlias)).toBeGreaterThan(0.08);
+
+    const triAlias = getMorphShapeRadii("tri" as unknown as "triangle");
+    const triangle = getMorphShapeRadii("triangle");
+    expect(Array.from(triAlias)).toEqual(Array.from(triangle));
+
+    const drawnTexts: string[] = [];
+    const mockCtx = {
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      closePath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arcTo: () => {},
+      arc: () => {},
+      rect: () => {},
+      clip: () => {},
+      fill: () => {},
+      stroke: () => {},
+      fillRect: () => {},
+      measureText: (txt: string) => ({ width: txt.length * 10 }),
+      fillText: (txt: string) => {
+        drawnTexts.push(String(txt));
+      },
+      font: "",
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      textAlign: "left",
+      textBaseline: "middle",
+      shadowColor: "transparent",
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+    } as unknown as CanvasRenderingContext2D;
+
+    const prim = createMotionPhysicsPrimitives({
+      ctx: mockCtx,
+      w: 1920,
+      h: 1080,
+      s: 1,
+      clamp: (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v)),
+      lerp: (a, b, t) => a + (b - a) * t,
+      easeInOut: (x) => x,
+    });
+
+    prim.appMockup(200, 140, 900, 620, {
+      title: "Palette",
+      theme: "dark",
+      sections: [
+        {
+          heading: "ACTIONS",
+          items: [
+            { title: "Render Master", subtitle: "H.264 BT.709", badge: "⌘E" } as unknown as { label: string },
+          ],
+        },
+      ],
+    });
+
+    expect(drawnTexts).toContain("Render Master");
+    expect(drawnTexts).toContain("H.264 BT.709");
+    expect(drawnTexts).toContain("⌘E");
+    expect(drawnTexts.some((t) => /undefined|NaN/i.test(t))).toBe(false);
+  });
 });
 
 describe("Pure-Motion Inspection & Anti-Helper-Overfitting Guards", () => {

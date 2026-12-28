@@ -34,7 +34,7 @@ pub fn render_animated_overlay_mov(
     let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default())
         .map_err(|e| anyhow!("Failed to parse font: {e}"))?;
 
-    let scale = (canvas_w as f32 / 1280.0).max(0.6);
+    let scale = ((canvas_w.min(canvas_h) as f32) / 720.0).max(0.6);
     let dur = ov.duration.max(0.4);
     let total_frames = ((dur * fps as f64).round() as usize).max(2);
 

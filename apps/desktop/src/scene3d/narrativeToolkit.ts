@@ -756,19 +756,29 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     const isDark = opts.theme === "dark";
     const arrCol = opts.arrowColor || (isDark ? "#cbd5e1" : "#44403c");
     const n = nodes.length;
-    const arrowGap = Math.max(46 * s, Math.min(66 * s, cw * 0.04));
-    const boxW = (cw - arrowGap * (n - 1)) / n;
-    const hasAnySub = nodes.some((nd) => Boolean(nd.subtitle));
+    const isPortrait = h > w;
+    const getNodeSub = (nd: typeof nodes[number]) => {
+      const a = nd as unknown as Record<string, unknown>;
+      return String(nd.subtitle ?? a.sub ?? a.desc ?? a.description ?? "").trim();
+    };
+    const hasAnySub = nodes.some((nd) => Boolean(getNodeSub(nd)));
+    const arrowGap = isPortrait
+      ? Math.max(38 * s, Math.min(54 * s, ch * 0.05))
+      : Math.max(46 * s, Math.min(66 * s, cw * 0.04));
+    const boxW = isPortrait ? cw : (cw - arrowGap * (n - 1)) / n;
     // Keep cards compact and proportional — never stretch into giant hollow dark squares!
-    const boxH = Math.min(ch, (hasAnySub ? 276 : 224) * s);
-    const baseY = y + (ch - boxH) / 2;
+    const boxH = isPortrait
+      ? Math.min((ch - arrowGap * (n - 1)) / n, (hasAnySub ? 175 : 140) * s)
+      : Math.min(ch, (hasAnySub ? 276 : 224) * s);
+    const totalStackH = isPortrait ? boxH * n + arrowGap * (n - 1) : boxH;
+    const baseY = y + Math.max(0, (ch - totalStackH) / 2);
 
     ctx.save();
     nodes.forEach((node, i) => {
       const lp = easeBack(clamp((progress - i * 0.16) / 0.55, 0, 1));
       if (lp <= 0.01) return;
-      const bx = x + i * (boxW + arrowGap);
-      const by = baseY + (1 - clamp(lp, 0, 1)) * 20 * s;
+      const bx = isPortrait ? x : x + i * (boxW + arrowGap);
+      const by = (isPortrait ? baseY + i * (boxH + arrowGap) : baseY) + (1 - clamp(lp, 0, 1)) * 20 * s;
       const ac = node.accent || accent;
 
       ctx.save();
@@ -817,44 +827,61 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       }
       const nodeAny = node as unknown as Record<string, unknown>;
       const nodeTitle = String(node.title ?? nodeAny.label ?? nodeAny.name ?? "").trim();
-      const nodeSubtitle = String(node.subtitle ?? nodeAny.desc ?? "").trim();
-      const titleFontPx = Math.round((n >= 5 ? 34 : 40) * s);
+      const nodeSubtitle = getNodeSub(node);
+      const titleFontPx = Math.round((isPortrait ? 32 : n >= 5 ? 32 : 36) * s);
       ctx.font = `800 ${titleFontPx}px ${CJK_SANS}`;
       ctx.fillStyle = isDark ? "#ffffff" : "#1c1917";
       const titleY = node.badge
         ? by + boxH * (nodeSubtitle ? 0.56 : 0.67)
-        : by + boxH * (nodeSubtitle ? 0.42 : 0.52);
+        : by + boxH * (nodeSubtitle ? 0.40 : 0.52);
       if (nodeTitle) ctx.fillText(nodeTitle, centerX, titleY, nodeMaxW);
       if (nodeSubtitle) {
         ctx.font = `500 ${Math.round(22 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isDark ? "#cbd5e1" : "#57534e";
-        ctx.fillText(nodeSubtitle, centerX, by + boxH * 0.81, nodeMaxW);
+        ctx.fillText(nodeSubtitle, centerX, by + boxH * (node.badge ? 0.81 : 0.72), nodeMaxW);
       }
       ctx.restore();
 
-      // Connecting arrow to next node
+      // Connecting arrow to next node (horizontal on landscape, vertical on portrait)
       if (i < n - 1) {
         const ap = easeOut(clamp((progress - i * 0.16 - 0.18) / 0.35, 0, 1));
         if (ap > 0.01) {
-          const ax0 = bx + boxW + 8 * s;
-          const ax1 = bx + boxW + arrowGap - 8 * s;
-          const ay = baseY + boxH / 2;
-          const curX = lerp(ax0, ax1, ap);
           ctx.save();
           ctx.strokeStyle = arrCol;
           ctx.fillStyle = arrCol;
-          ctx.lineWidth = 3.6 * s;
+          ctx.lineWidth = 3.2 * s;
           ctx.lineCap = "round";
-          ctx.beginPath();
-          ctx.moveTo(ax0, ay);
-          ctx.lineTo(curX - 4 * s, ay);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.moveTo(curX, ay);
-          ctx.lineTo(curX - 12 * s, ay - 8 * s);
-          ctx.lineTo(curX - 12 * s, ay + 8 * s);
-          ctx.closePath();
-          ctx.fill();
+          if (isPortrait) {
+            const ay0 = baseY + i * (boxH + arrowGap) + boxH + 7 * s;
+            const ay1 = baseY + (i + 1) * (boxH + arrowGap) - 7 * s;
+            const curY = lerp(ay0, ay1, ap);
+            const ax = x + boxW / 2;
+            ctx.beginPath();
+            ctx.moveTo(ax, ay0);
+            ctx.lineTo(ax, curY - 4 * s);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(ax, curY);
+            ctx.lineTo(ax - 8 * s, curY - 11 * s);
+            ctx.lineTo(ax + 8 * s, curY - 11 * s);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            const ax0 = bx + boxW + 9 * s;
+            const ax1 = bx + boxW + arrowGap - 9 * s;
+            const ay = baseY + boxH / 2;
+            const curX = lerp(ax0, ax1, ap);
+            ctx.beginPath();
+            ctx.moveTo(ax0, ay);
+            ctx.lineTo(curX - 4 * s, ay);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(curX, ay);
+            ctx.lineTo(curX - 11 * s, ay - 7.5 * s);
+            ctx.lineTo(curX - 11 * s, ay + 7.5 * s);
+            ctx.closePath();
+            ctx.fill();
+          }
           ctx.restore();
         }
       }
@@ -1011,9 +1038,9 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     if (!items.length) return;
     const isPaper = opts.theme === "paper";
     const maxVal = Math.max(1, ...items.map((it) => it.value));
-    const padX = 24 * s;
-    const padTop = opts.title ? 104 * s : 52 * s;
-    const padBot = 58 * s;
+    const padX = 28 * s;
+    const padTop = opts.title ? 128 * s : 56 * s;
+    const padBot = 62 * s;
     const innerX = x + padX;
     const innerW = Math.max(80 * s, cw - padX * 2);
     const chartH = Math.max(40, ch - padTop - padBot);
@@ -1054,7 +1081,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     }
 
     const slotW = innerW / items.length;
-    const barW = Math.min(110 * s, slotW * 0.52);
+    const barW = Math.min(132 * s, slotW * 0.56);
 
     items.forEach((it, idx) => {
       const lp = easeOut(clamp((progress - idx * 0.14) / 0.55, 0, 1));
@@ -1153,22 +1180,41 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.textBaseline = "middle";
       ctx.fillText(primary, w / 2, cy, maxTextW);
     } else if (style === "bilingual") {
+      // Modern cinema bilingual lockup: primary bold on top, secondary translation cleanly below over a soft contrast scrim
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      if (secondary) {
-        ctx.font = `600 ${Math.round(20 * s)}px ${CJK_SANS}`;
-        ctx.lineWidth = 4 * s;
-        ctx.strokeStyle = "rgba(0,0,0,0.85)";
-        ctx.strokeText(secondary, w / 2, cy - 22 * s);
-        ctx.fillStyle = "#e2e8f0";
-        ctx.fillText(secondary, w / 2, cy - 22 * s);
-      }
-      ctx.font = `800 ${Math.round(32 * s)}px ${CJK_SANS}`;
-      ctx.lineWidth = 5.5 * s;
-      ctx.strokeStyle = "rgba(0,0,0,0.9)";
-      ctx.strokeText(primary, w / 2, cy + 12 * s);
+      const mainFont = `700 ${Math.round(36 * s)}px ${CJK_SANS}`;
+      const subFont = `500 ${Math.round(24 * s)}px ${CJK_SANS}`;
+      ctx.font = mainFont;
+      const pW = Math.min(w * 0.88, ctx.measureText(primary).width);
+      ctx.font = subFont;
+      const sW = secondary ? Math.min(w * 0.86, ctx.measureText(secondary).width) : 0;
+      const maxW = Math.max(pW, sW);
+      const padX = 48 * s;
+      const padY = secondary ? 46 * s : 28 * s;
+      const scrimY = secondary ? cy - 2 * s : cy;
+      const grad = ctx.createRadialGradient(w / 2, scrimY, maxW * 0.08, w / 2, scrimY, maxW * 0.58 + padX);
+      grad.addColorStop(0, "rgba(6, 8, 14, 0.62)");
+      grad.addColorStop(0.75, "rgba(6, 8, 14, 0.28)");
+      grad.addColorStop(1, "rgba(6, 8, 14, 0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(w / 2 - maxW * 0.62 - padX, scrimY - padY, (maxW * 0.62 + padX) * 2, padY * 2);
+
+      ctx.shadowColor = "rgba(0, 0, 0, 0.88)";
+      ctx.shadowBlur = 14 * s;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 2 * s;
+      ctx.font = mainFont;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(primary, w / 2, cy + 12 * s);
+      ctx.fillText(primary, w / 2, secondary ? cy - 16 * s : cy, w * 0.88);
+      if (secondary) {
+        ctx.font = subFont;
+        ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
+        ctx.fillText(secondary, w / 2, cy + 20 * s, w * 0.86);
+      }
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
     } else {
       // Broadcast lower bar
       const ac = opts.accentColor || "#dc2626";
@@ -1348,11 +1394,78 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       }
     }
 
+    const isPortrait = h > w;
+    const numScale = clamp(opts.numeralScale ?? 1, 0.75, 1.45);
+    const ebScale = clamp(opts.eyebrowScale ?? 1, 0.75, 1.6);
+
+    if (isPortrait) {
+      // Portrait 9:16 A24-poster vertical stack (centered numeral -> horizontal accent rule -> eyebrow -> title -> subtitle)
+      const cx = w * 0.5;
+      const numY = h * 0.34 + (1 - numP) * 20 * s;
+      const numFontPx = Math.round(210 * s * numScale);
+      ctx.save();
+      ctx.globalAlpha = masterAlpha * numP;
+      ctx.font = `700 ${numFontPx}px ${titleFont}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const numGrad = ctx.createLinearGradient(cx - 120 * s, numY - 90 * s, cx + 120 * s, numY + 90 * s);
+      if (isLight) {
+        numGrad.addColorStop(0, "#0f172a");
+        numGrad.addColorStop(1, "#475569");
+      } else {
+        numGrad.addColorStop(0, "#f5f7fb");
+        numGrad.addColorStop(0.55, "#9aa6bc");
+        numGrad.addColorStop(1, "#6f7d94");
+      }
+      ctx.fillStyle = numGrad;
+      ctx.fillText(num, cx, numY);
+      ctx.restore();
+
+      // Horizontal accent hairline
+      const ruleY = h * 0.46;
+      const halfRuleW = w * 0.24 * lineP;
+      ctx.save();
+      const lg = ctx.createLinearGradient(cx - halfRuleW, ruleY, cx + halfRuleW, ruleY);
+      lg.addColorStop(0, withAlpha(ac, 0));
+      lg.addColorStop(0.2, ac);
+      lg.addColorStop(0.8, ac);
+      lg.addColorStop(1, withAlpha(ac, 0));
+      ctx.strokeStyle = lg;
+      ctx.lineWidth = 2.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(cx - halfRuleW, ruleY);
+      ctx.lineTo(cx + halfRuleW, ruleY);
+      ctx.stroke();
+      ctx.restore();
+
+      // Centered editorial lockup below rule
+      const maxW = w * 0.84;
+      const slideY = (1 - titleP) * 18 * s;
+      ctx.save();
+      ctx.globalAlpha = masterAlpha * titleP;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      let curY = ruleY + 46 * s + slideY;
+      if (eyebrow) {
+        ctx.font = `600 ${Math.round(24 * s * ebScale)}px ${MONO_FONT}`;
+        ctx.fillStyle = ac;
+        ctx.fillText(eyebrow.toUpperCase(), cx, curY, maxW);
+        curY += 54 * s;
+      }
+      const pTitlePx = Math.round(74 * s);
+      ctx.font = `700 ${pTitlePx}px ${titleFont}`;
+      ctx.fillStyle = isLight ? "#0f172a" : "#f4f6fa";
+      ctx.fillText(title, cx, curY, maxW);
+      if (opts.subtitle) {
+        ctx.font = `400 ${Math.round(26 * s)}px ${CJK_SANS}`;
+        ctx.fillStyle = isLight ? "#475569" : "rgba(208, 216, 232, 0.84)";
+        ctx.fillText(opts.subtitle, cx, curY + 68 * s, maxW);
+      }
+      ctx.restore();
+    } else {
     // Oversized chapter numeral (left of divider)
     const divX = w * 0.41;
     const midY = h * 0.51;
-    const numScale = clamp(opts.numeralScale ?? 1, 0.75, 1.45);
-    const ebScale = clamp(opts.eyebrowScale ?? 1, 0.75, 1.6);
     ctx.save();
     ctx.globalAlpha = masterAlpha * numP;
     const numY = midY + (1 - numP) * 24 * s;
@@ -1456,6 +1569,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillText(opts.subtitle, textX, midY + (eyebrow ? 120 : 98) * s + slideY, textMaxW);
     }
     ctx.restore();
+    }
 
     // Optional bottom-left blueprint radar arc HUD (opt-in so minimalist/non-HUD styles stay clean)
     if (opts.showRadar === true) {
@@ -1982,22 +2096,31 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.restore();
     }
 
-    // Balanced horizontal cards
+    // Responsive layout: vertical stacked flow on 9:16 portrait, balanced horizontal flow on landscape
+    const isPortrait = h > w;
     const cScale = clamp(opts.cardScale ?? 1, 0.85, 1.35);
-    const marginX = w * 0.048;
+    const marginX = w * (isPortrait ? 0.08 : 0.048);
     const totalW = w - marginX * 2;
-    const gap = Math.max(76 * s, totalW * (n <= 3 ? 0.08 : 0.056));
-    const cardW = (totalW - gap * (n - 1)) / n;
-    const cardH = Math.min(285 * s, Math.max(196 * s, cardW * 0.68) * cScale);
-    const cy = h * (opts.yCenter ?? (opts.title ? 0.51 : 0.46)) - cardH / 2;
+    const gap = isPortrait
+      ? Math.max(62 * s, h * 0.055)
+      : Math.max(84 * s, totalW * (n <= 3 ? 0.088 : 0.062));
+    const cardW = isPortrait ? totalW : (totalW - gap * (n - 1)) / n;
+    const cardH = isPortrait
+      ? Math.min(220 * s, ((h * (opts.title ? 0.66 : 0.76)) - gap * (n - 1)) / n)
+      : Math.min(285 * s, Math.max(196 * s, cardW * 0.68) * cScale);
+    const totalStackH = isPortrait ? cardH * n + gap * (n - 1) : cardH;
+    const startY = isPortrait
+      ? (opts.title ? h * 0.22 : h * 0.12) + Math.max(0, (h * (opts.title ? 0.68 : 0.76) - totalStackH) / 2)
+      : h * (opts.yCenter ?? (opts.title ? 0.52 : 0.48)) - cardH / 2;
 
     list.forEach((step, idx) => {
       const delay = idx * 0.12;
       const sp = easeOut(clamp((p - delay) / 0.26, 0, 1));
       if (sp <= 0.01) return;
 
-      const cx = marginX + idx * (cardW + gap);
-      const yy = cy + (1 - sp) * 20 * s;
+      const cx = isPortrait ? marginX : marginX + idx * (cardW + gap);
+      const baseCardY = isPortrait ? startY + idx * (cardH + gap) : startY;
+      const yy = baseCardY + (1 - sp) * 20 * s;
       const stepAcc = step.accent || ac;
 
       ctx.save();
@@ -2076,39 +2199,78 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       }
       ctx.restore();
 
-      // Precision vector double chevrons (»» ) + floating conjunction label
+      // Precision vector double chevrons + clean pill connector label (never invisible on light themes or colliding with borders)
       if (idx < n - 1) {
         const cp = easeOut(clamp((p - delay - 0.1) / 0.22, 0, 1));
         if (cp > 0.01) {
-          const midGapX = cx + cardW + gap / 2;
-          const midGapY = cy + cardH / 2;
           const pulse = 0.55 + 0.45 * Math.sin((p * 6 - idx * 0.9) * Math.PI);
-
           ctx.save();
           ctx.globalAlpha = masterAlpha * cp;
 
-          // Draw 2 crisp vector chevrons
-          const chevSize = 11 * s;
-          [-8 * s, 8 * s].forEach((offX, ci) => {
-            const xTip = midGapX + offX + (1 - cp) * -8 * s;
-            const alphaMul = ci === 1 ? 0.65 + 0.35 * pulse : 0.45 + 0.35 * (1 - pulse);
-            ctx.strokeStyle = `rgba(220, 232, 250, ${alphaMul.toFixed(3)})`;
-            ctx.lineWidth = 2.2 * s;
-            ctx.lineCap = "round";
-            ctx.lineJoin = "round";
-            ctx.beginPath();
-            ctx.moveTo(xTip - chevSize * 0.65, midGapY - chevSize);
-            ctx.lineTo(xTip + chevSize * 0.45, midGapY);
-            ctx.lineTo(xTip - chevSize * 0.65, midGapY + chevSize);
-            ctx.stroke();
-          });
+          if (isPortrait) {
+            const midX = w * 0.5;
+            const midY = baseCardY + cardH + gap / 2;
+            const chevSize = 9 * s;
+            const chevX = step.connector ? midX - 58 * s : midX;
+            [-6 * s, 6 * s].forEach((offY, ci) => {
+              const yTip = midY + offY + (1 - cp) * -6 * s;
+              const alphaMul = ci === 1 ? 0.72 + 0.28 * pulse : 0.45 + 0.35 * (1 - pulse);
+              ctx.strokeStyle = isLight ? withAlpha(ac, alphaMul) : `rgba(220, 232, 250, ${alphaMul.toFixed(3)})`;
+              ctx.lineWidth = 2.4 * s;
+              ctx.lineCap = "round";
+              ctx.lineJoin = "round";
+              ctx.beginPath();
+              ctx.moveTo(chevX - chevSize, yTip - chevSize * 0.55);
+              ctx.lineTo(chevX, yTip + chevSize * 0.45);
+              ctx.lineTo(chevX + chevSize, yTip - chevSize * 0.55);
+              ctx.stroke();
+            });
+            if (step.connector) {
+              ctx.font = `600 ${Math.round(18 * s)}px ${CJK_SANS}`;
+              const tw = Math.min(w * 0.5, ctx.measureText(step.connector).width);
+              const bw = tw + 24 * s;
+              const bh = 30 * s;
+              rrect(ctx, midX - bw / 2 + 12 * s, midY - bh / 2, bw, bh, bh / 2);
+              ctx.fillStyle = isLight ? withAlpha(ac, 0.12) : withAlpha(ac, 0.18);
+              ctx.fill();
+              ctx.fillStyle = isLight ? ac : "#e2e8f0";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(step.connector, midX + 12 * s, midY, tw);
+            }
+          } else {
+            const midGapX = cx + cardW + gap / 2;
+            const midGapY = startY + cardH / 2;
+            const chevSize = 10 * s;
+            [-7 * s, 7 * s].forEach((offX, ci) => {
+              const xTip = midGapX + offX + (1 - cp) * -8 * s;
+              const alphaMul = ci === 1 ? 0.75 + 0.25 * pulse : 0.45 + 0.35 * (1 - pulse);
+              ctx.strokeStyle = isLight ? withAlpha(ac, alphaMul) : `rgba(220, 232, 250, ${alphaMul.toFixed(3)})`;
+              ctx.lineWidth = 2.4 * s;
+              ctx.lineCap = "round";
+              ctx.lineJoin = "round";
+              ctx.beginPath();
+              ctx.moveTo(xTip - chevSize * 0.65, midGapY - chevSize);
+              ctx.lineTo(xTip + chevSize * 0.45, midGapY);
+              ctx.lineTo(xTip - chevSize * 0.65, midGapY + chevSize);
+              ctx.stroke();
+            });
 
-          if (step.connector) {
-            ctx.textAlign = "center";
-            ctx.textBaseline = "bottom";
-            ctx.font = `600 ${Math.round(23 * s)}px ${EDITORIAL_SERIF}`;
-            ctx.fillStyle = ac;
-            ctx.fillText(step.connector, midGapX, midGapY - 26 * s - (1 - cp) * 8 * s, gap + 28 * s);
+            if (step.connector) {
+              ctx.font = `600 ${Math.round(18 * s)}px ${CJK_SANS}`;
+              const maxLblW = Math.max(56 * s, gap - 10 * s);
+              const tw = Math.min(maxLblW, ctx.measureText(step.connector).width);
+              const bw = tw + 18 * s;
+              const bh = 28 * s;
+              const pillY = midGapY - 46 * s - (1 - cp) * 6 * s;
+              rrect(ctx, midGapX - bw / 2, pillY, bw, bh, bh / 2);
+              ctx.fillStyle = isLight ? withAlpha(ac, 0.1) : withAlpha(ac, 0.18);
+              ctx.fill();
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillStyle = isLight ? ac : "#e2e8f0";
+              ctx.fillText(step.connector, midGapX, pillY + bh / 2, maxLblW);
+            }
           }
           ctx.restore();
         }

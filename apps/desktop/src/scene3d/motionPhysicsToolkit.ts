@@ -977,7 +977,20 @@ function polygonRadiusAtRay(
   return best;
 }
 
-function buildPolygonVertices(shape: MorphShapeKind): Array<readonly [number, number]> | null {
+function normalizeMorphShape(raw: string): MorphShapeKind | "pentagon" | "octagon" {
+  const key = String(raw || "circle").trim().toLowerCase();
+  if (key === "hex" || key === "hexagon") return "hexagon";
+  if (key === "tri" || key === "triangle") return "triangle";
+  if (key === "sq" || key === "rect" || key === "square" || key === "box") return "square";
+  if (key === "diamond" || key === "rhombus") return "diamond";
+  if (key === "cross" || key === "plus") return "cross";
+  if (key === "star" || key === "spark") return "star";
+  if (key === "pent" || key === "pentagon") return "pentagon";
+  if (key === "oct" || key === "octagon") return "octagon";
+  return "circle";
+}
+
+function buildPolygonVertices(shape: MorphShapeKind | "pentagon" | "octagon"): Array<readonly [number, number]> | null {
   switch (shape) {
     case "circle":
       return null;
@@ -1007,10 +1020,24 @@ function buildPolygonVertices(shape: MorphShapeKind): Array<readonly [number, nu
         return [Math.cos(a) * r, Math.sin(a) * r] as const;
       });
     }
+    case "pentagon": {
+      const r = 1.08;
+      return [0, 1, 2, 3, 4].map((k) => {
+        const a = -Math.PI / 2 + (k * Math.PI * 2) / 5;
+        return [Math.cos(a) * r, Math.sin(a) * r] as const;
+      });
+    }
     case "hexagon": {
       const r = 1.05;
       return [0, 1, 2, 3, 4, 5].map((k) => {
         const a = -Math.PI / 2 + (k * Math.PI * 2) / 6;
+        return [Math.cos(a) * r, Math.sin(a) * r] as const;
+      });
+    }
+    case "octagon": {
+      const r = 1.03;
+      return [0, 1, 2, 3, 4, 5, 6, 7].map((k) => {
+        const a = -Math.PI / 2 + Math.PI / 8 + (k * Math.PI * 2) / 8;
         return [Math.cos(a) * r, Math.sin(a) * r] as const;
       });
     }
@@ -1047,14 +1074,15 @@ function buildPolygonVertices(shape: MorphShapeKind): Array<readonly [number, nu
   }
 }
 
-const morphRadiusCache = new Map<MorphShapeKind, Float32Array>();
+const morphRadiusCache = new Map<string, Float32Array>();
 
 /** Cached 240-sample exact polar radius table per shape (O(1) lookup, razor-sharp vertices). */
 export function getMorphShapeRadii(shape: MorphShapeKind): Float32Array {
-  const cached = morphRadiusCache.get(shape);
+  const norm = normalizeMorphShape(shape);
+  const cached = morphRadiusCache.get(norm);
   if (cached) return cached;
   const table = new Float32Array(MORPH_SAMPLES);
-  const verts = buildPolygonVertices(shape);
+  const verts = buildPolygonVertices(norm);
   if (!verts) {
     table.fill(1.0);
   } else {
@@ -1062,7 +1090,7 @@ export function getMorphShapeRadii(shape: MorphShapeKind): Float32Array {
       table[i] = polygonRadiusAtRay(verts, MORPH_COS[i]!, MORPH_SIN[i]!);
     }
   }
-  morphRadiusCache.set(shape, table);
+  morphRadiusCache.set(norm, table);
   return table;
 }
 
@@ -1378,6 +1406,27 @@ export function createMotionPhysicsPrimitives(deps: {
     const theme = opts?.theme ?? "light";
     const isLight = theme === "light";
     const rad = (opts?.radius ?? 18) * s;
+    const headerH = Math.round(54 * s);
+    const padX = 24 * s;
+    const searchBarH = opts?.searchText !== undefined ? 48 * s : 0;
+    const rowH = 54 * s;
+    const sections = opts?.sections ?? [];
+    const hasSubtitles = sections.some((sec) =>
+      (sec.items ?? []).some((it) => {
+        const anyIt = it as unknown as Record<string, unknown>;
+        return Boolean(anyIt?.subtitle ?? anyIt?.desc ?? anyIt?.description);
+      })
+    );
+    const effRowH = hasSubtitles ? 62 * s : rowH;
+    // Auto-compact window height cleanly to content so short palettes never leave 70% hollow empty space
+    const contentEstH =
+      headerH +
+      20 * s +
+      (searchBarH > 0 ? searchBarH + 20 * s : 0) +
+      sections.reduce((acc, sec) => acc + 32 * s + (sec.items?.length ?? 0) * (effRowH + 4 * s) + 14 * s, 0) +
+      16 * s;
+    const effH = sections.length > 0 || searchBarH > 0 ? Math.min(ch, Math.max(240 * s, contentEstH)) : ch;
+    const effY = y + Math.max(0, (ch - effH) / 2);
 
     ctx.save();
     if (opts?.shadow !== false) {
@@ -1385,137 +1434,159 @@ export function createMotionPhysicsPrimitives(deps: {
       ctx.shadowBlur = 42 * s;
       ctx.shadowOffsetY = 18 * s;
     }
-    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    drawRoundedRectPath(ctx, x, effY, cw, effH, rad);
     ctx.fillStyle = isLight ? "#f9f9fb" : "#14161e";
     ctx.fill();
     ctx.shadowColor = "transparent";
     ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
 
-    ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.12)" : "rgba(255, 255, 255, 0.12)";
+    ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.12)" : "rgba(255, 255, 255, 0.14)";
     ctx.lineWidth = 1.2 * s;
     ctx.stroke();
 
     // Clip interior cleanly
-    drawRoundedRectPath(ctx, x, y, cw, ch, rad);
+    drawRoundedRectPath(ctx, x, effY, cw, effH, rad);
     ctx.clip();
 
     // Header bar
-    const headerH = Math.round(48 * s);
     ctx.fillStyle = isLight ? "#ffffff" : "#1a1d27";
-    ctx.fillRect(x, y, cw, headerH);
+    ctx.fillRect(x, effY, cw, headerH);
     ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.08)" : "rgba(255, 255, 255, 0.07)";
-    ctx.fillRect(x, y + headerH - 1, cw, 1);
+    ctx.fillRect(x, effY + headerH - 1, cw, 1);
 
     // macOS traffic lights
-    const dotY = y + headerH / 2;
+    const dotY = effY + headerH / 2;
     const dotColors = ["#ff5f57", "#febc2e", "#28c840"];
     for (let i = 0; i < 3; i++) {
       ctx.beginPath();
-      ctx.arc(x + (20 + i * 18) * s, dotY, 5.2 * s, 0, Math.PI * 2);
+      ctx.arc(x + (22 + i * 20) * s, dotY, 6 * s, 0, Math.PI * 2);
       ctx.fillStyle = dotColors[i]!;
       ctx.fill();
     }
 
     if (opts?.title) {
-      ctx.font = `600 ${Math.round(16 * s)}px ${CJK_SANS}`;
+      ctx.font = `700 ${Math.round(20 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isLight ? "#111827" : "#f3f4f6";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText(opts.title, x + 78 * s, dotY);
+      ctx.fillText(opts.title, x + 88 * s, dotY);
     }
 
-    let curY = y + headerH + 14 * s;
-    const padX = 18 * s;
+    let curY = effY + headerH + 18 * s;
 
     // Optional live search bar
     if (opts?.searchText !== undefined) {
-      const barH = 38 * s;
-      drawRoundedRectPath(ctx, x + padX, curY, cw - padX * 2, barH, 10 * s);
-      ctx.fillStyle = isLight ? "#f1f3f7" : "rgba(255, 255, 255, 0.06)";
+      drawRoundedRectPath(ctx, x + padX, curY, cw - padX * 2, searchBarH, 12 * s);
+      ctx.fillStyle = isLight ? "#f1f3f7" : "rgba(255, 255, 255, 0.07)";
       ctx.fill();
       ctx.strokeStyle = isLight ? "rgba(37, 99, 235, 0.35)" : "rgba(96, 165, 250, 0.45)";
-      ctx.lineWidth = 1.2 * s;
+      ctx.lineWidth = 1.4 * s;
       ctx.stroke();
 
-      ctx.font = `500 ${Math.round(15 * s)}px ${CJK_SANS}`;
+      ctx.font = `500 ${Math.round(20 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isLight ? "#111827" : "#f9fafb";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       const txt = opts.searchText || "";
-      ctx.fillText(txt, x + padX + 14 * s, curY + barH / 2);
+      ctx.fillText(txt, x + padX + 18 * s, curY + searchBarH / 2);
       if (opts.showCursorCaret) {
         const tw = ctx.measureText(txt).width;
-        ctx.fillStyle = "#2563eb";
-        ctx.fillRect(x + padX + 16 * s + tw, curY + 9 * s, 2 * s, barH - 18 * s);
+        ctx.fillStyle = "#3b82f6";
+        ctx.fillRect(x + padX + 20 * s + tw, curY + 11 * s, 2.5 * s, searchBarH - 22 * s);
       }
-      curY += barH + 16 * s;
+      curY += searchBarH + 20 * s;
     }
 
     // Sections & live-reorderable rows
-    const sections = opts?.sections ?? [];
     for (const sec of sections) {
-      if (curY > y + ch - 18 * s) break;
+      if (curY > effY + effH - 22 * s) break;
       ctx.save();
       if (sec.dotColor) {
         ctx.beginPath();
-        ctx.arc(x + padX + 4 * s, curY + 8 * s, 3.5 * s, 0, Math.PI * 2);
+        ctx.arc(x + padX + 5 * s, curY + 10 * s, 4.5 * s, 0, Math.PI * 2);
         ctx.fillStyle = sec.dotColor;
         ctx.fill();
       }
-      ctx.font = `600 ${Math.round(12.5 * s)}px ${CJK_SANS}`;
+      ctx.font = `700 ${Math.round(16 * s)}px ${CJK_SANS}`;
       ctx.fillStyle = isLight ? "#6b7280" : "#9ca3af";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      const headLabel = sec.count !== undefined ? `${sec.heading}  ${sec.count}` : sec.heading;
-      ctx.fillText(headLabel, x + padX + (sec.dotColor ? 14 * s : 0), curY + 8 * s);
+      const secAny = sec as unknown as Record<string, unknown>;
+      const secHeading = String(sec.heading ?? secAny.title ?? secAny.label ?? "").trim();
+      const headLabel = sec.count !== undefined ? `${secHeading}  ${sec.count}` : secHeading;
+      if (headLabel) {
+        ctx.fillText(headLabel, x + padX + (sec.dotColor ? 18 * s : 0), curY + 10 * s);
+      }
       if (sec.rightAction) {
         ctx.textAlign = "right";
         ctx.fillStyle = "#2563eb";
-        ctx.fillText(sec.rightAction, x + cw - padX, curY + 8 * s);
+        ctx.fillText(sec.rightAction, x + cw - padX, curY + 10 * s);
       }
       ctx.restore();
-      curY += 24 * s;
+      curY += 32 * s;
 
-      for (const item of sec.items) {
-        const rowH = 38 * s;
+      for (const item of sec.items ?? []) {
+        const itAny = item as unknown as Record<string, unknown>;
+        const itemLabel = String(
+          item.label ?? itAny.title ?? itAny.name ?? itAny.text ?? ""
+        ).trim();
+        const itemSub = String(
+          itAny.subtitle ?? itAny.desc ?? itAny.description ?? ""
+        ).trim();
+        const itemShortcut = String(item.shortcut ?? itAny.badge ?? itAny.tag ?? "").trim();
+        const itemMeta = String(item.meta ?? itAny.value ?? "").trim();
         const ry = curY + (item.yOffsetPx ?? 0) * s;
         if (item.highlighted) {
-          drawRoundedRectPath(ctx, x + padX - 6 * s, ry, cw - (padX - 6 * s) * 2, rowH, 8 * s);
-          ctx.fillStyle = isLight ? "rgba(37, 99, 235, 0.1)" : "rgba(59, 130, 246, 0.18)";
+          drawRoundedRectPath(ctx, x + padX - 8 * s, ry, cw - (padX - 8 * s) * 2, effRowH, 10 * s);
+          ctx.fillStyle = isLight ? "rgba(37, 99, 235, 0.12)" : "rgba(59, 130, 246, 0.22)";
           ctx.fill();
         }
         if (item.dotColor) {
           ctx.beginPath();
-          ctx.arc(x + padX + 6 * s, ry + rowH / 2, 4 * s, 0, Math.PI * 2);
+          ctx.arc(x + padX + 8 * s, ry + effRowH / 2, 5 * s, 0, Math.PI * 2);
           ctx.fillStyle = item.dotColor;
           ctx.fill();
         }
-        ctx.font = `${item.highlighted ? 600 : 500} ${Math.round(14.5 * s)}px ${CJK_SANS}`;
+
+        let rightEdge = x + cw - padX;
+        if (itemShortcut) {
+          ctx.font = `600 ${Math.round(15 * s)}px ${MONO_FONT}`;
+          const sw = ctx.measureText(itemShortcut).width + 18 * s;
+          const pillH = Math.min(30 * s, effRowH - 18 * s);
+          drawRoundedRectPath(ctx, rightEdge - sw, ry + (effRowH - pillH) / 2, sw, pillH, 7 * s);
+          ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.08)" : "rgba(255, 255, 255, 0.1)";
+          ctx.fill();
+          ctx.fillStyle = isLight ? "#475569" : "#cbd5e1";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(itemShortcut, rightEdge - sw / 2, ry + effRowH / 2 + 0.5 * s);
+          rightEdge -= sw + 12 * s;
+        }
+        if (itemMeta) {
+          ctx.font = `500 ${Math.round(15 * s)}px ${MONO_FONT}`;
+          ctx.fillStyle = isLight ? "#6b7280" : "#9ca3af";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(itemMeta, rightEdge, ry + effRowH / 2);
+          rightEdge -= ctx.measureText(itemMeta).width + 12 * s;
+        }
+
+        const textLeft = x + padX + (item.dotColor ? 24 * s : 6 * s);
+        const availW = Math.max(60 * s, rightEdge - textLeft - 8 * s);
+        ctx.font = `${item.highlighted ? 700 : 600} ${Math.round(20 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = isLight ? "#111827" : "#f3f4f6";
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(item.label, x + padX + (item.dotColor ? 18 * s : 4 * s), ry + rowH / 2);
-
-        let rightEdge = x + cw - padX;
-        if (item.shortcut) {
-          ctx.font = `600 ${Math.round(11.5 * s)}px ${MONO_FONT}`;
-          const sw = ctx.measureText(item.shortcut).width + 12 * s;
-          drawRoundedRectPath(ctx, rightEdge - sw, ry + 8 * s, sw, rowH - 16 * s, 5 * s);
-          ctx.fillStyle = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(255, 255, 255, 0.08)";
-          ctx.fill();
+        if (itemSub) {
+          ctx.fillText(itemLabel, textLeft, ry + effRowH * 0.34, availW);
+          ctx.font = `500 ${Math.round(15 * s)}px ${CJK_SANS}`;
           ctx.fillStyle = isLight ? "#64748b" : "#94a3b8";
-          ctx.textAlign = "center";
-          ctx.fillText(item.shortcut, rightEdge - sw / 2, ry + rowH / 2 + 0.5 * s);
-          rightEdge -= sw + 10 * s;
+          ctx.fillText(itemSub, textLeft, ry + effRowH * 0.69, availW);
+        } else {
+          ctx.fillText(itemLabel, textLeft, ry + effRowH / 2, availW);
         }
-        if (item.meta) {
-          ctx.font = `500 ${Math.round(12 * s)}px ${MONO_FONT}`;
-          ctx.fillStyle = isLight ? "#9ca3af" : "#6b7280";
-          ctx.textAlign = "right";
-          ctx.fillText(item.meta, rightEdge, ry + rowH / 2);
-        }
-        curY += rowH + 2 * s;
+        curY += effRowH + 2 * s;
       }
       curY += 10 * s;
     }
