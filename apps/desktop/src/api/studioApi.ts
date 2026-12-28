@@ -992,38 +992,61 @@ export function reconcileInterruptedMessages(
   if (list.length === 0 && !activeRun) return list;
 
   const last = list[list.length - 1];
+  const hasNewerActiveRun = Boolean(
+    activeRun &&
+      activeRun.prompt.trim() &&
+      (!last || activeRun.startedAt >= last.timestamp)
+  );
+
   // Already reconciled or has an assistant reply and no activeRun matching a newer turn
-  if (last && last.role !== "user") {
+  if (last && last.role !== "user" && !hasNewerActiveRun) {
     return list;
   }
 
-  const promptText = (activeRun?.prompt || last?.content || "").trim();
+  const effectiveActiveRun = hasNewerActiveRun ? activeRun : null;
+  const promptText = (
+    effectiveActiveRun?.prompt ||
+    (last?.role === "user" ? last.content : "") ||
+    ""
+  ).trim();
   if (!promptText) return list;
 
-  const startedAt = activeRun?.startedAt ?? last?.timestamp ?? Date.now();
-  const normalizedSteps: AgentThinkingStep[] = (activeRun?.steps ?? []).map((s) =>
+  const startedAt = effectiveActiveRun?.startedAt ?? last?.timestamp ?? Date.now();
+  const normalizedSteps: AgentThinkingStep[] = (effectiveActiveRun?.steps ?? []).map((s) =>
     s.status === "running" ? { ...s, status: "error" as const } : s
   );
+
+  const syntheticUserMsg: AgentMessage | null =
+    hasNewerActiveRun && last?.role !== "user"
+      ? {
+          id: `m-user-recovered-${startedAt}`,
+          role: "user",
+          content: promptText,
+          timestamp: startedAt,
+        }
+      : null;
 
   const interruptedNotice: AgentMessage = {
     id: `m-interrupted-${startedAt}`,
     role: "assistant",
     content: "",
-    timestamp: Date.now(),
+    timestamp: Math.max(Date.now(), startedAt + 1),
     run_status: "interrupted",
     retry_prompt: promptText,
-    ...(normalizedSteps.length > 0 || activeRun?.reasoning
+    ...(normalizedSteps.length > 0 || effectiveActiveRun?.reasoning
       ? {
           thinking: {
             durationMs: Math.max(100, Date.now() - startedAt),
             steps: normalizedSteps,
-            reasoning: activeRun?.reasoning || undefined,
+            reasoning: effectiveActiveRun?.reasoning || undefined,
           },
         }
       : {}),
   };
 
-  return [...list, interruptedNotice];
+  return syntheticUserMsg
+    ? [...list, syntheticUserMsg, interruptedNotice]
+    : [...list, interruptedNotice];
 }
 
 export async function loadProjectWorkspaceState(

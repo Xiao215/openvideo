@@ -90,7 +90,6 @@ export function renderTimelinePosterDataUrl(timeline: Timeline): string | null {
   candidates.push(Math.min(Math.max(0.6, dur * 0.48), Math.max(0.1, dur - 0.2)));
   candidates.push(Math.min(Math.max(0.3, dur * 0.72), Math.max(0.1, dur - 0.15)));
 
-  let fallbackDataUrl: string | null = null;
   for (const t of candidates) {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -110,14 +109,12 @@ export function renderTimelinePosterDataUrl(timeline: Timeline): string | null {
     ctx.restore();
 
     try {
-      const url = canvas.toDataURL("image/jpeg", 0.82);
       if (!isCanvasMostlyBlack(canvas)) {
-        return url;
+        return canvas.toDataURL("image/jpeg", 0.82);
       }
-      if (!fallbackDataUrl) fallbackDataUrl = url;
     } catch {
       // try next timestamp
     }
   }
-  return fallbackDataUrl;
+  return null;
 }

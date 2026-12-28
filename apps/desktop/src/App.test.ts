@@ -4,6 +4,7 @@ import {
   appendAssetIfMissing,
   appendAssetsIfMissing,
   createBusyOpTracker,
+  createPosterBackfillTracker,
   createScopedThinkingCallbacks,
   findLockedTrackForClipMove,
   isTrackLocked,
@@ -18,6 +19,8 @@ import {
   resolveConnectorImportAction,
   resolvePosterTimeline,
   shouldApplyAsyncProjectMutation,
+  shouldClearActiveRunSnapshot,
+  shouldPersistActiveRunSnapshot,
   shouldReleaseBusyOp,
   swapAssetReferencesInTimeline,
 } from "./App";
@@ -664,5 +667,61 @@ describe("Busy-op ownership tracker & connector import routing", () => {
     });
     const committedPosterTl = resolvePosterTimeline(committedProj);
     expect(committedPosterTl?.video_clips.map((c) => c.id)).toEqual(["clip-new"]);
+  });
+
+  it("does not permanently poison poster backfill when cancelled mid-load by a gallery refresh", () => {
+    const tracker = createPosterBackfillTracker();
+    const dir = "/proj/motion-a";
+
+    expect(tracker.shouldAttempt(dir)).toBe(true);
+    expect(tracker.begin(dir)).toBe(true);
+    // While in-flight, duplicate concurrent starts are blocked
+    expect(tracker.isInFlight(dir)).toBe(true);
+    expect(tracker.shouldAttempt(dir)).toBe(false);
+    expect(tracker.begin(dir)).toBe(false);
+
+    // Cancelled mid-load (e.g., stableOpenGallery's refreshAvailableProjects refreshed availableProjects)
+    const shouldRetry = tracker.finish(dir, { completed: false, cancelled: true });
+    expect(shouldRetry).toBe(true);
+    expect(tracker.isInFlight(dir)).toBe(false);
+    expect(tracker.hasAttempted(dir)).toBe(false);
+    expect(tracker.shouldAttempt(dir)).toBe(true);
+
+    // Retrying succeeds and marks the project as attempted
+    expect(tracker.begin(dir)).toBe(true);
+    const shouldRetryAfterDone = tracker.finish(dir, { completed: true, cancelled: false });
+    expect(shouldRetryAfterDone).toBe(false);
+    expect(tracker.isInFlight(dir)).toBe(false);
+    expect(tracker.hasAttempted(dir)).toBe(true);
+    expect(tracker.shouldAttempt(dir)).toBe(false);
+  });
+
+  it("scopes activeRun snapshot persistence and cleanup to the active busyOp and project", () => {
+    const tracker = createBusyOpTracker();
+
+    const op1 = tracker.begin();
+    const active1 = { opSeq: op1, projectDir: "/proj/a", prompt: "First run" };
+
+    // Current op on matching project may persist and clear its snapshot
+    expect(shouldPersistActiveRunSnapshot(active1, tracker, { project_dir: "/proj/a" })).toBe(true);
+    expect(shouldClearActiveRunSnapshot(active1, op1, tracker)).toBe(true);
+
+    // Project switch to /proj/b immediately blocks persistence even before reset
+    expect(shouldPersistActiveRunSnapshot(active1, tracker, { project_dir: "/proj/b" })).toBe(false);
+    expect(shouldPersistActiveRunSnapshot(active1, tracker, null)).toBe(false);
+
+    // Superseded by op2 in the same project: stale op1 unwinding late must NOT persist or clear op2's snapshot
+    const op2 = tracker.begin();
+    const active2 = { opSeq: op2, projectDir: "/proj/a", prompt: "Newer steered run" };
+    expect(shouldPersistActiveRunSnapshot(active1, tracker, { project_dir: "/proj/a" })).toBe(false);
+    expect(shouldClearActiveRunSnapshot(active2, op1, tracker)).toBe(false);
+    expect(shouldPersistActiveRunSnapshot(active2, tracker, { project_dir: "/proj/a" })).toBe(true);
+    expect(shouldClearActiveRunSnapshot(active2, op2, tracker)).toBe(true);
+
+    // Project-switch reset invalidates op2 so its late finally cannot clear snapshots
+    tracker.reset();
+    expect(shouldPersistActiveRunSnapshot(active2, tracker, { project_dir: "/proj/a" })).toBe(false);
+    expect(shouldClearActiveRunSnapshot(null, op2, tracker)).toBe(false);
+    expect(shouldClearActiveRunSnapshot(active2, op2, tracker)).toBe(false);
   });
 });

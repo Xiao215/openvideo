@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
-import type { AgentMessage, Project } from "@video-editor/shared";
-import { isProjectCompletelyEmpty } from "./projectPoster";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentMessage, Project, Timeline } from "@video-editor/shared";
+import { isProjectCompletelyEmpty, renderTimelinePosterDataUrl } from "./projectPoster";
 
 function makeBlankProject(overrides: Partial<Project> = {}): Project {
   return {
@@ -58,5 +58,119 @@ describe("isProjectCompletelyEmpty", () => {
       animation: "fade",
     });
     expect(isProjectCompletelyEmpty(withOverlay, [])).toBe(false);
+  });
+});
+
+function installMockCanvasDocument(probePixelsByAttempt: Array<[number, number, number]>) {
+  let probeCall = 0;
+  let mainCreated = false;
+  const noopCtx = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "measureText") return () => ({ width: 100 });
+        if (prop === "createLinearGradient" || prop === "createRadialGradient") {
+          return () => ({ addColorStop: () => {} });
+        }
+        return () => {};
+      },
+      set() {
+        return true;
+      },
+    }
+  );
+
+  const mockDocument = {
+    createElement(tag: string) {
+      if (tag !== "canvas") throw new Error(`Unexpected tag: ${tag}`);
+      if (!mainCreated) {
+        mainCreated = true;
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => noopCtx,
+          toDataURL: () => `data:image/jpeg;base64,attempt_${probeCall}`,
+        };
+      }
+      const attemptIdx = probeCall++;
+      const [r, g, b] =
+        probePixelsByAttempt[attemptIdx] ??
+        probePixelsByAttempt[probePixelsByAttempt.length - 1] ??
+        [8, 10, 15];
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          drawImage: () => {},
+          getImageData: (_x: number, _y: number, w: number, h: number) => {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (let i = 0; i < data.length; i += 4) {
+              data[i] = r;
+              data[i + 1] = g;
+              data[i + 2] = b;
+              data[i + 3] = 255;
+            }
+            return { data };
+          },
+        }),
+      };
+    },
+  };
+  vi.stubGlobal("document", mockDocument);
+}
+
+function makeOverlayTimeline(): Timeline {
+  return {
+    id: "tl-motion",
+    name: "main",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    video_clips: [],
+    audio_clips: [],
+    overlays: [
+      {
+        id: "ov1",
+        kind: "title",
+        text: "Hello",
+        timeline_start: 0,
+        duration: 4,
+        x: 0.5,
+        y: 0.5,
+        color: "#ffffff",
+        bg_color: "transparent",
+        font_size: 48,
+        animation: "fade",
+      },
+    ],
+    markers: [],
+  };
+}
+
+describe("renderTimelinePosterDataUrl", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns null when all candidate timestamps render blank/mostly-black frames", () => {
+    installMockCanvasDocument([
+      [8, 10, 15],
+      [8, 10, 15],
+      [10, 12, 16],
+      [8, 10, 15],
+    ]);
+
+    expect(renderTimelinePosterDataUrl(makeOverlayTimeline())).toBeNull();
+  });
+
+  it("skips dark candidates and returns the first visible non-black frame data URL", () => {
+    installMockCanvasDocument([
+      [8, 10, 15],
+      [210, 220, 235],
+    ]);
+
+    expect(renderTimelinePosterDataUrl(makeOverlayTimeline())).toBe(
+      "data:image/jpeg;base64,attempt_2"
+    );
   });
 });

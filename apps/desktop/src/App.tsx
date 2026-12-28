@@ -627,6 +627,82 @@ export function resolvePosterTimeline(proj: Project): Timeline | null {
   return proj.pending_diff ? materializeDiff(baseTl, proj.pending_diff, true) : baseTl;
 }
 
+export interface PosterBackfillTracker {
+  shouldAttempt: (projectDir: string) => boolean;
+  begin: (projectDir: string) => boolean;
+  finish: (projectDir: string, opts: { completed: boolean; cancelled: boolean }) => boolean;
+  hasAttempted: (projectDir: string) => boolean;
+  isInFlight: (projectDir: string) => boolean;
+}
+
+/**
+ * Tracks gallery poster backfill attempts separately from in-flight work so cancelling
+ * mid-load due to an availableProjects refresh never permanently poisons a project dir.
+ */
+export function createPosterBackfillTracker(
+  attempted: Set<string> = new Set(),
+  inFlight: Set<string> = new Set()
+): PosterBackfillTracker {
+  return {
+    shouldAttempt(projectDir: string) {
+      return !attempted.has(projectDir) && !inFlight.has(projectDir);
+    },
+    begin(projectDir: string) {
+      if (attempted.has(projectDir) || inFlight.has(projectDir)) return false;
+      inFlight.add(projectDir);
+      return true;
+    },
+    finish(projectDir: string, opts: { completed: boolean; cancelled: boolean }) {
+      inFlight.delete(projectDir);
+      if (opts.completed && !opts.cancelled) {
+        attempted.add(projectDir);
+        return false;
+      }
+      return opts.cancelled;
+    },
+    hasAttempted(projectDir: string) {
+      return attempted.has(projectDir);
+    },
+    isInFlight(projectDir: string) {
+      return inFlight.has(projectDir);
+    },
+  };
+}
+
+export interface ActiveRunPromptRefState {
+  opSeq: number;
+  projectDir: string;
+  prompt: string;
+}
+
+/**
+ * Guards liveThinking active-run snapshot persistence so stale or switched-project
+ * thinking updates can never overwrite another project's or newer run's recovery snapshot.
+ */
+export function shouldPersistActiveRunSnapshot(
+  active: ActiveRunPromptRefState | null,
+  tracker: Pick<BusyOpTracker, "isCurrent">,
+  latestProject: Pick<Project, "project_dir"> | null | undefined
+): active is ActiveRunPromptRefState {
+  if (!active) return false;
+  return (
+    tracker.isCurrent(active.opSeq) &&
+    shouldApplyAsyncProjectMutation(latestProject, active.projectDir)
+  );
+}
+
+/**
+ * Guards executePromptNow's finally cleanup so a superseded or project-switched run
+ * unwinding late can never clear a newer run's activeRun snapshot.
+ */
+export function shouldClearActiveRunSnapshot(
+  active: ActiveRunPromptRefState | null,
+  busyOp: number,
+  tracker: Pick<BusyOpTracker, "isCurrent">
+): boolean {
+  return active?.opSeq === busyOp && tracker.isCurrent(busyOp);
+}
+
 /**
  * Resolves how a completed connector import should update the active Studio workspace
  * without hijacking a different project opened (or closed) while the import was running.
@@ -920,7 +996,7 @@ export default function App() {
     [startThinking, stepThinking, setThinkingStreamText, addThinkingReasoning, finalizeThinking]
   );
   const abortRef = useRef<AbortController | null>(null);
-  const activeRunPromptRef = useRef<{ projectDir: string; prompt: string } | null>(null);
+  const activeRunPromptRef = useRef<ActiveRunPromptRefState | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
   const previewCanvasRef = useRef<PreviewCanvasHandle | null>(null);
 
@@ -1362,7 +1438,12 @@ export default function App() {
   // Persist active in-flight thinking trace synchronously so page reloads / HMR can report exact interrupted progress
   useEffect(() => {
     const active = activeRunPromptRef.current;
-    if (!active || !liveThinking) return;
+    if (
+      !liveThinking ||
+      !shouldPersistActiveRunSnapshot(active, busyOpTrackerRef.current, projectRef.current)
+    ) {
+      return;
+    }
     saveActiveRunSnapshot(active.projectDir, {
       prompt: active.prompt,
       startedAt: liveThinking.startedAt,
@@ -1599,31 +1680,50 @@ export default function App() {
 
   // Quietly backfill rendered posters in the Gallery for pure-motion projects that predate poster saving
   const posterBackfillAttemptedRef = useRef<Set<string>>(new Set());
+  const posterBackfillInFlightRef = useRef<Set<string>>(new Set());
+  const posterBackfillTrackerRef = useRef<PosterBackfillTracker | null>(null);
+  if (!posterBackfillTrackerRef.current) {
+    posterBackfillTrackerRef.current = createPosterBackfillTracker(
+      posterBackfillAttemptedRef.current,
+      posterBackfillInFlightRef.current
+    );
+  }
+  const [posterBackfillRetryTick, setPosterBackfillRetryTick] = useState(0);
   useEffect(() => {
     if (studioView !== "gallery" || availableProjects.length === 0) return;
+    const tracker = posterBackfillTrackerRef.current!;
     const targets = availableProjects.filter(
       (p) =>
         (p.overlayCount ?? 0) > 0 &&
         (p.clipCount ?? 0) === 0 &&
         !p.hasPoster &&
-        !posterBackfillAttemptedRef.current.has(p.projectDir)
+        tracker.shouldAttempt(p.projectDir)
     );
     if (targets.length === 0) return;
     let cancelled = false;
     void (async () => {
       for (const item of targets) {
         if (cancelled) break;
-        posterBackfillAttemptedRef.current.add(item.projectDir);
+        if (!tracker.begin(item.projectDir)) continue;
+        let completedOrFailed = false;
         try {
           const loaded = await loadProject(item.projectDir);
           if (cancelled) break;
-          const tl =
-            loaded.branches[loaded.active_branch] ?? Object.values(loaded.branches)[0] ?? null;
-          if (!tl) continue;
+          const tl = resolvePosterTimeline(loaded);
+          if (!tl) {
+            completedOrFailed = true;
+            continue;
+          }
           const dataUrl = renderTimelinePosterDataUrl(tl);
-          if (!dataUrl || cancelled) continue;
+          if (cancelled) break;
+          if (!dataUrl) {
+            completedOrFailed = true;
+            continue;
+          }
           const savedPath = await saveProjectPoster(item.projectDir, dataUrl);
-          if (!savedPath || cancelled) continue;
+          if (cancelled) break;
+          completedOrFailed = true;
+          if (!savedPath) continue;
           const now = Date.now();
           setAvailableProjects((prev) =>
             prev.map((p) =>
@@ -1634,19 +1734,31 @@ export default function App() {
           );
         } catch {
           // non-fatal: leave card fallback untouched
+          if (!cancelled) {
+            completedOrFailed = true;
+          }
+        } finally {
+          const shouldRetry = tracker.finish(item.projectDir, {
+            completed: completedOrFailed,
+            cancelled,
+          });
+          if (shouldRetry && studioViewRef.current === "gallery") {
+            setPosterBackfillRetryTick((n) => n + 1);
+          }
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [studioView, availableProjects]);
+  }, [studioView, availableProjects, posterBackfillRetryTick]);
 
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
       void projectSaverRef.current?.flush();
       abortRef.current?.abort();
       abortRef.current = null;
+      activeRunPromptRef.current = null;
       resetBusyOp();
       chatHydratedDirRef.current = "";
       setIsPlaying(false);
@@ -3388,7 +3500,7 @@ export default function App() {
           : "Thinking...";
       const busyOp = beginBusyOp(initialThinkingLabel);
       const opThinking = createOpThinking(busyOp, targetDir);
-      activeRunPromptRef.current = { projectDir: targetDir, prompt };
+      activeRunPromptRef.current = { opSeq: busyOp, projectDir: targetDir, prompt };
       saveActiveRunSnapshot(targetDir, {
         prompt,
         startedAt: Date.now(),
@@ -4313,10 +4425,12 @@ export default function App() {
           );
         }
       } finally {
-        if (activeRunPromptRef.current?.projectDir === targetDir) {
+        if (shouldClearActiveRunSnapshot(activeRunPromptRef.current, busyOp, busyOpTrackerRef.current)) {
+          activeRunPromptRef.current = null;
+          saveActiveRunSnapshot(targetDir, null);
+        } else if (activeRunPromptRef.current?.opSeq === busyOp) {
           activeRunPromptRef.current = null;
         }
-        saveActiveRunSnapshot(targetDir, null);
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
