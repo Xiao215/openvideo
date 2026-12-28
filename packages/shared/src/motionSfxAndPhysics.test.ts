@@ -6,11 +6,17 @@ import {
 } from "./agentTools";
 import type { MediaAsset, Project, Timeline } from "./types";
 import {
+  auditCustomCanvasCode,
+  pickInspectionTimestamps,
+} from "./critic";
+import {
   createMotionPhysicsPrimitives,
   deterministicHash,
   getMorphShapeRadii,
   solveBouncePhysics,
   solveCubicBezier,
+  solveKeyframeTrack,
+  solvePulse,
   solveSpring,
   solveStagger,
 } from "../../../apps/desktop/src/scene3d/motionPhysicsToolkit";
@@ -221,6 +227,151 @@ describe("Motion-Design Physics Solvers (fx.spring / fx.bouncePhysics / fx.cubic
       expect(a).toBeGreaterThanOrEqual(0);
       expect(a).toBeLessThan(1);
     }
+  });
+
+  it("solveKeyframeTrack handles multi-keyframe enter/react/exit choreography with easing and hold", () => {
+    const keys = [
+      { t: 0, v: 0 },
+      { t: 0.6, v: 100, ease: "back" as const },
+      { t: 1.5, v: 100, ease: "hold" as const },
+      { t: 2.0, v: 0, ease: "in" as const },
+    ];
+    expect(solveKeyframeTrack(-0.5, keys)).toBe(0);
+    expect(solveKeyframeTrack(0, keys)).toBe(0);
+    // "back" overshoots past 100 before settling at t=0.6
+    expect(solveKeyframeTrack(0.42, keys)).toBeGreaterThan(100);
+    expect(solveKeyframeTrack(0.6, keys)).toBeCloseTo(100, 3);
+    // "hold" keeps value flat until next keyframe
+    expect(solveKeyframeTrack(1.1, keys)).toBe(100);
+    // "in" starts accelerating slowly from 100 toward 0
+    expect(solveKeyframeTrack(1.75, keys)).toBeGreaterThan(50);
+    expect(solveKeyframeTrack(2.5, keys)).toBe(0);
+    // Single-keyframe / empty edge cases never NaN
+    expect(solveKeyframeTrack(1.0, [])).toBe(0);
+    expect(solveKeyframeTrack(1.0, [{ t: 0.5, v: 42 }])).toBe(42);
+  });
+
+  it("solvePulse returns 0 before hitTime, 1 at hitTime, and smoothly decays afterward", () => {
+    expect(solvePulse(0.4, 0.5, 0.25)).toBe(0);
+    expect(solvePulse(0.5, 0.5, 0.25)).toBeCloseTo(1, 5);
+    const mid = solvePulse(0.625, 0.5, 0.25);
+    expect(mid).toBeGreaterThan(0.15);
+    expect(mid).toBeLessThan(0.6);
+    expect(solvePulse(2.0, 0.5, 0.25)).toBeLessThan(0.01);
+  });
+
+  it("living-motion primitives (burst, ambientField, maskRect, maskCircle, camera drift) preserve ctx state", () => {
+    let saves = 0;
+    let restores = 0;
+    let strokeCalls = 0;
+    let fillCalls = 0;
+    const fakeGrad = { addColorStop: () => {} };
+    const mockCtx = {
+      globalAlpha: 1,
+      fillStyle: "#fff",
+      strokeStyle: "#fff",
+      lineWidth: 1,
+      lineCap: "butt",
+      save: () => {
+        saves++;
+      },
+      restore: () => {
+        restores++;
+      },
+      translate: () => {},
+      scale: () => {},
+      rotate: () => {},
+      beginPath: () => {},
+      closePath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arc: () => {},
+      arcTo: () => {},
+      rect: () => {},
+      roundRect: () => {},
+      clip: () => {},
+      stroke: () => {
+        strokeCalls++;
+      },
+      fill: () => {
+        fillCalls++;
+      },
+      fillRect: () => {
+        fillCalls++;
+      },
+      createRadialGradient: () => fakeGrad,
+    } as unknown as CanvasRenderingContext2D;
+
+    const prims = createMotionPhysicsPrimitives({
+      ctx: mockCtx,
+      w: 1920,
+      h: 1080,
+      s: 1,
+      clamp: (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v)),
+      lerp: (a, b, t) => a + (b - a) * t,
+      easeInOut: (x) => x,
+    });
+
+    prims.ambientField(1.4, { style: "mesh", bg: "#090b12", colors: ["rgba(168,85,247,0.28)", "rgba(56,189,248,0.2)"], grain: 0.04 });
+    prims.ambientField(1.4, { style: "grid", bg: "#f8fafc", colors: ["#111111"], grain: 0 });
+    prims.camera({ drift: 0.6, t: 1.4 }, () => {
+      prims.maskRect(200, 200, 600, 300, () => {
+        prims.burst(500, 350, 1.4, 1.25, { rays: 8, radius: 140, color: "#38bdf8" });
+      }, { radius: 24 });
+      prims.maskCircle(960, 540, 220, () => {
+        mockCtx.fillRect(740, 320, 440, 440);
+      });
+    });
+
+    expect(saves).toBe(restores);
+    expect(strokeCalls).toBeGreaterThan(0);
+    expect(fillCalls).toBeGreaterThan(0);
+  });
+});
+
+describe("Anti-PPT Critic & Pure-Motion Inspection Guards", () => {
+  it("auditCustomCanvasCode flags pure-motion timelines composed of long static slides", () => {
+    const { timeline } = makeBlankProject();
+    const staticCode = `
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(0, 0, w, h);
+      const a = clamp(t / 0.6, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#fff';
+      ctx.fillText('Slide Title', w/2, h/2);
+    `;
+    timeline.overlays = [
+      { id: "ov1", kind: "custom_canvas", text: "Slide 1", timeline_start: 0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
+      { id: "ov2", kind: "custom_canvas", text: "Slide 2", timeline_start: 4.5, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
+      { id: "ov3", kind: "custom_canvas", text: "Slide 3", timeline_start: 9.0, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
+      { id: "ov4", kind: "custom_canvas", text: "Slide 4", timeline_start: 13.5, duration: 4.5, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: staticCode },
+    ];
+    const alerts = auditCustomCanvasCode(timeline);
+    expect(alerts.some((a) => a.axis === "motion_flow" && a.observation.includes("PowerPoint"))).toBe(true);
+
+    // Living timeline using fx.camera / fx.track / fx.ambientField should pass cleanly
+    const aliveCode = `
+      fx.ambientField(t, { style: 'mesh', accent: '#6366f1' });
+      fx.camera({ drift: 0.45, zoom: 1 + fx.pulse(t, 0.8) * 0.05, t }, () => {
+        const y = fx.track(t, [{ t: 0, v: 60 }, { t: 0.5, v: 0, ease: 'back' }, { t: 2.2, v: -80, ease: 'in' }]);
+        ctx.fillText('Alive', w/2, h/2 + y);
+      });
+    `;
+    timeline.overlays = timeline.overlays.map((o) => ({ ...o, render_code: aliveCode }));
+    const aliveAlerts = auditCustomCanvasCode(timeline);
+    expect(aliveAlerts.some((a) => a.observation.includes("PowerPoint"))).toBe(false);
+  });
+
+  it("pickInspectionTimestamps samples paired early+late frames inside pure-motion hero scenes", () => {
+    const { timeline } = makeBlankProject();
+    timeline.overlays = [
+      { id: "ov1", kind: "custom_canvas", text: "Scene 1", timeline_start: 0, duration: 4.0, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: "// s1" },
+      { id: "ov2", kind: "custom_canvas", text: "Scene 2", timeline_start: 4.0, duration: 4.0, x: 0.5, y: 0.5, font_size: 48, color: "#fff", bg_color: "transparent", render_code: "// s2" },
+    ];
+    const slots = pickInspectionTimestamps(timeline);
+    const s1Slots = slots.filter((s) => s.timeSec > 0.5 && s.timeSec < 3.8);
+    expect(s1Slots.length).toBeGreaterThanOrEqual(2);
+    expect(s1Slots[1]!.timeSec - s1Slots[0]!.timeSec).toBeGreaterThan(1.0);
   });
 });
 

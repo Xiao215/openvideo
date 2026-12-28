@@ -22,7 +22,7 @@ import {
 } from "./motionPhysicsToolkit";
 
 const CJK_SANS =
-  '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+  '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
 const EDITORIAL_SERIF =
   '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
 const MONO_FONT =

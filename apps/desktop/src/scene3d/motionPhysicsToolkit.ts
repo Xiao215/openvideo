@@ -6,7 +6,7 @@
  */
 
 const CJK_SANS =
-  '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+  '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
 const EDITORIAL_SERIF =
   '"Songti SC", "Noto Serif CJK SC", Georgia, "Times New Roman", serif';
 const MONO_FONT =
@@ -54,6 +54,21 @@ export interface StaggerOptions {
   stiffness?: number;
   damping?: number;
 }
+
+export type KeyframeTrackEase =
+  | "linear"
+  | "out"
+  | "in"
+  | "inOut"
+  | "spring"
+  | "back"
+  | "backIn"
+  | "hold";
+
+export type KeyframeTrackPoint =
+  | [number, number]
+  | [number, number, KeyframeTrackEase]
+  | { t: number; v: number; ease?: KeyframeTrackEase };
 
 export type MorphShapeKind =
   | "circle"
@@ -134,7 +149,7 @@ export interface MotionPhysicsPrimitives {
       maxWidth?: number;
     }
   ) => void;
-  /** Universal scene camera rig (smooth zoom, pan, roll, and deterministic impact shake). */
+  /** Universal scene camera rig (smooth zoom, pan, roll, continuous drift, and deterministic impact shake). */
   camera: (
     opts: {
       zoom?: number;
@@ -142,10 +157,54 @@ export interface MotionPhysicsPrimitives {
       panY?: number;
       rotateDeg?: number;
       shake?: number;
+      drift?: number;
       t?: number;
     },
     drawFn: () => void
   ) => void;
+  /** Multi-keyframe animation track evaluator (enter -> react -> hold/drift -> snappy exit in 1 line). */
+  track: (t: number, keyframes: KeyframeTrackPoint[]) => number;
+  /** Exponential impact impulse (0 before hitTime, 1 at hitTime, smooth decay to 0) for beat kicks & camera punch. */
+  pulse: (t: number, hitTime: number, decaySec?: number) => number;
+  /** Crisp geometric impact burst (radial accent ticks + expanding shockwave ring) triggered at hitTime. */
+  burst: (
+    cx: number,
+    cy: number,
+    t: number,
+    hitTime: number,
+    opts?: {
+      color?: string;
+      palette?: string[];
+      radius?: number;
+      rays?: number;
+      duration?: number;
+      ring?: boolean;
+      lineWidth?: number;
+    }
+  ) => void;
+  /** Theme-neutral living canvas backdrop with subtle moving depth (mesh/grid/dots/rings/minimal) & optional micro-grain. */
+  ambientField: (
+    t: number,
+    opts?: {
+      bg?: string;
+      colors?: string[];
+      style?: "mesh" | "grid" | "dots" | "rings" | "minimal";
+      speed?: number;
+      opacity?: number;
+      grain?: number;
+    }
+  ) => void;
+  /** State-isolated rectangular clip mask wrapper (ideal for razor-sharp editorial slide reveals instead of flat opacity fades). */
+  maskRect: (
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    drawFn: () => void,
+    opts?: { radius?: number }
+  ) => void;
+  /** State-isolated circular clip mask wrapper for iris/portal reveals and match-cut transitions. */
+  maskCircle: (cx: number, cy: number, radius: number, drawFn: () => void) => void;
   /** Exact CSS/After Effects cubic-bezier easing curve solver. */
   cubicBezier: (x: number, x1: number, y1: number, x2: number, y2: number) => number;
   /** Deterministic pseudo-random number in [0, 1) for particle systems & grain (never use Math.random). */
@@ -233,6 +292,75 @@ export function deterministicHash(n: number): number {
   x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
   x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
   return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+
+/** Exponential impact impulse: 0 before hitTime, snaps to 1 at hitTime, decays cleanly over decaySec. */
+export function solvePulse(t: number, hitTime: number, decaySec = 0.28): number {
+  const dt = t - hitTime;
+  if (dt < 0) return 0;
+  const d = Math.max(0.02, decaySec);
+  if (dt > d * 4.5) return 0;
+  return Math.exp((-dt / d) * 3.2);
+}
+
+/** Multi-keyframe animation track evaluator supporting enter -> react -> exit choreography in 1 call. */
+export function solveKeyframeTrack(t: number, keyframes: KeyframeTrackPoint[]): number {
+  if (!Array.isArray(keyframes) || keyframes.length === 0) return 0;
+  const pts = keyframes
+    .map((k) =>
+      Array.isArray(k)
+        ? { t: Number(k[0]) || 0, v: Number(k[1]) || 0, ease: (k[2] ?? "inOut") as KeyframeTrackEase }
+        : { t: Number(k?.t) || 0, v: Number(k?.v) || 0, ease: (k?.ease ?? "inOut") as KeyframeTrackEase }
+    )
+    .sort((a, b) => a.t - b.t);
+  if (pts.length === 1 || t <= pts[0]!.t) return pts[0]!.v;
+  const last = pts[pts.length - 1]!;
+  if (t >= last.t) return last.v;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    if (t >= a.t && t <= b.t) {
+      const span = Math.max(1e-4, b.t - a.t);
+      const u = Math.max(0, Math.min(1, (t - a.t) / span));
+      const ease = b.ease;
+      if (ease === "hold") return a.v;
+      if (ease === "linear") return a.v + (b.v - a.v) * u;
+      if (ease === "out") {
+        const e = 1 - Math.pow(1 - u, 3);
+        return a.v + (b.v - a.v) * e;
+      }
+      if (ease === "in") {
+        const e = u * u * u;
+        return a.v + (b.v - a.v) * e;
+      }
+      if (ease === "back") {
+        const c1 = 1.70158;
+        const c3 = c1 + 1;
+        const e = 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
+        return a.v + (b.v - a.v) * e;
+      }
+      if (ease === "backIn") {
+        const c1 = 1.70158;
+        const c3 = c1 + 1;
+        const e = c3 * u * u * u - c1 * u * u;
+        return a.v + (b.v - a.v) * e;
+      }
+      if (ease === "spring") {
+        const k = solveSpring(t - a.t, {
+          stiffness: Math.max(120, Math.min(360, 140 / Math.max(0.25, span))),
+          damping: 15,
+          from: 0,
+          to: 1,
+        });
+        return a.v + (b.v - a.v) * k;
+      }
+      // inOut (smooth quintic S-curve)
+      const e = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+      return a.v + (b.v - a.v) * e;
+    }
+  }
+  return last.v;
 }
 
 /** Closed-form damped harmonic oscillator spring solver. */
@@ -1113,7 +1241,7 @@ export function createMotionPhysicsPrimitives(deps: {
     const palette = opts?.palette ?? ["#f43f5e", "#3b82f6", "#10b981", "#f59e0b", "#f4f4f6"];
     const swirlTurns = opts?.swirlTurns ?? 1.8;
     const spread = (opts?.spread ?? 440) * s;
-    const dotR = (opts?.dotRadius ?? 2.4) * s;
+    const dotR = (opts?.dotRadius ?? 3.4) * s;
 
     const pts = sampleTextParticlePoints(text, fontSize);
     ctx.save();
@@ -1128,22 +1256,36 @@ export function createMotionPhysicsPrimitives(deps: {
       return;
     }
 
-    // Smooth vortex convergence: particles spiral inward and morph into crisp white glyph
+    // Smooth vortex convergence: luminous chromatic particle streaks spiral inward into crisp vector glyphs
     const eased = 1 - Math.pow(1 - u, 3);
     const chaos = 1 - eased;
 
     for (let i = 0; i < pts.length; i++) {
       const pt = pts[i]!;
       const angle0 = pt.seed * Math.PI * 2;
-      const orbitR = (0.35 + 0.65 * deterministicHash(i * 31 + 7)) * spread * chaos;
+      const orbitR = (0.32 + 0.68 * deterministicHash(i * 31 + 7)) * spread * chaos;
       const theta = angle0 + swirlTurns * Math.PI * 2 * chaos;
-      const px = cx + pt.tx * (0.25 + 0.75 * eased) + Math.cos(theta) * orbitR;
-      const py = cy + pt.ty * (0.25 + 0.75 * eased) + Math.sin(theta) * orbitR * 0.62;
-      ctx.fillStyle = u > 0.78 ? color : palette[i % palette.length]!;
-      ctx.globalAlpha = clamp(0.25 + 0.75 * u, 0.25, 1);
-      ctx.beginPath();
-      ctx.arc(px, py, dotR * (0.75 + 0.55 * chaos), 0, Math.PI * 2);
-      ctx.fill();
+      const px = cx + pt.tx * (0.28 + 0.72 * eased) + Math.cos(theta) * orbitR;
+      const py = cy + pt.ty * (0.28 + 0.72 * eased) + Math.sin(theta) * orbitR * 0.62;
+      const c = u > 0.8 ? color : palette[i % palette.length]!;
+      ctx.fillStyle = c;
+      ctx.globalAlpha = clamp(0.68 + 0.32 * u, 0.65, 1);
+      if (chaos > 0.14) {
+        // Subtle directional streak along swirl tangent so vortex feels kinetic, not noisy static dots
+        const tx = -Math.sin(theta) * (8 + 18 * chaos) * s;
+        const ty = Math.cos(theta) * (5 + 11 * chaos) * s;
+        ctx.strokeStyle = c;
+        ctx.lineWidth = dotR * (0.95 + 0.45 * chaos);
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(px - tx, py - ty);
+        ctx.lineTo(px, py);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(px, py, dotR * (0.85 + 0.35 * chaos), 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     // Cross-fade solid crisp typography in final 20%
@@ -1354,12 +1496,16 @@ export function createMotionPhysicsPrimitives(deps: {
   };
 
   const camera: MotionPhysicsPrimitives["camera"] = (opts, drawFn) => {
-    const zoom = Number.isFinite(opts.zoom) ? clamp(opts.zoom!, 0.2, 6.0) : 1;
-    const panX = Number.isFinite(opts.panX) ? opts.panX! : 0;
-    const panY = Number.isFinite(opts.panY) ? opts.panY! : 0;
+    const ct = opts.t ?? 0;
+    const drift = clamp(opts.drift ?? 0, 0, 1);
+    const driftZoom = drift > 0 ? 1 + drift * (0.028 * Math.sin(ct * 0.9) + 0.015 * ct) : 1;
+    const driftPanX = drift > 0 ? Math.sin(ct * 0.65) * 14 * drift * s : 0;
+    const driftPanY = drift > 0 ? Math.cos(ct * 0.52) * 9 * drift * s : 0;
+    const zoom = Number.isFinite(opts.zoom) ? clamp(opts.zoom! * driftZoom, 0.2, 6.0) : driftZoom;
+    const panX = (Number.isFinite(opts.panX) ? opts.panX! : 0) + driftPanX;
+    const panY = (Number.isFinite(opts.panY) ? opts.panY! : 0) + driftPanY;
     const rotateRad = ((opts.rotateDeg ?? 0) * Math.PI) / 180;
     const shake = clamp(opts.shake ?? 0, 0, 60) * s;
-    const ct = opts.t ?? 0;
     // Smooth frame-rate-independent multi-octave organic camera trauma (identical at 24/30/60fps)
     const sx =
       shake > 0
@@ -1382,6 +1528,162 @@ export function createMotionPhysicsPrimitives(deps: {
     }
   };
 
+  const burst: MotionPhysicsPrimitives["burst"] = (cx, cy, t, hitTime, opts) => {
+    const dt = t - hitTime;
+    const dur = Math.max(0.12, opts?.duration ?? 0.42);
+    if (dt < 0 || dt > dur) return;
+    const u = dt / dur;
+    const eased = 1 - Math.pow(1 - u, 3);
+    const fade = 1 - u;
+    const maxR = (opts?.radius ?? 140) * s;
+    const rays = Math.max(4, Math.min(20, Math.round(opts?.rays ?? 10)));
+    const palette = opts?.palette;
+    const color = opts?.color ?? "#ffffff";
+    const lw = (opts?.lineWidth ?? 4) * s;
+
+    ctx.save();
+    if (opts?.ring !== false) {
+      ctx.globalAlpha = fade * 0.75;
+      ctx.strokeStyle = palette?.[0] ?? color;
+      ctx.lineWidth = Math.max(1, lw * (1 - u * 0.7));
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR * (0.2 + 0.95 * eased), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.lineCap = "round";
+    for (let i = 0; i < rays; i++) {
+      const angle = (i / rays) * Math.PI * 2 + deterministicHash(i + hitTime * 13) * 0.2;
+      const rInner = maxR * (0.18 + 0.78 * eased);
+      const rOuter = maxR * (0.36 + 0.82 * Math.pow(eased, 0.75));
+      ctx.strokeStyle = palette && palette.length > 0 ? palette[i % palette.length]! : color;
+      ctx.globalAlpha = fade * 0.92;
+      ctx.lineWidth = Math.max(1.2, lw * (1 - u * 0.6));
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(angle) * rInner, cy + Math.sin(angle) * rInner);
+      ctx.lineTo(cx + Math.cos(angle) * rOuter, cy + Math.sin(angle) * rOuter);
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  const ambientField: MotionPhysicsPrimitives["ambientField"] = (t, opts) => {
+    const bg = opts?.bg ?? "#0b0d14";
+    const colors =
+      opts?.colors && opts.colors.length > 0
+        ? opts.colors
+        : ["rgba(99, 102, 241, 0.22)", "rgba(56, 189, 248, 0.16)"];
+    const style = opts?.style ?? "mesh";
+    const speed = opts?.speed ?? 1;
+    const opacity = clamp(opts?.opacity ?? 1, 0, 1);
+    const grain = clamp(opts?.grain ?? 0.04, 0, 0.25);
+
+    ctx.save();
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (style === "mesh" || style === "minimal") {
+      const count = Math.min(3, colors.length);
+      for (let i = 0; i < count; i++) {
+        const cx = w * (0.25 + 0.5 * ((i * 0.618 + 0.2) % 1) + 0.12 * Math.sin(t * 0.48 * speed + i * 2.1));
+        const cy = h * (0.3 + 0.4 * ((i * 0.382 + 0.3) % 1) + 0.1 * Math.cos(t * 0.39 * speed + i * 1.7));
+        const rad = Math.max(w, h) * (0.48 + 0.08 * Math.sin(t * 0.35 * speed + i));
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+        g.addColorStop(0, colors[i]!);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.globalAlpha = opacity * (style === "minimal" ? 0.55 : 0.9);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (style === "grid") {
+      const step = Math.round(68 * s);
+      const driftX = (t * 22 * speed * s) % step;
+      const driftY = (t * 14 * speed * s) % step;
+      ctx.strokeStyle = colors[0]!;
+      ctx.globalAlpha = opacity * 0.22;
+      ctx.lineWidth = Math.max(1, 1.1 * s);
+      ctx.beginPath();
+      for (let x = -step + driftX; x <= w + step; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      for (let y = -step + driftY; y <= h + step; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+    } else if (style === "dots") {
+      const step = Math.round(56 * s);
+      const driftX = (t * 16 * speed * s) % step;
+      const driftY = (t * 10 * speed * s) % step;
+      ctx.fillStyle = colors[0]!;
+      ctx.globalAlpha = opacity * 0.28;
+      const r = Math.max(1.2, 2.0 * s);
+      for (let y = -step + driftY; y <= h + step; y += step) {
+        for (let x = -step + driftX; x <= w + step; x += step) {
+          const wave = 0.65 + 0.35 * Math.sin(t * 2.2 * speed + (x + y) * 0.008);
+          ctx.beginPath();
+          ctx.arc(x, y, r * wave, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (style === "rings") {
+      ctx.strokeStyle = colors[0]!;
+      ctx.lineWidth = Math.max(1, 1.4 * s);
+      for (let i = 0; i < 5; i++) {
+        const phase = ((t * 0.22 * speed + i / 5) % 1);
+        ctx.globalAlpha = opacity * (1 - phase) * 0.26;
+        ctx.beginPath();
+        ctx.arc(w / 2, h / 2, phase * Math.hypot(w, h) * 0.52, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Subtle deterministic tactile studio micro-grain (never flickers erratically, gives organic film texture)
+    if (grain > 0.005) {
+      const frameIdx = Math.floor(t * 24);
+      const speckCount = Math.round(90 * (grain / 0.05));
+      ctx.fillStyle = "rgba(255, 255, 255, 0.35)";
+      ctx.globalAlpha = grain;
+      const dot = Math.max(1, 1.6 * s);
+      for (let i = 0; i < speckCount; i++) {
+        const gx = deterministicHash(frameIdx * 97 + i * 13) * w;
+        const gy = deterministicHash(frameIdx * 131 + i * 29 + 7) * h;
+        ctx.fillRect(gx, gy, dot, dot);
+      }
+    }
+    ctx.restore();
+  };
+
+  const maskRect: MotionPhysicsPrimitives["maskRect"] = (x, y, cw, ch, drawFn, opts) => {
+    ctx.save();
+    if (opts?.radius && opts.radius > 0) {
+      drawRoundedRectPath(ctx, x, y, cw, ch, opts.radius);
+    } else {
+      ctx.beginPath();
+      ctx.rect(x, y, cw, ch);
+    }
+    ctx.clip();
+    try {
+      drawFn();
+    } finally {
+      ctx.restore();
+    }
+  };
+
+  const maskCircle: MotionPhysicsPrimitives["maskCircle"] = (cx, cy, radius, drawFn) => {
+    if (radius <= 0.1) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.clip();
+    try {
+      drawFn();
+    } finally {
+      ctx.restore();
+    }
+  };
+
   return {
     spring: solveSpring,
     bouncePhysics: solveBouncePhysics,
@@ -1390,6 +1692,12 @@ export function createMotionPhysicsPrimitives(deps: {
     motionTrail,
     kineticType,
     camera,
+    track: solveKeyframeTrack,
+    pulse: solvePulse,
+    burst,
+    ambientField,
+    maskRect,
+    maskCircle,
     cubicBezier: solveCubicBezier,
     hash: deterministicHash,
     morphShape,

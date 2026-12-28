@@ -603,6 +603,8 @@ export interface RenderedFrameSample {
   timestamp_sec: number;
   label: string;
   data_url: string;
+  /** Mean 0..255 pixel delta measured +0.55s later on pure-motion custom_canvas moments (detects frozen static holds). */
+  motion_delta?: number;
 }
 
 export interface CraftSubscores {

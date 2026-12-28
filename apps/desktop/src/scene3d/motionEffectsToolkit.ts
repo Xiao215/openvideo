@@ -1,5 +1,5 @@
 const CJK_SANS =
-  '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+  '"Google Sans Flex Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
 const MONO_FONT =
   '"JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, monospace';
 

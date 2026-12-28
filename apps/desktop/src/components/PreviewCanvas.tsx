@@ -2255,6 +2255,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           }
         };
 
+        const probeA = document.createElement("canvas");
+        probeA.width = 48;
+        probeA.height = 27;
+        const pCtxA = probeA.getContext("2d", { willReadFrequently: true });
+        const probeB = document.createElement("canvas");
+        probeB.width = 48;
+        probeB.height = 27;
+        const pCtxB = probeB.getContext("2d", { willReadFrequently: true });
+        const totalCapDur = Math.max(0.5, timelineDuration(targetTimeline));
+
         const samples: RenderedFrameSample[] = [];
         for (let idx = 0; idx < moments.length; idx++) {
           const m = moments[idx]!;
@@ -2267,7 +2277,39 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           ];
           await Promise.all(activeClips.map((c) => ensureVideoReadyAndSeek(c, m.timeSec)));
 
-          renderSceneRef.current?.(off, targetTimeline, m.timeSec, true);
+          // On pure-motion custom_canvas moments (no video clips underneath), measure pixel liveness +0.55s later
+          // so the Visual Critic deterministically catches frozen static holds!
+          let motionDelta: number | undefined;
+          const activeCustom = targetTimeline.overlays.find(
+            (o) =>
+              o.kind === "custom_canvas" &&
+              m.timeSec >= o.timeline_start &&
+              m.timeSec + 0.55 <= o.timeline_start + o.duration - 0.08
+          );
+          if (
+            activeClips.length === 0 &&
+            activeCustom &&
+            m.timeSec + 0.55 < totalCapDur &&
+            pCtxA &&
+            pCtxB
+          ) {
+            renderSceneRef.current?.(off, targetTimeline, m.timeSec + 0.55, true);
+            pCtxB.drawImage(off, 0, 0, 48, 27);
+            const dB = pCtxB.getImageData(0, 0, 48, 27).data;
+            renderSceneRef.current?.(off, targetTimeline, m.timeSec, true);
+            pCtxA.drawImage(off, 0, 0, 48, 27);
+            const dA = pCtxA.getImageData(0, 0, 48, 27).data;
+            let sum = 0;
+            const pxCount = 48 * 27;
+            for (let k = 0; k < dA.length; k += 4) {
+              const lA = (dA[k]! + dA[k + 1]! + dA[k + 2]!) / 3;
+              const lB = (dB[k]! + dB[k + 1]! + dB[k + 2]!) / 3;
+              sum += Math.abs(lA - lB);
+            }
+            motionDelta = Math.round((sum / pxCount) * 100) / 100;
+          } else {
+            renderSceneRef.current?.(off, targetTimeline, m.timeSec, true);
+          }
 
           // Stamp subtle crisp timestamp & moment badge so the VLM critic sees exact temporal context
           const octx = off.getContext("2d");
@@ -2302,6 +2344,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
             timestamp_sec: m.timeSec,
             label: m.label,
             data_url: off.toDataURL("image/jpeg", 0.88),
+            motion_delta: motionDelta,
           });
         }
 

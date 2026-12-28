@@ -83,18 +83,32 @@ export function pickInspectionTimestamps(
     );
     const stingerOvs = customOverlays.filter((o) => isStinger(o));
 
+    const isPureMotion = v1Clips.length === 0;
     const targetSlots =
       total >= 75 && (heroCards.length >= 7 || v1Clips.length >= 9)
         ? 9
-        : total >= 35 && (heroCards.length >= 5 || v1Clips.length >= 6)
+        : (total >= 35 && (heroCards.length >= 5 || v1Clips.length >= 6)) ||
+          (isPureMotion && heroCards.length >= 3)
         ? 6
         : 4;
 
     // Spread inspection slots evenly across ALL hero scenes across the full video!
+    // On pure-motion timelines with <= 3 hero scenes, sample paired (mid + late) moments so the Critic sees motion evolution!
     const prioritized: Array<{ ov: Timeline["overlays"][number]; frac: number }> = [];
-    if (heroCards.length <= targetSlots) {
+    if (isPureMotion && heroCards.length >= 2 && heroCards.length * 2 <= targetSlots) {
       for (const ov of heroCards) {
-        prioritized.push({ ov, frac: 0.58 });
+        prioritized.push({ ov, frac: 0.3 });
+        prioritized.push({ ov, frac: 0.72 });
+      }
+    } else if (heroCards.length <= targetSlots) {
+      for (const ov of heroCards) {
+        prioritized.push({ ov, frac: 0.54 });
+      }
+      if (isPureMotion && heroCards.length < targetSlots) {
+        for (const ov of heroCards) {
+          if (prioritized.length >= targetSlots) break;
+          if (ov.duration >= 2.8) prioritized.push({ ov, frac: 0.78 });
+        }
       }
     } else {
       const pickedIndices = new Set<number>();
@@ -102,7 +116,7 @@ export function pickInspectionTimestamps(
         pickedIndices.add(Math.round((i * (heroCards.length - 1)) / Math.max(1, targetSlots - 1)));
       }
       for (const idx of Array.from(pickedIndices).sort((a, b) => a - b)) {
-        prioritized.push({ ov: heroCards[idx]!, frac: 0.58 });
+        prioritized.push({ ov: heroCards[idx]!, frac: 0.54 });
       }
     }
     if (prioritized.length < targetSlots && stingerOvs.length > 0) {
@@ -708,6 +722,35 @@ export function auditCustomCanvasCode(timeline: Timeline): VisualCritiqueIssue[]
     }
   }
 
+  // 5c. Pure-motion slide-deck stagnation check (genre-neutral): flag timelines where 3+ hero custom_canvas
+  // scenes are long monotonous holds (>=3.8s each) with zero camera rig, keyframe track, trail, or living backdrop
+  if (timeline.video_clips.filter((c) => c.track === 1 && !c.is_adjustment_layer).length === 0) {
+    const heroCustom = timeline.overlays.filter(
+      (o) =>
+        o.kind === "custom_canvas" &&
+        Boolean(o.render_code) &&
+        !o.template_id &&
+        !isSubtitleOverlay(o) &&
+        o.duration >= 2.0
+    );
+    const longStaticSlides = heroCustom.filter((o) => {
+      const code = o.render_code ?? "";
+      const hasAlivePrimitive =
+        /fx\.(camera|track|motionTrail|ambientField|bouncePhysics|drawParticleText|burst)\s*\(/.test(code);
+      return o.duration >= 3.8 && !hasAlivePrimitive;
+    });
+    if (heroCustom.length >= 3 && longStaticSlides.length >= Math.ceil(heroCustom.length * 0.75)) {
+      const first = longStaticSlides[0]!;
+      issues.push({
+        severity: "high",
+        timestamp_sec: Math.round((first.timeline_start + first.duration * 0.6) * 100) / 100,
+        axis: "motion_flow",
+        observation: `${longStaticSlides.length} of ${heroCustom.length} motion scenes are long (>=3.8s) static slides without camera motion, keyframe choreography, or living depth — risking a PowerPoint slide-deck feel.`,
+        fix_directive: `Add continuous life across scenes: wrap scenes in fx.camera({ drift: 0.5, t }, ...), use fx.track(t, [...]) for multi-stage enter->react->exit choreography, fx.ambientField(t, ...) for living depth, and vary beat durations (1.6s–3.2s) with match-cut transitions.`,
+      });
+    }
+  }
+
   // 6. Scene-vs-Caption Boundary & Tail Sync Check: flag graphic scene switches that jump mid-sentence
   // OR end far earlier than the real voiceover/subtitle track (classic sign of unwarped planned timing!).
   const subOverlays = timeline.overlays.filter(isSubtitleOverlay);
@@ -1068,10 +1111,24 @@ export async function critiqueRenderedFrames(
     )
     .join("\n");
 
+  const frameMotionIssues: VisualCritiqueIssue[] = [];
+  for (const fr of frames) {
+    if (typeof fr.motion_delta === "number" && fr.motion_delta < 1.6) {
+      frameMotionIssues.push({
+        severity: "high",
+        timestamp_sec: fr.timestamp_sec,
+        axis: "motion_flow",
+        observation: `Scene "${fr.label}" at ${fr.timestamp_sec.toFixed(1)}s freezes almost completely still over +0.55s (pixel motion delta ${fr.motion_delta.toFixed(2)}/255 — feels like a static slide).`,
+        fix_directive: `Keep "${fr.label}" continuously alive during its hold via fx.camera({ drift: 0.6, zoom, t }), secondary animation / fx.track(t, [...]) mid-scene reaction, fx.ambientField(t, ...), or tighter beat pacing before the next cut.`,
+      });
+    }
+  }
+
   const staticIssues = [
     ...auditCustomCanvasCode(timeline),
     ...auditAudioMix(timeline, project.assets),
     ...auditEditorialPacingAndOverlays(timeline, project.assets),
+    ...frameMotionIssues,
   ];
   const staticAlertBlock =
     staticIssues.length > 0
@@ -1118,7 +1175,7 @@ STRICT FAILURE-MODE CHECKLIST (penalize heavily if ANY appear):
 2. Overdraw / Additive Blowout: overlapping glowing trails, particles, or beacons clipping into harsh unreadable blobs -> mark severity "critical" on graphics_craft (<65).
 3. Texture / Map Pixelation, Clumsy Graphics, or Unnecessary Opaque Backdrops: blurry low-res maps, crude unbalanced shapes, OR opaque backdrops completely covering real V1 user footage when a translucent backdropDim veil would keep the B-roll alive -> mark severity "high" on graphics_craft (<74). (Do NOT penalize bespoke custom Canvas2D art or bold palettes when they are well-crafted and fit the user's brief!)
 4. Subject Collision or Weak Visual Hierarchy: text colliding with focal subjects, messy clashing outlines/strokes that hurt readability, cramped layouts, or unclear focal point -> mark severity "high" on typography/composition (<70).
-5. Static / Lifeless Progression or Broken Editorial Pacing: minimal visual evolution across panels, monotonous identical clip durations, repeated same-scene jump cuts, gimmicky transition spam, or text disappearing too fast to read -> mark severity "high" on motion_flow/pacing_flow (<72).
+5. Static / Lifeless Progression, "PPT Slide-Deck Syndrome", or Broken Editorial Pacing: minimal visual evolution across panels, centered text fading in over a flat solid background and freezing still (low motion delta / dead holds), monotonous identical clip/slide durations, disconnected slides lacking kinetic continuity, gimmicky transition spam, or text disappearing too fast to read -> mark severity "high" on motion_flow (<68) & graphics_craft (<70), verdict "refine".
 6. Visual / Narration Desync (CRITICAL): Compare visible subtitles & the VISUAL ↔ CAPTION ALIGNMENT MAP against both graphics AND V1 footage! If narration talks about one subject/chapter while the visual already jumped ahead or shows an unrelated clip -> IMMEDIATELY mark severity "critical" on prompt_fidelity (<55) & pacing_flow (<55), verdict "refine", and specify the exact clip/overlay timing or swap needed!
 7. Undersized Micro-Typography & Hollow Oversized Cards (HIGH): Inspect EVERY badge, step number, axis label, and diagram card! Tiny speck-sized numbers or huge mostly-empty boxes (>65% dead space) -> mark severity "high" on typography (<70) & composition (<72), verdict "refine".
 8. Poor Page Harmony, Watermarks, or Low Legibility (HIGH): Penalize low-contrast text over busy footage without a scrim, truncated words, mismatched language placeholders (e.g. English defaults on non-English slides), uncoordinated palettes, or stock watermarks visible in any panel -> mark severity "high" on composition/typography (<72), verdict "refine".
