@@ -2370,7 +2370,7 @@ fn is_blocked_outbound_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
+fn validate_safe_outbound_url_with_ip_rust(raw: &str) -> Result<(tauri::Url, IpAddr), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Invalid outbound URL".to_string());
@@ -2385,19 +2385,18 @@ fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
     let raw_host = parsed
         .host_str()
         .ok_or_else(|| "Invalid outbound URL host".to_string())?;
-    let host_no_brackets = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('%')
-        .next()
-        .unwrap_or("")
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if host_unbracketed.is_empty() || host_unbracketed.contains('%') {
+        return Err("Invalid outbound URL host".to_string());
+    }
+    let host_normalized = host_unbracketed
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host_no_brackets.is_empty() {
+    if host_normalized.is_empty() {
         return Err("Invalid outbound URL host".to_string());
     }
     if matches!(
-        host_no_brackets.as_str(),
+        host_normalized.as_str(),
         "localhost"
             | "metadata"
             | "metadata.google.internal"
@@ -2405,85 +2404,229 @@ fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
             | "instance-data"
             | "169.254.169.254"
             | "fd00:ec2::254"
-    ) || host_no_brackets.ends_with(".localhost")
+    ) || host_normalized.ends_with(".localhost")
     {
-        return Err(format!("Blocked outbound host ({host_no_brackets})"));
+        return Err(format!("Blocked outbound host ({host_normalized})"));
     }
 
-    if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
+    if let Ok(ip) = host_normalized.parse::<IpAddr>() {
         if is_blocked_outbound_ip(ip) {
             return Err(format!("Blocked non-public outbound IP ({ip})"));
         }
-        return Ok(parsed);
+        return Ok((parsed, ip));
     }
 
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::SocketAddr> = (host_no_brackets.as_str(), port)
+    // Resolve using `host_unbracketed` (preserving any trailing dot) once and validate every record.
+    let addrs: Vec<SocketAddr> = (host_unbracketed, port)
         .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host_no_brackets}: {e}"))?
+        .map_err(|e| format!("DNS resolution failed for {host_normalized}: {e}"))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for {host_no_brackets}"));
+        return Err(format!("DNS resolution returned no addresses for {host_normalized}"));
     }
-    for addr in addrs {
+    for addr in &addrs {
         if is_blocked_outbound_ip(addr.ip()) {
             return Err(format!(
-                "Blocked non-public outbound target ({host_no_brackets} -> {})",
+                "Blocked non-public outbound target ({host_normalized} -> {})",
                 addr.ip()
             ));
         }
     }
-    Ok(parsed)
+    Ok((parsed, addrs[0].ip()))
+}
+
+#[cfg(test)]
+fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
+    validate_safe_outbound_url_with_ip_rust(raw).map(|(url, _)| url)
 }
 
 const MAX_YT_DLP_REDIRECTS: usize = 5;
 const MAX_HTTP_PROBE_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTPS_CURL_OUTPUT_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpProbeHead {
     status: u16,
     location: Option<String>,
 }
 
-fn parse_http_response_head(raw: &[u8]) -> Option<HttpProbeHead> {
-    let text = String::from_utf8_lossy(raw);
-    let mut best: Option<HttpProbeHead> = None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpHeadParseError {
+    Malformed(String),
+    UnsafeRedirect(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpHeadParseState {
+    /// Complete non-1xx header block terminated by a blank line.
+    Complete(HttpProbeHead),
+    /// Non-1xx header block started, but terminating blank line has not arrived yet.
+    Incomplete(HttpProbeHead),
+    /// Only 1xx informational block(s) or no complete status line received yet.
+    NeedMoreData,
+    /// Invalid HTTP status line or non-HTTP response.
+    Malformed(String),
+    /// Security violation in a 3xx redirect header (control chars, obs-fold, duplicate Location).
+    UnsafeRedirect(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeError {
+    /// Transient transport/server error (allows HEAD -> GET fallback and graceful loop exit).
+    Transient(String),
+    /// Fatal security, SSRF, pinning, or malformed-redirect error (MUST fail closed).
+    Fatal(String),
+}
+
+fn parse_http_response_head_state(raw: &[u8]) -> HttpHeadParseState {
+    let mut pos: usize = 0;
     let mut current_status: Option<u16> = None;
     let mut current_location: Option<String> = None;
+    let mut last_header_was_location = false;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
+    while pos < raw.len() {
+        let remaining = &raw[pos..];
+        let (line_bytes, had_newline) = match remaining.iter().position(|&b| b == b'\n') {
+            Some(idx) => {
+                pos += idx + 1;
+                (&remaining[..idx], true)
+            }
+            None => {
+                pos = raw.len();
+                (remaining, false)
+            }
+        };
+
+        // Strip at most ONE trailing '\r' before '\n' so bare/extra '\r' stays detectable as a control char.
+        let line_bytes = if had_newline {
+            line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes)
+        } else {
+            line_bytes
+        };
+
+        if line_bytes.is_empty() {
+            if !had_newline {
+                break;
+            }
             if let Some(status) = current_status.take() {
                 let loc = current_location.take();
+                last_header_was_location = false;
                 if !(100..200).contains(&status) {
-                    best = Some(HttpProbeHead {
+                    // Return IMMEDIATELY on the blank line terminating the first non-1xx header block;
+                    // NEVER scan HTTP response body bytes for smuggled status lines.
+                    return HttpHeadParseState::Complete(HttpProbeHead {
                         status,
                         location: loc,
                     });
                 }
+                // Completed a 1xx informational block (e.g. 100 Continue, 103 Early Hints); keep parsing.
+                continue;
             }
             continue;
         }
+
         if current_status.is_none() {
+            if !had_newline {
+                return HttpHeadParseState::NeedMoreData;
+            }
+            let line = String::from_utf8_lossy(line_bytes);
             let mut parts = line.split_whitespace();
             let proto = parts.next().unwrap_or("");
             let code_str = parts.next().unwrap_or("");
             if proto.starts_with("HTTP/") {
                 if let Ok(code) = code_str.parse::<u16>() {
-                    current_status = Some(code);
-                    current_location = None;
+                    if (100..600).contains(&code) {
+                        current_status = Some(code);
+                        current_location = None;
+                        last_header_was_location = false;
+                        continue;
+                    }
                 }
             }
-            continue;
+            return HttpHeadParseState::Malformed("Invalid HTTP status line".to_string());
         }
-        if current_location.is_none() {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("location") {
-                    let val = v.trim();
+
+        let status = current_status.unwrap();
+        let is_redirect = (300..400).contains(&status);
+
+        if !had_newline {
+            if let Some(colon_idx) = line_bytes.iter().position(|&b| b == b':') {
+                let name_bytes = &line_bytes[..colon_idx];
+                let name = String::from_utf8_lossy(name_bytes);
+                if name.trim().eq_ignore_ascii_case("location") {
+                    let val_bytes = &line_bytes[colon_idx + 1..];
+                    if is_redirect
+                        && (name_bytes.iter().any(|&b| b.is_ascii_control())
+                            || std::str::from_utf8(val_bytes).is_err())
+                    {
+                        return HttpHeadParseState::UnsafeRedirect(
+                            "Malformed redirect Location header".to_string(),
+                        );
+                    }
+                    let raw_val = String::from_utf8_lossy(val_bytes);
+                    // Trim only ASCII spaces so leading/trailing '\t' or other control chars are caught.
+                    let val = raw_val.trim_matches(' ');
+                    if is_redirect && val.chars().any(|c| c.is_control()) {
+                        return HttpHeadParseState::UnsafeRedirect(
+                            "Malformed redirect Location header contains control characters"
+                                .to_string(),
+                        );
+                    }
                     if !val.is_empty() && !val.chars().any(|c| c.is_control()) {
+                        if is_redirect && current_location.is_some() {
+                            return HttpHeadParseState::UnsafeRedirect(
+                                "Duplicate Location headers in redirect response".to_string(),
+                            );
+                        }
                         current_location = Some(val.to_string());
                     }
+                }
+            }
+            break;
+        }
+
+        // Reject obs-fold continuation on a redirect Location header.
+        if last_header_was_location
+            && is_redirect
+            && matches!(line_bytes.first(), Some(b' ' | b'\t'))
+        {
+            return HttpHeadParseState::UnsafeRedirect(
+                "Malformed folded redirect Location header".to_string(),
+            );
+        }
+
+        last_header_was_location = false;
+        if let Some(colon_idx) = line_bytes.iter().position(|&b| b == b':') {
+            let name_bytes = &line_bytes[..colon_idx];
+            let name = String::from_utf8_lossy(name_bytes);
+            if name.trim().eq_ignore_ascii_case("location") {
+                last_header_was_location = true;
+                let val_bytes = &line_bytes[colon_idx + 1..];
+                if is_redirect
+                    && (name_bytes.iter().any(|&b| b.is_ascii_control())
+                        || std::str::from_utf8(val_bytes).is_err())
+                {
+                    return HttpHeadParseState::UnsafeRedirect(
+                        "Malformed redirect Location header".to_string(),
+                    );
+                }
+                let raw_val = String::from_utf8_lossy(val_bytes);
+                // Trim only ASCII spaces so leading/trailing '\t' or other control chars are caught.
+                let val = raw_val.trim_matches(' ');
+                if is_redirect && val.chars().any(|c| c.is_control()) {
+                    return HttpHeadParseState::UnsafeRedirect(
+                        "Malformed redirect Location header contains control characters"
+                            .to_string(),
+                    );
+                }
+                if !val.is_empty() && !val.chars().any(|c| c.is_control()) {
+                    if is_redirect && current_location.is_some() {
+                        return HttpHeadParseState::UnsafeRedirect(
+                            "Duplicate Location headers in redirect response".to_string(),
+                        );
+                    }
+                    current_location = Some(val.to_string());
                 }
             }
         }
@@ -2491,39 +2634,49 @@ fn parse_http_response_head(raw: &[u8]) -> Option<HttpProbeHead> {
 
     if let Some(status) = current_status {
         if !(100..200).contains(&status) {
-            best = Some(HttpProbeHead {
+            return HttpHeadParseState::Incomplete(HttpProbeHead {
                 status,
                 location: current_location,
             });
         }
     }
-    best
+    HttpHeadParseState::NeedMoreData
 }
 
-fn probe_http_tcp(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+fn parse_http_response_head(raw: &[u8]) -> Result<HttpProbeHead, HttpHeadParseError> {
+    match parse_http_response_head_state(raw) {
+        HttpHeadParseState::Complete(head) => Ok(head),
+        HttpHeadParseState::Incomplete(head) => {
+            if (300..400).contains(&head.status) && head.location.is_none() {
+                Err(HttpHeadParseError::UnsafeRedirect(
+                    "Truncated redirect response headers".to_string(),
+                ))
+            } else {
+                Ok(head)
+            }
+        }
+        HttpHeadParseState::UnsafeRedirect(msg) => Err(HttpHeadParseError::UnsafeRedirect(msg)),
+        HttpHeadParseState::NeedMoreData => Err(HttpHeadParseError::Malformed(
+            "Incomplete HTTP response headers".to_string(),
+        )),
+        HttpHeadParseState::Malformed(msg) => Err(HttpHeadParseError::Malformed(msg)),
+    }
+}
+
+fn probe_http_tcp(
+    parsed: &tauri::Url,
+    pinned_ip: IpAddr,
+    method: &str,
+    timeout: Duration,
+) -> Result<HttpProbeHead, ProbeError> {
     let raw_host = parsed
         .host_str()
-        .ok_or_else(|| "Missing host".to_string())?;
-    let host_no_brackets = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('%')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.');
+        .ok_or_else(|| ProbeError::Fatal("Missing host".to_string()))?;
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addr = if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
-        SocketAddr::new(ip, port)
-    } else {
-        (host_no_brackets, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS lookup failed: {e}"))?
-            .next()
-            .ok_or_else(|| "No socket address resolved".to_string())?
-    };
+    let addr = SocketAddr::new(pinned_ip, port);
 
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("TCP connect failed: {e}"))?;
+        .map_err(|e| ProbeError::Transient(format!("TCP connect failed: {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -2551,25 +2704,32 @@ fn probe_http_tcp(parsed: &tauri::Url, method: &str, timeout: Duration) -> Resul
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|e| format!("HTTP write failed: {e}"))?;
+        .map_err(|e| ProbeError::Transient(format!("HTTP write failed: {e}")))?;
 
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let deadline = Instant::now() + timeout;
     while buf.len() < MAX_HTTP_PROBE_HEADER_BYTES {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 let take = n.min(MAX_HTTP_PROBE_HEADER_BYTES - buf.len());
                 buf.extend_from_slice(&chunk[..take]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
-                {
-                    break;
+                // Only break out once a complete non-1xx header block is terminated (ignoring 100/103/etc.),
+                // or an immediate parse/security error is detected.
+                match parse_http_response_head_state(&buf) {
+                    HttpHeadParseState::Complete(_)
+                    | HttpHeadParseState::UnsafeRedirect(_)
+                    | HttpHeadParseState::Malformed(_) => break,
+                    HttpHeadParseState::Incomplete(_) | HttpHeadParseState::NeedMoreData => {}
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -2578,29 +2738,55 @@ fn probe_http_tcp(parsed: &tauri::Url, method: &str, timeout: Duration) -> Resul
             {
                 break;
             }
-            Err(err) => return Err(format!("HTTP read failed: {err}")),
+            Err(err) => return Err(ProbeError::Transient(format!("HTTP read failed: {err}"))),
         }
     }
 
-    parse_http_response_head(&buf).ok_or_else(|| "Malformed HTTP response".to_string())
+    if buf.len() >= MAX_HTTP_PROBE_HEADER_BYTES
+        && matches!(
+            parse_http_response_head_state(&buf),
+            HttpHeadParseState::Incomplete(_) | HttpHeadParseState::NeedMoreData
+        )
+    {
+        return Err(ProbeError::Fatal(
+            "HTTP response headers exceeded maximum size without terminating".to_string(),
+        ));
+    }
+
+    parse_http_response_head(&buf).map_err(|err| match err {
+        HttpHeadParseError::UnsafeRedirect(msg) => ProbeError::Fatal(msg),
+        HttpHeadParseError::Malformed(msg) => ProbeError::Transient(msg),
+    })
 }
 
-fn probe_https_curl(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+fn build_probe_https_curl_args(
+    parsed: &tauri::Url,
+    pinned_ip: IpAddr,
+    method: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
     let raw_host = parsed
         .host_str()
         .ok_or_else(|| "Missing host".to_string())?;
-    let host_no_brackets = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split('%')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.');
+    // Keep the exact URL host string (without brackets, preserving any trailing dot)
+    // so curl's `--resolve` entry always matches the request URL host verbatim.
+    let resolve_host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if resolve_host.is_empty()
+        || resolve_host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid host for HTTPS probe".to_string());
+    }
     let port = parsed.port_or_known_default().unwrap_or(443);
 
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let timeout_secs = timeout.as_secs().max(1).to_string();
     let mut args: Vec<String> = vec![
+        // MUST be the first argument so user ~/.curlrc cannot alter probe flags.
+        "--disable".to_string(),
+        // Disable URL globbing ({...}, [...]) to prevent exit-3 fail-open and request amplification.
+        "--globoff".to_string(),
         "--silent".to_string(),
         "--show-error".to_string(),
         "--max-redirs".to_string(),
@@ -2619,19 +2805,18 @@ fn probe_https_curl(parsed: &tauri::Url, method: &str, timeout: Duration) -> Res
         "-".to_string(),
     ];
 
-    if host_no_brackets.parse::<IpAddr>().is_err() {
-        if let Ok(mut addrs) = (host_no_brackets, port).to_socket_addrs() {
-            if let Some(first) = addrs.next() {
-                if !is_blocked_outbound_ip(first.ip()) {
-                    let ip_str = match first.ip() {
-                        IpAddr::V4(v4) => v4.to_string(),
-                        IpAddr::V6(v6) => format!("[{v6}]"),
-                    };
-                    args.push("--resolve".to_string());
-                    args.push(format!("{host_no_brackets}:{port}:{ip_str}"));
-                }
-            }
+    if resolve_host.parse::<IpAddr>().is_err() {
+        if resolve_host.contains(':') || resolve_host.contains(',') {
+            return Err(format!(
+                "Invalid host for HTTPS --resolve pinning ({resolve_host})"
+            ));
         }
+        let ip_str = match pinned_ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        args.push("--resolve".to_string());
+        args.push(format!("{resolve_host}:{port}:{ip_str}"));
     }
 
     if method == "HEAD" {
@@ -2644,34 +2829,68 @@ fn probe_https_curl(parsed: &tauri::Url, method: &str, timeout: Duration) -> Res
     }
     args.push("--".to_string());
     args.push(parsed.as_str().to_string());
+    Ok(args)
+}
+
+fn probe_https_curl(
+    parsed: &tauri::Url,
+    pinned_ip: IpAddr,
+    method: &str,
+    timeout: Duration,
+) -> Result<HttpProbeHead, ProbeError> {
+    let args = build_probe_https_curl_args(parsed, pinned_ip, method, timeout)
+        .map_err(ProbeError::Fatal)?;
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = run_command_with_timeout(
         "curl",
         &arg_refs,
         timeout + Duration::from_secs(2),
-        64 * 1024,
+        MAX_HTTPS_CURL_OUTPUT_BYTES,
     )
     .map_err(|e| match e {
-        TimedCmdError::Timeout(secs) => format!("HTTPS probe timed out after {secs}s"),
-        TimedCmdError::NotFound => "curl not found for HTTPS probe".to_string(),
-        TimedCmdError::Io(msg) => format!("HTTPS probe failed: {msg}"),
+        TimedCmdError::Timeout(secs) => {
+            ProbeError::Transient(format!("HTTPS probe timed out after {secs}s"))
+        }
+        TimedCmdError::NotFound => {
+            ProbeError::Transient("curl not found for HTTPS probe".to_string())
+        }
+        TimedCmdError::Io(msg) => ProbeError::Transient(format!("HTTPS probe failed: {msg}")),
     })?;
 
-    if let Some(head) = parse_http_response_head(&output.stdout) {
-        return Ok(head);
+    if output.stdout.len() >= MAX_HTTPS_CURL_OUTPUT_BYTES
+        && matches!(
+            parse_http_response_head_state(&output.stdout),
+            HttpHeadParseState::Incomplete(_) | HttpHeadParseState::NeedMoreData
+        )
+    {
+        return Err(ProbeError::Fatal(
+            "HTTPS response headers exceeded maximum size without terminating".to_string(),
+        ));
     }
-    Err(format!(
-        "HTTPS probe returned no HTTP headers (status {:?})",
-        output.status.code()
-    ))
+
+    match parse_http_response_head(&output.stdout) {
+        Ok(head) => Ok(head),
+        Err(HttpHeadParseError::UnsafeRedirect(msg)) => Err(ProbeError::Fatal(msg)),
+        Err(HttpHeadParseError::Malformed(_)) => Err(ProbeError::Transient(format!(
+            "HTTPS probe returned no HTTP headers (status {:?})",
+            output.status.code()
+        ))),
+    }
 }
 
-fn probe_single_hop(parsed: &tauri::Url, method: &str, timeout: Duration) -> Result<HttpProbeHead, String> {
+fn probe_single_hop(
+    parsed: &tauri::Url,
+    pinned_ip: IpAddr,
+    method: &str,
+    timeout: Duration,
+) -> Result<HttpProbeHead, ProbeError> {
     match parsed.scheme() {
-        "http" => probe_http_tcp(parsed, method, timeout),
-        "https" => probe_https_curl(parsed, method, timeout),
-        other => Err(format!("Unsupported scheme for probe: {other}")),
+        "http" => probe_http_tcp(parsed, pinned_ip, method, timeout),
+        "https" => probe_https_curl(parsed, pinned_ip, method, timeout),
+        other => Err(ProbeError::Fatal(format!(
+            "Unsupported scheme for probe: {other}"
+        ))),
     }
 }
 
@@ -2680,22 +2899,22 @@ fn pre_resolve_yt_dlp_url_with_validator<F>(
     mut validate_hop: F,
 ) -> Result<String, String>
 where
-    F: FnMut(&str, usize) -> Result<tauri::Url, String>,
+    F: FnMut(&str, usize) -> Result<(tauri::Url, IpAddr), String>,
 {
-    let initial = validate_hop(raw_url, 0)?;
-    let mut current = initial;
+    let (mut current, mut current_ip) = validate_hop(raw_url, 0)?;
     let mut hops: usize = 0;
     let mut use_get_range = false;
 
     loop {
         let method = if use_get_range { "GET" } else { "HEAD" };
-        let head = match probe_single_hop(&current, method, Duration::from_secs(8)) {
+        let head = match probe_single_hop(&current, current_ip, method, Duration::from_secs(8)) {
             Ok(h) => h,
-            Err(_) if !use_get_range => {
+            Err(ProbeError::Fatal(msg)) => return Err(msg),
+            Err(ProbeError::Transient(_)) if !use_get_range => {
                 use_get_range = true;
                 continue;
             }
-            Err(_) => break,
+            Err(ProbeError::Transient(_)) => break,
         };
 
         if !use_get_range && matches!(head.status, 405 | 501) {
@@ -2721,19 +2940,23 @@ where
             let next_url = current
                 .join(loc)
                 .map_err(|_| format!("Invalid redirect Location URL ({loc})"))?;
-            current = validate_hop(next_url.as_str(), hops)?;
+            let (validated_next, next_ip) = validate_hop(next_url.as_str(), hops)?;
+            current = validated_next;
+            current_ip = next_ip;
+            use_get_range = false;
             continue;
         }
 
         break;
     }
 
-    let final_checked = validate_hop(current.as_str(), hops)?;
-    Ok(final_checked.to_string())
+    Ok(current.to_string())
 }
 
 fn pre_resolve_yt_dlp_url_rust(raw_url: &str) -> Result<String, String> {
-    pre_resolve_yt_dlp_url_with_validator(raw_url, |u, _hop| validate_safe_outbound_url_rust(u))
+    pre_resolve_yt_dlp_url_with_validator(raw_url, |u, _hop| {
+        validate_safe_outbound_url_with_ip_rust(u)
+    })
 }
 
 fn fetch_audio_from_url_with_timeout(
@@ -5306,11 +5529,12 @@ mod tests {
             }
         });
 
-        let allow_only_hop0 = |u: &str, hop: usize| -> Result<tauri::Url, String> {
+        let allow_only_hop0 = |u: &str, hop: usize| -> Result<(tauri::Url, IpAddr), String> {
             if hop == 0 {
-                tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())
+                let parsed = tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())?;
+                Ok((parsed, IpAddr::V4(Ipv4Addr::LOCALHOST)))
             } else {
-                validate_safe_outbound_url_rust(u)
+                validate_safe_outbound_url_with_ip_rust(u)
             }
         };
 
@@ -5369,12 +5593,12 @@ mod tests {
             }
         });
 
-        let allow_test_port = |u: &str, _hop: usize| -> Result<tauri::Url, String> {
+        let allow_test_port = |u: &str, _hop: usize| -> Result<(tauri::Url, IpAddr), String> {
             let parsed = tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())?;
             if parsed.host_str() == Some("127.0.0.1") && parsed.port() == Some(hop_port) {
-                Ok(parsed)
+                Ok((parsed, IpAddr::V4(Ipv4Addr::LOCALHOST)))
             } else {
-                validate_safe_outbound_url_rust(u)
+                validate_safe_outbound_url_with_ip_rust(u)
             }
         };
 
@@ -5395,6 +5619,225 @@ mod tests {
             "Expected hop cap error, got: {cap_err}"
         );
         let _ = hop_thread.join();
+    }
+
+    #[test]
+    fn http_probe_blocks_body_smuggling_1xx_preambles_and_control_char_locations() {
+        use std::net::TcpListener;
+
+        // 1. Unit-level parser checks
+        let smuggled = b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        let head = parse_http_response_head(smuggled).expect("302 head must parse before body");
+        assert_eq!(head.status, 302);
+        assert_eq!(
+            head.location.as_deref(),
+            Some("http://169.254.169.254/latest/meta-data/")
+        );
+
+        let early_hints = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        let eh_head = parse_http_response_head(early_hints).expect("103+302 must parse 302");
+        assert_eq!(eh_head.status, 302);
+        assert_eq!(
+            eh_head.location.as_deref(),
+            Some("http://169.254.169.254/latest/meta-data/")
+        );
+
+        // Control chars in 3xx Location (leading tab, embedded tab, NUL, extra CR) MUST return UnsafeRedirect
+        for bad_resp in [
+            b"HTTP/1.1 302 Found\r\nLocation: \thttp://169.254.169.254/latest/meta-data/\r\n\r\n".as_slice(),
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\tlatest\r\n\r\n".as_slice(),
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\0latest\r\n\r\n".as_slice(),
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\r\n\r\n".as_slice(),
+        ] {
+            let err = parse_http_response_head(bad_resp).unwrap_err();
+            assert!(
+                matches!(err, HttpHeadParseError::UnsafeRedirect(_)),
+                "Expected UnsafeRedirect for control-char Location, got: {err:?}"
+            );
+        }
+
+        // 2. End-to-end TCP probe tests via pre_resolve_yt_dlp_url_with_validator
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_port = listener.local_addr().unwrap().port();
+        let srv_thread = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/smuggle" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 19\r\nConnection: close\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    "/continue-split" => {
+                        // Send 100 Continue in one packet, flush, then send 302 in a second packet
+                        let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        let _ = sock.flush();
+                        std::thread::sleep(Duration::from_millis(25));
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    "/early-hints" => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+                        );
+                        let _ = sock.flush();
+                        std::thread::sleep(Duration::from_millis(25));
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+                        );
+                    }
+                    "/tab-location" => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: \thttp://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    "/embedded-tab-location" => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\tlatest\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let allow_only_hop0 = |u: &str, hop: usize| -> Result<(tauri::Url, IpAddr), String> {
+            if hop == 0 {
+                let parsed = tauri::Url::parse(u).map_err(|_| "Invalid URL".to_string())?;
+                Ok((parsed, IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            } else {
+                validate_safe_outbound_url_with_ip_rust(u)
+            }
+        };
+
+        let smuggle_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{srv_port}/smuggle"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            smuggle_err.contains("Blocked") || smuggle_err.contains("169.254.169.254"),
+            "Body-smuggled 200 OK must not hide 302 SSRF redirect, got: {smuggle_err}"
+        );
+
+        let continue_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{srv_port}/continue-split"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            continue_err.contains("Blocked") || continue_err.contains("169.254.169.254"),
+            "100 Continue split packet must not hide 302 SSRF redirect, got: {continue_err}"
+        );
+
+        let hints_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{srv_port}/early-hints"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            hints_err.contains("Blocked") || hints_err.contains("169.254.169.254"),
+            "103 Early Hints must not hide 302 SSRF redirect, got: {hints_err}"
+        );
+
+        let tab_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{srv_port}/tab-location"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            tab_err.to_lowercase().contains("control")
+                || tab_err.to_lowercase().contains("location"),
+            "Leading tab in 302 Location must fail closed, got: {tab_err}"
+        );
+
+        let embedded_tab_err = pre_resolve_yt_dlp_url_with_validator(
+            &format!("http://127.0.0.1:{srv_port}/embedded-tab-location"),
+            allow_only_hop0,
+        )
+        .unwrap_err();
+        assert!(
+            embedded_tab_err.to_lowercase().contains("control")
+                || embedded_tab_err.to_lowercase().contains("location"),
+            "Embedded tab in 302 Location must fail closed, got: {embedded_tab_err}"
+        );
+
+        let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn probe_https_curl_args_enforce_disable_globoff_and_exact_host_resolve_pinning() {
+        let trailing_dot_url =
+            tauri::Url::parse("https://example.com./watch?v=[1-10]&x={a,b}").unwrap();
+        let pinned_v4: IpAddr = "93.184.216.34".parse().unwrap();
+        let args =
+            build_probe_https_curl_args(&trailing_dot_url, pinned_v4, "HEAD", Duration::from_secs(8))
+                .expect("valid HTTPS URL must build curl args");
+
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("--disable"),
+            "--disable MUST be the first curl argument to ignore ~/.curlrc"
+        );
+        assert!(
+            args.iter().any(|a| a == "--globoff"),
+            "curl args must include --globoff"
+        );
+        let resolve_idx = args
+            .iter()
+            .position(|a| a == "--resolve")
+            .expect("hostname HTTPS probe must pin DNS with --resolve");
+        assert_eq!(
+            args.get(resolve_idx + 1).map(String::as_str),
+            Some("example.com.:443:93.184.216.34"),
+            "--resolve must match the exact URL host string (preserving trailing dot)"
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(trailing_dot_url.as_str())
+        );
+
+        // IPv6 pinned IP with custom port
+        let custom_port_url = tauri::Url::parse("https://media.example.org:8443/clip.mp4").unwrap();
+        let pinned_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let v6_args =
+            build_probe_https_curl_args(&custom_port_url, pinned_v6, "GET", Duration::from_secs(5))
+                .expect("valid IPv6-pinned HTTPS URL must build curl args");
+        assert_eq!(v6_args.first().map(String::as_str), Some("--disable"));
+        assert!(v6_args.iter().any(|a| a == "--globoff"));
+        let v6_resolve_idx = v6_args
+            .iter()
+            .position(|a| a == "--resolve")
+            .expect("hostname HTTPS probe must include --resolve");
+        assert_eq!(
+            v6_args.get(v6_resolve_idx + 1).map(String::as_str),
+            Some("media.example.org:8443:[2606:4700:4700::1111]")
+        );
+
+        // Direct IP literal needs no --resolve but still enforces --disable and --globoff
+        let ip_url = tauri::Url::parse("https://1.1.1.1/audio.mp3").unwrap();
+        let ip_args = build_probe_https_curl_args(
+            &ip_url,
+            "1.1.1.1".parse().unwrap(),
+            "HEAD",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(ip_args.first().map(String::as_str), Some("--disable"));
+        assert!(ip_args.iter().any(|a| a == "--globoff"));
+        assert!(!ip_args.iter().any(|a| a == "--resolve"));
     }
 
     #[test]

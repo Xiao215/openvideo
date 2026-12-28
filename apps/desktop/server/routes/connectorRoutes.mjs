@@ -184,12 +184,25 @@ export async function handleConnectorRoutes(req, res, url, pathname, deps) {
       if (!c || typeof c !== "object") return c;
       const prev = existingById.get(c.id);
       const { hasAuthToken: _ha, hasRefreshToken: _hr, ...clean } = c;
-      const sameMcpUrl =
-        String(clean.mcpUrl || "").trim() === String(prev?.mcpUrl || "").trim();
+      const nextMcpUrl = String(clean.mcpUrl || "").trim();
+      const sameMcpUrl = nextMcpUrl === String(prev?.mcpUrl || "").trim();
+      const nextAuthToken =
+        String(clean.authToken || "").trim() || (sameMcpUrl ? prev?.authToken || "" : "");
+      if (nextMcpUrl) {
+        return {
+          ...clean,
+          mcpUrl: nextMcpUrl,
+          authToken: nextAuthToken,
+          refreshToken: "",
+          expiresAt: 0,
+          accountEmail: "",
+          accountName: "",
+          accountPicture: "",
+        };
+      }
       return {
         ...clean,
-        authToken:
-          String(clean.authToken || "").trim() || (sameMcpUrl ? prev?.authToken || "" : ""),
+        authToken: nextAuthToken,
         refreshToken:
           String(clean.refreshToken || "").trim() || (sameMcpUrl ? prev?.refreshToken || "" : ""),
       };

@@ -1983,6 +1983,128 @@ describe("Security & Reliability Backend Suite", () => {
     expect(seenDirectToken).toBe("");
   });
 
+  it("switching a Google OAuth connector to a custom MCP server clears OAuth metadata so /api/mcp/call resolves saved MCP token", async () => {
+    let savedConfigs: Array<Record<string, unknown>> = [
+      {
+        id: "gdrive",
+        kind: "gdrive",
+        name: "Google Drive",
+        enabled: true,
+        mcpUrl: "",
+        authToken: "ya29.existing-oauth-access-token",
+        refreshToken: "1//existing-oauth-refresh-token",
+        expiresAt: Date.now() + 3600_000,
+        accountEmail: "creator@example.com",
+        accountName: "Creator User",
+        accountPicture: "https://lh3.googleusercontent.com/avatar.png",
+        tools: [],
+        status: "connected",
+      },
+    ];
+
+    const makeMockRes = () => {
+      let statusCode = 0;
+      let body = "";
+      return {
+        get statusCode() {
+          return statusCode;
+        },
+        get body() {
+          return body;
+        },
+        writeHead(code: number) {
+          statusCode = code;
+        },
+        end(chunk?: string) {
+          if (chunk) body += chunk;
+        },
+      };
+    };
+
+    const sendJson = (
+      res: { writeHead: (c: number) => void; end: (b: string) => void },
+      code: number,
+      data: unknown
+    ) => {
+      res.writeHead(code);
+      res.end(JSON.stringify(data));
+    };
+
+    // Switch the Google OAuth connector to a custom MCP URL (UI payload still carries stale OAuth metadata)
+    const saveRes = makeMockRes();
+    const handledSave = await handleConnectorRoutes(
+      { method: "POST", headers: {} } as unknown as http.IncomingMessage,
+      saveRes as unknown as http.ServerResponse,
+      new URL("http://127.0.0.1:4242/api/connectors/save"),
+      "/api/connectors/save",
+      {
+        readJsonBody: async () => ({
+          connectors: [
+            {
+              id: "gdrive",
+              kind: "gdrive",
+              name: "Google Drive",
+              enabled: true,
+              mcpUrl: "https://custom-mcp.example/mcp",
+              authToken: "mcp-bearer-secret-123",
+              expiresAt: Date.now() + 3600_000,
+              accountEmail: "creator@example.com",
+              accountName: "Creator User",
+              accountPicture: "https://lh3.googleusercontent.com/avatar.png",
+              hasAuthToken: true,
+              hasRefreshToken: true,
+              status: "connected",
+            },
+          ],
+        }),
+        sendJson,
+        loadConnectorConfigs: () => savedConfigs,
+        saveConnectorConfigs: (next: Array<Record<string, unknown>>) => {
+          savedConfigs = next;
+          return next;
+        },
+      }
+    );
+    expect(handledSave).toBe(true);
+    expect(saveRes.statusCode).toBe(200);
+    expect(savedConfigs[0].mcpUrl).toBe("https://custom-mcp.example/mcp");
+    expect(savedConfigs[0].authToken).toBe("mcp-bearer-secret-123");
+    expect(savedConfigs[0].refreshToken).toBe("");
+    expect(savedConfigs[0].expiresAt).toBe(0);
+    expect(savedConfigs[0].accountEmail).toBe("");
+    expect(savedConfigs[0].accountName).toBe("");
+    expect(savedConfigs[0].accountPicture).toBe("");
+
+    // Subsequent /api/mcp/call without an inline authToken must resolve the saved MCP token cleanly
+    let seenCallToken: string | null = null;
+    let seenCallTool: string | null = null;
+    const callRes = makeMockRes();
+    const handledCall = await handleConnectorRoutes(
+      { method: "POST", headers: {} } as unknown as http.IncomingMessage,
+      callRes as unknown as http.ServerResponse,
+      new URL("http://127.0.0.1:4242/api/mcp/call"),
+      "/api/mcp/call",
+      {
+        readJsonBody: async () => ({
+          mcpUrl: "https://custom-mcp.example/mcp",
+          toolName: "drive_search",
+          args: { q: "launch" },
+        }),
+        sendJson,
+        loadConnectorConfigs: () => savedConfigs,
+        callMcpTool: async (_url: string, toolName: string, _args: unknown, token: string) => {
+          seenCallTool = toolName;
+          seenCallToken = token;
+          return { ok: true, text: "matched-files" };
+        },
+      }
+    );
+    expect(handledCall).toBe(true);
+    expect(callRes.statusCode).toBe(200);
+    expect(seenCallTool).toBe("drive_search");
+    expect(seenCallToken).toBe("mcp-bearer-secret-123");
+  });
+
   it("pure-Node PDF deflate fallback bounds cumulative ERR_BUFFER_TOO_LARGE bomb streams and stream count", async () => {
     const tmpProj = path.join(fakeHome, "OpenVideoProjects", `pdf_bomb_${Date.now()}.vproj`);
     fs.mkdirSync(tmpProj, { recursive: true });
