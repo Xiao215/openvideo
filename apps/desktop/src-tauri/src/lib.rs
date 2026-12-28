@@ -1923,6 +1923,35 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn reveal_in_folder(file_path: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing file path".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.exists() {
+        return Err("File not found".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").args(["-R", trimmed]).status();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("explorer")
+        .arg(format!("/select,{trimmed}"))
+        .status();
+    #[cfg(target_os = "linux")]
+    let status = {
+        let dir = path.parent().unwrap_or(path.as_path());
+        Command::new("xdg-open").arg(dir).status()
+    };
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Failed to reveal file (exit code {:?})", s.code())),
+        Err(e) => Err(format!("Failed to open file manager: {e}")),
+    }
+}
+
 #[cfg(desktop)]
 fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let check_updates = MenuItem::with_id(
@@ -2364,6 +2393,7 @@ pub fn run() {
             install_channel_update,
             clear_staged_update,
             open_external_url,
+            reveal_in_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenVideo");

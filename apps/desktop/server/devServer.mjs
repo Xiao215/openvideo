@@ -826,6 +826,43 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === "POST" && pathname === "/api/reveal-file") {
+      const body = await readJsonBody(req);
+      const rawPath = String(body.path || "").trim();
+      if (!rawPath || isBlockedSensitivePath(rawPath)) {
+        return sendJson(res, 403, { error: "Forbidden file path" }, req);
+      }
+      let targetPath = rawPath;
+      if (body.preferDownloads) {
+        const base = path.basename(rawPath);
+        const dlCandidate = path.join(os.homedir(), "Downloads", base);
+        try {
+          const st = fs.statSync(dlCandidate);
+          if (st.isFile() && Date.now() - st.mtimeMs < 180_000) {
+            targetPath = dlCandidate;
+          }
+        } catch {
+          // fall back to rendered path
+        }
+      }
+      if (!fs.existsSync(targetPath)) {
+        return sendJson(res, 404, { error: "File not found" }, req);
+      }
+      const realTarget = fs.realpathSync(targetPath);
+      if (isBlockedSensitivePath(realTarget)) {
+        return sendJson(res, 403, { error: "Forbidden file path" }, req);
+      }
+      const plat = process.platform;
+      const child =
+        plat === "darwin"
+          ? spawn("open", ["-R", realTarget], { detached: true, stdio: "ignore" })
+          : plat === "win32"
+          ? spawn("explorer", [`/select,${realTarget}`], { detached: true, stdio: "ignore" })
+          : spawn("xdg-open", [path.dirname(realTarget)], { detached: true, stdio: "ignore" });
+      child.unref();
+      return sendJson(res, 200, { ok: true, revealed: realTarget }, req);
+    }
+
     if (req.method === "POST" && pathname === "/api/render") {
       const body = await readJsonBody(req);
       const renderId = typeof body.renderId === "string" && body.renderId.trim() ? body.renderId.trim() : null;

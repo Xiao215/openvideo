@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  Check,
   CheckCircle2,
-  Copy,
   Download,
   FileCode2,
   FileText,
@@ -13,7 +11,14 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import { isDesktopApp, mediaUrl, pickFolderDialog, type RenderProgressEvent } from "../api/studioApi";
+import {
+  getRevealInFolderLabel,
+  isDesktopApp,
+  mediaUrl,
+  pickFolderDialog,
+  revealInFolder,
+  type RenderProgressEvent,
+} from "../api/studioApi";
 import { StudioSelect } from "./StudioSelect";
 
 export function OpenFolderModal({
@@ -223,7 +228,7 @@ export function ExportModal({
   const [crf, setCrf] = useState(defaultCrf);
   const [audioMasterLoudnorm, setAudioMasterLoudnorm] = useState(true);
   const [copiedCredits, setCopiedCredits] = useState(false);
-  const [copiedPath, setCopiedPath] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [liveProgress, setLiveProgress] = useState<RenderProgressEvent | null>(null);
@@ -264,6 +269,7 @@ export function ExportModal({
 
   const handleRender = async (acceptPendingFirst = false) => {
     setRenderedPath("");
+    setDownloaded(false);
     setBusy(true);
     setLiveProgress({ status: "running", percent: 1, stage: "Preparing project & timeline…", detail: "" });
     setErr("");
@@ -473,27 +479,29 @@ export function ExportModal({
               <div className="export-ready-banner-left">
                 <CheckCircle2 size={16} color="var(--green)" style={{ flexShrink: 0 }} />
                 <div className="export-ready-file-info">
-                  <div className="export-ready-filename" title={renderedPath}>
+                  <div className="export-ready-filename" title={renderedFileName}>
                     {renderedFileName}
                   </div>
-                  <div className="export-ready-path" title={renderedPath}>
-                    Saved locally · Ready to download
+                  <div className="export-ready-path">
+                    {downloaded ? "Downloaded" : "Ready to download"}
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(renderedPath);
-                  setCopiedPath(true);
-                  window.setTimeout(() => setCopiedPath(false), 1600);
-                }}
-                title="Copy full exported file path"
-              >
-                {copiedPath ? <Check size={12} /> : <Copy size={12} />}
-                <span>{copiedPath ? "Copied" : "Copy Path"}</span>
-              </button>
+              {downloaded && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    void revealInFolder(renderedPath, { preferDownloads: !isDesktopApp() }).catch(
+                      () => {}
+                    )
+                  }
+                  data-testid="reveal-exported-file-btn"
+                >
+                  <FolderOpen size={12} />
+                  <span>{getRevealInFolderLabel()}</span>
+                </button>
+              )}
             </div>
 
             <video
@@ -635,10 +643,11 @@ export function ExportModal({
                 download={renderedFileName}
                 className="btn btn-primary"
                 style={{ textDecoration: "none" }}
+                onClick={() => setDownloaded(true)}
                 data-testid="download-rendered-mp4-link"
               >
                 <Download size={14} />
-                <span>Download MP4</span>
+                <span>{downloaded ? "Download Again" : "Download MP4"}</span>
               </a>
             ) : (
               <button

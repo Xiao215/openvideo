@@ -1027,6 +1027,30 @@ export async function clearStagedUpdateNative(): Promise<void> {
   }
 }
 
+export async function revealInFolder(
+  filePath: string,
+  opts?: { preferDownloads?: boolean }
+): Promise<void> {
+  const trimmed = filePath.trim();
+  if (!trimmed) return;
+  if (isTauri()) {
+    await invoke("reveal_in_folder", { filePath: trimmed });
+    return;
+  }
+  await postJson("/api/reveal-file", {
+    path: trimmed,
+    preferDownloads: Boolean(opts?.preferDownloads),
+  });
+}
+
+export function getRevealInFolderLabel(): string {
+  if (typeof navigator === "undefined") return "Show in Folder";
+  const ua = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
+  if (ua.includes("mac")) return "Show in Finder";
+  if (ua.includes("win")) return "Show in Explorer";
+  return "Show in Folder";
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   const trimmed = url.trim();
   if (!/^https?:\/\//i.test(trimmed)) return;
