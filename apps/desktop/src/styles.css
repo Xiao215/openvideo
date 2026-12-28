@@ -7079,10 +7079,44 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: rgba(239, 68, 68, 0.16);
 }
 
-.pg-menu-item.danger.confirm {
-  background: rgba(239, 68, 68, 0.24);
-  color: #fee2e2;
+.pg-delete-dialog {
+  width: min(400px, calc(100vw - 32px));
+  padding: 20px 22px 18px;
+}
+
+.pg-delete-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pg-delete-desc {
+  margin: 0 0 18px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.pg-delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.pg-delete-confirm-btn {
+  background: #dc2626;
+  border-color: #ef4444;
+  color: #ffffff;
   font-weight: 600;
+}
+
+.pg-delete-confirm-btn:hover:not(:disabled) {
+  background: #ef4444;
+  border-color: #f87171;
+  color: #ffffff;
 }
 
 .pg-menu-sep {

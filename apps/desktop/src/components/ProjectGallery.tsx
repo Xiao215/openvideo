@@ -98,7 +98,8 @@ export const ProjectGallery = memo(function ProjectGallery({
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [menuDir, setMenuDir] = useState<string | null>(null);
-  const [confirmDeleteDir, setConfirmDeleteDir] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [renamingDir, setRenamingDir] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
@@ -110,12 +111,10 @@ export const ProjectGallery = memo(function ProjectGallery({
       const target = e.target as HTMLElement | null;
       if (target?.closest(".pg-card-menu") || target?.closest(".pg-card-more-btn")) return;
       setMenuDir(null);
-      setConfirmDeleteDir(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMenuDir(null);
-        setConfirmDeleteDir(null);
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -125,6 +124,17 @@ export const ProjectGallery = memo(function ProjectGallery({
       window.removeEventListener("keydown", onKey);
     };
   }, [menuDir]);
+
+  useEffect(() => {
+    if (!deleteTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !deleting) {
+        setDeleteTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteTarget, deleting]);
 
   useEffect(() => {
     if (renamingDir) {
@@ -401,7 +411,6 @@ export const ProjectGallery = memo(function ProjectGallery({
                         title="Project actions"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setConfirmDeleteDir(null);
                           setMenuDir((cur) => (cur === p.projectDir ? null : p.projectDir));
                         }}
                       >
@@ -420,7 +429,6 @@ export const ProjectGallery = memo(function ProjectGallery({
                             role="menuitem"
                             onClick={() => {
                               setMenuDir(null);
-                              setConfirmDeleteDir(null);
                               setRenameDraft(p.name);
                               setRenamingDir(p.projectDir);
                             }}
@@ -435,7 +443,6 @@ export const ProjectGallery = memo(function ProjectGallery({
                             role="menuitem"
                             onClick={() => {
                               setMenuDir(null);
-                              setConfirmDeleteDir(null);
                               void onDuplicateProject(p.projectDir);
                             }}
                           >
@@ -445,31 +452,18 @@ export const ProjectGallery = memo(function ProjectGallery({
 
                           <div className="pg-menu-sep" />
 
-                          {confirmDeleteDir === p.projectDir ? (
-                            <button
-                              type="button"
-                              className="pg-menu-item danger confirm"
-                              role="menuitem"
-                              onClick={() => {
-                                setMenuDir(null);
-                                setConfirmDeleteDir(null);
-                                void onDeleteProject(p.projectDir);
-                              }}
-                            >
-                              <Trash2 size={12} />
-                              <span>Confirm Delete</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="pg-menu-item danger"
-                              role="menuitem"
-                              onClick={() => setConfirmDeleteDir(p.projectDir)}
-                            >
-                              <Trash2 size={12} />
-                              <span>Delete…</span>
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="pg-menu-item danger"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuDir(null);
+                              setDeleteTarget(p);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                            <span>Delete</span>
+                          </button>
                         </div>
                       )}
                     </div>
@@ -545,6 +539,61 @@ export const ProjectGallery = memo(function ProjectGallery({
           )}
         </div>
       </main>
+
+      {deleteTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!deleting) setDeleteTarget(null);
+          }}
+        >
+          <div
+            className="modal-card pg-delete-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="pg-delete-title"
+            aria-describedby="pg-delete-desc"
+            onClick={(e) => e.stopPropagation()}
+            data-testid="pg-delete-dialog"
+          >
+            <h2 id="pg-delete-title" className="pg-delete-title">
+              Delete “{deleteTarget.name}”?
+            </h2>
+            <p id="pg-delete-desc" className="pg-delete-desc">
+              This will permanently remove this project, its timeline, and local project files. This action cannot be undone.
+            </p>
+            <div className="pg-delete-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={deleting}
+                autoFocus
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn pg-delete-confirm-btn"
+                disabled={deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  try {
+                    await onDeleteProject(deleteTarget.projectDir);
+                    setDeleteTarget(null);
+                  } finally {
+                    setDeleting(false);
+                  }
+                }}
+                data-testid="pg-delete-confirm-btn"
+              >
+                <Trash2 size={13} />
+                <span>{deleting ? "Deleting…" : "Delete Project"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });
