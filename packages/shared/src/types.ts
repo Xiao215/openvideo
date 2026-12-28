@@ -725,6 +725,8 @@ export interface AgentMessage {
   visual_review?: VisualReviewReport;
   review_history?: VisualReviewPassSummary[];
   review_prompt?: string;
+  /** True when this assistant turn produced visual timeline edits (used to suggest /review when auto-review was skipped) */
+  edited_visual?: boolean;
   highlights?: HighlightCandidate[];
   sourced_resources?: SourcedResourceSummary[];
   resource_picker?: ResourcePickerPayload;

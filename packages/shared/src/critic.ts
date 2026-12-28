@@ -1381,3 +1381,68 @@ For "custom_canvas" overlays, match the aesthetic of the user's request — use 
     report.pass + 1
   }!`;
 }
+
+/**
+ * Classifies whether a timeline diff represents a fresh assembly or a major visual edit
+ * (warranting automatic Visual Self-Review under the default `major_only` policy) versus
+ * a small incremental tweak (where the user can invoke `/review` on demand via the composer suggestion).
+ */
+export function isMajorVisualEdit(baseTimeline: Timeline, diff: TimelineDiff): boolean {
+  if (!diff.hunks || diff.hunks.length === 0) return false;
+
+  const isVisualHunk = (h: TimelineDiff["hunks"][number]): boolean => {
+    if (h.kind === "add_clip" || h.kind === "remove_clip") return true;
+    if (h.kind === "add_overlay" || h.kind === "remove_overlay") {
+      if (h.after_overlay && isSubtitleOverlay(h.after_overlay)) return false;
+      return true;
+    }
+    if (h.kind === "modify_clip") {
+      if (!h.before_clip || !h.after_clip) return true;
+      const { volume: _bVol, ...bVis } = h.before_clip;
+      const { volume: _aVol, ...aVis } = h.after_clip;
+      return JSON.stringify(bVis) !== JSON.stringify(aVis);
+    }
+    if (h.kind === "modify_style") {
+      const s = h.after_style;
+      if (!s) return false;
+      return (
+        (s.width !== undefined && s.width !== baseTimeline.width) ||
+        (s.height !== undefined && s.height !== baseTimeline.height) ||
+        (s.color_look !== undefined && s.color_look !== baseTimeline.color_look) ||
+        (s.lut_preset !== undefined && (s.lut_preset || "none") !== (baseTimeline.lut_preset || "none")) ||
+        (s.lut_path !== undefined && (s.lut_path || "") !== (baseTimeline.lut_path || "")) ||
+        (s.letterbox !== undefined && Boolean(s.letterbox) !== Boolean(baseTimeline.letterbox)) ||
+        (s.vignette !== undefined && Boolean(s.vignette) !== Boolean(baseTimeline.vignette)) ||
+        (s.film_grain !== undefined && Math.abs((s.film_grain || 0) - (baseTimeline.film_grain || 0)) > 0.01) ||
+        (s.chapter_bar !== undefined && Boolean(s.chapter_bar) !== Boolean(baseTimeline.chapter_bar))
+      );
+    }
+    return false;
+  };
+
+  const visualHunks = diff.hunks.filter(isVisualHunk);
+  if (visualHunks.length === 0) return false;
+
+  const baseV1Count = baseTimeline.video_clips.filter((c) => c.track === 1 && !c.is_adjustment_layer).length;
+  const baseHeroOverlayCount = baseTimeline.overlays.filter((o) => !isSubtitleOverlay(o)).length;
+  const baseVisualCount = baseV1Count + baseHeroOverlayCount;
+
+  // 1. Fresh build from an empty timeline
+  if (baseVisualCount === 0) {
+    return visualHunks.some((h) => h.kind === "add_clip" || h.kind === "add_overlay");
+  }
+
+  // 2. Multi-scene / multi-clip structural rewrite (>= 3 visual hunks or >= 2 custom_canvas additions)
+  if (visualHunks.length >= 3) return true;
+  const addedHeroCanvasCount = visualHunks.filter(
+    (h) => h.kind === "add_overlay" && h.after_overlay?.kind === "custom_canvas"
+  ).length;
+  if (addedHeroCanvasCount >= 2) return true;
+
+  // 3. Touches >= 40% of existing visual elements when there are at least 2 visual items
+  if (baseVisualCount >= 2 && visualHunks.length / baseVisualCount >= 0.4 && visualHunks.length >= 2) {
+    return true;
+  }
+
+  return false;
+}

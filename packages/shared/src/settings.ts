@@ -8,7 +8,7 @@ import type {
 export type VisionDetailMode = "low" | "high";
 export type EditApprovalPolicy = "review_diffs" | "auto_apply";
 export type OnlineSourcingPolicy = "auto" | "ask" | "local_only";
-export type AutoReviewMode = "off" | "report_only" | "auto_fix";
+export type AutoReviewMode = "off" | "major_only" | "report_only" | "auto_fix";
 export type AudioDuckingStrength = "subtle" | "balanced" | "broadcast";
 export type CanvasPresetId = "16:9_1080p" | "9:16_1080p" | "16:9_4k" | "1:1_1080p";
 export type DefaultTransitionKind = "cut" | "crossfade" | "dip_black";
@@ -342,7 +342,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     defaultSkill: "custom",
     editApproval: "review_diffs",
     onlineSourcing: "auto",
-    autoReview: "auto_fix",
+    autoReview: "major_only",
     autoReviewThreshold: 78,
     autoIndexUploads: true,
     globalStyleRules: "",
@@ -403,7 +403,7 @@ const VALID_SKILLS = new Set<SkillId>([
 const VALID_AUTONOMY = new Set<AutonomyMode>(["autopilot", "copilot", "manual"]);
 const VALID_APPROVAL = new Set<EditApprovalPolicy>(["review_diffs", "auto_apply"]);
 const VALID_SOURCING = new Set<OnlineSourcingPolicy>(["auto", "ask", "local_only"]);
-const VALID_REVIEW = new Set<AutoReviewMode>(["off", "report_only", "auto_fix"]);
+const VALID_REVIEW = new Set<AutoReviewMode>(["off", "major_only", "report_only", "auto_fix"]);
 const VALID_CAPTIONS = new Set<CaptionStyle>(["clean", "pop", "cinema", "bilingual"]);
 const VALID_DUCKING = new Set<AudioDuckingStrength>(["subtle", "balanced", "broadcast"]);
 const VALID_CANVAS = new Set<CanvasPresetId>(["16:9_1080p", "9:16_1080p", "16:9_4k", "1:1_1080p"]);

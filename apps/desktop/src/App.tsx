@@ -39,6 +39,7 @@ import {
   generateWordCaptions,
   getActiveConversationHistory,
   inspectSourcedAssetQuality,
+  isMajorVisualEdit,
   listOpenAiModels,
   logVideoDailiesContactSheet,
   materializeDiff,
@@ -364,7 +365,7 @@ export default function App() {
       const nextOn = typeof updater === "function" ? updater(curOn) : updater;
       const next: AppSettings = {
         ...prev,
-        director: { ...prev.director, autoReview: nextOn ? "auto_fix" : "off" },
+        director: { ...prev.director, autoReview: nextOn ? "major_only" : "off" },
       };
       syncSettingsToLocalStorage(next);
       void saveStudioSettings({ user: next }).catch(() => {});
@@ -635,6 +636,7 @@ export default function App() {
         | "visual_review"
         | "review_history"
         | "review_prompt"
+        | "edited_visual"
         | "highlights"
         | "sourced_resources"
         | "resource_picker"
@@ -2915,7 +2917,10 @@ export default function App() {
             // once (report_only) instead of chaining another multi-pass auto-fix loop on top of their fix turn.
             const isManualVisualRefine = /^Fix these visual review issues:/i.test(prompt.trim());
             const effectiveReviewMode =
-              isManualVisualRefine && reviewMode === "auto_fix" ? "report_only" : reviewMode;
+              isManualVisualRefine &&
+              (reviewMode === "auto_fix" || reviewMode === "major_only")
+                ? "report_only"
+                : reviewMode;
             const mergeUsage = (
               a?: typeof finalRes.usage,
               b?: typeof finalRes.usage
@@ -2977,9 +2982,16 @@ export default function App() {
               finalRes.diff.hunks.length > 0 &&
               !hasVisualDiffChange &&
               auditAudioMix(afterTl1, finalProj.assets).length > 0;
+            const wantsAutoReview =
+              effectiveReviewMode === "auto_fix" ||
+              effectiveReviewMode === "report_only" ||
+              (effectiveReviewMode === "major_only" &&
+                (isMajorVisualEdit(effectiveBaseTl, finalRes.diff) || hasAudioMixAlert));
+            const allowAutoRefinePasses =
+              effectiveReviewMode === "auto_fix" || effectiveReviewMode === "major_only";
             if (
               aiConnected &&
-              effectiveReviewMode !== "off" &&
+              wantsAutoReview &&
               finalRes.diff.hunks.length > 0 &&
               (hasVisualDiffChange || hasAudioMixAlert) &&
               previewCanvasRef.current &&
@@ -3020,7 +3032,7 @@ export default function App() {
 
                   for (let refPass = 2; refPass <= 3; refPass++) {
                     if (
-                      effectiveReviewMode !== "auto_fix" ||
+                      !allowAutoRefinePasses ||
                       bestScore >= reviewThreshold ||
                       (latestRev.verdict !== "refine" && bestScore >= reviewThreshold) ||
                       latestRev.issues.length === 0 ||
@@ -3234,6 +3246,7 @@ export default function App() {
               visual_review: finalReview,
               review_history: passHistory.length > 0 ? passHistory : undefined,
               review_prompt: prompt,
+              edited_visual: hasVisualDiffChange || undefined,
               highlights: finalRes.highlights,
               sourced_resources: sourcedResources.length > 0 ? sourcedResources : undefined,
             });
@@ -5271,6 +5284,7 @@ export default function App() {
       onRefineFromReview={stableRefineFromReview}
       onSeekToTime={stableSeekToTime}
       autoReview={autoReview}
+      autoReviewMode={effectiveSettings.director.autoReview}
       onToggleAutoReview={stableToggleAutoReview}
       autonomy={autonomy}
       onAutonomyChange={setAutonomy}

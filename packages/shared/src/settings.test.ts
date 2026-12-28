@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { isMajorVisualEdit } from "./critic";
+import type { Timeline, TimelineDiff } from "./types";
 import {
   DEFAULT_APP_SETTINGS,
   canvasDimensionsForPreset,
@@ -224,5 +226,78 @@ describe("AppSettings schema & helpers", () => {
     const badHex = sanitizeAppSettings({ brandKit: { enabled: false, accentColor: "not-a-hex" } });
     expect(badHex.brandKit.accentColor).toBe(DEFAULT_APP_SETTINGS.brandKit.accentColor);
     expect(resolveEffectiveSettings(badHex, null).effectiveStyleRules).not.toContain("CHANNEL BRAND KIT");
+  });
+
+  it("defaults autoReview to major_only and classifies fresh/major visual edits vs small tweaks", () => {
+    expect(DEFAULT_APP_SETTINGS.director.autoReview).toBe("major_only");
+    expect(sanitizeAppSettings({ director: { autoReview: "major_only" } }).director.autoReview).toBe("major_only");
+
+    const emptyTl: Timeline = {
+      id: "tl-0",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [],
+      audio_clips: [],
+      overlays: [],
+      markers: [],
+    };
+    const singleAddDiff: TimelineDiff = {
+      id: "d1",
+      prompt: "Create opener",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h1",
+          kind: "add_overlay",
+          summary: "Add title",
+          reason: "opener",
+          time_range: { start: 0, end: 3 },
+          status: "pending",
+          after_overlay: {
+            id: "ov1",
+            kind: "custom_canvas",
+            timeline_start: 0,
+            duration: 3,
+            text: "Intro",
+            x: 0.5,
+            y: 0.5,
+            font_size: 48,
+            color: "#fff",
+            bg_color: "transparent",
+            render_code: "// intro",
+          },
+        },
+      ],
+    };
+    // Fresh assembly on empty timeline -> major!
+    expect(isMajorVisualEdit(emptyTl, singleAddDiff)).toBe(true);
+
+    // Small 1-overlay tweak on an existing 4-scene timeline -> NOT major!
+    const populatedTl: Timeline = {
+      ...emptyTl,
+      overlays: [1, 2, 3, 4].map((i) => ({
+        id: `ov${i}`,
+        kind: "custom_canvas",
+        timeline_start: (i - 1) * 3,
+        duration: 3,
+        text: `Scene ${i}`,
+        x: 0.5,
+        y: 0.5,
+        font_size: 48,
+        color: "#fff",
+        bg_color: "transparent",
+        render_code: `// s${i}`,
+      })),
+    };
+    expect(isMajorVisualEdit(populatedTl, singleAddDiff)).toBe(false);
+
+    // 3+ visual hunks on an existing timeline -> major!
+    const multiHunkDiff: TimelineDiff = {
+      ...singleAddDiff,
+      hunks: [singleAddDiff.hunks[0]!, singleAddDiff.hunks[0]!, singleAddDiff.hunks[0]!],
+    };
+    expect(isMajorVisualEdit(populatedTl, multiHunkDiff)).toBe(true);
   });
 });

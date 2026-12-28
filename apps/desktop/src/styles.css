@@ -3412,7 +3412,16 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: #16161b;
 }
 
+.composer-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+}
+
 .composer-box textarea {
+  flex: 1;
+  width: 100%;
   background: transparent;
   border: none;
   border-radius: 0;
@@ -3424,6 +3433,36 @@ input[type="range"]::-webkit-slider-thumb:hover {
   min-height: 34px;
   max-height: 132px;
   overflow-y: auto;
+}
+
+.composer-box textarea.has-suggestion {
+  padding-right: 40px;
+}
+
+.composer-box textarea.has-suggestion::placeholder {
+  color: rgba(203, 213, 225, 0.54);
+}
+
+.composer-suggest-tab {
+  position: absolute;
+  top: 4px;
+  right: 2px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.composer-suggest-tab:hover {
+  color: var(--text-1);
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .composer-box textarea:focus,

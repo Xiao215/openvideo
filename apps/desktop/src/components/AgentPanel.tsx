@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
@@ -50,6 +50,7 @@ import {
   type AgentMessage,
   type AgentThinkingStep,
   type AgentThinkingTrace,
+  type AutoReviewMode,
   type AutonomyMode,
   type CaptionStyle,
   type ChatAttachment,
@@ -69,6 +70,7 @@ import {
 } from "@video-editor/shared";
 import { mediaUrl } from "../api/studioApi";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { computeFollowUpSuggestion } from "./composerFollowUp";
 import { MediaPreviewModal } from "./MediaPreviewModal";
 import {
   buildMentionItems,
@@ -155,6 +157,7 @@ interface AgentPanelProps {
   onRefineFromReview?: (report: VisualReviewReport, origPrompt?: string) => void;
   onSeekToTime?: (t: number) => void;
   autoReview: boolean;
+  autoReviewMode?: AutoReviewMode;
   onToggleAutoReview: () => void;
   autonomy: AutonomyMode;
   onAutonomyChange: (mode: AutonomyMode) => void;
@@ -358,6 +361,7 @@ export const AgentPanel = memo(function AgentPanel({
   onCritiqueCut,
   onSeekToTime,
   autoReview,
+  autoReviewMode,
   onToggleAutoReview,
   autonomy,
   onAutonomyChange,
@@ -381,6 +385,36 @@ export const AgentPanel = memo(function AgentPanel({
   const [popoverIdx, setPopoverIdx] = useState(0);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [draftBeforeHistory, setDraftBeforeHistory] = useState("");
+  const [dismissedSuggestionMsgId, setDismissedSuggestionMsgId] = useState<string | null>(null);
+  const lastAssistantMsgId = useMemo(() => {
+    const last = messages[messages.length - 1];
+    return last?.role === "assistant" ? last.id : null;
+  }, [messages]);
+  const followUpSuggestion = useMemo(
+    () =>
+      computeFollowUpSuggestion({
+        messages,
+        timeline,
+        assets,
+        busy,
+        dismissedForMsgId: dismissedSuggestionMsgId,
+      }),
+    [messages, timeline, assets, busy, dismissedSuggestionMsgId]
+  );
+  const acceptFollowUpSuggestion = useCallback(() => {
+    if (!followUpSuggestion) return;
+    setPrompt(followUpSuggestion.text);
+    setHistoryIdx(-1);
+    setActiveTrigger(null);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        const len = followUpSuggestion.text.length;
+        ta.setSelectionRange(len, len);
+      }
+    });
+  }, [followUpSuggestion]);
   const [planOpen, setPlanOpen] = useState(!hasClips);
   const [duelsOpen, setDuelsOpen] = useState(!hasClips);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -2714,126 +2748,166 @@ export const AgentPanel = memo(function AgentPanel({
             </div>
           )}
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            placeholder="Ask anything, @ to mention, / for actions"
-            value={prompt}
-            onChange={(e) => {
-              const val = e.target.value;
-              setPrompt(val);
-              setHistoryIdx(-1);
-              setActiveTrigger(detectActiveTrigger(val, e.target.selectionStart ?? val.length));
-            }}
-            onClick={(e) => {
-              const ta = e.currentTarget;
-              setActiveTrigger(detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length));
-            }}
-            onKeyUp={(e) => {
-              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          <div className="composer-input-wrap">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              className={prompt === "" && followUpSuggestion ? "has-suggestion" : undefined}
+              placeholder={
+                followUpSuggestion
+                  ? followUpSuggestion.text
+                  : "Ask anything, @ to mention, / for actions"
+              }
+              value={prompt}
+              onChange={(e) => {
+                const val = e.target.value;
+                setPrompt(val);
+                setHistoryIdx(-1);
+                setActiveTrigger(detectActiveTrigger(val, e.target.selectionStart ?? val.length));
+              }}
+              onClick={(e) => {
                 const ta = e.currentTarget;
-                setActiveTrigger(
-                  detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length)
-                );
-              }
-            }}
-            onPaste={(e) => {
-              const items = Array.from(e.clipboardData?.items || []);
-              const pastedFiles = items
-                .filter((it) => it.kind === "file")
-                .map((it) => it.getAsFile())
-                .filter((f): f is File => Boolean(f));
-              if (pastedFiles.length > 0) {
-                e.preventDefault();
-                void ingestFileList(pastedFiles);
-              }
-            }}
-            onKeyDown={(e) => {
-              // 1. Live `/` or `@` popover navigation
-              if (activeTrigger && popoverItemsCount > 0) {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setPopoverIdx((i) => (i + 1) % popoverItemsCount);
-                  return;
+                setActiveTrigger(detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length));
+              }}
+              onKeyUp={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  const ta = e.currentTarget;
+                  setActiveTrigger(
+                    detectActiveTrigger(ta.value, ta.selectionStart ?? ta.value.length)
+                  );
                 }
-                if (e.key === "ArrowUp") {
+              }}
+              onPaste={(e) => {
+                const items = Array.from(e.clipboardData?.items || []);
+                const pastedFiles = items
+                  .filter((it) => it.kind === "file")
+                  .map((it) => it.getAsFile())
+                  .filter((f): f is File => Boolean(f));
+                if (pastedFiles.length > 0) {
                   e.preventDefault();
-                  setPopoverIdx((i) => (i - 1 + popoverItemsCount) % popoverItemsCount);
-                  return;
+                  void ingestFileList(pastedFiles);
                 }
-                if (!e.shiftKey && (e.key === "Tab" || e.key === "Enter")) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (activeTrigger.kind === "slash") {
-                    const picked = filteredSlash[popoverIdx];
-                    if (picked) applySlashSelection(picked);
-                  } else {
-                    const picked = filteredMentions[popoverIdx];
-                    if (picked) applyMentionSelection(picked);
+              }}
+              onKeyDown={(e) => {
+                // 1. Live `/` or `@` popover navigation
+                if (activeTrigger && popoverItemsCount > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setPopoverIdx((i) => (i + 1) % popoverItemsCount);
+                    return;
                   }
-                  return;
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setPopoverIdx((i) => (i - 1 + popoverItemsCount) % popoverItemsCount);
+                    return;
+                  }
+                  if (!e.shiftKey && (e.key === "Tab" || e.key === "Enter")) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (activeTrigger.kind === "slash") {
+                      const picked = filteredSlash[popoverIdx];
+                      if (picked) applySlashSelection(picked);
+                    } else {
+                      const picked = filteredMentions[popoverIdx];
+                      if (picked) applyMentionSelection(picked);
+                    }
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setActiveTrigger(null);
+                    return;
+                  }
                 }
-                if (e.key === "Escape") {
+
+                // 1b. Tab accepts inline follow-up suggestion when composer is empty (Claude Code style)
+                if (
+                  e.key === "Tab" &&
+                  !e.shiftKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  !e.altKey &&
+                  prompt === "" &&
+                  followUpSuggestion
+                ) {
                   e.preventDefault();
-                  setActiveTrigger(null);
+                  acceptFollowUpSuggestion();
                   return;
                 }
-              }
 
-              // 2. Shift+Tab toggles Plan <-> Turbo mode (Claude Code muscle memory)
-              if (e.key === "Tab" && e.shiftKey) {
-                e.preventDefault();
-                const nextMode: AutonomyMode = autonomy === "autopilot" ? "copilot" : "autopilot";
-                onAutonomyChange(nextMode);
-                window.dispatchEvent(
-                  new CustomEvent("cutgraph:toast", {
-                    detail:
-                      nextMode === "autopilot"
-                        ? "Turbo mode — builds immediately"
-                        : "Plan mode — clarifies before editing",
-                  })
-                );
-                return;
-              }
+                // 2. Shift+Tab toggles Plan <-> Turbo mode (Claude Code muscle memory)
+                if (e.key === "Tab" && e.shiftKey) {
+                  e.preventDefault();
+                  const nextMode: AutonomyMode = autonomy === "autopilot" ? "copilot" : "autopilot";
+                  onAutonomyChange(nextMode);
+                  window.dispatchEvent(
+                    new CustomEvent("cutgraph:toast", {
+                      detail:
+                        nextMode === "autopilot"
+                          ? "Turbo mode — builds immediately"
+                          : "Plan mode — clarifies before editing",
+                    })
+                  );
+                  return;
+                }
 
-              // 3. Escape stops active generation when no popover is open
-              if (e.key === "Escape" && busy) {
-                e.preventDefault();
-                onCancelCurrent();
-                return;
-              }
+                // 3. Escape stops active generation (or dismisses inline follow-up suggestion when idle & empty)
+                if (e.key === "Escape") {
+                  if (busy) {
+                    e.preventDefault();
+                    onCancelCurrent();
+                    return;
+                  }
+                  if (prompt === "" && followUpSuggestion && lastAssistantMsgId) {
+                    e.preventDefault();
+                    setDismissedSuggestionMsgId(lastAssistantMsgId);
+                    return;
+                  }
+                }
 
-              // 4. Up/Down arrow recalls previous prompts when empty or browsing history
-              if (
-                e.key === "ArrowUp" &&
-                userHistory.length > 0 &&
-                (prompt === "" || historyIdx >= 0) &&
-                (e.currentTarget.selectionStart ?? 0) === 0
-              ) {
-                e.preventDefault();
-                if (historyIdx < 0) setDraftBeforeHistory(prompt);
-                const nextIdx = Math.min(userHistory.length - 1, historyIdx + 1);
-                setHistoryIdx(nextIdx);
-                setPrompt(userHistory[nextIdx] || "");
-                return;
-              }
-              if (e.key === "ArrowDown" && historyIdx >= 0) {
-                e.preventDefault();
-                const nextIdx = historyIdx - 1;
-                setHistoryIdx(nextIdx);
-                setPrompt(nextIdx < 0 ? draftBeforeHistory : userHistory[nextIdx] || "");
-                return;
-              }
+                // 4. Up/Down arrow recalls previous prompts when empty or browsing history
+                if (
+                  e.key === "ArrowUp" &&
+                  userHistory.length > 0 &&
+                  (prompt === "" || historyIdx >= 0) &&
+                  (e.currentTarget.selectionStart ?? 0) === 0
+                ) {
+                  e.preventDefault();
+                  if (historyIdx < 0) setDraftBeforeHistory(prompt);
+                  const nextIdx = Math.min(userHistory.length - 1, historyIdx + 1);
+                  setHistoryIdx(nextIdx);
+                  setPrompt(userHistory[nextIdx] || "");
+                  return;
+                }
+                if (e.key === "ArrowDown" && historyIdx >= 0) {
+                  e.preventDefault();
+                  const nextIdx = historyIdx - 1;
+                  setHistoryIdx(nextIdx);
+                  setPrompt(nextIdx < 0 ? draftBeforeHistory : userHistory[nextIdx] || "");
+                  return;
+                }
 
-              // 5. Enter submits directly; Cmd/Ctrl+Enter or Opt/Alt+Enter adds to follow-up queue while busy
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                const wantsQueue = busy && (e.metaKey || e.ctrlKey || e.altKey);
-                handleSend(undefined, wantsQueue ? "queue" : "send");
-              }
-            }}
-            data-testid="agent-prompt-input"
-          />
+                // 5. Enter submits directly; Cmd/Ctrl+Enter or Opt/Alt+Enter adds to follow-up queue while busy
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  const wantsQueue = busy && (e.metaKey || e.ctrlKey || e.altKey);
+                  handleSend(undefined, wantsQueue ? "queue" : "send");
+                }
+              }}
+              data-testid="agent-prompt-input"
+            />
+            {prompt === "" && followUpSuggestion && (
+              <button
+                type="button"
+                className="composer-suggest-tab"
+                onClick={acceptFollowUpSuggestion}
+                title={`Press Tab to fill "${followUpSuggestion.text}" (Esc to dismiss)`}
+                data-testid="composer-followup-tab"
+              >
+                Tab
+              </button>
+            )}
+          </div>
 
           <div className="composer-footer">
             <div className="add-context-wrap" ref={contextWrapRef}>
@@ -3092,11 +3166,19 @@ export const AgentPanel = memo(function AgentPanel({
                         <span className="director-style-name">Auto Visual Review</span>
                       </span>
                       <span className={`add-context-status ${autoReview ? "connected" : ""}`}>
-                        {autoReview ? "On" : "Off"}
+                        {autoReviewMode === "major_only"
+                          ? "Major"
+                          : autoReviewMode === "auto_fix"
+                          ? "Always"
+                          : autoReviewMode === "report_only"
+                          ? "Report"
+                          : autoReview
+                          ? "On"
+                          : "Off"}
                       </span>
                     </div>
                     <div className="director-style-desc">
-                      Automatically inspects rendered frames after edits and fixes defects
+                      Runs on fresh or major edits by default; use /review anytime
                     </div>
                   </button>
                   {onOpenSettings && (

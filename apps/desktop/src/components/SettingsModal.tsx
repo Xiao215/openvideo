@@ -1631,13 +1631,14 @@ export function SettingsModal({
                     <div className="settings-row-info">
                       <div className="settings-row-label">Auto Visual Review</div>
                       <div className="settings-row-hint">
-                        Inspect rendered frames after AI edits and optionally run refinement passes.
+                        Runs automatically on fresh or major edits by default; use <code>/review</code> anytime for quick tweaks.
                       </div>
                     </div>
                     <div className="settings-seg">
                       {(
                         [
-                          ["auto_fix", "Auto-Fix"],
+                          ["major_only", "Major Edits"],
+                          ["auto_fix", "Always"],
                           ["report_only", "Report Only"],
                           ["off", "Off"],
                         ] as Array<[AutoReviewMode, string]>
@@ -1659,7 +1660,8 @@ export function SettingsModal({
                     </div>
                   </div>
 
-                  {draft.director.autoReview === "auto_fix" && (
+                  {(draft.director.autoReview === "major_only" ||
+                    draft.director.autoReview === "auto_fix") && (
                     <div className="settings-row ui-reveal-in">
                       <div className="settings-row-info">
                         <div className="settings-row-label" style={{ fontVariantNumeric: "tabular-nums" }}>
