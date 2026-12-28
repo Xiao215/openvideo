@@ -19,6 +19,8 @@ import {
   computeClipTransitionPatch,
   formatAudioTrackLabel,
   parseFiniteNumber,
+  resolveClipSpeedSelectState,
+  resolveClipTransitionSelectState,
 } from "./InspectorPanel";
 
 function makeClip(overrides: Partial<VideoClip> = {}): VideoClip {
@@ -199,6 +201,115 @@ describe("InspectorPanel transition & speed ramp options", () => {
         expect(spec?.preset).toBe(opt.preset);
       }
     }
+  });
+
+  it("includes unified constant speeds (0.5x..4.0x incl. 1.25x, 1.4x, 1.5x) and appends dynamic fallback for custom speeds/ramps", () => {
+    const constantValues = INSPECTOR_SPEED_OPTIONS.filter((o) => o.kind === "constant").map(
+      (o) => o.value
+    );
+    expect(constantValues).toEqual(["0.5", "0.75", "1", "1.25", "1.4", "1.5", "2", "4"]);
+
+    // Preset speed matches directly without appending duplicates
+    const preset14 = resolveClipSpeedSelectState({ speed: 1.4, speed_ramp: null });
+    expect(preset14.value).toBe("1.4");
+    expect(preset14.options).toBe(INSPECTOR_SPEED_OPTIONS);
+
+    // Non-preset constant speed appends dynamic fallback option so StudioSelect never falls back to 0.5x
+    const customConst = resolveClipSpeedSelectState({ speed: 1.75, speed_ramp: null });
+    expect(customConst.value).toBe("1.75");
+    expect(customConst.options.length).toBe(INSPECTOR_SPEED_OPTIONS.length + 1);
+    expect(customConst.options.find((o) => o.value === "1.75")).toEqual({
+      value: "1.75",
+      label: "1.75×",
+      kind: "constant",
+      speed: 1.75,
+    });
+
+    // Custom speed ramp appends "Ramp: Custom" fallback option
+    const customRamp = resolveClipSpeedSelectState({
+      speed: 1,
+      speed_ramp: {
+        preset: "custom",
+        points: [
+          { time_sec: 0, value: 2.0, easing: "linear" },
+          { time_sec: 2, value: 0.5, easing: "linear" },
+        ],
+      },
+    });
+    expect(customRamp.value).toBe("ramp:custom");
+    expect(customRamp.options.find((o) => o.value === "ramp:custom")?.label).toBe("Ramp: Custom");
+
+    // Ramp with points but missing preset also resolves to Ramp: Custom
+    const unlabeledRamp = resolveClipSpeedSelectState({
+      speed: 1,
+      speed_ramp: {
+        points: [{ time_sec: 0, value: 1.8, easing: "linear" }],
+      },
+    });
+    expect(unlabeledRamp.value).toBe("ramp:custom");
+    expect(unlabeledRamp.options.find((o) => o.value === "ramp:custom")?.label).toBe(
+      "Ramp: Custom"
+    );
+  });
+
+  it("resolves all 15 transitions cleanly and appends fallback for unknown transitions", () => {
+    const known = resolveClipTransitionSelectState("whip_pan");
+    expect(known.value).toBe("whip_pan");
+    expect(known.options).toBe(INSPECTOR_TRANSITION_OPTIONS);
+
+    const unknown = resolveClipTransitionSelectState("legacy_morph");
+    expect(unknown.value).toBe("legacy_morph");
+    expect(unknown.options.length).toBe(INSPECTOR_TRANSITION_OPTIONS.length + 1);
+    expect(unknown.options.find((o) => o.value === "legacy_morph")).toEqual({
+      value: "legacy_morph",
+      label: "Legacy Morph",
+    });
+  });
+
+  it("renders custom speed & custom ramp labels in InspectorPanel without falling back to 0.5x Slow", () => {
+    const htmlCustomSpeed = renderToStaticMarkup(
+      createElement(InspectorPanel, {
+        selectedOverlay: null,
+        selectedClip: makeClip({ speed: 1.75, speed_ramp: null }),
+        selectedAudio: null,
+        assets: [makeAsset()],
+        onUpdateOverlay: vi.fn(),
+        onDeleteOverlay: vi.fn(),
+        onUpdateClip: vi.fn(),
+        onDeleteClip: vi.fn(),
+        onUpdateAudio: vi.fn(),
+        onDeleteAudio: vi.fn(),
+        onAskAgent: vi.fn(),
+        onClearSelection: vi.fn(),
+      })
+    );
+    expect(htmlCustomSpeed).toContain("1.75×");
+    expect(htmlCustomSpeed).not.toContain("0.5× Slow");
+
+    const htmlCustomRamp = renderToStaticMarkup(
+      createElement(InspectorPanel, {
+        selectedOverlay: null,
+        selectedClip: makeClip({
+          speed: 1,
+          speed_ramp: {
+            preset: "custom",
+            points: [{ time_sec: 0, value: 2.2, easing: "linear" }],
+          },
+        }),
+        selectedAudio: null,
+        assets: [makeAsset()],
+        onUpdateOverlay: vi.fn(),
+        onDeleteOverlay: vi.fn(),
+        onUpdateClip: vi.fn(),
+        onDeleteClip: vi.fn(),
+        onUpdateAudio: vi.fn(),
+        onDeleteAudio: vi.fn(),
+        onAskAgent: vi.fn(),
+        onClearSelection: vi.fn(),
+      })
+    );
+    expect(htmlCustomRamp).toContain("Ramp: Custom");
+    expect(htmlCustomRamp).not.toContain("0.5× Slow");
   });
 });
 

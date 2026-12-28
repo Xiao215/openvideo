@@ -57,7 +57,6 @@ import {
   type MediaAsset,
   type MotionTemplateId,
   type OverlayClip,
-  type SpeedRampPreset,
   type Timeline,
   type TimelineDiff,
   type TransitionKind,
@@ -70,6 +69,11 @@ import { TimelineContextMenu } from "./timeline/TimelineContextMenu";
 import { AudioWaveformCanvas } from "./AudioWaveformCanvas";
 import { FxLivePreviewCanvas } from "./FxLivePreviewCanvas";
 import { classifyFxOverlay, type FxCategory } from "./fxOverlayMeta";
+import {
+  INSPECTOR_TRANSITION_OPTIONS,
+  resolveClipSpeedSelectState,
+  resolveClipTransitionSelectState,
+} from "./InspectorPanel";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 import { TranscriptView } from "./TranscriptView";
@@ -898,6 +902,16 @@ export function TimelinePanel({
       }
 
       if (selectedOverlayId) {
+        if (timeline?.track_states?.["FX"]?.locked) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail: "Track FX is locked — right-click FX header to unlock",
+            })
+          );
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         onDeleteOverlay(selectedOverlayId);
@@ -1019,15 +1033,22 @@ export function TimelinePanel({
         applyTimelineZoom(pxPerSec / 1.25);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && key === "d" && selectedOverlayId && onDuplicateOverlay) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        key === "d" &&
+        selectedOverlayIdProp === undefined &&
+        selectedOverlayId &&
+        onDuplicateOverlay
+      ) {
         e.preventDefault();
+        if (guardTrackLock("FX")) return;
         onDuplicateOverlay(selectedOverlayId);
         return;
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [timeline, viewportLaneWidth, selectedOverlayId, snapEnabled, onToggleRipple, multiSelectedClipIds, onDuplicateOverlay, pxPerSec, applyTimelineZoom]);
+  }, [timeline, viewportLaneWidth, selectedOverlayIdProp, selectedOverlayId, snapEnabled, onToggleRipple, multiSelectedClipIds, onDuplicateOverlay, pxPerSec, applyTimelineZoom]);
 
   const contentDur = useMemo(
     () => (timeline ? timelineDuration(timeline) : 0),
@@ -1514,6 +1535,10 @@ export function TimelinePanel({
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       if (track === "v2" && onMoveClipTrack) {
+        if (isTrackLocked("V1") || isTrackLocked("V2")) {
+          setBinDropTarget((cur) => (cur?.track === "v2" ? null : cur));
+          return;
+        }
         const rect = e.currentTarget.getBoundingClientRect();
         const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
         const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
@@ -1589,7 +1614,14 @@ export function TimelinePanel({
       if (!assetId) return;
       e.preventDefault();
       e.stopPropagation();
-      if (guardTrackLock(destTrackKey)) return;
+      const droppedAsset = assets.find((a) => a.id === assetId);
+      const resolvedTrackKey =
+        droppedAsset?.kind === "audio"
+          ? "A2"
+          : track === "v2"
+          ? "V2"
+          : "V1";
+      if (guardTrackLock(resolvedTrackKey)) return;
       const rect = e.currentTarget.getBoundingClientRect();
       const xPx = Math.max(0, Math.min(laneWidth, e.clientX - rect.left));
       const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
@@ -2202,71 +2234,57 @@ export function TimelinePanel({
             }
             return null;
           })()}
-          <StudioSelect
-            ariaLabel="Clip transition"
-            prefix="In:"
-            direction="up"
-            disabled={selectedClipLocked}
-            value={selectedClip.transition_in}
-            options={[
-              { value: "cut", label: "Cut" },
-              { value: "crossfade", label: "Crossfade" },
-              { value: "flash_white", label: "Flash White" },
-              { value: "dip_black", label: "Dip Black" },
-              { value: "slide_left", label: "Slide Left" },
-              { value: "slide_up", label: "Slide Up" },
-              { value: "wipe_right", label: "Wipe Right" },
-              { value: "zoom_in", label: "Zoom In" },
-              { value: "circle_open", label: "Circle Open" },
-              { value: "radial", label: "Radial Sweep" },
-              { value: "pixelize", label: "Pixelize" },
-            ]}
-            onChange={(v) => {
-              if (selectedClipLocked) return;
-              onSetClipTransition(selectedClip.id, v as TransitionKind);
-            }}
-          />
-          <StudioSelect
-            ariaLabel="Clip speed or speed ramp"
-            prefix="Speed:"
-            direction="up"
-            minMenuWidth={155}
-            disabled={selectedClipLocked}
-            value={
-              selectedClip.speed_ramp?.preset && selectedClip.speed_ramp.preset !== "none"
-                ? `ramp:${selectedClip.speed_ramp.preset}`
-                : String(selectedClip.speed || 1)
-            }
-            options={[
-              { value: "0.5", label: "0.5×" },
-              { value: "0.75", label: "0.75×" },
-              { value: "1", label: "1×" },
-              { value: "1.4", label: "1.4×" },
-              { value: "2", label: "2×" },
-              { value: "4", label: "4×" },
-              { value: "ramp:beat_drop", label: "Ramp · Beat Drop" },
-              { value: "ramp:hero_slowmo", label: "Ramp · Hero Slow-Mo" },
-              { value: "ramp:fast_in", label: "Ramp · Fast In" },
-              { value: "ramp:fast_out", label: "Ramp · Fast Out" },
-            ]}
-            onChange={(v) => {
-              if (selectedClipLocked) return;
-              if (v.startsWith("ramp:")) {
-                const preset = v.slice(5) as SpeedRampPreset;
-                safeUpdateSelectedClip({
-                  ...selectedClip,
-                  speed: 1,
-                  speed_ramp: buildSpeedRampSpec(preset, selectedClip.duration),
-                });
-              } else {
-                safeUpdateSelectedClip({
-                  ...selectedClip,
-                  speed: Number(v),
-                  speed_ramp: null,
-                });
-              }
-            }}
-          />
+          {(() => {
+            const transitionSelect = resolveClipTransitionSelectState(selectedClip.transition_in);
+            const speedSelect = resolveClipSpeedSelectState(selectedClip);
+            return (
+              <>
+                <StudioSelect
+                  ariaLabel="Clip transition"
+                  prefix="In:"
+                  direction="up"
+                  disabled={selectedClipLocked}
+                  value={transitionSelect.value}
+                  options={transitionSelect.options}
+                  onChange={(v) => {
+                    if (selectedClipLocked) return;
+                    const match = INSPECTOR_TRANSITION_OPTIONS.find((opt) => opt.value === v);
+                    if (!match) return;
+                    onSetClipTransition(selectedClip.id, match.value);
+                  }}
+                />
+                <StudioSelect
+                  ariaLabel="Clip speed or speed ramp"
+                  prefix="Speed:"
+                  direction="up"
+                  minMenuWidth={155}
+                  disabled={selectedClipLocked}
+                  value={speedSelect.value}
+                  options={speedSelect.options}
+                  onChange={(v) => {
+                    if (selectedClipLocked) return;
+                    const opt = speedSelect.options.find((o) => o.value === v);
+                    if (!opt) return;
+                    if (opt.kind === "ramp") {
+                      const nextRamp = buildSpeedRampSpec(opt.preset, selectedClip.duration);
+                      if (!nextRamp) return;
+                      safeUpdateSelectedClip({
+                        ...selectedClip,
+                        speed: 1,
+                        speed_ramp: nextRamp,
+                      });
+                    } else {
+                      safeUpdateSelectedClip({
+                        ...selectedClip,
+                        speed: opt.speed,
+                        speed_ramp: null,
+                      });
+                    }
+                  }}
+                />
+              </>
+            );
+          })()}
           {selectedClip.track === 2 && (
             <StudioSelect
               ariaLabel="V2 layout"
@@ -3696,6 +3714,7 @@ export function TimelinePanel({
                           const v1Rect = v1LaneRef.current?.getBoundingClientRect();
                           const overV1 =
                             Boolean(onMoveClipTrack) &&
+                            !isTrackLocked("V1") &&
                             Boolean(v1Rect) &&
                             e.clientY >= v1Rect!.top - 4 &&
                             e.clientY <= v1Rect!.bottom + 14;
@@ -3742,6 +3761,7 @@ export function TimelinePanel({
                             e.clientY <= v1Rect!.bottom + 14;
                           if (droppedOnV1 && v1Rect && onMoveClipTrack) {
                             v2DidDragRef.current = true;
+                            if (guardTrackLock("V1") || guardTrackLock("V2")) return;
                             const xPx = Math.max(0, Math.min(laneWidth, e.clientX - v1Rect.left));
                             const atTime = Math.max(0, Math.round((xPx / pxPerSec) * 10) / 10);
                             onMoveClipTrack(drag.clip.id, 1, atTime);

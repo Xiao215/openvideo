@@ -182,6 +182,45 @@ import {
 const EMPTY_ASSETS: MediaAsset[] = [];
 const EMPTY_DUELS: DuelCard[] = [];
 
+/**
+ * Replaces the A2 soundtrack track clip while preserving A1 voiceover and all A3+ detached/SFX clips.
+ */
+export function replaceSoundtrackOnA2(
+  audioClips: AudioClip[],
+  nextTrack2Clip: AudioClip
+): AudioClip[] {
+  const otherTracks = audioClips.filter((a) => a.track !== 2);
+  return [...otherTracks, nextTrack2Clip];
+}
+
+/**
+ * Resolves the actual timeline destination track key for an added/dropped media asset,
+ * accounting for smart auto-routing (audio -> A2, visual on A2 -> V1, visual on V2 -> V2).
+ */
+export function resolveAssetDestinationTrackKey(
+  assetKind: MediaAsset["kind"],
+  requestedTrack: "v1" | "v2" | "a2"
+): "A2" | "V2" | "V1" | null {
+  if (assetKind === "data") return null;
+  if (assetKind === "audio") return "A2";
+  return requestedTrack === "v2" ? "V2" : "V1";
+}
+
+/**
+ * Returns the first locked track key blocking a cross-track video clip move (V1 <-> V2), or null.
+ */
+export function findLockedTrackForClipMove(
+  tl: Timeline | null | undefined,
+  sourceTrack: number,
+  targetTrack: number
+): string | null {
+  const dstKey = `V${targetTrack}`;
+  const srcKey = `V${sourceTrack}`;
+  if (tl?.track_states?.[dstKey]?.locked) return dstKey;
+  if (tl?.track_states?.[srcKey]?.locked) return srcKey;
+  return null;
+}
+
 function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
   const fnRef = useRef(fn);
   fnRef.current = fn;
@@ -907,6 +946,36 @@ export default function App() {
     });
   }
 
+  // Flush any pending debounced project save on reload/tab close so recent edits are never dropped
+  useEffect(() => {
+    let lastKeepaliveProject: Project | null = null;
+    const flushPendingOnUnload = () => {
+      const saver = projectSaverRef.current;
+      if (!saver?.hasPending()) return;
+      const latest = projectRef.current;
+      if (!isDesktopApp() && latest && lastKeepaliveProject !== latest) {
+        lastKeepaliveProject = latest;
+        try {
+          void fetch("/api/project/save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project: latest }),
+            keepalive: true,
+          }).catch(() => {});
+        } catch {
+          // ignore unload fetch failures
+        }
+      }
+      void saver.flush();
+    };
+    window.addEventListener("pagehide", flushPendingOnUnload);
+    window.addEventListener("beforeunload", flushPendingOnUnload);
+    return () => {
+      window.removeEventListener("pagehide", flushPendingOnUnload);
+      window.removeEventListener("beforeunload", flushPendingOnUnload);
+    };
+  }, []);
+
   const persistProject = useCallback(
     async (
       next: Project,
@@ -1022,6 +1091,10 @@ export default function App() {
       const effectiveTl = curProj.pending_diff
         ? materializeDiff(baseTl, curProj.pending_diff, true)
         : baseTl;
+      if (isTrackLocked(effectiveTl, "FX")) {
+        flashToast("Track FX is locked — unlock header to duplicate");
+        return false;
+      }
       const src = effectiveTl.overlays.find((o) => o.id === overlayId);
       if (!src) return false;
       const dupId = `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1171,8 +1244,11 @@ export default function App() {
           setPinnedTargets([]);
           return;
         }
-        if (selectedClipId) {
+        if (selectedClipId || selectedOverlayIdRef.current || selectedAudioId) {
           setSelectedClipId(null);
+          selectedOverlayIdRef.current = null;
+          setSelectedOverlayId(null);
+          setSelectedAudioId(null);
           return;
         }
         return;
@@ -1355,21 +1431,32 @@ export default function App() {
         return;
       }
 
-      // Cmd/Ctrl+D: Duplicate selected clip
-      if (mod && key === "d" && selectedClipId && project && activeBaseTimeline) {
-        e.preventDefault();
-        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
-        if (targetClip && isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
-          flashToast(`Track V${targetClip.track} is locked — unlock header to duplicate`);
+      // Cmd/Ctrl+D: Duplicate selected clip or graphic overlay
+      if (mod && key === "d" && !e.defaultPrevented && project && activeBaseTimeline) {
+        if (selectedClipId) {
+          e.preventDefault();
+          const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+          if (targetClip && isTrackLocked(activeBaseTimeline, `V${targetClip.track}`)) {
+            flashToast(`Track V${targetClip.track} is locked — unlock header to duplicate`);
+            return;
+          }
+          const duped = duplicateClipInTimeline(activeBaseTimeline, selectedClipId);
+          void persistProject({
+            ...project,
+            branches: { ...project.branches, [project.active_branch]: duped },
+          });
+          flashToast("Duplicated clip (⌘D)");
           return;
         }
-        const duped = duplicateClipInTimeline(activeBaseTimeline, selectedClipId);
-        void persistProject({
-          ...project,
-          branches: { ...project.branches, [project.active_branch]: duped },
-        });
-        flashToast("Duplicated clip (⌘D)");
-        return;
+        if (selectedOverlayIdRef.current) {
+          e.preventDefault();
+          if (isTrackLocked(activeBaseTimeline, "FX")) {
+            flashToast("Track FX is locked — unlock header to duplicate");
+            return;
+          }
+          handleDuplicateOverlay(selectedOverlayIdRef.current);
+          return;
+        }
       }
 
       if (e.key === "?") {
@@ -1556,25 +1643,83 @@ export default function App() {
         handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: id }));
         flashToast(`Added title at ${tStart.toFixed(1)}s (T)`);
-      } else if ((e.key === "Delete" || e.key === "Backspace") && !e.defaultPrevented && selectedClipId && project && activeBaseTimeline) {
-        const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
-        if (targetClip && activeBaseTimeline.track_states?.[`V${targetClip.track}`]?.locked) {
+      } else if ((e.key === "Delete" || e.key === "Backspace") && !e.defaultPrevented && project && activeBaseTimeline) {
+        if (selectedClipId) {
+          const targetClip = activeBaseTimeline.video_clips.find((c) => c.id === selectedClipId);
+          if (targetClip && activeBaseTimeline.track_states?.[`V${targetClip.track}`]?.locked) {
+            e.preventDefault();
+            flashToast(`Track V${targetClip.track} is locked — unlock header to delete`);
+            return;
+          }
           e.preventDefault();
-          flashToast(`Track V${targetClip.track} is locked — unlock header to delete`);
-          return;
+          const idToRemove = selectedClipId;
+          const doRipple = e.shiftKey ? true : rippleEnabled;
+          setSelectedClipId(null);
+          void persistProject({
+            ...project,
+            branches: {
+              ...project.branches,
+              [project.active_branch]: deleteClipsFromTimeline(activeBaseTimeline, [idToRemove], doRipple),
+            },
+          });
+          flashToast(doRipple ? "Ripple-deleted clip" : "Lifted clip (gap preserved)");
+        } else if (selectedOverlayIdRef.current) {
+          e.preventDefault();
+          const effectiveTl = project.pending_diff
+            ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
+            : activeBaseTimeline;
+          if (isTrackLocked(effectiveTl, "FX")) {
+            flashToast("Track FX is locked — unlock header to delete");
+            return;
+          }
+          const ovId = selectedOverlayIdRef.current;
+          selectedOverlayIdRef.current = null;
+          setSelectedOverlayId(null);
+          void persistProject({
+            ...project,
+            pending_diff: null,
+            branches: {
+              ...project.branches,
+              [project.active_branch]: {
+                ...effectiveTl,
+                overlays: effectiveTl.overlays.filter((o) => o.id !== ovId),
+              },
+            },
+          });
+          flashToast("Deleted graphic");
+        } else if (selectedAudioId) {
+          const effectiveTl = project.pending_diff
+            ? materializeDiff(activeBaseTimeline, project.pending_diff, true)
+            : activeBaseTimeline;
+          const targetAudio = effectiveTl.audio_clips.find((a) => a.id === selectedAudioId);
+          if (targetAudio) {
+            const aKey = `A${targetAudio.track}`;
+            e.preventDefault();
+            if (isTrackLocked(effectiveTl, aKey)) {
+              flashToast(`Track ${aKey} is locked — unlock header to delete`);
+              return;
+            }
+            setSelectedAudioId(null);
+            void persistProject({
+              ...project,
+              pending_diff: null,
+              branches: {
+                ...project.branches,
+                [project.active_branch]: {
+                  ...effectiveTl,
+                  audio_clips: effectiveTl.audio_clips.filter((a) => a.id !== targetAudio.id),
+                },
+              },
+            });
+            flashToast(
+              targetAudio.track === 1
+                ? "Removed voiceover clip"
+                : targetAudio.track >= 3
+                ? "Removed audio clip"
+                : "Removed soundtrack clip"
+            );
+          }
         }
-        e.preventDefault();
-        const idToRemove = selectedClipId;
-        const doRipple = e.shiftKey ? true : rippleEnabled;
-        setSelectedClipId(null);
-        void persistProject({
-          ...project,
-          branches: {
-            ...project.branches,
-            [project.active_branch]: deleteClipsFromTimeline(activeBaseTimeline, [idToRemove], doRipple),
-          },
-        });
-        flashToast(doRipple ? "Ripple-deleted clip" : "Lifted clip (gap preserved)");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1584,11 +1729,13 @@ export default function App() {
     handleRedo,
     handleSplitAtPlayhead,
     handleDetachAudio,
+    handleDuplicateOverlay,
     focusComposerWithContext,
     handleUserSeek,
     layoutMode,
     activeBaseTimeline,
     selectedClipId,
+    selectedAudioId,
     project,
     persistProject,
     rippleEnabled,
@@ -1603,7 +1750,6 @@ export default function App() {
     connectorsModalTab,
     activePin,
     flashToast,
-    layoutMode,
     displayTimeline,
     selectMediumRightTab,
     selectCompactTab,
@@ -1745,7 +1891,7 @@ export default function App() {
       const activeTl = project.branches[project.active_branch];
       let nextBranches = project.branches;
       let autoPlaced = false;
-      if (activeTl && activeTl.audio_clips.length === 0) {
+      if (activeTl && activeTl.audio_clips.length === 0 && !isTrackLocked(activeTl, "A2")) {
         const videoEnd = activeTl.video_clips
           .filter((c) => c.track === 1)
           .reduce((m, c) => Math.max(m, c.timeline_start + c.duration), 20);
@@ -3490,10 +3636,15 @@ export default function App() {
 
   const handleAcceptAllDiff = async () => {
     if (!project?.pending_diff) return;
+    const targetDir = project.project_dir;
     const resolved = resolveAllHunks(project.pending_diff, "accepted");
     const committed = commitDiffToProject({ ...project, pending_diff: resolved });
     await persistProject(committed);
+    await projectSaverRef.current?.flush();
+    if (projectRef.current?.project_dir !== targetDir) return;
     const linted = await lintAndFixProject(committed.project_dir, true);
+    if (projectRef.current?.project_dir !== targetDir) return;
+    projectRef.current = linted.project;
     setProject(linted.project);
     pushMsg(
       "assistant",
@@ -3510,17 +3661,24 @@ export default function App() {
     asset: MediaAsset,
     startAtSec = 0,
     rangeOverride?: { sourceIn: number; duration: number }
-  ) => {
+  ): Promise<boolean> => {
     const curProj = projectRef.current;
     const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
-    if (!curProj || !curTl) return;
+    if (!curProj || !curTl) return false;
     if (asset.kind === "data") {
       window.dispatchEvent(
         new CustomEvent("cutgraph:toast", {
           detail: "Drag data/CSV files into Video Agent chat to build charts or maps",
         })
       );
-      return;
+      return false;
+    }
+    const destTrackKey = resolveAssetDestinationTrackKey(asset.kind, "v1");
+    if (destTrackKey && isTrackLocked(curTl, destTrackKey)) {
+      flashToast(
+        `Track ${destTrackKey} is locked — unlock header to add ${asset.kind === "audio" ? "audio" : "clip"}`
+      );
+      return false;
     }
     const tl = { ...curTl };
     if (asset.kind === "audio") {
@@ -3533,22 +3691,18 @@ export default function App() {
       const clampedDur =
         asset.duration_sec > 0 ? Math.min(targetDur, asset.duration_sec) : targetDur;
       const startSec = startAtSec >= 1.5 ? Math.round(startAtSec * 10) / 10 : 0;
-      const voiceTracks = tl.audio_clips.filter((a) => a.track === 1);
-      tl.audio_clips = [
-        ...voiceTracks,
-        {
-          id: `au-${Date.now()}`,
-          asset_id: asset.id,
-          track: 2,
-          timeline_start: startSec,
-          duration: Math.round(clampedDur * 10) / 10,
-          source_in: 0,
-          volume: 0.85,
-          fade_in: 0.6,
-          fade_out: 1.6,
-          duck_under_speech: true,
-        },
-      ];
+      tl.audio_clips = replaceSoundtrackOnA2(tl.audio_clips, {
+        id: `au-${Date.now()}`,
+        asset_id: asset.id,
+        track: 2,
+        timeline_start: startSec,
+        duration: Math.round(clampedDur * 10) / 10,
+        source_in: 0,
+        volume: 0.85,
+        fade_in: 0.6,
+        fade_out: 1.6,
+        duck_under_speech: true,
+      });
     } else {
       const end = tl.video_clips
         .filter((c) => c.track === 1)
@@ -3596,6 +3750,7 @@ export default function App() {
       ...curProj,
       branches: { ...curProj.branches, [curProj.active_branch]: repackV1Timeline(tl) },
     });
+    return true;
   };
 
   const handleDropAssetOnTrack = async (
@@ -3620,10 +3775,18 @@ export default function App() {
 
     // Smart auto-routing: audio always goes to A2 ♪; visual accidentally dropped on A2 routes cleanly to V1!
     if (asset.kind === "audio") {
-      await handleAddAssetToTimeline(asset, atTime ?? 0);
-      window.dispatchEvent(
-        new CustomEvent("cutgraph:toast", { detail: `Set soundtrack · ${asset.filename}` })
-      );
+      const added = await handleAddAssetToTimeline(asset, atTime ?? 0);
+      if (added) {
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", { detail: `Set soundtrack · ${asset.filename}` })
+        );
+      }
+      return;
+    }
+
+    const destTrackKey = resolveAssetDestinationTrackKey(asset.kind, track);
+    if (destTrackKey && isTrackLocked(curTl, destTrackKey)) {
+      flashToast(`Track ${destTrackKey} is locked — unlock header to add clip`);
       return;
     }
 
@@ -3668,7 +3831,7 @@ export default function App() {
         ...curProj,
         branches: { ...curProj.branches, [curProj.active_branch]: tl },
       });
-      setSelectedClipId(clipId);
+      handleSelectClipId(clipId);
       setCurrentTime(targetTime);
       window.dispatchEvent(
         new CustomEvent("cutgraph:toast", { detail: `Layered PiP · ${asset.filename}` })
@@ -3721,7 +3884,7 @@ export default function App() {
       branches: { ...curProj.branches, [curProj.active_branch]: repacked },
     });
     const placed = repacked.video_clips.find((c) => c.id === newClipId);
-    setSelectedClipId(newClipId);
+    handleSelectClipId(newClipId);
     if (placed) setCurrentTime(placed.timeline_start + 0.05);
     window.dispatchEvent(
       new CustomEvent("cutgraph:toast", {
@@ -3788,17 +3951,21 @@ export default function App() {
       const importedAssets = res.assets ?? [];
       if (zone === "stage" || zone === "timeline") {
         let placedCount = 0;
+        let blockedByLock = false;
         for (const asset of importedAssets) {
           if (asset.kind !== "data") {
-            await handleAddAssetToTimeline(asset);
-            placedCount += 1;
+            const added = await handleAddAssetToTimeline(asset);
+            if (added) placedCount += 1;
+            else blockedByLock = true;
           }
         }
-        flashToast(
-          placedCount > 0
-            ? `Added ${placedCount} ${placedCount === 1 ? "file" : "files"} to timeline`
-            : `Imported ${importedAssets.length} ${importedAssets.length === 1 ? "file" : "files"}`
-        );
+        if (placedCount > 0 || !blockedByLock) {
+          flashToast(
+            placedCount > 0
+              ? `Added ${placedCount} ${placedCount === 1 ? "file" : "files"} to timeline`
+              : `Imported ${importedAssets.length} ${importedAssets.length === 1 ? "file" : "files"}`
+          );
+        }
       } else {
         flashToast(
           `Imported ${importedAssets.length} ${importedAssets.length === 1 ? "file" : "files"} to Media Bin`
@@ -3892,15 +4059,16 @@ export default function App() {
       void (async () => {
         const added = await handleAttachFiles(files);
         let placed = 0;
+        let blockedByLock = false;
         for (const att of added) {
           if (!att.assetId) continue;
           const a = projectRef.current?.assets.find((x) => x.id === att.assetId);
           if (a && a.kind !== "data") {
-            await handleAddAssetToTimeline(a);
-            placed += 1;
+            if (await handleAddAssetToTimeline(a)) placed += 1;
+            else blockedByLock = true;
           }
         }
-        if (added.length > 0) {
+        if (added.length > 0 && (placed > 0 || !blockedByLock)) {
           flashToast(
             placed > 0
               ? `Added ${placed} ${placed === 1 ? "file" : "files"} to timeline`
@@ -3986,12 +4154,18 @@ export default function App() {
   };
 
   const handleAddAssetAsPip = async (asset: MediaAsset) => {
-    if (!project || !activeBaseTimeline || asset.kind === "audio") return;
+    const curProj = projectRef.current;
+    const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    if (!curProj || !curTl || asset.kind === "audio" || asset.kind === "data") return;
+    if (isTrackLocked(curTl, "V2")) {
+      flashToast("Track V2 is locked — unlock header to add PiP clip");
+      return;
+    }
     const clipId = `v2-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const tl = {
-      ...activeBaseTimeline,
+      ...curTl,
       video_clips: [
-        ...activeBaseTimeline.video_clips,
+        ...curTl.video_clips,
         {
           id: clipId,
           asset_id: asset.id,
@@ -4020,8 +4194,8 @@ export default function App() {
       ],
     };
     await persistProject({
-      ...project,
-      branches: { ...project.branches, [project.active_branch]: tl },
+      ...curProj,
+      branches: { ...curProj.branches, [curProj.active_branch]: tl },
     });
     flashToast(`Layered PiP · ${asset.filename}`);
   };
@@ -5328,15 +5502,16 @@ export default function App() {
       onQuickUploadFiles={async (files) => {
         const added = await handleAttachFiles(files);
         let placedCount = 0;
+        let blockedByLock = false;
         for (const att of added) {
           if (!att.assetId) continue;
           const a = projectRef.current?.assets.find((x) => x.id === att.assetId);
           if (a && a.kind !== "data") {
-            await handleAddAssetToTimeline(a);
-            placedCount += 1;
+            if (await handleAddAssetToTimeline(a)) placedCount += 1;
+            else blockedByLock = true;
           }
         }
-        if (added.length > 0) {
+        if (added.length > 0 && (placedCount > 0 || !blockedByLock)) {
           window.dispatchEvent(
             new CustomEvent("cutgraph:toast", {
               detail:
@@ -5350,11 +5525,13 @@ export default function App() {
       onDropAssetOnStage={(assetId) => {
         const curProj = projectRef.current;
         const curTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
-        const hasV1 = (curTl?.video_clips.some((c) => c.track === 1) ?? false);
+        if (!curProj || !curTl) return;
+        const hasV1 = curTl.video_clips.some((c) => c.track === 1);
         void handleDropAssetOnTrack(assetId, hasV1 ? "v2" : "v1", hasV1 ? currentTime : 0);
       }}
       onQuickPrompt={(p) => {
         selectMediumRightTab("agent");
+        if (layoutMode === "compact") selectCompactTab("agent");
         setComposerDraft({ id: Date.now(), text: p });
       }}
       onImportMedia={() => {
@@ -5442,6 +5619,41 @@ export default function App() {
       composerDraft={composerDraft}
     />
   );
+
+  const handleAutoPolishTimeline = useCallback(async () => {
+    const curProj = projectRef.current;
+    if (!curProj) return;
+    const targetDir = curProj.project_dir;
+    await projectSaverRef.current?.flush();
+    if (projectRef.current?.project_dir !== targetDir) return;
+    try {
+      const { project: p, report } = await lintAndFixProject(targetDir, true);
+      if (projectRef.current?.project_dir !== targetDir) return;
+      const tl = p.branches[p.active_branch];
+      if (tl) {
+        const paced = polishPacingWithDropsAndJLCuts(tl, p.assets);
+        const nextProj: Project = {
+          ...p,
+          branches: { ...p.branches, [p.active_branch]: paced.timeline },
+        };
+        await persistProject(nextProj, true);
+        const extras: string[] = [];
+        if (paced.dropsAligned > 0) extras.push(`${paced.dropsAligned} drop-synced`);
+        if (paced.jCutsApplied > 0) extras.push(`${paced.jCutsApplied} J-cuts`);
+        flashToast(
+          `Auto-Polish: ${report.score}/100${extras.length ? ` · ${extras.join(", ")}` : ""} (⌘Z to undo)`
+        );
+      } else {
+        await persistProject(p, true);
+        flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
+      }
+    } catch (err) {
+      flashToast(
+        `Auto-Polish failed: ${err instanceof Error ? err.message : String(err)}`,
+        { durationMs: 3800, tone: "error" }
+      );
+    }
+  }, [persistProject, flashToast]);
 
   const timelineEl = (
     <ErrorBoundary
@@ -5591,9 +5803,16 @@ export default function App() {
         })
       }
       onMoveClipTrack={(clipId: string, targetTrack: 1 | 2, atTime: number) => {
+        let moved = false;
         void updateActiveTimeline((tl) => {
           const target = tl.video_clips.find((c) => c.id === clipId);
           if (!target || target.track === targetTrack) return tl;
+          const lockedKey = findLockedTrackForClipMove(tl, target.track, targetTrack);
+          if (lockedKey) {
+            flashToast(`Track ${lockedKey} is locked — unlock header to move clip`);
+            return tl;
+          }
+          moved = true;
           const cleanTime = Math.max(0, Math.round(atTime * 10) / 10);
 
           if (targetTrack === 2) {
@@ -5665,7 +5884,9 @@ export default function App() {
           );
           return repacked;
         });
-        setSelectedClipId(clipId);
+        if (moved) {
+          handleSelectClipId(clipId);
+        }
       }}
       onUpdateAudio={(audio: AudioClip) =>
         void updateActiveTimeline((tl) => ({
@@ -5674,10 +5895,14 @@ export default function App() {
         }))
       }
       onDeleteAudio={(audioId: string) =>
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
-        }))
+        void updateActiveTimeline((tl) => {
+          const target = tl.audio_clips.find((a) => a.id === audioId);
+          if (!target || isTrackLocked(tl, `A${target.track}`)) return tl;
+          return {
+            ...tl,
+            audio_clips: tl.audio_clips.filter((a) => a.id !== audioId),
+          };
+        })
       }
       onDeleteClip={(clipId, forceRipple) => {
         setSelectedClipId(null);
@@ -5886,10 +6111,14 @@ export default function App() {
         }))
       }
       onDeleteOverlay={(overlayId: string) =>
-        void updateActiveTimeline((tl) => ({
-          ...tl,
-          overlays: tl.overlays.filter((o) => o.id !== overlayId),
-        }))
+        void updateActiveTimeline((tl) =>
+          isTrackLocked(tl, "FX")
+            ? tl
+            : {
+                ...tl,
+                overlays: tl.overlays.filter((o) => o.id !== overlayId),
+              }
+        )
       }
       onColorLookChange={(look: ColorLook) =>
         void updateActiveTimeline((tl) => ({ ...tl, color_look: look }))
@@ -5931,7 +6160,7 @@ export default function App() {
             opacity: 1,
             is_adjustment_layer: true,
           };
-          setSelectedClipId(id);
+          handleSelectClipId(id);
           return { ...tl, video_clips: [...tl.video_clips, adjClip] };
         })
       }
@@ -6015,29 +6244,7 @@ export default function App() {
       onResolveHunk={(id, status) => void handleResolveHunk(id, status)}
       onAcceptAllDiff={() => void handleAcceptAllDiff()}
       onRejectAllDiff={() => void handleRejectAllDiff()}
-      onAutoFixLint={() => {
-        if (!project) return;
-        void lintAndFixProject(project.project_dir, true).then(({ project: p, report }) => {
-          const tl = p.branches[p.active_branch];
-          if (tl) {
-            const paced = polishPacingWithDropsAndJLCuts(tl, p.assets);
-            const nextProj: Project = {
-              ...p,
-              branches: { ...p.branches, [p.active_branch]: paced.timeline },
-            };
-            void persistProject(nextProj, true);
-            const extras: string[] = [];
-            if (paced.dropsAligned > 0) extras.push(`${paced.dropsAligned} drop-synced`);
-            if (paced.jCutsApplied > 0) extras.push(`${paced.jCutsApplied} J-cuts`);
-            flashToast(
-              `Auto-Polish: ${report.score}/100${extras.length ? ` · ${extras.join(", ")}` : ""} (⌘Z to undo)`
-            );
-          } else {
-            void persistProject(p, true);
-            flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
-          }
-        });
-      }}
+      onAutoFixLint={() => void handleAutoPolishTimeline()}
       selectedOverlayId={selectedOverlayId}
       onSelectOverlayId={handleSelectOverlayId}
       selectedAudioId={selectedAudioId}
@@ -6091,31 +6298,6 @@ export default function App() {
     },
     [updateActiveTimeline, handleUserSeek]
   );
-
-  const handleAutoPolishTimeline = useCallback(() => {
-    const curProj = projectRef.current;
-    if (!curProj) return;
-    void lintAndFixProject(curProj.project_dir, true).then(({ project: p, report }) => {
-      const tl = p.branches[p.active_branch];
-      if (tl) {
-        const paced = polishPacingWithDropsAndJLCuts(tl, p.assets);
-        const nextProj: Project = {
-          ...p,
-          branches: { ...p.branches, [p.active_branch]: paced.timeline },
-        };
-        void persistProject(nextProj, true);
-        const extras: string[] = [];
-        if (paced.dropsAligned > 0) extras.push(`${paced.dropsAligned} drop-synced`);
-        if (paced.jCutsApplied > 0) extras.push(`${paced.jCutsApplied} J-cuts`);
-        flashToast(
-          `Auto-Polish: ${report.score}/100${extras.length ? ` · ${extras.join(", ")}` : ""} (⌘Z to undo)`
-        );
-      } else {
-        void persistProject(p, true);
-        flashToast(`Auto-Polish: ${report.score}/100 (⌘Z to undo)`);
-      }
-    });
-  }, [persistProject, flashToast]);
 
   const handleNativeMenuActionRef = useRef<(id: string) => void>(() => {});
   handleNativeMenuActionRef.current = (id: string) => {
@@ -6246,7 +6428,7 @@ export default function App() {
         if (curTl) stableCreateVerticalBranch();
         break;
       case "menu.auto_polish":
-        handleAutoPolishTimeline();
+        void handleAutoPolishTimeline();
         break;
       case "menu.color_match":
         if (curTl) stableColorMatchClips();

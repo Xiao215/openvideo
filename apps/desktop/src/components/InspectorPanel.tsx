@@ -86,13 +86,95 @@ export const INSPECTOR_SPEED_OPTIONS: InspectorSpeedOption[] = [
   { value: "0.5", label: "0.5× Slow", kind: "constant", speed: 0.5 },
   { value: "0.75", label: "0.75×", kind: "constant", speed: 0.75 },
   { value: "1", label: "1.0× Normal", kind: "constant", speed: 1 },
+  { value: "1.25", label: "1.25×", kind: "constant", speed: 1.25 },
+  { value: "1.4", label: "1.4×", kind: "constant", speed: 1.4 },
   { value: "1.5", label: "1.5×", kind: "constant", speed: 1.5 },
   { value: "2", label: "2.0× Fast", kind: "constant", speed: 2 },
+  { value: "4", label: "4.0×", kind: "constant", speed: 4 },
   { value: "ramp:beat_drop", label: "Ramp: Beat Drop", kind: "ramp", preset: "beat_drop" },
   { value: "ramp:hero_slowmo", label: "Ramp: Hero Slow-Mo", kind: "ramp", preset: "hero_slowmo" },
   { value: "ramp:fast_in", label: "Ramp: Fast In", kind: "ramp", preset: "fast_in" },
   { value: "ramp:fast_out", label: "Ramp: Fast Out", kind: "ramp", preset: "fast_out" },
 ];
+
+function formatTitleCaseToken(raw: string): string {
+  return raw
+    .replace(/_/g, " ")
+    .trim()
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
+/**
+ * Resolves the active speed/ramp value and option list for both InspectorPanel and TimelinePanel.
+ * Appends a fallback option whenever a clip uses a custom speed (e.g. 1.75×) or custom speed ramp
+ * so StudioSelect never falls back to displaying "0.5× Slow".
+ */
+export function resolveClipSpeedSelectState(
+  clip: Pick<VideoClip, "speed" | "speed_ramp">
+): { value: string; options: InspectorSpeedOption[] } {
+  const ramp = clip.speed_ramp;
+  const hasActiveRamp = Boolean(
+    ramp && ((ramp.preset && ramp.preset !== "none") || (ramp.points?.length ?? 0) > 0)
+  );
+  if (hasActiveRamp && ramp) {
+    const preset: SpeedRampPreset =
+      ramp.preset && ramp.preset !== "none" ? ramp.preset : "custom";
+    const value = `ramp:${preset}` as `ramp:${SpeedRampPreset}`;
+    if (INSPECTOR_SPEED_OPTIONS.some((o) => o.value === value)) {
+      return { value, options: INSPECTOR_SPEED_OPTIONS };
+    }
+    const label =
+      preset === "custom" ? "Ramp: Custom" : `Ramp: ${formatTitleCaseToken(preset)}`;
+    return {
+      value,
+      options: [
+        ...INSPECTOR_SPEED_OPTIONS,
+        { value, label, kind: "ramp", preset },
+      ],
+    };
+  }
+
+  const rawSpeed =
+    typeof clip.speed === "number" && Number.isFinite(clip.speed) && clip.speed > 0
+      ? clip.speed
+      : 1;
+  const matched = INSPECTOR_SPEED_OPTIONS.find(
+    (o) => o.kind === "constant" && Math.abs(o.speed - rawSpeed) < 1e-3
+  );
+  if (matched) {
+    return { value: matched.value, options: INSPECTOR_SPEED_OPTIONS };
+  }
+  const rounded = Math.round(rawSpeed * 100) / 100;
+  const value = String(rounded);
+  return {
+    value,
+    options: [
+      ...INSPECTOR_SPEED_OPTIONS,
+      { value, label: `${rounded}×`, kind: "constant", speed: rounded },
+    ],
+  };
+}
+
+/**
+ * Resolves the active transition value and option list for both InspectorPanel and TimelinePanel.
+ * Appends a fallback option for any unrecognized transition string so StudioSelect never falsely
+ * displays "Cut".
+ */
+export function resolveClipTransitionSelectState(
+  transitionIn: TransitionKind | string | null | undefined
+): { value: string; options: Array<{ value: string; label: string }> } {
+  const value = (transitionIn && String(transitionIn).trim()) || "cut";
+  if (INSPECTOR_TRANSITION_OPTIONS.some((o) => o.value === value)) {
+    return { value, options: INSPECTOR_TRANSITION_OPTIONS };
+  }
+  return {
+    value,
+    options: [
+      ...INSPECTOR_TRANSITION_OPTIONS,
+      { value, label: formatTitleCaseToken(value) },
+    ],
+  };
+}
 
 const OVERLAY_ANIMATION_OPTIONS: Array<{ value: OverlayAnimation; label: string }> = [
   { value: "fade", label: "Fade" },
@@ -960,10 +1042,8 @@ export const InspectorPanel = memo(function InspectorPanel({
       contrast: 1,
       saturation: 1,
     };
-    const speedVal =
-      selectedClip.speed_ramp?.preset && selectedClip.speed_ramp.preset !== "none"
-        ? `ramp:${selectedClip.speed_ramp.preset}`
-        : String(selectedClip.speed || 1);
+    const speedSelect = resolveClipSpeedSelectState(selectedClip);
+    const transitionSelect = resolveClipTransitionSelectState(selectedClip.transition_in);
 
     const updateClipSafe = (clip: VideoClip, opts?: InspectorUpdateOptions) => {
       if (isLocked) return;
@@ -1057,17 +1137,19 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <span className="inspector-label">Speed / Ramp</span>
                 <StudioSelect
                   ariaLabel="Clip speed"
-                  value={speedVal}
-                  options={INSPECTOR_SPEED_OPTIONS}
+                  value={speedSelect.value}
+                  options={speedSelect.options}
                   disabled={isLocked}
                   onChange={(v) => {
-                    const opt = INSPECTOR_SPEED_OPTIONS.find((o) => o.value === v);
+                    const opt = speedSelect.options.find((o) => o.value === v);
                     if (!opt) return;
                     if (opt.kind === "ramp") {
+                      const nextRamp = buildSpeedRampSpec(opt.preset, selectedClip.duration);
+                      if (!nextRamp) return;
                       updateClipSafe({
                         ...selectedClip,
                         speed: 1,
-                        speed_ramp: buildSpeedRampSpec(opt.preset, selectedClip.duration),
+                        speed_ramp: nextRamp,
                       });
                     } else {
                       updateClipSafe({
@@ -1084,8 +1166,8 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <span className="inspector-label">Transition In</span>
                 <StudioSelect
                   ariaLabel="Transition in"
-                  value={selectedClip.transition_in || "cut"}
-                  options={INSPECTOR_TRANSITION_OPTIONS}
+                  value={transitionSelect.value}
+                  options={transitionSelect.options}
                   disabled={isLocked}
                   onChange={(v) => {
                     const match = INSPECTOR_TRANSITION_OPTIONS.find((opt) => opt.value === v);
