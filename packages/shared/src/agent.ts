@@ -964,10 +964,13 @@ Rules:
     signal,
   });
 
-  const validIds = new Set(
-    project.assets.filter((a) => !a.signals.culled).map((a) => a.id)
+  const validVisualIds = new Set(
+    project.assets.filter((a) => isVisualAsset(a) && !a.signals.culled).map((a) => a.id)
   );
-  const audioAsset = project.assets.find((a) => a.kind === "audio");
+  const validAudioIds = new Set(
+    project.assets.filter((a) => a.kind === "audio" && !a.signals.culled).map((a) => a.id)
+  );
+  const audioAsset = project.assets.find((a) => a.kind === "audio" && !a.signals.culled);
 
   const beats = Array.isArray(raw.beats)
     ? raw.beats
@@ -979,7 +982,7 @@ Rules:
           target_duration_sec: Math.max(2, Number(b.target_duration_sec) || 6),
           energy: b.energy || "medium",
           suggested_asset_ids: (b.suggested_asset_ids ?? []).filter((id) =>
-            validIds.has(id)
+            validVisualIds.has(id)
           ),
         }))
     : [];
@@ -997,7 +1000,7 @@ Rules:
       beats.reduce((s, b) => s + b.target_duration_sec, 0),
     aspect_ratio: raw.aspect_ratio === "9:16" ? "9:16" : "16:9",
     music_asset_id:
-      raw.music_asset_id && validIds.has(raw.music_asset_id)
+      raw.music_asset_id && validAudioIds.has(raw.music_asset_id)
         ? raw.music_asset_id
         : audioAsset?.id ?? null,
     beats,
@@ -1565,9 +1568,13 @@ export function buildDeterministicCut(
 ): { proposed: Timeline; diff: TimelineDiff; duelCards: DuelCard[] } {
   const base = project.branches[project.active_branch]!;
   const assetMap = new Map(project.assets.map((a) => [a.id, a]));
-  const audioAsset = plan.music_asset_id
+  const requestedMusic = plan.music_asset_id
     ? assetMap.get(plan.music_asset_id)
-    : project.assets.find((a) => a.kind === "audio");
+    : undefined;
+  const audioAsset =
+    requestedMusic && requestedMusic.kind === "audio"
+      ? requestedMusic
+      : project.assets.find((a) => a.kind === "audio");
   const beats = audioAsset?.signals.beats ?? [];
 
   const motionPresets: MotionSpec[] = [

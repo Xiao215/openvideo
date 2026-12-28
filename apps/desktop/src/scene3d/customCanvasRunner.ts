@@ -162,8 +162,9 @@ export interface EditorialMotionToolkit
       subtitle?: string;
       unit?: string;
       kind?: "bar" | "line";
-      items?: Array<{ label: string; value: number; highlight?: boolean; note?: string }>;
-      series?: Array<{ name: string; color: string; values: number[] }>;
+      items?: Array<{ label: string; value: number; highlight?: boolean; note?: string; color?: string }>;
+      series?: Array<{ name: string; color?: string; values: number[] }>;
+      labels?: string[];
       progress?: number;
       theme?: "dark" | "paper" | "light";
       barColor?: string;
@@ -988,6 +989,7 @@ function createToolkit(
     const prog = easeOut(clamp(Number.isFinite(Number(safeOpts.progress)) ? Number(safeOpts.progress) : 1));
     const primaryAccent = safeOpts.highlightColor || accent || "#6ea8fe";
 
+    const cardR = Math.max(0, Math.min(14 * s, cw / 2, ch / 2));
     ctx.save();
     // Card container with crisp subtle elevation
     ctx.save();
@@ -996,14 +998,14 @@ function createToolkit(
     ctx.shadowOffsetY = 12 * s;
     ctx.fillStyle = isPaper ? "rgba(255,255,255,0.92)" : "rgba(15,18,24,0.86)";
     ctx.beginPath();
-    ctx.roundRect(x, y, cw, ch, 14 * s);
+    if (cw > 0 && ch > 0) ctx.roundRect(x, y, cw, ch, cardR);
     ctx.fill();
     ctx.restore();
 
     ctx.strokeStyle = isPaper ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.12)";
     ctx.lineWidth = 1.4 * s;
     ctx.beginPath();
-    ctx.roundRect(x, y, cw, ch, 14 * s);
+    if (cw > 0 && ch > 0) ctx.roundRect(x, y, cw, ch, cardR);
     ctx.stroke();
 
     const pad = 28 * s;
@@ -1217,11 +1219,27 @@ function createToolkit(
         ctx.fillText(lbl, xAt(idx), plotY + plotH + 12 * s, maxLabelW);
       });
     } else {
-      const slotW = plotW / Math.max(1, items.length);
-      const barW = Math.min(slotW * 0.62, 108 * s);
+      const barItems =
+        items.length > 0
+          ? items
+          : normalizedSeries.length > 0
+          ? normalizedSeries[0]!.values.map((value, idx) => ({
+              label:
+                (idx < rawLabels.length && rawLabels[idx]!.trim() ? axisLabels[idx]! : "") ||
+                `#${idx + 1}`,
+              value,
+              highlight: false,
+              color: normalizedSeries[0]!.color,
+              note: undefined,
+            }))
+          : [];
+      const barCount = Math.max(1, barItems.length);
+      const barLabelStride = barCount > 8 ? Math.ceil(barCount / 8) : 1;
+      const slotW = plotW / barCount;
+      const barW = Math.max(2 * s, Math.min(slotW * 0.62, 108 * s));
 
-      items.forEach((item, idx) => {
-        const bp = easeOut(clamp((prog * items.length - idx * 0.45) / 0.85));
+      barItems.forEach((item, idx) => {
+        const bp = easeOut(clamp((prog * barItems.length - idx * 0.45) / 0.85));
         const valY = yAtVal(item.value * bp);
         const isNeg = item.value < 0;
         const by = isNeg ? zeroY : valY;
@@ -1234,16 +1252,17 @@ function createToolkit(
             ? primaryAccent
             : safeOpts.barColor || (isPaper ? "#475569" : "#64748b"));
         const barGrad = ctx.createLinearGradient(0, by, 0, by + bh);
-        barGrad.addColorStop(0, baseCol);
+        barGrad.addColorStop(0, withAlpha(baseCol, 1));
         barGrad.addColorStop(1, withAlpha(baseCol, isPaper ? 0.72 : 0.62));
         ctx.fillStyle = barGrad;
+        const barR = Math.max(0, Math.min(7 * s, barW / 2, bh / 2));
         ctx.beginPath();
         ctx.roundRect(
           bx,
           by,
           barW,
           bh,
-          isNeg ? [0, 0, 7 * s, 7 * s] : [7 * s, 7 * s, 0, 0]
+          isNeg ? [0, 0, barR, barR] : [barR, barR, 0, 0]
         );
         ctx.fill();
 
@@ -1261,7 +1280,7 @@ function createToolkit(
         );
 
         // X-axis label (auto-thinned when dense)
-        if (idx % labelStride === 0 || idx === n - 1) {
+        if (idx % barLabelStride === 0 || idx === barItems.length - 1) {
           ctx.font = `700 ${Math.round(19 * s)}px ${CJK_SANS}`;
           ctx.fillStyle = isPaper ? "#475569" : "#cbd5e1";
           ctx.textBaseline = "top";

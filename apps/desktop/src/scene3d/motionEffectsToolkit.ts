@@ -164,8 +164,9 @@ function drawRoundedRectPath(
   h: number,
   r: number
 ) {
-  const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+  const rad = Math.max(0, Math.min(Number.isFinite(r) ? r : 0, w / 2, h / 2));
   ctx.roundRect(x, y, w, h, rad);
 }
 
@@ -1015,15 +1016,19 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     if (!cards.length) return;
     const isPortrait = h > w;
     // Automatically stack neatly on 9:16 portrait instead of crushing 3 tall skinny columns
-    const requestedCols = opts.cols ?? (cards.length <= 3 ? cards.length : cards.length === 4 ? 2 : 3);
-    const cols = isPortrait ? (cards.length >= 4 ? 2 : 1) : requestedCols;
+    const defaultCols = cards.length <= 3 ? cards.length : cards.length === 4 ? 2 : 3;
+    const requestedCols =
+      typeof opts.cols === "number" && Number.isFinite(opts.cols) && opts.cols >= 1
+        ? Math.round(opts.cols)
+        : defaultCols;
+    const cols = Math.max(1, Math.min(6, isPortrait ? (cards.length >= 4 ? 2 : 1) : requestedCols));
     const rows = Math.ceil(cards.length / cols);
     const gap = (isPortrait ? 18 : 22) * s;
-    const cellW = (cw - gap * (cols - 1)) / cols;
+    const cellW = Math.max(20 * s, (cw - gap * (cols - 1)) / cols);
     const rawCellH = (ch - gap * (rows - 1)) / rows;
     // Cap card height proportionally so 1-row grids never stretch into 70% hollow empty boxes
     const maxRowH = isPortrait ? (rows >= 3 ? 250 : 320) * s : (rows === 1 ? 330 : 280) * s;
-    const cellH = Math.min(rawCellH, maxRowH);
+    const cellH = Math.max(24 * s, Math.min(rawCellH, maxRowH));
     const totalGridH = cellH * rows + gap * (rows - 1);
     const startY = y + Math.max(0, (ch - totalGridH) / 2);
     const isLight = opts.theme === "light";
@@ -1276,8 +1281,12 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
     if (!items.length) return;
     const n = items.length;
     const isPortrait = h > w;
-    const cw = (opts.cardW ?? (isPortrait ? 228 : 340)) * s;
-    const ch = (opts.cardH ?? (isPortrait ? 286 : 410)) * s;
+    const rawCardW =
+      typeof opts.cardW === "number" && Number.isFinite(opts.cardW) ? opts.cardW : undefined;
+    const rawCardH =
+      typeof opts.cardH === "number" && Number.isFinite(opts.cardH) ? opts.cardH : undefined;
+    const cw = Math.max(100, rawCardW ?? (isPortrait ? 228 : 340)) * s;
+    const ch = Math.max(120, rawCardH ?? (isPortrait ? 286 : 410)) * s;
     // Use generous aspect-aware fan defaults when omitted, while respecting explicit caller spread >= 40
     const rawSpread =
       opts.spread !== undefined && opts.spread >= 40
@@ -1340,16 +1349,19 @@ export function createMotionEffectsPrimitives(deps: HelperDeps): MotionEffectsPr
         ];
         const pal = palettes[idx % palettes.length]!;
         const pg = ctx.createLinearGradient(px, py, px + pw, py + ph);
-        pg.addColorStop(0, item.bg || pal[0]);
+        pg.addColorStop(0, withAlpha(item.bg || pal[0], 1, pal[0]));
         pg.addColorStop(1, pal[1]);
         ctx.fillStyle = pg;
         ctx.fillRect(px, py, pw, ph);
         // Subtle editorial frame cross-hair mark in center
-        ctx.strokeStyle = "rgba(255,255,255,0.12)";
-        ctx.lineWidth = 1.4 * s;
-        ctx.beginPath();
-        ctx.arc(px + pw / 2, py + ph / 2, Math.min(pw, ph) * 0.16, 0, Math.PI * 2);
-        ctx.stroke();
+        const markR = Math.min(pw, ph) * 0.16;
+        if (markR > 1) {
+          ctx.strokeStyle = "rgba(255,255,255,0.12)";
+          ctx.lineWidth = 1.4 * s;
+          ctx.beginPath();
+          ctx.arc(px + pw / 2, py + ph / 2, markR, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
       ctx.restore();
 

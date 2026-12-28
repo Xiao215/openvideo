@@ -525,8 +525,22 @@ export function compileMotionTemplateToCode(
         };
       });
       const defaultCols = normalizedCards.length <= 3 ? Math.max(1, normalizedCards.length) : normalizedCards.length === 4 ? 2 : 3;
+      const rawCols = coerceFiniteNum(raw.cols);
+      const cols = Math.max(
+        1,
+        Math.min(
+          6,
+          Math.round(
+            rawCols !== undefined && rawCols >= 1
+              ? rawCols
+              : hasCustom
+              ? defaultCols
+              : coerceFiniteNum(def.defaultProps.cols) ?? 3
+          )
+        )
+      );
       const opts = JSON.stringify({
-        cols: coerceFiniteNum(raw.cols) ?? (hasCustom ? defaultCols : coerceFiniteNum(def.defaultProps.cols) ?? 3),
+        cols,
         theme: props.theme === "light" ? "light" : "dark",
       });
       return `fx.bentoGrid(w*0.07, h*0.12, w*0.86, h*0.76, ${JSON.stringify(normalizedCards)}, p, ${opts});`;
@@ -577,9 +591,12 @@ export function compileMotionTemplateToCode(
       const optsObj: Record<string, unknown> = {
         showTape: props.showTape !== false,
       };
-      if (coerceFiniteNum(raw.cardW) !== undefined) optsObj.cardW = coerceFiniteNum(raw.cardW);
-      if (coerceFiniteNum(raw.cardH) !== undefined) optsObj.cardH = coerceFiniteNum(raw.cardH);
-      if (coerceFiniteNum(raw.spread) !== undefined) optsObj.spread = coerceFiniteNum(raw.spread);
+      const cardW = coerceFiniteNum(raw.cardW);
+      const cardH = coerceFiniteNum(raw.cardH);
+      const spread = coerceFiniteNum(raw.spread);
+      if (cardW !== undefined && cardW >= 100) optsObj.cardW = cardW;
+      if (cardH !== undefined && cardH >= 120) optsObj.cardH = cardH;
+      if (spread !== undefined && spread >= 40) optsObj.spread = spread;
       const opts = JSON.stringify(optsObj);
       return `fx.photoStack(${JSON.stringify(normalizedCards)}, w*0.5, h*0.5, p, ${opts});`;
     }

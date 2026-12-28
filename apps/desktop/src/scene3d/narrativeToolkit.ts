@@ -274,7 +274,9 @@ function rrect(
   r: number
 ) {
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, Math.min(r, w / 2, h / 2));
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+  const rad = Math.max(0, Math.min(Number.isFinite(r) ? r : 0, w / 2, h / 2));
+  ctx.roundRect(x, y, w, h, rad);
 }
 
 export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimitives {
@@ -762,14 +764,28 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       return String(nd.subtitle ?? a.sub ?? a.desc ?? a.description ?? "").trim();
     };
     const hasAnySub = nodes.some((nd) => Boolean(getNodeSub(nd)));
-    const arrowGap = isPortrait
+    const minBoxW = 40 * s;
+    const minBoxH = 24 * s;
+    const desiredArrowGap = isPortrait
       ? Math.max(38 * s, Math.min(54 * s, ch * 0.05))
       : Math.max(46 * s, Math.min(66 * s, cw * 0.04));
-    const boxW = isPortrait ? cw : (cw - arrowGap * (n - 1)) / n;
+    const maxArrowGap =
+      n > 1
+        ? Math.max(
+            0,
+            isPortrait
+              ? (ch - minBoxH * n) / (n - 1)
+              : (cw - minBoxW * n) / (n - 1)
+          )
+        : desiredArrowGap;
+    const arrowGap = Math.min(desiredArrowGap, maxArrowGap);
+    const boxW = isPortrait
+      ? Math.max(minBoxW, cw)
+      : Math.max(minBoxW, (cw - arrowGap * (n - 1)) / n);
     // Keep cards compact and proportional — never stretch into giant hollow dark squares!
     const boxH = isPortrait
-      ? Math.min((ch - arrowGap * (n - 1)) / n, (hasAnySub ? 175 : 140) * s)
-      : Math.min(ch, (hasAnySub ? 276 : 224) * s);
+      ? Math.max(minBoxH, Math.min((ch - arrowGap * (n - 1)) / n, (hasAnySub ? 175 : 140) * s))
+      : Math.max(minBoxH, Math.min(ch, (hasAnySub ? 276 : 224) * s));
     const totalStackH = isPortrait ? boxH * n + arrowGap * (n - 1) : boxH;
     const baseY = y + Math.max(0, (ch - totalStackH) / 2);
 
@@ -843,7 +859,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.restore();
 
       // Connecting arrow to next node (horizontal on landscape, vertical on portrait)
-      if (i < n - 1) {
+      if (i < n - 1 && arrowGap > (isPortrait ? 18 : 22) * s) {
         const ap = easeOut(clamp((progress - i * 0.16 - 0.18) / 0.35, 0, 1));
         if (ap > 0.01) {
           ctx.save();
