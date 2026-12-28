@@ -486,6 +486,71 @@ export function findLockedTrackForClipMove(
   return null;
 }
 
+/**
+ * Monotonic busy-ownership predicate: only the currently active busy op token
+ * may release Studio busy state (prevents both stale clobbers and deadlocks).
+ */
+export function shouldReleaseBusyOp(currentSeq: number, opSeq: number): boolean {
+  return currentSeq === opSeq;
+}
+
+export interface BusyOpTracker {
+  begin: () => number;
+  end: (opSeq: number) => boolean;
+  reset: () => number;
+  isActive: () => boolean;
+  isCurrent: (opSeq: number) => boolean;
+  currentSeq: () => number;
+}
+
+export function createBusyOpTracker(): BusyOpTracker {
+  let seq = 0;
+  let active = false;
+  return {
+    begin() {
+      seq += 1;
+      active = true;
+      return seq;
+    },
+    end(opSeq: number) {
+      if (!shouldReleaseBusyOp(seq, opSeq)) return false;
+      active = false;
+      return true;
+    },
+    reset() {
+      seq += 1;
+      active = false;
+      return seq;
+    },
+    isActive() {
+      return active;
+    },
+    isCurrent(opSeq: number) {
+      return shouldReleaseBusyOp(seq, opSeq);
+    },
+    currentSeq() {
+      return seq;
+    },
+  };
+}
+
+/**
+ * Resolves how a completed connector import should update the active Studio workspace
+ * without hijacking a different project opened (or closed) while the import was running.
+ */
+export function resolveConnectorImportAction(
+  activeProjectDir: string | null,
+  requestedProjectDir: string | null,
+  importedProjectDir: string
+): "merge_active" | "open_new" | "ignore" {
+  if (requestedProjectDir !== null) {
+    return activeProjectDir === requestedProjectDir && importedProjectDir === requestedProjectDir
+      ? "merge_active"
+      : "ignore";
+  }
+  return activeProjectDir === null ? "open_new" : "ignore";
+}
+
 function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
   const fnRef = useRef(fn);
   fnRef.current = fn;
@@ -677,6 +742,35 @@ export default function App() {
     "gdrive" | "gmail" | "mcp" | null
   >(null);
   const busyRef = useRef(false);
+  const busyOpSeqRef = useRef(0);
+  const beginBusyOp = useCallback(
+    (label: string): number => {
+      const opSeq = ++busyOpSeqRef.current;
+      busyRef.current = true;
+      setBusy(true);
+      setBusyLabel(label);
+      return opSeq;
+    },
+    [setBusy, setBusyLabel]
+  );
+  const endBusyOp = useCallback(
+    (opSeq: number): boolean => {
+      if (!shouldReleaseBusyOp(busyOpSeqRef.current, opSeq)) return false;
+      busyRef.current = false;
+      setBusy(false);
+      setBusyLabel("");
+      return true;
+    },
+    [setBusy, setBusyLabel]
+  );
+  const resetBusyOp = useCallback(() => {
+    busyOpSeqRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    setBusyLabel("");
+    thinkingRef.current = null;
+    setLiveThinking(null);
+  }, [setBusy, setBusyLabel, setLiveThinking, thinkingRef]);
   const abortRef = useRef<AbortController | null>(null);
   const interruptedForSteerRef = useRef(false);
   const pendingImmediatePromptRef = useRef<{
@@ -978,7 +1072,6 @@ export default function App() {
 
   projectRef.current = project;
   messagesRef.current = messages;
-  busyRef.current = busy;
 
   const pushMsg = useCallback(
     (
@@ -1296,7 +1389,11 @@ export default function App() {
   const resetProjectSessionState = useCallback(
     (nextProjectDir: string) => {
       void projectSaverRef.current?.flush();
+      pendingImmediatePromptRef.current = null;
+      interruptedForSteerRef.current = false;
       abortRef.current?.abort();
+      abortRef.current = null;
+      resetBusyOp();
       chatHydratedDirRef.current = "";
       setIsPlaying(false);
       setPlaybackRate(1);
@@ -1311,7 +1408,7 @@ export default function App() {
       setMessages([]);
       projectHistory.resetHistory(nextProjectDir);
     },
-    [projectHistory.resetHistory]
+    [projectHistory.resetHistory, resetBusyOp]
   );
 
   const focusComposerWithContext = useCallback(() => {
@@ -2069,8 +2166,7 @@ export default function App() {
 
   const handleCreateBlankProject = async (name: string) => {
     await projectSaverRef.current?.flush();
-    setBusy(true);
-    setBusyLabel("Creating blank studio project...");
+    const busyOp = beginBusyOp("Creating blank studio project...");
     try {
       const eff = effectiveSettingsRef.current;
       const dims = canvasDimensionsForPreset(eff.studio.defaultCanvasPreset);
@@ -2109,8 +2205,7 @@ export default function App() {
       flashToast(`Failed to create project: ${msg}`, { durationMs: 3800, tone: "error" });
       throw err;
     } finally {
-      setBusy(false);
-      setBusyLabel("");
+      endBusyOp(busyOp);
     }
   };
 
@@ -2121,8 +2216,7 @@ export default function App() {
     maxFiles?: number;
   }) => {
     await projectSaverRef.current?.flush();
-    setBusy(true);
-    setBusyLabel("Indexing proxies, quality signals & scene clusters...");
+    const busyOp = beginBusyOp("Indexing proxies, quality signals & scene clusters...");
     try {
       const eff = effectiveSettingsRef.current;
       const dims = canvasDimensionsForPreset(eff.studio.defaultCanvasPreset);
@@ -2150,8 +2244,7 @@ export default function App() {
         ]
       );
     } finally {
-      setBusy(false);
-      setBusyLabel("");
+      endBusyOp(busyOp);
     }
   };
 
@@ -2226,7 +2319,7 @@ export default function App() {
     if (displayTimeline.video_clips.length === 0 && displayTimeline.overlays.length === 0) return;
     const targetDir = startProj.project_dir;
 
-    setBusy(true);
+    const busyOp = beginBusyOp("Capturing 4 composited preview frames...");
     startThinking("Capturing 4 composited preview frames...");
     try {
       const lastUserMsg = [...messagesRef.current]
@@ -2312,11 +2405,9 @@ export default function App() {
         );
       }
     } finally {
-      thinkingRef.current = null;
-      setLiveThinking(null);
-      if (!busyRef.current) {
-        setBusy(false);
-        setBusyLabel("");
+      if (endBusyOp(busyOp)) {
+        thinkingRef.current = null;
+        setLiveThinking(null);
       }
     }
   };
@@ -2558,14 +2649,16 @@ export default function App() {
       pushMsg("assistant", "All kept visual shots already have full film dailies!");
       return;
     }
-    setBusy(true);
-    setBusyLabel(`Screening ${targets.length} shots...`);
+    const busyOp = beginBusyOp(`Screening ${targets.length} shots...`);
     try {
       const res = await runVisualDailiesIndexing({
         baseProject: startProj,
         includeKeyframes: true,
         onProgress: (lbl) => {
-          if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
+          if (
+            shouldApplyAsyncProjectMutation(projectRef.current, targetDir) &&
+            shouldReleaseBusyOp(busyOpSeqRef.current, busyOp)
+          ) {
             setBusyLabel(lbl);
           }
         },
@@ -2581,10 +2674,7 @@ export default function App() {
         );
       }
     } finally {
-      if (!busyRef.current) {
-        setBusy(false);
-        setBusyLabel("");
-      }
+      endBusyOp(busyOp);
     }
   };
 
@@ -3037,13 +3127,12 @@ export default function App() {
         return;
       }
 
-      busyRef.current = true;
-      setBusy(true);
-      startThinking(
+      const initialThinkingLabel =
         turnPins.length > 0
           ? `Capturing ${turnPins.length} pinned frame${turnPins.length === 1 ? "" : "s"}...`
-          : "Thinking..."
-      );
+          : "Thinking...";
+      const busyOp = beginBusyOp(initialThinkingLabel);
+      startThinking(initialThinkingLabel);
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -3763,24 +3852,27 @@ export default function App() {
           );
         }
       } finally {
-        abortRef.current = null;
-        busyRef.current = false;
-        thinkingRef.current = null;
-        setLiveThinking(null);
-        setBusy(false);
-        setBusyLabel("");
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        if (endBusyOp(busyOp)) {
+          thinkingRef.current = null;
+          setLiveThinking(null);
+        }
         const nextImmediate = pendingImmediatePromptRef.current;
         if (nextImmediate) {
           pendingImmediatePromptRef.current = null;
           interruptedForSteerRef.current = false;
-          queueMicrotask(() => {
-            void executePromptNow(
-              nextImmediate.text,
-              false,
-              nextImmediate.attachments,
-              nextImmediate.autonomyOverride
-            );
-          });
+          if (shouldApplyAsyncProjectMutation(projectRef.current, targetDir)) {
+            queueMicrotask(() => {
+              void executePromptNow(
+                nextImmediate.text,
+                false,
+                nextImmediate.attachments,
+                nextImmediate.autonomyOverride
+              );
+            });
+          }
         } else {
           interruptedForSteerRef.current = false;
         }
@@ -3797,6 +3889,8 @@ export default function App() {
       persistProject,
       pushMsg,
       capturePinnedFrameAttachments,
+      beginBusyOp,
+      endBusyOp,
     ]
   );
 
@@ -3861,8 +3955,7 @@ export default function App() {
       force: true,
       keepRecent: 2,
     });
-    setBusy(true);
-    setBusyLabel("Compacting conversation into session memory...");
+    const busyOp = beginBusyOp("Compacting conversation into session memory...");
     try {
       const nextMem =
         toFold.length > 0
@@ -3893,10 +3986,9 @@ export default function App() {
         })
       );
     } finally {
-      setBusy(false);
-      setBusyLabel("");
+      endBusyOp(busyOp);
     }
-  }, [aiConnected, aiConfig, displayTimeline, persistSessionMemory]);
+  }, [aiConnected, aiConfig, displayTimeline, persistSessionMemory, beginBusyOp, endBusyOp]);
 
   const handleClearChat = useCallback(() => {
     const emptyMem = createEmptySessionMemory();
@@ -3995,8 +4087,7 @@ export default function App() {
     const startProj = projectRef.current ?? project;
     if (!startProj || !startProj.story_plan) return;
     const targetDir = startProj.project_dir;
-    setBusy(true);
-    setBusyLabel("Assembling cut & alternate takes...");
+    const busyOp = beginBusyOp("Assembling cut & alternate takes...");
     try {
       const res = aiConnected
         ? await assembleTimelineFromPlan(
@@ -4030,10 +4121,7 @@ export default function App() {
         );
       }
     } finally {
-      if (!busyRef.current) {
-        setBusy(false);
-        setBusyLabel("");
-      }
+      endBusyOp(busyOp);
     }
   };
 
@@ -5075,8 +5163,7 @@ export default function App() {
         .filter((a): a is MediaAsset => Boolean(a && a.thumb_path && !a.signals.focal_point))
         .slice(0, 12);
       if (missing.length > 0) {
-        setBusy(true);
-        setBusyLabel("Smart Auto-Reframe: detecting subject focal points...");
+        const busyOp = beginBusyOp("Smart Auto-Reframe: detecting subject focal points...");
         try {
           const items = await Promise.all(
             missing.map(async (asset) => ({
@@ -5089,10 +5176,7 @@ export default function App() {
         } catch {
           // Graceful deterministic fallback
         } finally {
-          if (!busyRef.current) {
-            setBusy(false);
-            setBusyLabel("");
-          }
+          endBusyOp(busyOp);
         }
       }
     }
@@ -5504,8 +5588,7 @@ export default function App() {
         prev.map((m) => (m.id === messageId ? { ...m, resource_picker: undefined } : m))
       );
 
-      busyRef.current = true;
-      setBusy(true);
+      const busyOp = beginBusyOp("Importing your picked media...");
       startThinking("Importing your picked media...");
       const controller = new AbortController();
       abortRef.current = controller;
@@ -5695,12 +5778,13 @@ export default function App() {
           );
         }
       } finally {
-        abortRef.current = null;
-        busyRef.current = false;
-        thinkingRef.current = null;
-        setLiveThinking(null);
-        setBusy(false);
-        setBusyLabel("");
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        if (endBusyOp(busyOp)) {
+          thinkingRef.current = null;
+          setLiveThinking(null);
+        }
       }
     }
   );
@@ -7116,9 +7200,19 @@ export default function App() {
           initialTab={connectorsModalTab}
           projectDir={project?.project_dir ?? null}
           onConnectorsChange={setConnectors}
-          onImportedProject={(nextProj, summary) => {
+          onImportedProject={(nextProj, summary, requestedProjectDir) => {
             const curProj = projectRef.current;
-            if (curProj && curProj.project_dir === nextProj.project_dir) {
+            const action = resolveConnectorImportAction(
+              curProj?.project_dir ?? null,
+              requestedProjectDir,
+              nextProj.project_dir
+            );
+            refreshAvailableProjects();
+            if (action === "ignore") {
+              flashToast(summary);
+              return;
+            }
+            if (action === "merge_active" && curProj) {
               const merged: Project = {
                 ...curProj,
                 assets: appendAssetsIfMissing(curProj.assets, nextProj.assets),
@@ -7129,9 +7223,10 @@ export default function App() {
               resetProjectSessionState(nextProj.project_dir);
               projectRef.current = nextProj;
               setProject(nextProj);
+              setLastActiveProjectDir(nextProj.project_dir);
+              writeStorageKey("lastProjectDir", nextProj.project_dir);
             }
             setStudioView("editor");
-            refreshAvailableProjects();
             pushMsg("assistant", summary);
           }}
           onClose={() => setConnectorsModalTab(null)}

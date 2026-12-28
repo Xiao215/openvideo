@@ -35,7 +35,11 @@ interface ConnectorsModalProps {
   initialTab?: "gdrive" | "gmail" | "mcp";
   projectDir?: string | null;
   onConnectorsChange: (next: ConnectorConfig[]) => void;
-  onImportedProject: (project: Project, summary: string) => void;
+  onImportedProject: (
+    project: Project,
+    summary: string,
+    requestedProjectDir: string | null
+  ) => void;
   onClose: () => void;
 }
 
@@ -313,6 +317,7 @@ export function ConnectorsModal({
 
   const handleQuickImport = async () => {
     if (!active || (active.kind !== "gdrive" && active.kind !== "gmail")) return;
+    const requestedProjectDir = projectDir ?? null;
     setImporting(true);
     setStatusMsg(null);
     setErrMsg(null);
@@ -321,12 +326,13 @@ export function ConnectorsModal({
         kind: active.kind,
         query: importQuery.trim(),
         mcpUrl: active.mcpUrl.trim() || undefined,
-        projectDir: projectDir ?? undefined,
+        projectDir: requestedProjectDir ?? undefined,
       });
       if (res.project && res.asset) {
         onImportedProject(
           res.project,
-          `Imported "${res.asset.filename}" from ${active.name} into project Data bin.`
+          `Imported "${res.asset.filename}" from ${active.name} into project Data bin.`,
+          requestedProjectDir
         );
         setStatusMsg(`Imported ${res.asset.filename} into Data bin!`);
       } else {

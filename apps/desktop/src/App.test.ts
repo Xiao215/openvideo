@@ -3,6 +3,7 @@ import type { AudioClip, MediaAsset, Project, Timeline, VideoClip } from "@video
 import {
   appendAssetIfMissing,
   appendAssetsIfMissing,
+  createBusyOpTracker,
   findLockedTrackForClipMove,
   isTrackLocked,
   mergeAssetTranscriptIntoProject,
@@ -13,7 +14,9 @@ import {
   removeAssetFromProject,
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
+  resolveConnectorImportAction,
   shouldApplyAsyncProjectMutation,
+  shouldReleaseBusyOp,
   swapAssetReferencesInTimeline,
 } from "./App";
 
@@ -443,5 +446,66 @@ describe("Async project mutation merge helpers", () => {
     expect(res.timeline.video_clips.find((c) => c.id === "c-v1")?.asset_id).toBe("asset-old");
     expect(res.timeline.video_clips.find((c) => c.id === "c-v2")?.asset_id).toBe("asset-new");
     expect(res.timeline.audio_clips.find((c) => c.id === "c-a2")?.asset_id).toBe("asset-old");
+  });
+});
+
+describe("Busy-op ownership tracker & connector import routing", () => {
+  it("releases busy state for single ops, ignores superseded ops, and unblocks on project-switch reset", () => {
+    const tracker = createBusyOpTracker();
+    expect(tracker.isActive()).toBe(false);
+
+    // Single op acquires and cleanly releases busy state (no deadlock)
+    const op1 = tracker.begin();
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.isCurrent(op1)).toBe(true);
+    expect(shouldReleaseBusyOp(tracker.currentSeq(), op1)).toBe(true);
+    expect(tracker.end(op1)).toBe(true);
+    expect(tracker.isActive()).toBe(false);
+
+    // Overlapping op supersedes earlier op so stale finally cannot clobber newer busy op
+    const op2 = tracker.begin();
+    const op3 = tracker.begin();
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.isCurrent(op2)).toBe(false);
+    expect(tracker.isCurrent(op3)).toBe(true);
+    expect(tracker.end(op2)).toBe(false);
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.end(op3)).toBe(true);
+    expect(tracker.isActive()).toBe(false);
+
+    // Project switch reset immediately unblocks new project and invalidates old op's token
+    const oldProjectOp = tracker.begin();
+    expect(tracker.isActive()).toBe(true);
+    tracker.reset();
+    expect(tracker.isActive()).toBe(false);
+    expect(tracker.end(oldProjectOp)).toBe(false);
+
+    // New project can immediately start its own op without interference from old op's late finally
+    const newProjectOp = tracker.begin();
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.end(oldProjectOp)).toBe(false);
+    expect(tracker.isActive()).toBe(true);
+    expect(tracker.end(newProjectOp)).toBe(true);
+    expect(tracker.isActive()).toBe(false);
+  });
+
+  it("prevents connector imports from hijacking switched or newly opened projects", () => {
+    // Started with active project A, still on A, backend returned A -> merge into active
+    expect(resolveConnectorImportAction("/proj/a", "/proj/a", "/proj/a")).toBe("merge_active");
+
+    // Started with active project A, switched to B mid-import -> ignore (do not hijack B)
+    expect(resolveConnectorImportAction("/proj/b", "/proj/a", "/proj/a")).toBe("ignore");
+
+    // Started with active project A, closed/deleted to Gallery (null) mid-import -> ignore
+    expect(resolveConnectorImportAction(null, "/proj/a", "/proj/a")).toBe("ignore");
+
+    // Started with active project A, backend returned unexpected project C -> ignore
+    expect(resolveConnectorImportAction("/proj/a", "/proj/a", "/proj/c")).toBe("ignore");
+
+    // Started from Gallery (null), still no active project -> open newly created project
+    expect(resolveConnectorImportAction(null, null, "/proj/new")).toBe("open_new");
+
+    // Started from Gallery (null), user opened project B mid-import -> ignore (do not hijack B)
+    expect(resolveConnectorImportAction("/proj/b", null, "/proj/new")).toBe("ignore");
   });
 });
