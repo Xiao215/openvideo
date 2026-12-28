@@ -24,8 +24,34 @@ function resolveBuildCommit() {
   }
 }
 
+/**
+ * @fontsource-variable/* v6 packages bundle all unicode subsets (including Nushu, Adlam,
+ * Syriac, Tifinagh, Canadian Aboriginal, etc.) inside each axis CSS file. Filter `@font-face`
+ * blocks down to the requested subsets so unused `.woff2` files are never emitted into `dist/`.
+ */
+function filterFontsourceSubsets(allowedSubsets) {
+  const subsetPattern = new RegExp(`-(?:${allowedSubsets.join("|")})-[a-z0-9-]+\\.woff2`, "i");
+  return {
+    name: "filter-fontsource-subsets",
+    enforce: "pre",
+    transform(code, id) {
+      const normalized = id.replace(/\\/g, "/");
+      if (!normalized.includes("@fontsource-variable/") || !normalized.endsWith(".css")) {
+        return null;
+      }
+      const blocks = code.match(/@font-face\s*\{[\s\S]*?\}/g);
+      if (!blocks || blocks.length === 0) return null;
+      const kept = blocks.filter((block) => subsetPattern.test(block));
+      return {
+        code: kept.join("\n\n") + "\n",
+        map: null,
+      };
+    },
+  };
+}
+
 export default {
-  plugins: [react()],
+  plugins: [filterFontsourceSubsets(["latin", "latin-ext"]), react()],
   clearScreen: false,
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version || "0.1.0"),
@@ -47,14 +73,25 @@ export default {
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("node_modules/three/")) return "vendor-three";
-          if (id.includes("node_modules/react-dom/") || id.includes("node_modules/react/")) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("node_modules/three/")) return "vendor-three";
+          if (
+            normalized.includes("node_modules/react-dom/") ||
+            normalized.includes("node_modules/react/")
+          ) {
             return "vendor-react";
           }
-          if (id.includes("node_modules/lucide-react/")) return "vendor-icons";
-          if (id.includes("node_modules/acorn/")) return "vendor-acorn";
-          if (id.includes("/packages/shared/src/")) return "shared-engine";
-          if (id.includes("/apps/desktop/src/scene3d/")) return "studio-canvas";
+          if (normalized.includes("node_modules/lucide-react/")) return "vendor-icons";
+          if (normalized.includes("node_modules/acorn/")) return "vendor-acorn";
+          if (normalized.includes("/packages/shared/src/")) return "shared-engine";
+          if (
+            normalized.includes("/apps/desktop/src/scene3d/TravelGlobeRenderer.ts") ||
+            normalized.includes("/apps/desktop/src/scene3d/vehicles3d.ts") ||
+            normalized.includes("/apps/desktop/src/scene3d/SceneRenderHarness.tsx")
+          ) {
+            return "scene3d-globe";
+          }
+          if (normalized.includes("/apps/desktop/src/scene3d/")) return "studio-canvas";
           return undefined;
         },
       },

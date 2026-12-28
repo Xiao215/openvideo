@@ -8,16 +8,32 @@ on:
 
 jobs:
   rust:
-    name: Rust Engine & CLI Tests
+    name: Rust Engine, CLI & Tauri Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg & Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libxdo-dev \
+            pkg-config \
+            build-essential
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run cargo test
-        run: cargo test -p video-core
+      - name: Ensure frontend dist placeholder for Tauri build script
+        run: mkdir -p apps/desktop/dist
+      - name: Run cargo test (workspace)
+        run: cargo test --workspace
+      - name: Run cargo clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   typescript:
     name: Typecheck, Unit Tests, Director Eval, Build & E2E

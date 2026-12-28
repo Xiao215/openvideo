@@ -1,7 +1,9 @@
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
+// Fontsource v6 variable packages expose single axis CSS files; vite.config.mjs filters
+// these down to latin + latin-ext subsets so unused script .woff2 files are not bundled.
 import "@fontsource-variable/google-sans-flex/opsz.css";
-import "@fontsource-variable/google-sans-code";
+import "@fontsource-variable/google-sans-code/wght.css";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./styles.css";
