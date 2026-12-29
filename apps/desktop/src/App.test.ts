@@ -1,33 +1,50 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AudioClip, MediaAsset, Project, Timeline, TimelineDiff, VideoClip } from "@video-editor/shared";
+import {
+  commitDiffToProject,
+  materializeDiff,
+  resolveAllHunks,
+  type AudioClip,
+  type MediaAsset,
+  type Project,
+  type Timeline,
+  type TimelineDiff,
+  type VideoClip,
+} from "@video-editor/shared";
 import {
   appendAssetIfMissing,
   appendAssetsIfMissing,
+  applyDuelResolutionToProject,
   createBusyOpTracker,
   createPosterBackfillTracker,
   createScopedThinkingCallbacks,
   findLockedTrackForClipMove,
   formatPinnedTargetsContext,
+  formatReviewNotesSummary,
   isTrackLocked,
   mergeAssetTranscriptIntoProject,
   mergeFocalPointsIntoProject,
   mergeKeyframeCaptionsIntoProject,
   mergeVisualDailiesIntoProject,
+  normalizePendingDiff,
   placeSynthesizedVoiceoverOnProject,
   reduceNativeDragDropState,
   removeAssetFromProject,
   replaceSoundtrackOnA2,
   resolveAssetDestinationTrackKey,
   resolveConnectorImportAction,
+  resolveDuelClipReplacement,
   resolvePosterTimeline,
+  resolveUserBubbleText,
   shouldApplyAsyncProjectMutation,
   shouldClearActiveRunSnapshot,
   shouldPersistActiveRunSnapshot,
   shouldReleaseBusyOp,
+  stripTrailingDuplicateUserMessage,
   swapAssetReferencesInTimeline,
   swapAssetReferencesInProject,
   type NativeDragDropTracker,
 } from "./App";
+import { decideChatAutoScroll, hasUnseenDuelIds } from "./components/AgentPanel";
 
 function makeAudioClip(overrides: Partial<AudioClip> & { id: string; track: number }): AudioClip {
   return {
@@ -900,4 +917,550 @@ describe("reduceNativeDragDropState", () => {
     expect(text).not.toContain('— note: ""');
   });
 });
+
+describe("normalizePendingDiff", () => {
+  it("converts empty 0-hunk diffs, malformed non-array hunks, and nullish inputs into null so ghost diffs are never persisted", () => {
+    expect(normalizePendingDiff(null)).toBeNull();
+    expect(normalizePendingDiff(undefined)).toBeNull();
+    expect(
+      normalizePendingDiff({
+        id: "diff-empty",
+        prompt: "Localized timeline or forked branch",
+        base_branch: "main",
+        hunks: [],
+      })
+    ).toBeNull();
+    expect(
+      normalizePendingDiff({
+        id: "diff-malformed",
+        prompt: "Broken payload",
+        base_branch: "main",
+        hunks: null as unknown as TimelineDiff["hunks"],
+      })
+    ).toBeNull();
+  });
+
+  it("preserves non-empty diffs untouched", () => {
+    const clip = makeVideoClip({ id: "c1", asset_id: "a1", track: 1 });
+    const diff: TimelineDiff = {
+      id: "diff-1",
+      prompt: "Add opening clip",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h1",
+          kind: "add_clip",
+          summary: "Add clip",
+          reason: "Open strong",
+          time_range: { start: 0, end: 4 },
+          status: "pending",
+          after_clip: clip,
+        },
+      ],
+    };
+    expect(normalizePendingDiff(diff)).toBe(diff);
+  });
+});
+
+describe("formatReviewNotesSummary, resolveUserBubbleText & stripTrailingDuplicateUserMessage", () => {
+  it("formats review notes into a concise human-readable summary without leaking internal metadata", () => {
+    expect(formatReviewNotesSummary([])).toBe("");
+
+    const single = formatReviewNotesSummary([
+      { time: 12.34, note: "  Tighten hook pacing  " },
+    ]);
+    expect(single).toBe("Resolve 1 review note:\n1. 00:12.3 — Tighten hook pacing");
+
+    const multi = formatReviewNotesSummary([
+      { time: 0, note: "Make opening headline punchier" },
+      { time: 59.96, note: "Raise the lower third slightly" },
+      { time: Number.NaN, note: "   " },
+    ]);
+    expect(multi).toBe(
+      [
+        "Resolve 3 review notes:",
+        "1. 00:00.0 — Make opening headline punchier",
+        "2. 01:00.0 — Raise the lower third slightly",
+        "3. 00:00.0 — Review and refine this spot",
+      ].join("\n")
+    );
+    expect(multi).not.toContain("Requirements:");
+  });
+
+  it("prefers trimmed displayText over expanded internal prompts for visible chat bubbles", () => {
+    const expanded = "Use localize_timeline(target_lang='ja', mode='apply') ...";
+    expect(resolveUserBubbleText(expanded, "/localize ja")).toBe("/localize ja");
+    expect(resolveUserBubbleText(expanded, "  /besttakes  ")).toBe("/besttakes");
+    expect(resolveUserBubbleText(expanded, "   ")).toBe(expanded);
+    expect(resolveUserBubbleText(expanded, undefined)).toBe(expanded);
+  });
+
+  it("strips the trailing duplicate user message for displayText, Resolve All Notes, and Retry turns", () => {
+    const reviewSummary = formatReviewNotesSummary([
+      { time: 0, note: "Make opening headline punchier" },
+      { time: 2.5, note: "Raise lower third slightly" },
+    ]);
+    const fullBatchPrompt =
+      "Apply the following 2 pinned review notes on timeline \"Main\" (1920x1080)... Requirements: ...";
+    const historyAfterResolveNotes = [
+      { role: "user" as const, content: "Build an opener" },
+      { role: "assistant" as const, content: "Done." },
+      { role: "user" as const, content: reviewSummary },
+    ];
+    expect(
+      stripTrailingDuplicateUserMessage(historyAfterResolveNotes, fullBatchPrompt, reviewSummary)
+    ).toEqual([
+      { role: "user", content: "Build an opener" },
+      { role: "assistant", content: "Done." },
+    ]);
+
+    // Slash command with displayText (e.g. /localize ja)
+    const slashExpanded = "Run localize_timeline(target_lang='ja', mode='apply')...";
+    const historyAfterSlash = [
+      { role: "assistant" as const, content: "Ready" },
+      { role: "user" as const, content: "/localize ja" },
+    ];
+    expect(
+      stripTrailingDuplicateUserMessage(historyAfterSlash, slashExpanded, "/localize ja")
+    ).toEqual([{ role: "assistant", content: "Ready" }]);
+
+    // Retry when trailing user bubble already matches raw prompt (no displayText)
+    const historyAfterRetry = [
+      { role: "assistant" as const, content: "Ready" },
+      { role: "user" as const, content: "Add bold kinetic titles" },
+    ];
+    expect(
+      stripTrailingDuplicateUserMessage(historyAfterRetry, "Add bold kinetic titles")
+    ).toEqual([{ role: "assistant", content: "Ready" }]);
+
+    // Does not strip assistant turns or unrelated user messages
+    const unrelated = [
+      { role: "user" as const, content: "Something else" },
+    ];
+    expect(stripTrailingDuplicateUserMessage(unrelated, slashExpanded, "/localize ja")).toEqual(
+      unrelated
+    );
+    expect(
+      stripTrailingDuplicateUserMessage(
+        [{ role: "assistant" as const, content: "/localize ja" }],
+        slashExpanded,
+        "/localize ja"
+      )
+    ).toEqual([{ role: "assistant", content: "/localize ja" }]);
+  });
+});
+
+describe("resolveDuelClipReplacement & applyDuelResolutionToProject", () => {
+  it("preserves 3rd+ alternative takes deduplicated while clamping duration with speed and resetting short-tail source_in", () => {
+    const clip = makeVideoClip({
+      id: "clip-1",
+      asset_id: "take-1",
+      track: 1,
+      timeline_start: 0,
+      duration: 5.0,
+      source_in: 4.0,
+      alternatives: ["take-2", "take-3", "take-4", "take-3"],
+    });
+
+    // Chosen take-2 is shorter (2.4s) than source_in (4.0s) and duration (5.0s)
+    const replaced = resolveDuelClipReplacement(clip, "take-2", "take-1", {
+      duration_sec: 2.4,
+    });
+    expect(replaced.asset_id).toBe("take-2");
+    expect(replaced.alternatives).toEqual(["take-1", "take-3", "take-4"]);
+    expect(replaced.source_in).toBe(0);
+    expect(replaced.duration).toBe(2.4);
+
+    // When remaining source (assetDur - source_in) / speed < 0.5, reset source_in to 0 so repacking never overflows assetDur
+    const tightTailClip = makeVideoClip({
+      id: "clip-2",
+      asset_id: "take-1",
+      track: 1,
+      duration: 3.0,
+      source_in: 2.9,
+      speed: 1,
+      alternatives: ["take-2", "take-3"],
+    });
+    const resetTail = resolveDuelClipReplacement(tightTailClip, "take-2", "take-1", {
+      duration_sec: 3.0,
+    });
+    expect(resetTail.source_in).toBe(0);
+    expect(resetTail.duration).toBe(3.0);
+
+    // Respects clip.speed > 1 when computing max playable duration
+    const fastClip = makeVideoClip({
+      id: "clip-fast",
+      asset_id: "take-1",
+      track: 1,
+      duration: 5.0,
+      source_in: 1.0,
+      speed: 2.0,
+      alternatives: ["take-2"],
+    });
+    const clampedFast = resolveDuelClipReplacement(fastClip, "take-2", "take-1", {
+      duration_sec: 4.0,
+    });
+    expect(clampedFast.source_in).toBe(1.0);
+    expect(clampedFast.duration).toBe(1.5);
+
+    // Invalid speed (0 / NaN) safely falls back to 1
+    const zeroSpeed = resolveDuelClipReplacement(
+      { ...fastClip, source_in: 0, speed: 0 },
+      "take-2",
+      "take-1",
+      { duration_sec: 2.2 }
+    );
+    expect(zeroSpeed.duration).toBe(2.2);
+
+    // Photo asset (duration_sec === 0) keeps clip duration and source_in untouched
+    const photoSwap = resolveDuelClipReplacement(clip, "photo-1", "take-1", {
+      duration_sec: 0,
+    });
+    expect(photoSwap.source_in).toBe(4.0);
+    expect(photoSwap.duration).toBe(5.0);
+    expect(photoSwap.alternatives).toEqual(["take-1", "take-2", "take-3", "take-4"]);
+  });
+
+  it("blocks duel resolution when Track V1 is locked without mutating project state", () => {
+    const tl = makeTimeline({ V1: { locked: true } });
+    tl.video_clips = [
+      makeVideoClip({
+        id: "c1",
+        asset_id: "take-a",
+        track: 1,
+        duration: 4,
+        alternatives: ["take-b", "take-c"],
+      }),
+    ];
+    const proj = makeProject({
+      assets: [
+        makeAsset({ id: "take-a", duration_sec: 6 }),
+        makeAsset({ id: "take-b", duration_sec: 3 }),
+        makeAsset({ id: "take-c", duration_sec: 5 }),
+      ],
+      branches: { main: tl },
+      duel_cards: [
+        {
+          id: "duel-1",
+          clip_id: "c1",
+          title: "Opening Take",
+          reason: "Stronger eye contact",
+          option_a: { asset_id: "take-a", label: "Take A", note: "Wide" },
+          option_b: { asset_id: "take-b", label: "Take B", note: "Close" },
+          resolved: null,
+        },
+      ],
+    });
+
+    const res = applyDuelResolutionToProject(proj, "duel-1", "b");
+    expect(res.status).toBe("locked_v1");
+    expect(res.project).toBe(proj);
+    expect(res.project.duel_cards[0]?.resolved).toBeNull();
+    expect(res.project.branches.main?.video_clips[0]?.asset_id).toBe("take-a");
+  });
+
+  it("clamps shorter chosen take, repacks V1 without gaps, preserves 3rd+ takes, and updates pending_diff", () => {
+    const tl = makeTimeline();
+    tl.video_clips = [
+      makeVideoClip({
+        id: "c1",
+        asset_id: "take-a",
+        track: 1,
+        timeline_start: 0,
+        duration: 5,
+        source_in: 3.5,
+        alternatives: ["take-b", "take-c"],
+      }),
+      makeVideoClip({
+        id: "c2",
+        asset_id: "shot-2",
+        track: 1,
+        timeline_start: 5,
+        duration: 4,
+        source_in: 0,
+        alternatives: [],
+      }),
+    ];
+    const pendingDiff: TimelineDiff = {
+      id: "diff-duel",
+      prompt: "Pending tweak",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h-1",
+          kind: "modify_clip",
+          summary: "Update c1",
+          reason: "Best take",
+          time_range: { start: 0, end: 5 },
+          status: "pending",
+          after_clip: { ...tl.video_clips[0]! },
+        },
+      ],
+    };
+    const proj = makeProject({
+      assets: [
+        makeAsset({ id: "take-a", duration_sec: 8 }),
+        makeAsset({ id: "take-b", duration_sec: 2.5 }),
+        makeAsset({ id: "take-c", duration_sec: 6 }),
+        makeAsset({ id: "shot-2", duration_sec: 10 }),
+      ],
+      branches: { main: tl },
+      pending_diff: pendingDiff,
+      duel_cards: [
+        {
+          id: "duel-1",
+          clip_id: "c1",
+          title: "Opening Take",
+          reason: "Better delivery",
+          option_a: { asset_id: "take-a", label: "Take A", note: "Original" },
+          option_b: { asset_id: "take-b", label: "Take B", note: "Crisper" },
+          resolved: null,
+        },
+      ],
+    });
+
+    const res = applyDuelResolutionToProject(proj, "duel-1", "b");
+    expect(res.status).toBe("applied");
+
+    const v1Clips = res.project.branches.main!.video_clips;
+    expect(v1Clips[0]).toMatchObject({
+      id: "c1",
+      asset_id: "take-b",
+      timeline_start: 0,
+      source_in: 0,
+      duration: 2.5,
+      alternatives: ["take-a", "take-c"],
+    });
+    // Repacked V1 shifts c2 left to 2.5 so there is no gap
+    expect(v1Clips[1]).toMatchObject({
+      id: "c2",
+      timeline_start: 2.5,
+      duration: 4,
+    });
+    expect(res.project.pending_diff?.hunks[0]?.after_clip).toMatchObject({
+      id: "c1",
+      asset_id: "take-b",
+      source_in: 0,
+      duration: 2.5,
+      alternatives: ["take-a", "take-c"],
+    });
+    expect(res.project.duel_cards[0]?.resolved).toBe("b");
+  });
+
+  it("repacks subsequent V1 add_clip hunks in pending_diff when a pending take is shortened so preview and Apply All have zero black gaps", () => {
+    const emptyBase = makeTimeline();
+    const pendingC1 = makeVideoClip({
+      id: "c1",
+      asset_id: "take-a",
+      track: 1,
+      timeline_start: 0,
+      duration: 5,
+      source_in: 0,
+      alternatives: ["take-b", "take-c"],
+    });
+    const pendingC2 = makeVideoClip({
+      id: "c2",
+      asset_id: "shot-2",
+      track: 1,
+      timeline_start: 5,
+      duration: 4,
+      source_in: 0,
+      alternatives: [],
+    });
+    const rejectedC3 = makeVideoClip({
+      id: "c3",
+      asset_id: "shot-3",
+      track: 1,
+      timeline_start: 9,
+      duration: 3,
+      source_in: 0,
+      alternatives: [],
+    });
+    const pendingDiff: TimelineDiff = {
+      id: "diff-add-only",
+      prompt: "Assemble rough cut with alternate takes",
+      base_branch: "main",
+      hunks: [
+        {
+          id: "h-add-1",
+          kind: "add_clip",
+          summary: "Add c1",
+          reason: "Best take opener",
+          time_range: { start: 0, end: 5 },
+          status: "pending",
+          after_clip: pendingC1,
+        },
+        {
+          id: "h-add-2",
+          kind: "add_clip",
+          summary: "Add c2",
+          reason: "Follow-up shot",
+          time_range: { start: 5, end: 9 },
+          status: "pending",
+          after_clip: pendingC2,
+        },
+        {
+          id: "h-add-3-rejected",
+          kind: "add_clip",
+          summary: "Rejected c3",
+          reason: "Skipped",
+          time_range: { start: 9, end: 12 },
+          status: "rejected",
+          after_clip: rejectedC3,
+        },
+      ],
+    };
+    const proj = makeProject({
+      assets: [
+        makeAsset({ id: "take-a", duration_sec: 8 }),
+        makeAsset({ id: "take-b", duration_sec: 2.5 }),
+        makeAsset({ id: "take-c", duration_sec: 6 }),
+        makeAsset({ id: "shot-2", duration_sec: 10 }),
+        makeAsset({ id: "shot-3", duration_sec: 10 }),
+      ],
+      branches: { main: emptyBase },
+      pending_diff: pendingDiff,
+      duel_cards: [
+        {
+          id: "duel-pending",
+          clip_id: "c1",
+          title: "Opening Take",
+          reason: "Sharper delivery",
+          option_a: { asset_id: "take-a", label: "Take A", note: "Longer" },
+          option_b: { asset_id: "take-b", label: "Take B", note: "Tighter 2.5s" },
+          resolved: null,
+        },
+      ],
+    });
+
+    const res = applyDuelResolutionToProject(proj, "duel-pending", "b");
+    expect(res.status).toBe("applied");
+
+    // Pending hunks are repacked tightly so preview (materializeDiff) has zero gap
+    expect(res.project.pending_diff?.hunks[0]?.after_clip).toMatchObject({
+      id: "c1",
+      asset_id: "take-b",
+      timeline_start: 0,
+      duration: 2.5,
+      alternatives: ["take-a", "take-c"],
+    });
+    expect(res.project.pending_diff?.hunks[0]?.time_range).toEqual({ start: 0, end: 2.5 });
+    expect(res.project.pending_diff?.hunks[1]?.after_clip).toMatchObject({
+      id: "c2",
+      timeline_start: 2.5,
+      duration: 4,
+    });
+    expect(res.project.pending_diff?.hunks[1]?.time_range).toEqual({ start: 2.5, end: 6.5 });
+    // Rejected hunk stays untouched
+    expect(res.project.pending_diff?.hunks[2]?.after_clip?.timeline_start).toBe(9);
+
+    const previewTl = materializeDiff(
+      res.project.branches.main!,
+      res.project.pending_diff,
+      true
+    );
+    expect(previewTl.video_clips.map((c) => [c.id, c.timeline_start, c.duration])).toEqual([
+      ["c1", 0, 2.5],
+      ["c2", 2.5, 4],
+    ]);
+
+    // Apply All (commitDiffToProject) also preserves zero-gap V1 layout
+    const accepted = resolveAllHunks(res.project.pending_diff!, "accepted");
+    const committed = commitDiffToProject({ ...res.project, pending_diff: accepted });
+    expect(
+      committed.branches.main!.video_clips.map((c) => [c.id, c.timeline_start, c.duration])
+    ).toEqual([
+      ["c1", 0, 2.5],
+      ["c2", 2.5, 4],
+    ]);
+  });
+});
+
+describe("AgentPanel duel auto-open & chat auto-scroll decisions", () => {
+  it("detects unseen duel IDs across project switches and secondary /besttakes runs even when count stays non-zero", () => {
+    // Cross-project switch: count stays 1 -> 1, but duel ID changed
+    expect(hasUnseenDuelIds(["duel-proj-b"], new Set(["duel-proj-a"]))).toBe(true);
+    // Secondary generation: 1 -> 2
+    expect(hasUnseenDuelIds(["duel-1", "duel-2"], new Set(["duel-1"]))).toBe(true);
+    // Resolving one duel: subset of already seen IDs
+    expect(hasUnseenDuelIds(["duel-2"], new Set(["duel-1", "duel-2"]))).toBe(false);
+    // After clearing seen set when openDuels drops to 0, reappearing ID triggers auto-open
+    expect(hasUnseenDuelIds(["duel-1"], new Set())).toBe(true);
+  });
+
+  it("never yanks scrolled-up users to the bottom when collapsing or resolving DuelCard during streaming", () => {
+    const prev = {
+      msgLen: 4,
+      busy: true,
+      diffId: null,
+      openDuelIds: new Set(["d1", "d2"]),
+      duelsOpen: true,
+    };
+
+    // Collapsing duel card during active stream -> must follow near-bottom guard, NOT force scroll
+    expect(
+      decideChatAutoScroll(prev, {
+        msgLen: 4,
+        busy: true,
+        diffId: null,
+        openDuelIds: ["d1", "d2"],
+        duelsOpen: false,
+        hasStream: true,
+      })
+    ).toBe("follow_near_bottom");
+
+    // Resolving one duel during active stream -> must follow near-bottom guard, NOT force scroll
+    expect(
+      decideChatAutoScroll(prev, {
+        msgLen: 4,
+        busy: true,
+        diffId: null,
+        openDuelIds: ["d2"],
+        duelsOpen: true,
+        hasStream: true,
+      })
+    ).toBe("follow_near_bottom");
+
+    // Collapsing or resolving when NOT streaming -> skip scroll completely
+    expect(
+      decideChatAutoScroll(prev, {
+        msgLen: 4,
+        busy: true,
+        diffId: null,
+        openDuelIds: ["d2"],
+        duelsOpen: false,
+        hasStream: false,
+      })
+    ).toBe("skip");
+
+    // New unseen duel ID (e.g. cross-project switch or /besttakes) -> scroll into view
+    expect(
+      decideChatAutoScroll(prev, {
+        msgLen: 4,
+        busy: true,
+        diffId: null,
+        openDuelIds: ["d1", "d2", "d3"],
+        duelsOpen: true,
+        hasStream: false,
+      })
+    ).toBe("scroll");
+
+    // Expanding collapsed DuelCard (false -> true) with open duels -> scroll into view
+    expect(
+      decideChatAutoScroll(
+        { ...prev, duelsOpen: false },
+        {
+          msgLen: 4,
+          busy: true,
+          diffId: null,
+          openDuelIds: ["d1", "d2"],
+          duelsOpen: true,
+          hasStream: false,
+        }
+      )
+    ).toBe("scroll");
+  });
+});
+
+
 

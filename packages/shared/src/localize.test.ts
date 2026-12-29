@@ -239,10 +239,12 @@ describe("localize", () => {
     // Privacy blur excluded; title + custom_canvas with translatable template_props included
     expect(content.overlays).toHaveLength(2);
     expect(content.overlays[0]!.overlay_id).toBe("ov_title");
+    expect(content.overlays[0]!.template_id).toBeUndefined();
     expect(content.overlays[0]!.text).toBe("Release Highlights");
     expect(content.overlays[0]!.subtext).toBe("Version 2.0");
 
     expect(content.overlays[1]!.overlay_id).toBe("ov_tpl");
+    expect(content.overlays[1]!.template_id).toBe("chapter_card");
     expect(content.overlays[1]!.template_props_text).toEqual({
       title: "Chapter One",
       subtitle: "Faster Rendering",
@@ -361,5 +363,287 @@ describe("localize", () => {
     expect(localizedTl.video_clips[0]!.volume).toBe(0);
     // New asset registered
     expect(result.nextProject.assets.some((a) => a.id === "a_dub_ja_1")).toBe(true);
+  });
+
+  it("extracts template_id and full translatable props for kinetic_title, diagonal_split, and svg_draw_on and recompiles render_code on localized branch", () => {
+    const project = makeSampleProject();
+    const kineticProps = {
+      headline: "BUILT FOR CREATORS",
+      subline: "ZERO COMPROMISE",
+      highlightWord: "CREATORS",
+      accentColor: "#6ea8fe",
+      align: "center",
+    };
+    const splitProps = {
+      leftTitle: "BEFORE",
+      rightTitle: "AFTER",
+      leftEyebrow: "OPTION A",
+      rightEyebrow: "OPTION B",
+      leftSubtitle: "Manual Workflow",
+      rightSubtitle: "Automated Cut",
+      centerBadge: "VS",
+      angleDeg: 14,
+    };
+    const svgProps = {
+      label: "OPENVIDEO",
+      sublabel: "VECTOR MOTION",
+      strokeColor: "#6ea8fe",
+    };
+
+    project.branches.main!.overlays = [
+      {
+        id: "ov_kinetic",
+        kind: "custom_canvas",
+        timeline_start: 0,
+        duration: 3.5,
+        text: "BUILT FOR CREATORS",
+        x: 0.5,
+        y: 0.5,
+        font_size: 48,
+        color: "#ffffff",
+        bg_color: "transparent",
+        template_id: "kinetic_title",
+        template_props: kineticProps,
+        render_code: compileMotionTemplateToCode("kinetic_title", kineticProps),
+      },
+      {
+        id: "ov_split",
+        kind: "custom_canvas",
+        timeline_start: 3.5,
+        duration: 4.5,
+        text: "BEFORE vs AFTER",
+        x: 0.5,
+        y: 0.5,
+        font_size: 36,
+        color: "#ffffff",
+        bg_color: "transparent",
+        template_id: "diagonal_split",
+        template_props: splitProps,
+        render_code: compileMotionTemplateToCode("diagonal_split", splitProps),
+      },
+      {
+        id: "ov_svg",
+        kind: "custom_canvas",
+        timeline_start: 8,
+        duration: 3.6,
+        text: "OPENVIDEO",
+        x: 0.5,
+        y: 0.5,
+        font_size: 36,
+        color: "#ffffff",
+        bg_color: "transparent",
+        template_id: "svg_draw_on",
+        template_props: svgProps,
+        render_code: compileMotionTemplateToCode("svg_draw_on", svgProps),
+      },
+    ];
+
+    const extracted = extractLocalizableContent(project.branches.main!, project.assets);
+    expect(extracted.overlays).toHaveLength(3);
+
+    expect(extracted.overlays[0]).toMatchObject({
+      overlay_id: "ov_kinetic",
+      kind: "custom_canvas",
+      template_id: "kinetic_title",
+      template_props_text: {
+        headline: "BUILT FOR CREATORS",
+        subline: "ZERO COMPROMISE",
+        highlightWord: "CREATORS",
+      },
+    });
+
+    expect(extracted.overlays[1]).toMatchObject({
+      overlay_id: "ov_split",
+      kind: "custom_canvas",
+      template_id: "diagonal_split",
+      template_props_text: {
+        leftTitle: "BEFORE",
+        rightTitle: "AFTER",
+        leftEyebrow: "OPTION A",
+        rightEyebrow: "OPTION B",
+        leftSubtitle: "Manual Workflow",
+        rightSubtitle: "Automated Cut",
+        centerBadge: "VS",
+      },
+    });
+
+    expect(extracted.overlays[2]).toMatchObject({
+      overlay_id: "ov_svg",
+      kind: "custom_canvas",
+      template_id: "svg_draw_on",
+      template_props_text: {
+        label: "OPENVIDEO",
+        sublabel: "VECTOR MOTION",
+      },
+    });
+
+    const applied = applyLocalizedBranch(project, {
+      targetLanguage: "zh-CN",
+      overlayTranslations: [
+        {
+          overlay_id: "ov_kinetic",
+          template_props: {
+            headline: "为创作者而生",
+            subline: "绝不妥协",
+            highlightWord: "创作者",
+          },
+        },
+        {
+          overlay_id: "ov_split",
+          template_props: {
+            leftTitle: "优化前",
+            rightTitle: "优化后",
+            leftEyebrow: "方案甲",
+            rightEyebrow: "方案乙",
+            leftSubtitle: "手工剪辑流程",
+            rightSubtitle: "智能自动成片",
+            centerBadge: "对比",
+          },
+        },
+        {
+          overlay_id: "ov_svg",
+          template_props: {
+            label: "开放视频",
+            sublabel: "矢量动效",
+          },
+        },
+      ],
+    });
+
+    expect(applied.branchName).toBe("dub-zh-cn");
+    expect(applied.updatedOverlays).toBe(3);
+
+    const localizedTl = applied.nextProject.branches["dub-zh-cn"]!;
+    const localizedKinetic = localizedTl.overlays.find((o) => o.id === "ov_kinetic")!;
+    expect(localizedKinetic.render_code).toContain("为创作者而生");
+    expect(localizedKinetic.render_code).toContain("绝不妥协");
+    expect(localizedKinetic.render_code).toContain("创作者");
+    expect(localizedKinetic.render_code).not.toContain("BUILT FOR CREATORS");
+    expect(localizedKinetic.render_code).not.toContain("ZERO COMPROMISE");
+    expect(localizedKinetic.text).toBe("为创作者而生");
+
+    const localizedSplit = localizedTl.overlays.find((o) => o.id === "ov_split")!;
+    expect(localizedSplit.render_code).toContain("优化前");
+    expect(localizedSplit.render_code).toContain("优化后");
+    expect(localizedSplit.render_code).toContain("方案甲");
+    expect(localizedSplit.render_code).toContain("方案乙");
+    expect(localizedSplit.render_code).toContain("手工剪辑流程");
+    expect(localizedSplit.render_code).toContain("智能自动成片");
+    expect(localizedSplit.render_code).toContain("对比");
+    expect(localizedSplit.render_code).not.toContain("BEFORE");
+    expect(localizedSplit.render_code).not.toContain("AFTER");
+    expect(localizedSplit.text).toBe("优化前 vs 优化后");
+
+    const localizedSvg = localizedTl.overlays.find((o) => o.id === "ov_svg")!;
+    expect(localizedSvg.render_code).toContain("开放视频");
+    expect(localizedSvg.render_code).toContain("矢量动效");
+    expect(localizedSvg.render_code).not.toContain("VECTOR MOTION");
+
+    // Original main branch remains strictly untouched
+    const origKinetic = project.branches.main!.overlays.find((o) => o.id === "ov_kinetic")!;
+    const origSplit = project.branches.main!.overlays.find((o) => o.id === "ov_split")!;
+    const origSvg = project.branches.main!.overlays.find((o) => o.id === "ov_svg")!;
+    expect(origKinetic.template_props).toEqual(kineticProps);
+    expect(origKinetic.render_code).toContain("BUILT FOR CREATORS");
+    expect(origKinetic.render_code).toContain("ZERO COMPROMISE");
+    expect(origSplit.template_props).toEqual(splitProps);
+    expect(origSplit.render_code).toContain("BEFORE");
+    expect(origSplit.render_code).toContain("AFTER");
+    expect(origSplit.text).toBe("BEFORE vs AFTER");
+    expect(origSvg.template_props).toEqual(svgProps);
+    expect(origSvg.render_code).toContain("VECTOR MOTION");
+  });
+
+  it("extracts comparison_bars source prop and falls back to single-sided diagonal_split title when only one side is present", () => {
+    const project = makeSampleProject();
+    const barsProps = {
+      title: "KEY METRICS",
+      subtitle: "Annual Summary",
+      source: "Internal Benchmark 2026",
+      items: [
+        { label: "Option A", value: 24, unit: "%" },
+        { label: "Option B", value: 48, unit: "%" },
+      ],
+    };
+    const oneSidedSplitProps = {
+      leftTitle: "BEFORE",
+      rightTitle: "",
+    };
+
+    project.branches.main!.overlays = [
+      {
+        id: "ov_bars",
+        kind: "custom_canvas",
+        timeline_start: 0,
+        duration: 4.8,
+        text: "KEY METRICS",
+        x: 0.5,
+        y: 0.5,
+        font_size: 32,
+        color: "#ffffff",
+        bg_color: "transparent",
+        template_id: "comparison_bars",
+        template_props: barsProps,
+        render_code: compileMotionTemplateToCode("comparison_bars", barsProps),
+      },
+      {
+        id: "ov_split_one_side",
+        kind: "custom_canvas",
+        timeline_start: 5,
+        duration: 4.5,
+        text: "BEFORE",
+        x: 0.5,
+        y: 0.5,
+        font_size: 32,
+        color: "#ffffff",
+        bg_color: "transparent",
+        template_id: "diagonal_split",
+        template_props: oneSidedSplitProps,
+        render_code: compileMotionTemplateToCode("diagonal_split", oneSidedSplitProps),
+      },
+    ];
+
+    const extracted = extractLocalizableContent(project.branches.main!, project.assets);
+    expect(extracted.overlays).toHaveLength(2);
+    expect(extracted.overlays[0]).toMatchObject({
+      overlay_id: "ov_bars",
+      template_id: "comparison_bars",
+      template_props_text: {
+        title: "KEY METRICS",
+        subtitle: "Annual Summary",
+        source: "Internal Benchmark 2026",
+      },
+    });
+
+    const applied = applyLocalizedBranch(project, {
+      targetLanguage: "zh-CN",
+      overlayTranslations: [
+        {
+          overlay_id: "ov_bars",
+          template_props: {
+            title: "核心指标",
+            subtitle: "年度汇总",
+            source: "内部基准测试 2026",
+          },
+        },
+        {
+          overlay_id: "ov_split_one_side",
+          template_props: {
+            leftTitle: "优化前",
+            rightTitle: "",
+          },
+        },
+      ],
+    });
+
+    const localizedTl = applied.nextProject.branches["dub-zh-cn"]!;
+    const localizedBars = localizedTl.overlays.find((o) => o.id === "ov_bars")!;
+    expect(localizedBars.render_code).toContain("内部基准测试 2026");
+    expect(localizedBars.render_code).not.toContain("Internal Benchmark 2026");
+    expect(localizedBars.text).toBe("核心指标");
+
+    const localizedOneSide = localizedTl.overlays.find((o) => o.id === "ov_split_one_side")!;
+    expect(localizedOneSide.text).toBe("优化前");
+    expect(localizedOneSide.render_code).toContain("优化前");
   });
 });

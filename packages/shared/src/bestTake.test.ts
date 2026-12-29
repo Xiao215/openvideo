@@ -243,4 +243,136 @@ describe("bestTake", () => {
     expect(plan.duel_cards[0]!.option_a.asset_id).toBe("take1_good");
     expect(plan.duel_cards[0]!.option_b.asset_id).toBe("take1_bad");
   });
+
+  it("derives group.label and V1 clip.label from the winning take's clean transcript instead of an earlier filler-heavy take", () => {
+    const roughIntro = "Um uh welcome to OpenVideo Studio";
+    const cleanIntro = "Welcome to OpenVideo Studio";
+
+    const assets: MediaAsset[] = [
+      makeAsset({
+        id: "intro_take1",
+        filename: "intro_take1.mp4",
+        duration_sec: 4.5,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          quality_score: 68,
+          sharpness: 65,
+          transcript: roughIntro,
+          transcript_words: makeWords(roughIntro, 0.1, 0.6),
+        },
+      }),
+      makeAsset({
+        id: "intro_take2",
+        filename: "intro_take2.mp4",
+        duration_sec: 2.5,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          quality_score: 92,
+          sharpness: 90,
+          brightness: 0.49,
+          transcript: cleanIntro,
+          transcript_words: makeWords(cleanIntro, 0.1, 0.4),
+        },
+      }),
+    ];
+
+    const plan = assembleBestTakesPlan(assets, makeEmptyTimeline());
+
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0]!.best_asset_id).toBe("intro_take2");
+    expect(plan.groups[0]!.label).toBe("Welcome to OpenVideo Studio");
+    expect(plan.groups[0]!.label.startsWith("Um")).toBe(false);
+
+    expect(plan.proposed_timeline.video_clips).toHaveLength(1);
+    expect(plan.proposed_timeline.video_clips[0]!.asset_id).toBe("intro_take2");
+    expect(plan.proposed_timeline.video_clips[0]!.label).toBe("Welcome to OpenVideo Studio");
+    expect(plan.proposed_timeline.video_clips[0]!.label.startsWith("Um")).toBe(false);
+
+    expect(plan.duel_cards).toHaveLength(1);
+    expect(plan.duel_cards[0]!.title).toBe("Best Take: Welcome to OpenVideo Studio");
+  });
+
+  it("strips leading filler words even when the winning take begins with fillers and falls back when all words are fillers", () => {
+    const fillerStartText = "Um, uh... welcome to the live studio walkthrough";
+    const allFillersText = "Um uh er";
+
+    const assets: MediaAsset[] = [
+      makeAsset({
+        id: "single_leading_filler",
+        filename: "single_leading_filler.mp4",
+        duration_sec: 4,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          transcript: fillerStartText,
+          transcript_words: makeWords(fillerStartText, 0.1, 0.4),
+        },
+      }),
+      makeAsset({
+        id: "all_fillers_meta",
+        filename: "all_fillers.mp4",
+        duration_sec: 2,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          take_group: "Warmup",
+          transcript: allFillersText,
+          transcript_words: makeWords(allFillersText, 0.1, 0.4),
+        },
+      }),
+    ];
+
+    const plan = assembleBestTakesPlan(assets, makeEmptyTimeline());
+
+    const leadingGroup = plan.groups.find((g) => g.best_asset_id === "single_leading_filler")!;
+    expect(leadingGroup.label).toBe("welcome to the live studio walkthrough");
+    expect(
+      plan.proposed_timeline.video_clips.find((c) => c.asset_id === "single_leading_filler")?.label
+    ).toBe("welcome to the live studio walkthrough");
+
+    const allFillersGroup = plan.groups.find((g) => g.best_asset_id === "all_fillers_meta")!;
+    expect(allFillersGroup.label).toBe("Warmup: Um uh er");
+  });
+
+  it("converges iteratively when stripping mixed CJK and English leading filler words", () => {
+    const mixedCjkFirst = "嗯，uh welcome to OpenVideo";
+    const mixedAlternating = "Um, 嗯，uh... 呃，Welcome to OpenVideo Studio";
+
+    const assets: MediaAsset[] = [
+      makeAsset({
+        id: "mixed_cjk_first",
+        filename: "mixed_cjk_first.mp4",
+        duration_sec: 3.5,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          take_group: "MixedA",
+          transcript: mixedCjkFirst,
+          transcript_words: makeWords(mixedCjkFirst, 0.1, 0.4),
+        },
+      }),
+      makeAsset({
+        id: "mixed_alternating",
+        filename: "mixed_alternating.mp4",
+        duration_sec: 4,
+        signals: {
+          ...makeAsset({ id: "tmp" }).signals,
+          take_group: "MixedB",
+          transcript: mixedAlternating,
+          transcript_words: makeWords(mixedAlternating, 0.1, 0.4),
+        },
+      }),
+    ];
+
+    const plan = assembleBestTakesPlan(assets, makeEmptyTimeline());
+
+    const groupA = plan.groups.find((g) => g.best_asset_id === "mixed_cjk_first")!;
+    expect(groupA.label).toBe("MixedA: welcome to OpenVideo");
+    expect(
+      plan.proposed_timeline.video_clips.find((c) => c.asset_id === "mixed_cjk_first")?.label
+    ).toBe("MixedA: welcome to OpenVideo");
+
+    const groupB = plan.groups.find((g) => g.best_asset_id === "mixed_alternating")!;
+    expect(groupB.label).toBe("MixedB: Welcome to OpenVideo Studio");
+    expect(
+      plan.proposed_timeline.video_clips.find((c) => c.asset_id === "mixed_alternating")?.label
+    ).toBe("MixedB: Welcome to OpenVideo Studio");
+  });
 });

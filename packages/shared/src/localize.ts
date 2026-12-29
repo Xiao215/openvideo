@@ -36,11 +36,23 @@ const TRANSLATABLE_TEMPLATE_PROP_KEYS = new Set<string>([
   "heading",
   "summary",
   "text",
+  "subline",
+  "sublabel",
+  "highlightword",
+  "lefttitle",
+  "righttitle",
+  "lefteyebrow",
+  "righteyebrow",
+  "leftsubtitle",
+  "rightsubtitle",
+  "centerbadge",
+  "source",
 ]);
 
 export interface LocalizableOverlayEntry {
   overlay_id: string;
   kind: OverlayKind;
+  template_id?: string | null;
   timeline_start: number;
   duration_sec: number;
   text: string;
@@ -163,6 +175,16 @@ function extractPrimaryTemplateDisplayText(
       return val.trim();
     }
   }
+  const leftTitle =
+    typeof props.leftTitle === "string" && props.leftTitle.trim().length > 0
+      ? props.leftTitle.trim()
+      : "";
+  const rightTitle =
+    typeof props.rightTitle === "string" && props.rightTitle.trim().length > 0
+      ? props.rightTitle.trim()
+      : "";
+  if (leftTitle && rightTitle) return `${leftTitle} vs ${rightTitle}`;
+  if (leftTitle || rightTitle) return leftTitle || rightTitle;
   return null;
 }
 
@@ -241,9 +263,15 @@ export function extractLocalizableContent(
     if (!isStandardText && !hasPropTexts) continue;
     if (!text && !subtext && !hasPropTexts) continue;
 
+    const templateId =
+      typeof ov.template_id === "string" && ov.template_id.trim().length > 0
+        ? ov.template_id.trim()
+        : null;
+
     overlays.push({
       overlay_id: ov.id,
       kind: ov.kind,
+      ...(templateId !== null ? { template_id: templateId } : {}),
       timeline_start: round2(Math.max(0, finiteOr(ov.timeline_start, 0))),
       duration_sec: round2(Math.max(0.1, finiteOr(ov.duration, 1))),
       text,

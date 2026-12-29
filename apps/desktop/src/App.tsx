@@ -96,6 +96,7 @@ import {
   type SourcedResourceSummary,
   type SpatialPin,
   type Timeline,
+  type TimelineDiff,
   type TokenUsage,
   type TransitionKind,
   type UpdateChannel,
@@ -489,7 +490,7 @@ export function swapAssetReferencesInProject(
     project: {
       ...project,
       branches: { ...project.branches, [project.active_branch]: baseRes.timeline },
-      pending_diff: nextPending,
+      pending_diff: normalizePendingDiff(nextPending),
     },
     swappedCount,
     lockedTracks: Array.from(lockedSet),
@@ -900,6 +901,219 @@ export function resolveConnectorImportAction(
   return activeProjectDir === null ? "open_new" : "ignore";
 }
 
+/**
+ * Ensures an empty `TimelineDiff` (0 hunks) or malformed non-array hunks is never persisted as a ghost `pending_diff`.
+ */
+export function normalizePendingDiff(
+  diff: TimelineDiff | null | undefined
+): TimelineDiff | null {
+  return diff && Array.isArray(diff.hunks) && diff.hunks.length > 0 ? diff : null;
+}
+
+/**
+ * Resolves the visible user chat bubble text when an internal expanded prompt
+ * carries a shorter user-facing display label (e.g., `/localize ja` or review note summary).
+ */
+export function resolveUserBubbleText(prompt: string, displayText?: string): string {
+  return displayText?.trim() || prompt;
+}
+
+/**
+ * Strips the just-pushed current user turn from chat history before sending `history` to the LLM
+ * so strict providers never receive adjacent duplicate `role: "user"` messages — including when
+ * the visible bubble uses a compact `displayText` (e.g., `/localize ja`, `Resolve All Notes`, or Retry).
+ */
+export function stripTrailingDuplicateUserMessage<
+  T extends Pick<AgentMessage, "role" | "content">
+>(messages: ReadonlyArray<T>, prompt: string, displayText?: string): T[] {
+  if (messages.length === 0) return [];
+  const last = messages[messages.length - 1];
+  const bubbleText = resolveUserBubbleText(prompt, displayText);
+  if (
+    last?.role === "user" &&
+    (last.content === bubbleText || last.content === prompt)
+  ) {
+    return messages.slice(0, -1);
+  }
+  return [...messages];
+}
+
+/**
+ * Formats pinned review notes into a concise human-readable summary for the user chat bubble,
+ * keeping verbose internal pin coordinates/IDs/requirements out of visible chat history.
+ */
+export function formatReviewNotesSummary(
+  notes: ReadonlyArray<Pick<ReviewNote, "time" | "note">>
+): string {
+  if (notes.length === 0) return "";
+  const header = `Resolve ${notes.length} review ${notes.length === 1 ? "note" : "notes"}:`;
+  const lines = notes.map((n, idx) => {
+    const text = n.note.trim() || "Review and refine this spot";
+    return `${idx + 1}. ${formatMentionTime(n.time)} — ${text}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
+/**
+ * Replaces a clip's active asset with a duel winner while preserving all other candidate takes
+ * (altAsset, previous clip.asset_id, and any 3rd+ alternatives deduplicated without chosenAssetId),
+ * and clamping source_in/duration against the chosen asset's duration and clip playback speed.
+ */
+export function resolveDuelClipReplacement(
+  clip: VideoClip,
+  chosenAssetId: string,
+  altAssetId: string,
+  chosenAsset?: Pick<MediaAsset, "duration_sec"> | null
+): VideoClip {
+  const seen = new Set<string>();
+  const nextAlternatives: string[] = [];
+  for (const cand of [altAssetId, clip.asset_id, ...(clip.alternatives ?? [])]) {
+    if (!cand || cand === chosenAssetId || seen.has(cand)) continue;
+    seen.add(cand);
+    nextAlternatives.push(cand);
+  }
+
+  const assetDur =
+    chosenAsset && Number.isFinite(chosenAsset.duration_sec) && chosenAsset.duration_sec > 0
+      ? chosenAsset.duration_sec
+      : 0;
+  const speed = Number.isFinite(clip.speed) && clip.speed > 0 ? clip.speed : 1;
+  let nextSourceIn = Number.isFinite(clip.source_in) ? Math.max(0, clip.source_in) : 0;
+  let nextDuration = clip.duration;
+  if (assetDur > 0) {
+    if (nextSourceIn >= assetDur || (assetDur - nextSourceIn) / speed < 0.5) {
+      nextSourceIn = 0;
+    }
+    const maxDur = Math.max(0.2, (assetDur - nextSourceIn) / speed);
+    if (nextDuration > maxDur) {
+      nextDuration = Math.round(maxDur * 100) / 100;
+    }
+  }
+
+  return {
+    ...clip,
+    asset_id: chosenAssetId,
+    source_in: nextSourceIn,
+    duration: nextDuration,
+    alternatives: nextAlternatives,
+  };
+}
+
+/**
+ * Applies a DuelCard pick across the active branch (repacking V1 to avoid gaps/overlaps) and any
+ * pending diff (also repacking V1 hunks so shortening a pending take never leaves black gaps),
+ * blocking mutations when Track V1 is locked.
+ */
+export function applyDuelResolutionToProject(
+  project: Project,
+  duelId: string,
+  pick: "a" | "b"
+): { project: Project; status: "applied" | "locked_v1" | "not_found" } {
+  const curBaseTl = project.branches[project.active_branch] ?? null;
+  if (!curBaseTl) return { project, status: "not_found" };
+  if (isTrackLocked(curBaseTl, "V1")) {
+    return { project, status: "locked_v1" };
+  }
+  const duel = project.duel_cards.find((d) => d.id === duelId);
+  if (!duel) return { project, status: "not_found" };
+
+  const chosenAsset = pick === "a" ? duel.option_a.asset_id : duel.option_b.asset_id;
+  const altAsset = pick === "a" ? duel.option_b.asset_id : duel.option_a.asset_id;
+  const chosenAssetObj = project.assets.find((a) => a.id === chosenAsset) ?? null;
+
+  let matchedInBase = false;
+  const replacedBaseClips = curBaseTl.video_clips.map((c) => {
+    if (c.id !== duel.clip_id) return c;
+    matchedInBase = true;
+    return resolveDuelClipReplacement(c, chosenAsset, altAsset, chosenAssetObj);
+  });
+  const nextBaseTl = matchedInBase
+    ? repackV1Timeline({ ...curBaseTl, video_clips: replacedBaseClips })
+    : curBaseTl;
+
+  const nextBranches = {
+    ...project.branches,
+    [project.active_branch]: nextBaseTl,
+  };
+
+  let nextDiff = normalizePendingDiff(project.pending_diff);
+  if (nextDiff) {
+    let matchedV1Hunk = false;
+    const baseClipById = new Map(nextBaseTl.video_clips.map((c) => [c.id, c]));
+    let updatedDiff: TimelineDiff = {
+      ...nextDiff,
+      hunks: nextDiff.hunks.map((h) => {
+        const nextBefore =
+          matchedInBase && h.before_clip?.id === duel.clip_id
+            ? baseClipById.get(h.before_clip.id) ?? h.before_clip
+            : h.before_clip;
+        if (h.after_clip?.id === duel.clip_id) {
+          const nextAfter = resolveDuelClipReplacement(
+            h.after_clip,
+            chosenAsset,
+            altAsset,
+            chosenAssetObj
+          );
+          if (nextAfter.track === 1) {
+            matchedV1Hunk = true;
+          }
+          return {
+            ...h,
+            ...(nextBefore !== undefined ? { before_clip: nextBefore } : {}),
+            after_clip: nextAfter,
+          };
+        }
+        return nextBefore !== h.before_clip ? { ...h, before_clip: nextBefore } : h;
+      }),
+    };
+
+    if (matchedV1Hunk || matchedInBase) {
+      const materialized = materializeDiff(nextBaseTl, updatedDiff, true);
+      const repacked = repackV1Timeline(materialized);
+      const repackedV1ById = new Map<string, VideoClip>();
+      for (const c of repacked.video_clips) {
+        if (c.track === 1) repackedV1ById.set(c.id, c);
+      }
+      updatedDiff = {
+        ...updatedDiff,
+        hunks: updatedDiff.hunks.map((h) => {
+          if (h.status === "rejected" || !h.after_clip || h.after_clip.track !== 1) {
+            return h;
+          }
+          const packed = repackedV1ById.get(h.after_clip.id);
+          if (!packed) return h;
+          const nextStart = packed.timeline_start;
+          const nextDur = packed.duration;
+          const nextEnd = Math.round((nextStart + nextDur) * 100) / 100;
+          return {
+            ...h,
+            after_clip: {
+              ...h.after_clip,
+              timeline_start: nextStart,
+              duration: nextDur,
+            },
+            time_range: { start: nextStart, end: nextEnd },
+          };
+        }),
+      };
+    }
+
+    nextDiff = normalizePendingDiff(updatedDiff);
+  }
+
+  return {
+    status: "applied",
+    project: {
+      ...project,
+      branches: nextBranches,
+      pending_diff: nextDiff,
+      duel_cards: project.duel_cards.map((d) =>
+        d.id === duelId ? { ...d, resolved: pick } : d
+      ),
+    },
+  };
+}
+
 function useStableCallback<T extends (...args: never[]) => unknown>(fn: T): T {
   const fnRef = useRef(fn);
   fnRef.current = fn;
@@ -1088,7 +1302,13 @@ export default function App() {
   } = useThinkingTrace();
   const [busyAudio, setBusyAudio] = useState(false);
   const [queuedPrompts, setQueuedPrompts] = useState<
-    Array<{ id: string; text: string; attachments?: ChatAttachment[] }>
+    Array<{
+      id: string;
+      text: string;
+      displayText?: string;
+      attachments?: ChatAttachment[];
+      autonomyOverride?: AutonomyMode;
+    }>
   >([]);
   const [connectors, setConnectors] = useState<ConnectorConfig[]>([]);
   const [connectorsModalTab, setConnectorsModalTab] = useState<
@@ -1096,6 +1316,7 @@ export default function App() {
   >(null);
   type PendingImmediatePrompt = {
     text: string;
+    displayText?: string;
     attachments?: ChatAttachment[];
     autonomyOverride?: AutonomyMode;
     projectDir: string | null;
@@ -1110,7 +1331,7 @@ export default function App() {
         forceExecute?: boolean,
         attachments?: ChatAttachment[],
         autonomyOverride?: AutonomyMode,
-        opts?: { skipPushUserMsg?: boolean }
+        opts?: { skipPushUserMsg?: boolean; displayText?: string }
       ) => Promise<void>)
     | null
   >(null);
@@ -1146,7 +1367,8 @@ export default function App() {
               nextImmediate.text,
               false,
               nextImmediate.attachments,
-              nextImmediate.autonomyOverride
+              nextImmediate.autonomyOverride,
+              nextImmediate.displayText ? { displayText: nextImmediate.displayText } : undefined
             );
           });
         }
@@ -3705,7 +3927,7 @@ export default function App() {
       forceExecute = false,
       attachments?: ChatAttachment[],
       autonomyOverride?: AutonomyMode,
-      opts?: { skipPushUserMsg?: boolean }
+      opts?: { skipPushUserMsg?: boolean; displayText?: string }
     ) => {
       const curProj = projectRef.current;
       if (!curProj) return;
@@ -3720,10 +3942,11 @@ export default function App() {
         setPinnedTargets([]);
       }
 
+      const bubbleText = resolveUserBubbleText(prompt, opts?.displayText);
       if (!opts?.skipPushUserMsg) {
         pushMsg(
           "user",
-          prompt,
+          bubbleText,
           undefined,
           attachments && attachments.length > 0 ? { attachments } : undefined
         );
@@ -3825,12 +4048,11 @@ export default function App() {
 
           // Exclude the just-pushed current user turn from history/compaction so the LLM sees
           // clean alternating turns ending with the assistant's previous reply (not a duplicate user turn!).
-          const priorMessages =
-            messagesRef.current.length > 0 &&
-            messagesRef.current[messagesRef.current.length - 1]?.role === "user" &&
-            messagesRef.current[messagesRef.current.length - 1]?.content === prompt
-              ? messagesRef.current.slice(0, -1)
-              : messagesRef.current;
+          const priorMessages = stripTrailingDuplicateUserMessage(
+            messagesRef.current,
+            prompt,
+            opts?.displayText
+          );
 
           // Claude-Code-style Automatic Rolling Context Compaction:
           // When the uncompacted conversation grows long, compress older turns into structured SessionMemory
@@ -3980,7 +4202,8 @@ export default function App() {
             }
             const effectiveBaseTl =
               workingProj.branches[workingProj.active_branch] ?? curBaseTl!;
-            let finalProj: Project = { ...workingProj, pending_diff: finalRes.diff };
+            const nextPendingDiff = normalizePendingDiff(finalRes.diff);
+            let finalProj: Project = { ...workingProj, pending_diff: nextPendingDiff };
             setDiffPreviewMode("after");
             await persistProject(finalProj);
 
@@ -4131,7 +4354,13 @@ export default function App() {
     const [nextItem, ...rest] = queuedPrompts;
     if (!nextItem) return;
     setQueuedPrompts(rest);
-    void executePromptNow(nextItem.text, false, nextItem.attachments);
+    void executePromptNow(
+      nextItem.text,
+      false,
+      nextItem.attachments,
+      nextItem.autonomyOverride,
+      nextItem.displayText ? { displayText: nextItem.displayText } : undefined
+    );
   }, [busy, queuedPrompts, executePromptNow]);
 
   const handleSendPrompt = useCallback(
@@ -4139,8 +4368,10 @@ export default function App() {
       prompt: string,
       attachments?: ChatAttachment[],
       autonomyOverride?: AutonomyMode,
-      delivery: "send" | "queue" = "send"
+      delivery: "send" | "queue" = "send",
+      displayText?: string
     ) => {
+      const cleanDisplayText = displayText?.trim() || undefined;
       if (!projectRef.current) {
         const ready = await ensureProjectReady();
         if (!ready) {
@@ -4152,13 +4383,20 @@ export default function App() {
         if (delivery === "queue") {
           setQueuedPrompts((q) => [
             ...q,
-            { id: `q-${Date.now()}-${Math.random()}`, text: prompt, attachments },
+            {
+              id: `q-${Date.now()}-${Math.random()}`,
+              text: prompt,
+              displayText: cleanDisplayText,
+              attachments,
+              autonomyOverride,
+            },
           ]);
           return;
         }
         // Enter while busy: interrupt current in-flight generation and steer immediately!
         busyOpTrackerRef.current.queuePending({
           text: prompt,
+          displayText: cleanDisplayText,
           attachments,
           autonomyOverride,
           projectDir: projectRef.current?.project_dir ?? null,
@@ -4166,7 +4404,13 @@ export default function App() {
         abortRef.current?.abort();
         return;
       }
-      void executePromptNow(prompt, false, attachments, autonomyOverride);
+      void executePromptNow(
+        prompt,
+        false,
+        attachments,
+        autonomyOverride,
+        cleanDisplayText ? { displayText: cleanDisplayText } : undefined
+      );
     },
     [ensureProjectReady, executePromptNow, flashToast]
   );
@@ -4323,7 +4567,11 @@ export default function App() {
         setMessages(trimmed);
       }
       void executePromptNow(retryPrompt, false, prevAtts, undefined, {
-        skipPushUserMsg: isTrailingStatus && Boolean(prevUser && prevUser.content === retryPrompt),
+        skipPushUserMsg: isTrailingStatus && Boolean(prevUser),
+        displayText:
+          prevUser && prevUser.content.trim() && prevUser.content !== retryPrompt
+            ? prevUser.content
+            : undefined,
       });
     },
     [executePromptNow]
@@ -4354,7 +4602,7 @@ export default function App() {
       if (!shouldApplyAsyncProjectMutation(liveProj, targetDir)) return;
       const next: Project = {
         ...liveProj,
-        pending_diff: res.diff,
+        pending_diff: normalizePendingDiff(res.diff),
         duel_cards: res.duelCards,
       };
       setDiffPreviewMode("after");
@@ -4381,7 +4629,7 @@ export default function App() {
     const updatedDiff = setHunkStatus(curProj.pending_diff, hunkId, status);
     const anyPending = updatedDiff.hunks.some((h) => h.status === "pending");
     const next = anyPending
-      ? { ...curProj, pending_diff: updatedDiff }
+      ? { ...curProj, pending_diff: normalizePendingDiff(updatedDiff) }
       : commitDiffToProject({ ...curProj, pending_diff: updatedDiff });
     await persistProject(next);
   };
@@ -4395,7 +4643,7 @@ export default function App() {
     }
     const anyPending = updatedDiff.hunks.some((h) => h.status === "pending");
     const next = anyPending
-      ? { ...curProj, pending_diff: updatedDiff }
+      ? { ...curProj, pending_diff: normalizePendingDiff(updatedDiff) }
       : commitDiffToProject({ ...curProj, pending_diff: updatedDiff });
     await persistProject(next);
   };
@@ -4934,49 +5182,14 @@ export default function App() {
 
   const handleResolveDuel = async (duelId: string, pick: "a" | "b") => {
     const curProj = projectRef.current;
-    const curBaseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
-    if (!curProj || !curBaseTl) return;
-    const duel = curProj.duel_cards.find((d) => d.id === duelId);
-    if (!duel) return;
-    const chosenAsset = pick === "a" ? duel.option_a.asset_id : duel.option_b.asset_id;
-    const altAsset = pick === "a" ? duel.option_b.asset_id : duel.option_a.asset_id;
-
-    // Update active timeline OR pending diff clip seamlessly
-    const nextBranches = { ...curProj.branches };
-    nextBranches[curProj.active_branch] = {
-      ...curBaseTl,
-      video_clips: curBaseTl.video_clips.map((c) =>
-        c.id === duel.clip_id
-          ? { ...c, asset_id: chosenAsset, alternatives: [altAsset] }
-          : c
-      ),
-    };
-    const nextDiff = curProj.pending_diff
-      ? {
-          ...curProj.pending_diff,
-          hunks: curProj.pending_diff.hunks.map((h) =>
-            h.after_clip?.id === duel.clip_id
-              ? {
-                  ...h,
-                  after_clip: {
-                    ...h.after_clip,
-                    asset_id: chosenAsset,
-                    alternatives: [altAsset],
-                  },
-                }
-              : h
-          ),
-        }
-      : null;
-
-    await persistProject({
-      ...curProj,
-      branches: nextBranches,
-      pending_diff: nextDiff,
-      duel_cards: curProj.duel_cards.map((d) =>
-        d.id === duelId ? { ...d, resolved: pick } : d
-      ),
-    });
+    if (!curProj) return;
+    const res = applyDuelResolutionToProject(curProj, duelId, pick);
+    if (res.status === "locked_v1") {
+      flashToast("Track V1 is locked — unlock header to swap takes");
+      return;
+    }
+    if (res.status !== "applied") return;
+    await persistProject(res.project);
   };
 
   const handleAddAssetAsPip = async (asset: MediaAsset) => {
@@ -5306,8 +5519,9 @@ export default function App() {
       text: string,
       attachments?: ChatAttachment[],
       autonomyOverride?: AutonomyMode,
-      delivery?: "send" | "queue"
-    ) => void handleSendPrompt(text, attachments, autonomyOverride, delivery)
+      delivery?: "send" | "queue",
+      displayText?: string
+    ) => void handleSendPrompt(text, attachments, autonomyOverride, delivery, displayText)
   );
   const stableResolveReviewNotes = useStableCallback(() => {
     const pins = pinnedTargetsRef.current;
@@ -5330,7 +5544,8 @@ export default function App() {
     }));
     const batchPrompt = buildBatchReviewPrompt(notes, curTl);
     if (!batchPrompt) return;
-    void handleSendPrompt(batchPrompt);
+    const displaySummary = formatReviewNotesSummary(notes);
+    void handleSendPrompt(batchPrompt, undefined, undefined, "send", displaySummary);
   });
   const stableCaptureCoverFrame = useStableCallback(async (timeSec: number) => {
     const curProj = projectRef.current;
@@ -5650,7 +5865,7 @@ export default function App() {
       res.timeline
     );
     setDiffPreviewMode("after");
-    void persistProject({ ...cur, pending_diff: diff });
+    void persistProject({ ...cur, pending_diff: normalizePendingDiff(diff) });
     pushMsg(
       "assistant",
       `Matched ${res.addedCount} B-roll cutaways on V2 (${res.matches
@@ -6036,7 +6251,7 @@ export default function App() {
               assets: appendAssetsIfMissing(res.project.assets, liveAfterDir.assets),
             }
           : liveAfterDir;
-        const finalProj: Project = { ...baseFinal, pending_diff: res.diff };
+        const finalProj: Project = { ...baseFinal, pending_diff: normalizePendingDiff(res.diff) };
         setDiffPreviewMode("after");
         await persistProject(finalProj);
         pushMsg(
@@ -6315,7 +6530,7 @@ export default function App() {
         setPlaybackRate(1);
         setIsPlaying((p) => !p);
       }}
-      hasPendingDiff={Boolean(project?.pending_diff)}
+      hasPendingDiff={Boolean(normalizePendingDiff(project?.pending_diff))}
       diffPreviewMode={diffPreviewMode}
       onDiffPreviewModeChange={setDiffPreviewMode}
       pinnedTargets={pinnedTargets}
@@ -6497,7 +6712,7 @@ export default function App() {
       onAssembleFromPlan={stableAssembleFromPlan}
       duelCards={projectDuels}
       onResolveDuel={stableResolveDuel}
-      pendingDiff={project?.pending_diff ?? null}
+      pendingDiff={normalizePendingDiff(project?.pending_diff)}
       onResolveHunk={stableResolveHunk}
       onResolveHunkBatch={stableResolveHunkBatch}
       onAcceptAllDiff={stableAcceptAllDiff}
@@ -6611,7 +6826,7 @@ export default function App() {
       <TimelinePanel
       timeline={displayTimeline}
       assets={projectAssets}
-      pendingDiff={project?.pending_diff ?? null}
+      pendingDiff={normalizePendingDiff(project?.pending_diff)}
       agentBusy={busy}
       lintReport={project?.lint_report ?? null}
       currentTime={currentTime}
@@ -7236,7 +7451,7 @@ export default function App() {
           return;
         }
         setDiffPreviewMode("after");
-        void persistProject({ ...curProj, pending_diff: diff });
+        void persistProject({ ...curProj, pending_diff: normalizePendingDiff(diff) });
         pushMsg(
           "assistant",
           `Removed ${res.removedSec.toFixed(1)}s of silence across ${res.cutsCreated} cuts and enabled Studio Voice EQ (${diff.hunks.length} changes ready).`

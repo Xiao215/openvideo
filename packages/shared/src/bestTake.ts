@@ -172,8 +172,45 @@ function sanitizeGroupSlug(raw: string): string {
   return slug || "group";
 }
 
-function buildTakeLabel(text: string, fallback: string): string {
+function stripLeadingFillerWords(text: string): string {
   const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+
+  const cjkLeadingFiller = /^(?:嗯|呃|啊|那个)[，,、.。…!！?？\s]+/;
+  let candidate = clean;
+
+  while (candidate) {
+    const prev = candidate;
+
+    // 1. Strip leading CJK filler + punctuation/whitespace (e.g. "嗯，uh welcome")
+    if (cjkLeadingFiller.test(candidate)) {
+      candidate = candidate.replace(cjkLeadingFiller, "").trim();
+    }
+
+    // 2. Strip leading whitespace-delimited filler tokens or pure punctuation tokens
+    if (candidate) {
+      const tokens = candidate.split(" ");
+      let startIdx = 0;
+      while (startIdx < tokens.length) {
+        const tok = tokens[startIdx]!;
+        const strippedPunct = tok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+        if (!strippedPunct || isFillerWord(tok)) {
+          startIdx += 1;
+          continue;
+        }
+        break;
+      }
+      candidate = startIdx < tokens.length ? tokens.slice(startIdx).join(" ").trim() : "";
+    }
+
+    if (candidate === prev) break;
+  }
+
+  return candidate || clean;
+}
+
+function buildTakeLabel(text: string, fallback: string): string {
+  const clean = stripLeadingFillerWords(text);
   if (!clean) return fallback;
   if (clean.length <= 42) return clean;
   return `${clean.slice(0, 39).trimEnd()}...`;
@@ -600,6 +637,29 @@ export function assembleBestTakesPlan(
     const runnerUps = scored.slice(1);
     const winnerAsset = assetMap.get(winner.asset_id)!;
 
+    const bestTranscript =
+      extractAssetTranscriptText(winnerAsset) ||
+      scored
+        .slice(1)
+        .map((s) => {
+          const asset = assetMap.get(s.asset_id);
+          return asset ? extractAssetTranscriptText(asset) : "";
+        })
+        .find((t) => t.length > 0) ||
+      "";
+    const metaGroupName =
+      group.source === "metadata"
+        ? winnerAsset.signals?.take_group?.trim() ||
+          group.label.split(":")[0]?.trim() ||
+          group.label
+        : "";
+    const resolvedLabel =
+      group.source === "metadata"
+        ? bestTranscript
+          ? `${metaGroupName}: ${buildTakeLabel(bestTranscript, metaGroupName)}`
+          : metaGroupName
+        : buildTakeLabel(bestTranscript, winnerAsset.filename || group.label);
+
     let clipId: string | undefined;
     if (includeSingleTakeGroups || scored.length >= 2) {
       clipId = `${clipPrefix}${String(v1Clips.length + 1).padStart(2, "0")}`;
@@ -607,7 +667,7 @@ export function assembleBestTakesPlan(
         clipId,
         winnerAsset,
         cursor,
-        group.label,
+        resolvedLabel,
         runnerUps.map((r) => r.asset_id)
       );
       v1Clips.push(clip);
@@ -618,7 +678,7 @@ export function assembleBestTakesPlan(
         const runnerUpAsset = assetMap.get(runnerUp.asset_id)!;
         duelCards.push({
           id: `duel-take-${duelCards.length + 1}`,
-          title: `Best Take: ${group.label}`,
+          title: `Best Take: ${resolvedLabel}`,
           reason: `Top take scored ${winner.score}/100 vs runner-up ${runnerUp.score}/100 (${winner.reason})`,
           clip_id: clipId,
           option_a: {
@@ -638,6 +698,7 @@ export function assembleBestTakesPlan(
 
     rankedGroups.push({
       ...group,
+      label: resolvedLabel,
       ranked: scored,
       best_asset_id: winner.asset_id,
       runner_up_ids: runnerUps.map((r) => r.asset_id),

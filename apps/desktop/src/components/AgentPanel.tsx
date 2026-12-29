@@ -113,12 +113,18 @@ interface AgentPanelProps {
   diffPreviewMode?: "after" | "split" | "before";
   onDiffPreviewModeChange?: (mode: "after" | "split" | "before") => void;
   messages: AgentMessage[];
-  queuedPrompts: Array<{ id: string; text: string; attachments?: ChatAttachment[] }>;
+  queuedPrompts: Array<{
+    id: string;
+    text: string;
+    displayText?: string;
+    attachments?: ChatAttachment[];
+  }>;
   onSendPrompt: (
     prompt: string,
     attachments?: ChatAttachment[],
     autonomyOverride?: AutonomyMode,
-    delivery?: "send" | "queue"
+    delivery?: "send" | "queue",
+    displayText?: string
   ) => void;
   pinnedTargets?: PinnedTarget[];
   onRemovePin?: (id: string) => void;
@@ -187,6 +193,50 @@ function fmtTokenCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M tok`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k tok`;
   return `${Math.round(n)} tok`;
+}
+
+export interface ChatScrollSnapshot {
+  msgLen: number;
+  busy: boolean;
+  diffId: string | null;
+  openDuelIds: ReadonlySet<string>;
+  duelsOpen: boolean;
+}
+
+export function hasUnseenDuelIds(
+  openDuelIds: ReadonlyArray<string>,
+  seenIds: ReadonlySet<string>
+): boolean {
+  return openDuelIds.some((id) => !seenIds.has(id));
+}
+
+export function decideChatAutoScroll(
+  prev: ChatScrollSnapshot,
+  next: {
+    msgLen: number;
+    busy: boolean;
+    diffId: string | null;
+    openDuelIds: ReadonlyArray<string>;
+    duelsOpen: boolean;
+    hasStream: boolean;
+  }
+): "skip" | "follow_near_bottom" | "scroll" {
+  const hasNewOpenDuel = hasUnseenDuelIds(next.openDuelIds, prev.openDuelIds);
+  const duelsExpanded = next.openDuelIds.length > 0 && !prev.duelsOpen && next.duelsOpen;
+  const coreChanged =
+    prev.msgLen !== next.msgLen ||
+    prev.busy !== next.busy ||
+    prev.diffId !== next.diffId;
+
+  if (!coreChanged && !hasNewOpenDuel && !duelsExpanded) {
+    return next.hasStream ? "follow_near_bottom" : "skip";
+  }
+
+  if (next.msgLen <= 1 && !next.busy && !next.diffId && next.openDuelIds.length === 0) {
+    return "skip";
+  }
+
+  return "scroll";
 }
 
 function ThinkingDisclosure({ trace }: { trace: AgentThinkingTrace }) {
@@ -415,8 +465,11 @@ export const AgentPanel = memo(function AgentPanel({
       }
     });
   }, [followUpSuggestion]);
+  const openDuels = useMemo(() => duelCards.filter((d) => !d.resolved), [duelCards]);
+  const openDuelIdsKey = useMemo(() => openDuels.map((d) => d.id).join("\0"), [openDuels]);
   const [planOpen, setPlanOpen] = useState(!hasClips);
-  const [duelsOpen, setDuelsOpen] = useState(!hasClips);
+  const [duelsOpen, setDuelsOpen] = useState(!hasClips || openDuels.length > 0);
+  const seenOpenDuelIdsRef = useRef<Set<string>>(new Set(openDuels.map((d) => d.id)));
   const [elapsedSec, setElapsedSec] = useState(0);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [previewSourced, setPreviewSourced] = useState<{
@@ -433,10 +486,12 @@ export const AgentPanel = memo(function AgentPanel({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const prevScrollHeightRef = useRef(0);
-  const prevScrollTriggerRef = useRef<{ msgLen: number; busy: boolean; diffId: string | null }>({
+  const prevScrollTriggerRef = useRef<ChatScrollSnapshot>({
     msgLen: 0,
     busy: false,
     diffId: null,
+    openDuelIds: new Set(openDuels.map((d) => d.id)),
+    duelsOpen,
   });
 
   const stopPreviewAudio = () => {
@@ -615,8 +670,23 @@ export const AgentPanel = memo(function AgentPanel({
 
   useEffect(() => {
     setPlanOpen(!hasClips);
-    setDuelsOpen(!hasClips);
+    if (openDuels.length === 0) {
+      setDuelsOpen(!hasClips);
+    }
   }, [hasClips, storyPlan?.title]);
+
+  useEffect(() => {
+    if (openDuels.length === 0) {
+      seenOpenDuelIdsRef.current.clear();
+      return;
+    }
+    const curIds = openDuels.map((d) => d.id);
+    const hasNewDuel = hasUnseenDuelIds(curIds, seenOpenDuelIdsRef.current);
+    seenOpenDuelIdsRef.current = new Set(curIds);
+    if (hasNewDuel) {
+      setDuelsOpen(true);
+    }
+  }, [openDuelIdsKey]);
 
   useEffect(() => {
     if (!busy) {
@@ -641,24 +711,32 @@ export const AgentPanel = memo(function AgentPanel({
 
   useEffect(() => {
     const prev = prevScrollTriggerRef.current;
-    const isStreamOnlyUpdate =
-      Boolean(liveThinking?.streamText) &&
-      prev.msgLen === messages.length &&
-      prev.busy === busy &&
-      prev.diffId === (pendingDiff?.id ?? null);
+    const curDuelIds = openDuels.map((d) => d.id);
+    const hasStream = Boolean(liveThinking?.streamText);
+    const action = decideChatAutoScroll(prev, {
+      msgLen: messages.length,
+      busy,
+      diffId: pendingDiff?.id ?? null,
+      openDuelIds: curDuelIds,
+      duelsOpen,
+      hasStream,
+    });
+
     prevScrollTriggerRef.current = {
       msgLen: messages.length,
       busy,
       diffId: pendingDiff?.id ?? null,
+      openDuelIds: new Set(curDuelIds),
+      duelsOpen,
     };
 
     const scroller = chatScrollRef.current;
-    if (messages.length <= 1 && !busy && !pendingDiff) {
+    if (action === "skip") {
       if (scroller) prevScrollHeightRef.current = scroller.scrollHeight;
       return;
     }
 
-    if (isStreamOnlyUpdate && scroller) {
+    if (action === "follow_near_bottom" && scroller) {
       const prevH = prevScrollHeightRef.current || scroller.scrollHeight;
       const deltaH = Math.max(0, scroller.scrollHeight - prevH);
       const distBefore =
@@ -672,13 +750,12 @@ export const AgentPanel = memo(function AgentPanel({
     }
 
     chatEndRef.current?.scrollIntoView({
-      behavior: liveThinking?.streamText ? "auto" : "smooth",
+      behavior: hasStream ? "auto" : "smooth",
       block: "end",
     });
-  }, [messages.length, busy, pendingDiff?.id, liveThinking?.streamText]);
+  }, [messages.length, busy, pendingDiff?.id, liveThinking?.streamText, openDuelIdsKey, duelsOpen]);
 
   const keptCount = assets.filter((a) => a.kind !== "audio" && !a.signals.culled).length;
-  const openDuels = duelCards.filter((d) => !d.resolved);
   const pendingHunks = pendingDiff?.hunks.filter((h) => h.status === "pending") ?? [];
 
   // Reset diff drawer state cleanly when a new diff arrives (auto-expand only for small <=4 diffs)
@@ -890,7 +967,15 @@ export const AgentPanel = memo(function AgentPanel({
       default: {
         const expanded = expandPromptSlashCommand(lc, args);
         if (expanded) {
-          onSendPrompt(expanded, curAtts.length > 0 ? curAtts : undefined, undefined, delivery);
+          const trimmedArgs = args.trim();
+          const rawCommand = trimmedArgs ? `${cmd} ${trimmedArgs}` : cmd;
+          onSendPrompt(
+            expanded,
+            curAtts.length > 0 ? curAtts : undefined,
+            undefined,
+            delivery,
+            rawCommand
+          );
           return true;
         }
         return false;
@@ -1238,84 +1323,6 @@ export const AgentPanel = memo(function AgentPanel({
                 </button>
               </>
             )}
-          </div>
-        )}
-
-        {/* Collapsible Close-Call Duels */}
-        {openDuels.length > 0 && (
-          <div className="artifact-card" data-testid="duel-cards-section">
-            <button
-              type="button"
-              className="artifact-title"
-              style={{ width: "100%", marginBottom: duelsOpen ? 6 : 0 }}
-              onClick={() => setDuelsOpen((v) => !v)}
-            >
-              <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                {duelsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                Alternate Takes ({openDuels.length})
-              </span>
-              <span style={{ fontSize: 11, color: "var(--amber)" }}>Pick</span>
-            </button>
-            {duelsOpen &&
-              openDuels.map((d) => {
-                const aAsset = assetById(assets, d.option_a.asset_id);
-                const bAsset = assetById(assets, d.option_b.asset_id);
-                return (
-                  <div key={d.id} style={{ marginBottom: 10 }}>
-                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>{d.title}</div>
-                    <div style={{ fontSize: 11, color: "var(--text-2)" }}>{d.reason}</div>
-                    <div className="duel-pair">
-                      <button
-                        className="duel-opt"
-                        onClick={() => onResolveDuel(d.id, "a")}
-                      >
-                        {aAsset?.thumb_path && (
-                          <img src={mediaUrl(aAsset.thumb_path)} alt={d.option_a.label} />
-                        )}
-                        <div style={{ padding: 6 }}>
-                          <div style={{ fontSize: 11, fontWeight: 600 }}>
-                            A · {d.option_a.label}
-                          </div>
-                          <div style={{ fontSize: 10, color: "var(--text-2)" }}>
-                            {d.option_a.note}
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        className="duel-opt"
-                        onClick={() => onResolveDuel(d.id, "b")}
-                      >
-                        {bAsset?.thumb_path && (
-                          <img src={mediaUrl(bAsset.thumb_path)} alt={d.option_b.label} />
-                        )}
-                        <div style={{ padding: 6 }}>
-                          <div style={{ fontSize: 11, fontWeight: 600 }}>
-                            B · {d.option_b.label}
-                          </div>
-                          <div style={{ fontSize: 10, color: "var(--text-2)" }}>
-                            {d.option_b.note}
-                          </div>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-        )}
-
-        {duelCards.length > 0 && openDuels.length === 0 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 11.5,
-              color: "var(--green)",
-              marginBottom: 8,
-            }}
-          >
-            <CheckCircle2 size={13} /> All {duelCards.length} alternate takes chosen.
           </div>
         )}
 
@@ -2421,6 +2428,92 @@ export const AgentPanel = memo(function AgentPanel({
             )}
           </>
         )}
+
+        {/* Collapsible Close-Call Duels — anchored at bottom of chat stream so newly generated takes appear in view */}
+        {openDuels.length > 0 && (
+          <div
+            className="artifact-card"
+            data-testid="duel-cards-section"
+            style={{ marginTop: 10 }}
+          >
+            <button
+              type="button"
+              className="artifact-title"
+              style={{ width: "100%", marginBottom: duelsOpen ? 6 : 0 }}
+              onClick={() => setDuelsOpen((v) => !v)}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                {duelsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                Alternate Takes ({openDuels.length})
+              </span>
+              <span style={{ fontSize: 11, color: "var(--amber)" }}>Pick</span>
+            </button>
+            {duelsOpen &&
+              openDuels.map((d) => {
+                const aAsset = assetById(assets, d.option_a.asset_id);
+                const bAsset = assetById(assets, d.option_b.asset_id);
+                return (
+                  <div key={d.id} style={{ marginBottom: 10 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>{d.title}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-2)" }}>{d.reason}</div>
+                    <div className="duel-pair">
+                      <button
+                        type="button"
+                        className="duel-opt"
+                        onClick={() => onResolveDuel(d.id, "a")}
+                      >
+                        {aAsset?.thumb_path && (
+                          <img src={mediaUrl(aAsset.thumb_path)} alt={d.option_a.label} />
+                        )}
+                        <div style={{ padding: 6 }}>
+                          <div style={{ fontSize: 11, fontWeight: 600 }}>
+                            A · {d.option_a.label}
+                          </div>
+                          <div style={{ fontSize: 10, color: "var(--text-2)" }}>
+                            {d.option_a.note}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="duel-opt"
+                        onClick={() => onResolveDuel(d.id, "b")}
+                      >
+                        {bAsset?.thumb_path && (
+                          <img src={mediaUrl(bAsset.thumb_path)} alt={d.option_b.label} />
+                        )}
+                        <div style={{ padding: 6 }}>
+                          <div style={{ fontSize: 11, fontWeight: 600 }}>
+                            B · {d.option_b.label}
+                          </div>
+                          <div style={{ fontSize: 10, color: "var(--text-2)" }}>
+                            {d.option_b.note}
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        )}
+
+        {duelCards.length > 0 && openDuels.length === 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 11.5,
+              color: "var(--green)",
+              marginTop: 8,
+              marginBottom: 8,
+            }}
+          >
+            <CheckCircle2 size={13} /> All {duelCards.length} alternate takes chosen.
+          </div>
+        )}
+
         <div ref={chatEndRef} />
       </div>
 
@@ -2681,9 +2774,9 @@ export const AgentPanel = memo(function AgentPanel({
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                   }}
-                  title={q.text}
+                  title={q.displayText || q.text}
                 >
-                  {q.text}
+                  {q.displayText || q.text}
                 </span>
                 <button
                   className="btn btn-sm"
