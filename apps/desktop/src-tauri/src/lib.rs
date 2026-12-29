@@ -1,3 +1,7 @@
+mod resource_scout;
+mod transcribe;
+mod tts;
+
 use base64::Engine;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -1472,7 +1476,7 @@ fn has_path_traversal(raw: &str) -> bool {
     raw.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-fn resolve_real_path_safe(p: &Path) -> PathBuf {
+pub(crate) fn resolve_real_path_safe(p: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(p) {
         return canon;
     }
@@ -1499,7 +1503,7 @@ fn resolve_real_path_safe(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn validate_safe_project_dir(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
+pub(crate) fn validate_safe_project_dir(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Missing project directory".to_string());
@@ -2375,7 +2379,7 @@ fn normalize_path_for_check(s: &str) -> String {
     stripped.trim_end_matches('/').to_lowercase()
 }
 
-fn is_blocked_sensitive_path(p: &Path) -> bool {
+pub(crate) fn is_blocked_sensitive_path(p: &Path) -> bool {
     let raw_str = p.to_string_lossy();
     let expanded = expand_home_path(&raw_str);
     let raw_norm = normalize_path_for_check(&raw_str);
@@ -2471,7 +2475,8 @@ fn is_blocked_sensitive_path(p: &Path) -> bool {
     false
 }
 
-enum TimedCmdError {
+#[derive(Debug)]
+pub(crate) enum TimedCmdError {
     NotFound,
     Timeout(u64),
     Io(String),
@@ -2491,6 +2496,68 @@ fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+pub(crate) fn run_command_obj_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<Output, TimedCmdError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                TimedCmdError::NotFound
+            } else {
+                TimedCmdError::Io(e.to_string())
+            }
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_bounded_stream(p, max_output_bytes))
+            .unwrap_or_default()
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_bounded_stream(p, max_output_bytes))
+            .unwrap_or_default()
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(TimedCmdError::Timeout(timeout.as_secs().max(1)));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TimedCmdError::Io(e.to_string()));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn run_command_with_timeout(
@@ -2559,7 +2626,7 @@ fn run_command_with_timeout(
     })
 }
 
-fn is_blocked_outbound_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_outbound_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, _d] = v4.octets();
@@ -2710,8 +2777,7 @@ fn validate_safe_outbound_url_with_ip_rust(raw: &str) -> Result<(tauri::Url, IpA
     Ok((parsed, addrs[0].ip()))
 }
 
-#[cfg(test)]
-fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
+pub(crate) fn validate_safe_outbound_url_rust(raw: &str) -> Result<tauri::Url, String> {
     validate_safe_outbound_url_with_ip_rust(raw).map(|(url, _)| url)
 }
 
@@ -4376,6 +4442,70 @@ fn analyze_reference_video_blocking(url: String) -> ReferenceVideoAnalysis {
 }
 
 #[tauri::command]
+async fn search_online_resources(
+    kind: String,
+    query: String,
+    orientation: Option<String>,
+    limit: Option<usize>,
+    search_mode: Option<String>,
+    pexels_key: Option<String>,
+    pixabay_key: Option<String>,
+) -> Result<resource_scout::SearchOnlineResourcesResponse, String> {
+    resource_scout::search_online_resources_impl(
+        kind,
+        query,
+        orientation.unwrap_or_else(|| "landscape".to_string()),
+        limit.unwrap_or(6),
+        search_mode.unwrap_or_else(|| "auto".to_string()),
+        pexels_key.unwrap_or_default(),
+        pixabay_key.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn fetch_candidate_thumbnails(
+    urls: Vec<String>,
+) -> Result<resource_scout::FetchThumbnailsResponse, String> {
+    resource_scout::fetch_candidate_thumbnails_impl(urls).await
+}
+
+#[tauri::command]
+async fn import_online_resource(
+    params: resource_scout::ImportOnlineResourceParams,
+) -> Result<resource_scout::ImportOnlineResourceResponse, String> {
+    resource_scout::import_online_resource_impl(params).await
+}
+
+#[tauri::command]
+async fn synthesize_voiceover(
+    params: tts::SynthesizeVoiceoverParams,
+) -> Result<tts::SynthesizeVoiceoverResponse, String> {
+    tts::synthesize_voiceover_impl(params).await
+}
+
+#[tauri::command]
+async fn probe_voiceover_provider(
+    params: tts::ProbeVoiceoverParams,
+) -> Result<tts::TtsProbeResponse, String> {
+    tts::probe_voiceover_provider_impl(params).await
+}
+
+#[tauri::command]
+async fn preview_voiceover_tts(
+    params: tts::PreviewVoiceoverParams,
+) -> Result<tts::TtsPreviewResponse, String> {
+    tts::preview_voiceover_tts_impl(params).await
+}
+
+#[tauri::command]
+async fn transcribe_asset(
+    params: transcribe::TranscribeAssetParams,
+) -> Result<transcribe::TranscribeAssetResponse, String> {
+    transcribe::transcribe_asset_impl(params).await
+}
+
+#[tauri::command]
 async fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
     let fallback_url = url.clone();
     tauri::async_runtime::spawn_blocking(move || analyze_reference_video_blocking(url))
@@ -5643,6 +5773,7 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     ensure_tool_path();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -5686,6 +5817,13 @@ pub fn run() {
             add_audio_url,
             add_audio_file,
             synthesize_sfx,
+            synthesize_voiceover,
+            probe_voiceover_provider,
+            preview_voiceover_tts,
+            transcribe_asset,
+            search_online_resources,
+            fetch_candidate_thumbnails,
+            import_online_resource,
             upload_project_file,
             import_project_paths,
             remove_project_asset,

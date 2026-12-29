@@ -770,6 +770,9 @@ export async function synthesizeVoiceover(params: {
   total_duration_sec: number;
   cues: VoiceoverCue[];
 }> {
+  if (isTauri()) {
+    return invoke("synthesize_voiceover", { params });
+  }
   return postJson("/api/audio/tts", params);
 }
 
@@ -790,6 +793,9 @@ export async function transcribeAsset(params: {
   asset: MediaAsset;
   project: Project;
 }> {
+  if (isTauri()) {
+    return invoke("transcribe_asset", { params });
+  }
   return postJson("/api/audio/transcribe", params);
 }
 
@@ -817,6 +823,17 @@ export async function searchOnlineResources(params: {
   pexelsKey?: string;
   pixabayKey?: string;
 }): Promise<{ ok: boolean; query: string; kind: string; searchMode?: string; candidates: ResourceCandidate[] }> {
+  if (isTauri()) {
+    return invoke("search_online_resources", {
+      kind: params.kind,
+      query: params.query,
+      orientation: params.orientation ?? null,
+      limit: params.limit ?? null,
+      searchMode: params.searchMode ?? null,
+      pexelsKey: params.pexelsKey ?? null,
+      pixabayKey: params.pixabayKey ?? null,
+    });
+  }
   return postJson("/api/resources/search", params);
 }
 
@@ -826,6 +843,13 @@ export async function fetchCandidateThumbnails(
   const clean = urls.filter((u) => typeof u === "string" && /^https?:\/\//i.test(u)).slice(0, 6);
   if (clean.length === 0) return {};
   try {
+    if (isTauri()) {
+      const res = await invoke<{ ok: boolean; thumbnails?: Record<string, string> }>(
+        "fetch_candidate_thumbnails",
+        { urls: clean }
+      );
+      return res?.thumbnails ?? {};
+    }
     const res = await postJson<{ ok: boolean; thumbnails?: Record<string, string> }>(
       "/api/resources/thumbnails",
       { urls: clean }
@@ -849,6 +873,9 @@ export async function importOnlineResource(params: {
   endSec?: number;
   roleHint?: string;
 }): Promise<{ ok: boolean; asset: MediaAsset; project: Project }> {
+  if (isTauri()) {
+    return invoke("import_online_resource", { params });
+  }
   return postJson("/api/resources/import", params);
 }
 
@@ -1270,6 +1297,9 @@ export async function probeVoiceoverProvider(params: {
   baseUrl?: string;
   apiKey?: string;
 }): Promise<TtsProbeResult> {
+  if (isTauri()) {
+    return invoke("probe_voiceover_provider", { params });
+  }
   return postJson("/api/audio/tts-probe", params);
 }
 
@@ -1293,6 +1323,9 @@ export async function previewVoiceoverTts(params: {
   engineLabel?: string;
   voiceUsed?: string;
 }> {
+  if (isTauri()) {
+    return invoke("preview_voiceover_tts", { params });
+  }
   return postJson("/api/audio/tts-preview", params);
 }
 

@@ -1294,6 +1294,19 @@ export async function executeDirectorTool(
         const out = await ctx.hosts.scoutMedia(tasks);
         ctx.project = out.project;
         ctx.sourcedResources.push(...out.imported);
+        if (out.imported.length === 0 && out.error) {
+          return finish({
+            ok: false,
+            label: "Online media scouting failed",
+            summary: out.error.slice(0, 140),
+            data: {
+              ok: false,
+              error: out.error,
+              imported: [],
+              notes: out.notes,
+            },
+          });
+        }
         return finish({
           ok: true,
           label: `Imported ${out.imported.length} online asset${out.imported.length === 1 ? "" : "s"}`,

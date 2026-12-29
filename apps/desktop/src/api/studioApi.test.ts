@@ -317,4 +317,63 @@ describe("studioApi media URL routing, Web/Tauri detection, and response error h
       { cmd: "delete_style_recipe", args: { id: "bp-clean-cut" } },
     ]);
   });
+
+  it("routes online scouting, TTS, and transcription through native Tauri invoke when running in desktop app", async () => {
+    const invoked: Array<{ cmd: string; args: unknown }> = [];
+    (globalThis as Record<string, unknown>).window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: unknown) => {
+          invoked.push({ cmd, args });
+          if (cmd === "search_online_resources") {
+            return { ok: true, query: "Genshin Liyue", kind: "video", searchMode: "named_subject", candidates: [] };
+          }
+          if (cmd === "fetch_candidate_thumbnails") {
+            return { ok: true, thumbnails: { "https://i.ytimg.com/vi/abc/hqdefault.jpg": "data:image/jpeg;base64,AA==" } };
+          }
+          if (cmd === "import_online_resource") {
+            return { ok: true, asset: { id: "v01" }, project: makeProject() };
+          }
+          if (cmd === "synthesize_voiceover") {
+            return { ok: true, asset: { id: "a01" }, project: makeProject(), total_duration_sec: 4.2, cues: [] };
+          }
+          if (cmd === "probe_voiceover_provider") {
+            return { ok: true, connected: true, provider: "edge", providerLabel: "Microsoft Edge Neural", statusText: "Connected", models: [], voices: [] };
+          }
+          if (cmd === "preview_voiceover_tts") {
+            return { ok: true, mimeType: "audio/mpeg", base64: "AA==", durationSec: 1.2, engine: "edge" };
+          }
+          if (cmd === "transcribe_asset") {
+            return { ok: true, engine: "whisper", text: "Hello", words: [], asset: { id: "a01" }, project: makeProject() };
+          }
+          throw new Error(`Unexpected command: ${cmd}`);
+        },
+      },
+    };
+    const fetchSpy = vi.fn(() => {
+      throw new Error("fetch must not be called in Tauri desktop mode");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const api = await import("./studioApi");
+    expect(api.isDesktopApp()).toBe(true);
+    await api.searchOnlineResources({ kind: "video", query: "Genshin Liyue", searchMode: "named_subject" });
+    const thumbs = await api.fetchCandidateThumbnails(["https://i.ytimg.com/vi/abc/hqdefault.jpg"]);
+    expect(thumbs["https://i.ytimg.com/vi/abc/hqdefault.jpg"]).toContain("data:image/jpeg;base64,");
+    await api.importOnlineResource({ projectDir: "/tmp/p.vproj", url: "https://www.youtube.com/watch?v=abc" });
+    await api.synthesizeVoiceover({ projectDir: "/tmp/p.vproj", segments: [{ text: "Welcome to Liyue" }] });
+    await api.probeVoiceoverProvider({ provider: "edge" });
+    await api.previewVoiceoverTts({ provider: "edge", text: "Hello" });
+    await api.transcribeAsset({ projectDir: "/tmp/p.vproj", assetId: "a01" });
+
+    expect(invoked.map((i) => i.cmd)).toEqual([
+      "search_online_resources",
+      "fetch_candidate_thumbnails",
+      "import_online_resource",
+      "synthesize_voiceover",
+      "probe_voiceover_provider",
+      "preview_voiceover_tts",
+      "transcribe_asset",
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

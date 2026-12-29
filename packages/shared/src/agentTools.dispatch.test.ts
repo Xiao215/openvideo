@@ -887,4 +887,22 @@ describe("executeDirectorTool Round-2 dispatch & guard coverage", () => {
     expect(a1[0]!.asset_id).toBe("a_dub_pass2");
     expect(a1[0]!.duration).toBe(4.85);
   });
+
+  it("returns ok=false from scout_online_media when host reports a total transport/service error", async () => {
+    const ctx = makeCtx();
+    ctx.hosts = {
+      scoutMedia: async () => ({
+        project: ctx.project,
+        imported: [],
+        notes: ['Scout failed for "Genshin Liyue": yt-dlp is not installed.'],
+        error: "yt-dlp is not installed.",
+      }),
+    };
+    const res = await executeDirectorTool(ctx, "scout_online_media", {
+      tasks: [{ kind: "video", query: "Genshin Liyue", role: "Establishing" }],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.label).toBe("Online media scouting failed");
+    expect(res.summary).toContain("yt-dlp is not installed");
+  });
 });

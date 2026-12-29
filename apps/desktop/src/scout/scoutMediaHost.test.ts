@@ -176,4 +176,37 @@ describe("createScoutMediaHost", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("surfaces a top-level error when every search task throws a transport/service failure", async () => {
+    const api: ScoutSearchApi = {
+      searchOnlineResources: vi.fn(async () => {
+        throw new Error("Load failed");
+      }),
+      fetchCandidateThumbnails: vi.fn(async () => ({})),
+      readThumbBase64: vi.fn(async () => ""),
+      importOnlineResource: vi.fn(),
+    };
+    const host = createScoutMediaHost({
+      projectDir: "/p",
+      aiConfig: { baseUrl: "http://127.0.0.1:9", apiKey: "x", model: "m" },
+      aiConnected: false,
+      signal: new AbortController().signal,
+      briefContext: "introduce Genshin Impact Liyue",
+      progress: { step: () => {}, reasoning: () => {} },
+      api,
+      isStale: () => false,
+      initialProject: baseProject,
+      pexelsKey: "",
+      pixabayKey: "",
+      commitAsset: async () => null,
+      discardAsset: async () => null,
+    });
+    const res = await host([
+      { kind: "video", query: "Genshin Impact Liyue", role: "Establishing", search_mode: "named_subject" },
+      { kind: "audio_bgm", query: "Liyue OST", role: "Soundtrack", search_mode: "named_subject" },
+    ]);
+    expect(res.imported).toHaveLength(0);
+    expect(res.error).toBe("Load failed");
+    expect(res.notes.every((n) => n.includes("Load failed"))).toBe(true);
+  });
 });

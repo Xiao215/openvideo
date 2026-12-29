@@ -116,6 +116,7 @@ export interface ScoutMediaResult {
   project: Project;
   imported: SourcedResourceSummary[];
   notes: string[];
+  error?: string;
 }
 
 /**
@@ -128,9 +129,10 @@ export function createScoutMediaHost(deps: ScoutMediaHostDeps) {
     let latestProject = deps.initialProject;
     const queue = createSerialQueue();
     const registry = createUrlClaimRegistry(latestProject.assets);
-    const results: Array<{ imported?: SourcedResourceSummary; notes: string[] }> = tasks.map(() => ({
-      notes: [],
-    }));
+    const results: Array<{ imported?: SourcedResourceSummary; notes: string[]; fatalError?: string }> =
+      tasks.map(() => ({
+        notes: [],
+      }));
 
     const mutate = (fn: () => Promise<Project | null>) =>
       queue.run(async () => {
@@ -262,7 +264,9 @@ export function createScoutMediaHost(deps: ScoutMediaHostDeps) {
           `Imported ${accepted.asset.id} (${accepted.asset.kind}, ${accepted.asset.duration_sec.toFixed(1)}s) for "${t.role}"${describeSourcedSummary(summary)}.`
         );
       } catch (err) {
-        out.notes.push(`Scout failed for "${t.query}": ${err instanceof Error ? err.message : String(err)}`);
+        const msg = err instanceof Error ? err.message : String(err);
+        out.fatalError = msg;
+        out.notes.push(`Scout failed for "${t.query}": ${msg}`);
       }
     };
 
@@ -274,10 +278,16 @@ export function createScoutMediaHost(deps: ScoutMediaHostDeps) {
     );
     await queue.drain();
 
+    const imported = results.flatMap((r) => (r.imported ? [r.imported] : []));
+    const notes = results.flatMap((r) => r.notes);
+    const fatalErrors = results.map((r) => r.fatalError).filter((e): e is string => Boolean(e));
+    const allFailed = tasks.length > 0 && imported.length === 0 && fatalErrors.length === tasks.length;
+
     return {
       project: latestProject,
-      imported: results.flatMap((r) => (r.imported ? [r.imported] : [])),
-      notes: results.flatMap((r) => r.notes),
+      imported,
+      notes,
+      ...(allFailed ? { error: fatalErrors[0] } : {}),
     };
   };
 }

@@ -130,6 +130,7 @@ export interface DirectorHostHooks {
     project: Project;
     imported: SourcedResourceSummary[];
     notes: string[];
+    error?: string;
   }>;
   /** Extract objective pacing, visual, color, and audio metrics + contact sheet from a reference video file. */
   analyzeReferenceVideo?: (opts: {
