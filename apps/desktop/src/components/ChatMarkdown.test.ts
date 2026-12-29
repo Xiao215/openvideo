@@ -45,4 +45,41 @@ describe("ChatMarkdown parser & inline list normalization", () => {
     const unclosed = parseMarkdownBlocks("```foo.bar\nline 1\nline 2");
     expect(unclosed).toEqual([{ kind: "code", lang: "foo.bar", text: "line 1\nline 2" }]);
   });
+
+  it("parses GFM Markdown tables (with alignments, escaped pipes, and surrounding paragraphs)", () => {
+    const raw = [
+      "Intro paragraph.",
+      "",
+      "| Time | Section |",
+      "|---|:---:|",
+      '| 0–6s | Title card: "LIYUE" |',
+      "| 6–15s | **Qixing** & Morax \\| Rex Lapis |",
+      "",
+      "Closing note.",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(raw);
+    expect(blocks).toEqual([
+      { kind: "p", text: "Intro paragraph." },
+      {
+        kind: "table",
+        headers: ["Time", "Section"],
+        alignments: ["left", "center"],
+        rows: [
+          ["0–6s", 'Title card: "LIYUE"'],
+          ["6–15s", "**Qixing** & Morax | Rex Lapis"],
+        ],
+      },
+      { kind: "p", text: "Closing note." },
+    ]);
+  });
+
+  it("parses blockquotes and horizontal rules cleanly", () => {
+    const blocks = parseMarkdownBlocks("> Quoted note\n> second line\n\n---\n\nAfter rule");
+    expect(blocks).toEqual([
+      { kind: "blockquote", lines: ["Quoted note", "second line"] },
+      { kind: "hr" },
+      { kind: "p", text: "After rule" },
+    ]);
+  });
 });

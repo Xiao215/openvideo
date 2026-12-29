@@ -1,11 +1,63 @@
 import { memo, useMemo, type ReactNode } from "react";
 
+export type TableAlign = "left" | "center" | "right";
+
 export type MarkdownBlock =
   | { kind: "code"; lang: string; text: string }
   | { kind: "heading"; level: number; text: string }
+  | { kind: "hr" }
+  | { kind: "blockquote"; lines: string[] }
+  | { kind: "table"; headers: string[]; alignments: TableAlign[]; rows: string[][] }
   | { kind: "ul"; items: string[] }
   | { kind: "ol"; items: string[] }
   | { kind: "p"; text: string };
+
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells: string[] = [];
+  let cur = "";
+  for (let idx = 0; idx < s.length; idx++) {
+    const ch = s[idx]!;
+    if (ch === "\\" && s[idx + 1] === "|") {
+      cur += "|";
+      idx++;
+    } else if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableSeparator(line: string): TableAlign[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) return null;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return null;
+  const alignments: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) alignments.push("center");
+    else if (cell.endsWith(":")) alignments.push("right");
+    else alignments.push("left");
+  }
+  return alignments;
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  const headerLine = lines[idx]!.trim();
+  if (!headerLine.includes("|")) return false;
+  const sep = parseTableSeparator(lines[idx + 1]!);
+  if (!sep) return false;
+  const headers = splitTableRow(headerLine);
+  return headers.length >= 2 && sep.length >= 2;
+}
 
 /**
  * Normalizes LLM replies that sometimes collapse Markdown headings, bullets, or
@@ -101,6 +153,56 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
+    // Horizontal rule (---, ***, ___)
+    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+      blocks.push({ kind: "hr" });
+      i++;
+      continue;
+    }
+
+    // GFM Markdown table (header row + |---|---| separator + body rows)
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]!);
+      const alignments = parseTableSeparator(lines[i + 1]!)!;
+      const colCount = Math.max(headers.length, alignments.length);
+      const normHeaders = Array.from({ length: colCount }, (_, c) => headers[c] ?? "");
+      const normAligns: TableAlign[] = Array.from(
+        { length: colCount },
+        (_, c) => alignments[c] ?? "left"
+      );
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length) {
+        const cur = lines[i]!.trim();
+        if (
+          !cur ||
+          !cur.includes("|") ||
+          cur.startsWith("```") ||
+          /^#{1,4}\s+/.test(cur)
+        ) {
+          break;
+        }
+        const rawCells = splitTableRow(cur);
+        rows.push(Array.from({ length: colCount }, (_, c) => rawCells[c] ?? ""));
+        i++;
+      }
+      blocks.push({ kind: "table", headers: normHeaders, alignments: normAligns, rows });
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^>\s?/.test(trimmed)) {
+      const qLines: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i]!.trim();
+        if (!/^>\s?/.test(cur)) break;
+        qLines.push(cur.replace(/^>\s?/, ""));
+        i++;
+      }
+      if (qLines.length > 0) blocks.push({ kind: "blockquote", lines: qLines });
+      continue;
+    }
+
     // Unordered list
     if (/^(?:[-*•])\s+/.test(trimmed)) {
       const items: string[] = [];
@@ -138,8 +240,11 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
         cur.startsWith("```") ||
         /^#{1,4}\s+/.test(cur) ||
         /^\*\*[^*\n]{2,64}\*\*:?\s*$/.test(cur) ||
+        /^(?:[-*_]\s*){3,}$/.test(cur) ||
+        /^>\s?/.test(cur) ||
         /^(?:[-*•])\s+/.test(cur) ||
-        /^\d+[.)]\s+/.test(cur)
+        /^\d+[.)]\s+/.test(cur) ||
+        isTableStart(lines, i)
       ) {
         break;
       }
@@ -228,6 +333,46 @@ export const ChatMarkdown = memo(function ChatMarkdown({ content }: { content: s
             return (
               <div key={idx} className={`md-heading md-h${Math.min(4, Math.max(1, block.level))}`}>
                 {renderInlineMarkdown(block.text)}
+              </div>
+            );
+          case "hr":
+            return <hr key={idx} className="md-hr" />;
+          case "blockquote":
+            return (
+              <blockquote key={idx} className="md-blockquote">
+                {block.lines.map((ln, j) => (
+                  <span key={j}>
+                    {j > 0 && <br />}
+                    {renderInlineMarkdown(ln)}
+                  </span>
+                ))}
+              </blockquote>
+            );
+          case "table":
+            return (
+              <div key={idx} className="md-table-wrap">
+                <table className="md-table">
+                  <thead>
+                    <tr>
+                      {block.headers.map((h, c) => (
+                        <th key={c} style={{ textAlign: block.alignments[c] ?? "left" }}>
+                          {renderInlineMarkdown(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {block.rows.map((row, r) => (
+                      <tr key={r}>
+                        {row.map((cell, c) => (
+                          <td key={c} style={{ textAlign: block.alignments[c] ?? "left" }}>
+                            {renderInlineMarkdown(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             );
           case "ul":

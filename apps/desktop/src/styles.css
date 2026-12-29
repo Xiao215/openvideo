@@ -2839,6 +2839,66 @@ input[type="range"]::-webkit-slider-thumb:hover {
   text-underline-offset: 2px;
 }
 
+.chat-markdown .md-hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
+}
+
+.chat-markdown .md-blockquote {
+  margin: 2px 0;
+  padding: 5px 10px;
+  border-left: 2.5px solid var(--accent);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-2);
+}
+
+.chat-markdown .md-table-wrap {
+  margin: 3px 0;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.chat-markdown .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.8px;
+  line-height: 1.48;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-markdown .md-table th,
+.chat-markdown .md-table td {
+  padding: 6px 9px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.chat-markdown .md-table th {
+  font-size: 11px;
+  font-weight: 650;
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.05);
+  white-space: nowrap;
+}
+
+.chat-markdown .md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.chat-markdown .md-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.chat-markdown .md-table td:first-child {
+  color: #cbd5e1;
+  font-weight: 500;
+}
+
 .scout-resource-card {
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.025);
