@@ -637,9 +637,11 @@ export function createAppUpdaterController(options?: {
       if (onBeforeRestart) {
         await onBeforeRestart();
       }
-      await installChannelUpdateNative();
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
+      const { relaunching } = await installChannelUpdateNative({ relaunch: true });
+      if (!relaunching) {
+        const { relaunch } = await import("@tauri-apps/plugin-process");
+        await relaunch();
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to install update and restart";

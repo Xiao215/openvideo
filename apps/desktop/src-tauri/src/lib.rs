@@ -4624,9 +4624,74 @@ async fn download_channel_update(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallUpdateResult {
+    relaunching: bool,
+}
+
+/// Given an executable path inside a macOS `.app` bundle
+/// (`.../OpenVideo.app/Contents/MacOS/<binary>`), returns the enclosing `.app` bundle path.
+fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension().and_then(|e| e.to_str()) != Some("app") {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+#[cfg(all(desktop, target_os = "macos"))]
+fn spawn_macos_relaunch_helper(pid: u32, app_bundle: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let bundle_str = app_bundle
+        .to_str()
+        .ok_or_else(|| "Invalid macOS app bundle path".to_string())?;
+    // Wait for the current process to fully terminate before relaunching via LaunchServices
+    // (`open`), mirroring Sparkle / Squirrel.Mac (ShipIt) so macOS Dock never sees overlapping
+    // instances or leaves a stale duplicate Recent Apps icon behind.
+    let script = r#"
+pid="$1"
+app="$2"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+sleep 0.25
+lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$lsreg" ]; then
+  "$lsreg" -f "$app" >/dev/null 2>&1 || true
+fi
+open "$app"
+"#;
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script, "_", &pid.to_string(), bundle_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to spawn macOS relaunch helper: {e}"))
+}
+
 #[cfg(desktop)]
 #[tauri::command]
-async fn install_channel_update(app: tauri::AppHandle) -> Result<(), String> {
+async fn install_channel_update(
+    app: tauri::AppHandle,
+    relaunch: Option<bool>,
+) -> Result<InstallUpdateResult, String> {
     let state = app.state::<StagedUpdateState>();
     let (update, bytes) = {
         let mut guard = state
@@ -4642,8 +4707,32 @@ async fn install_channel_update(app: tauri::AppHandle) -> Result<(), String> {
         (staged.update, bytes)
     };
 
+    // Capture the enclosing `.app` bundle path BEFORE `update.install` replaces it on disk.
+    #[cfg(target_os = "macos")]
+    let macos_bundle = std::env::current_exe()
+        .ok()
+        .and_then(|exe| find_macos_app_bundle(&exe));
+
     update.install(&bytes).map_err(|e| e.to_string())?;
-    Ok(())
+
+    let should_relaunch = relaunch.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    if should_relaunch {
+        if let Some(bundle_path) = macos_bundle {
+            if spawn_macos_relaunch_helper(std::process::id(), &bundle_path).is_ok() {
+                let app_for_exit = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    app_for_exit.exit(0);
+                });
+                return Ok(InstallUpdateResult { relaunching: true });
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = should_relaunch;
+
+    Ok(InstallUpdateResult { relaunching: false })
 }
 
 #[cfg(desktop)]
@@ -5178,6 +5267,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_macos_app_bundle_extracts_bundle_root_only() {
+        assert_eq!(
+            find_macos_app_bundle(Path::new(
+                "/Applications/OpenVideo.app/Contents/MacOS/video-auto-editor-desktop"
+            )),
+            Some(PathBuf::from("/Applications/OpenVideo.app"))
+        );
+        assert_eq!(
+            find_macos_app_bundle(Path::new(
+                "/Users/alice/My Apps/OpenVideo.app/Contents/MacOS/video-auto-editor-desktop"
+            )),
+            Some(PathBuf::from("/Users/alice/My Apps/OpenVideo.app"))
+        );
+        assert_eq!(
+            find_macos_app_bundle(Path::new(
+                "/Users/alice/repo/target/debug/video-auto-editor-desktop"
+            )),
+            None
+        );
+        assert_eq!(
+            find_macos_app_bundle(Path::new(
+                "/Applications/OpenVideo.app/Contents/Frameworks/Helper"
+            )),
+            None
+        );
+    }
 
     #[test]
     fn sensitive_path_blocks_system_and_dotdirs() {

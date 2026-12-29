@@ -1360,9 +1360,14 @@ export async function downloadChannelUpdateNative(
   await invoke("download_channel_update", { onEvent: channel });
 }
 
-export async function installChannelUpdateNative(): Promise<void> {
-  if (!isTauri()) return;
-  await invoke("install_channel_update");
+export async function installChannelUpdateNative(opts?: {
+  relaunch?: boolean;
+}): Promise<{ relaunching: boolean }> {
+  if (!isTauri()) return { relaunching: false };
+  const result = await invoke<{ relaunching?: boolean } | null>("install_channel_update", {
+    relaunch: opts?.relaunch ?? false,
+  });
+  return { relaunching: Boolean(result?.relaunching) };
 }
 
 export async function clearStagedUpdateNative(): Promise<void> {
