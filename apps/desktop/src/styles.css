@@ -5357,13 +5357,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 /* Ghost icon chrome in TopBar + Compact Graphic Accent Swatches */
-.topbar-right .btn:not(.btn-primary) {
+.topbar-right .btn:not(.btn-primary):not(.topbar-update-btn) {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
 }
 
-.topbar-right .btn:not(.btn-primary):hover:not(:disabled) {
+.topbar-right .btn:not(.btn-primary):not(.topbar-update-btn):hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.07);
   border-color: rgba(255, 255, 255, 0.1);
 }
