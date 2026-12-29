@@ -80,6 +80,24 @@ describe("composerCommands", () => {
     );
     expect(expandPromptSlashCommand("/ramp", "hero_slowmo")).toContain("apply_speed_ramp");
     expect(expandPromptSlashCommand("/lut", "kodak_2383")).toContain("LUT");
+
+    expect(filterSlashCommands("local")[0]?.command).toBe("/localize");
+    expect(filterSlashCommands("best")[0]?.command).toBe("/besttakes");
+    expect(filterSlashCommands("blue")[0]?.command).toBe("/blueprint");
+    expect(filterSlashCommands("red")[0]?.command).toBe("/redact");
+
+    expect(expandPromptSlashCommand("/localize", "ja")).toContain("localize_timeline");
+    expect(expandPromptSlashCommand("/localize", "ja")).toContain("ja");
+    expect(expandPromptSlashCommand("/besttakes", "")).toContain("assemble_best_takes");
+    expect(expandPromptSlashCommand("/blueprint", "list")).toContain("list_recipes");
+    expect(expandPromptSlashCommand("/blueprint", "/tmp/ref.mp4")).toContain(
+      "analyze_reference_video"
+    );
+    expect(expandPromptSlashCommand("/blueprint", "/tmp/ref.mp4")).toContain("/tmp/ref.mp4");
+    expect(expandPromptSlashCommand("/redact", "faces and plates")).toContain(
+      "detect_and_redact_privacy"
+    );
+    expect(expandPromptSlashCommand("/redact", "faces and plates")).toContain("faces and plates");
     expect(expandPromptSlashCommand("/unknown", "")).toBeNull();
   });
 

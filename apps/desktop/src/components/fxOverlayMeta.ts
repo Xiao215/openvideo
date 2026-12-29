@@ -42,6 +42,11 @@ export function classifyFxOverlay(ov: OverlayClip): FxOverlayMeta {
     categoryLabel = "HUD";
     previewKind = "viewfinder";
     summary = "Camera REC viewfinder HUD frame";
+  } else if (ov.kind === "privacy_blur") {
+    category = "vfx";
+    categoryLabel = "Privacy";
+    previewKind = "viewfinder";
+    summary = "Editable, trackable privacy redaction region";
   } else if (ov.kind === "route_progress") {
     category = "map";
     categoryLabel = "Map";

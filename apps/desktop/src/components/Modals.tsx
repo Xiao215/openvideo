@@ -11,8 +11,10 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Sparkles,
   X,
 } from "lucide-react";
+import type { OpenAiConfig, Project, Timeline } from "@video-editor/shared";
 import {
   downloadMediaUrl,
   getRevealInFolderLabel,
@@ -22,6 +24,7 @@ import {
   revealInFolder,
   type RenderProgressEvent,
 } from "../api/studioApi";
+import { PublishKitPanel } from "./PublishKitPanel";
 import { StudioSelect } from "./StudioSelect";
 import { StudioSwitch } from "./StudioSwitch";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
@@ -236,6 +239,11 @@ export function ExportModal({
   srtText = "",
   defaultCrf = 19,
   defaultExportDir = "",
+  project = null,
+  timeline = null,
+  onCaptureCoverFrame,
+  aiConfig,
+  aiConnected = false,
   job,
   onUpdateJobConfig,
   onStartRenderMp4,
@@ -253,6 +261,11 @@ export function ExportModal({
   srtText?: string;
   defaultCrf?: number;
   defaultExportDir?: string;
+  project?: Project | null;
+  timeline?: Timeline | null;
+  onCaptureCoverFrame?: (timeSec: number) => Promise<string | null>;
+  aiConfig?: OpenAiConfig;
+  aiConnected?: boolean;
   job: ExportJobState;
   onUpdateJobConfig: (patch: { fileStem?: string; crf?: number; audioMasterLoudnorm?: boolean }) => void;
   onStartRenderMp4: (opts: { acceptPendingFirst?: boolean }) => Promise<void>;
@@ -267,6 +280,7 @@ export function ExportModal({
   const audioMasterLoudnorm = job.audioMasterLoudnorm;
   const { busy, startedAt, liveProgress, renderedPath, xmlPath, downloaded, err } = job;
   const [copiedCredits, setCopiedCredits] = useState(false);
+  const [activeTab, setActiveTab] = useState<"mp4" | "publish">("mp4");
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(true, dialogRef);
   const [elapsedSec, setElapsedSec] = useState(() =>
@@ -320,13 +334,15 @@ export function ExportModal({
   };
 
   const renderedFileName = renderedPath.split(/[\\/]/).pop() || cleanFileName;
+  const canShowPublishKit = Boolean(project && timeline && stage !== "exporting");
+  const showingPublishKit = canShowPublishKit && activeTab === "publish";
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="modal-card export-modal-card"
+        className={`modal-card export-modal-card${showingPublishKit ? " is-publish-tab" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="Export Video"
@@ -336,7 +352,9 @@ export function ExportModal({
         <div className="export-modal-header">
           <div className="export-modal-title-wrap">
             <span className="export-modal-title">
-              {stage === "ready"
+              {showingPublishKit
+                ? "Publish Kit"
+                : stage === "ready"
                 ? "Export Ready"
                 : stage === "exporting"
                 ? "Exporting Video…"
@@ -353,6 +371,56 @@ export function ExportModal({
           </button>
         </div>
 
+        {/* Compact 2-Tab Switcher (Export MP4 | Publish Kit) */}
+        {canShowPublishKit && (
+          <div className="export-modal-tabs" role="tablist" aria-label="Export dialog views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!showingPublishKit}
+              className={`export-modal-tab${!showingPublishKit ? " active" : ""}`}
+              data-testid="export-tab-mp4"
+              onClick={() => setActiveTab("mp4")}
+            >
+              <Film size={12} />
+              <span>Export MP4</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={showingPublishKit}
+              className={`export-modal-tab${showingPublishKit ? " active" : ""}`}
+              data-testid="export-tab-publish"
+              onClick={() => setActiveTab("publish")}
+            >
+              <Sparkles size={12} />
+              <span>Publish Kit</span>
+            </button>
+          </div>
+        )}
+
+        {showingPublishKit && project && timeline ? (
+          <>
+            <div className="export-publish-body">
+              <PublishKitPanel
+                project={project}
+                timeline={timeline}
+                onCaptureFrameAt={onCaptureCoverFrame}
+                aiConfig={aiConfig}
+                aiConnected={aiConnected}
+              />
+            </div>
+            <div className="export-modal-footer">
+              <div />
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" onClick={onClose}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
         {/* Pending AI edits warning (Configure stage only) */}
         {stage === "configure" && pendingDiffCount > 0 && (
           <div
@@ -677,6 +745,8 @@ export function ExportModal({
             )}
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );

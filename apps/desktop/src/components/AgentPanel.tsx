@@ -4,6 +4,7 @@ import {
   AtSign,
   Captions,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -121,6 +122,8 @@ interface AgentPanelProps {
   ) => void;
   pinnedTargets?: PinnedTarget[];
   onRemovePin?: (id: string) => void;
+  onUpdatePinNote?: (id: string, note: string) => void;
+  onResolveReviewNotes?: () => void;
   onAttachFiles: (files: File[]) => Promise<ChatAttachment[]>;
   onOpenFolder: () => void;
   onOpenExport: () => void;
@@ -329,6 +332,8 @@ export const AgentPanel = memo(function AgentPanel({
   onSendPrompt,
   pinnedTargets = [],
   onRemovePin,
+  onUpdatePinNote,
+  onResolveReviewNotes,
   onAttachFiles,
   onOpenFolder,
   onOpenExport,
@@ -2789,28 +2794,52 @@ export const AgentPanel = memo(function AgentPanel({
                   className="chat-att-chip chat-pin-chip"
                   data-testid={`chat-pin-chip-${pin.index}`}
                 >
-                  <button
-                    type="button"
-                    className="chat-pin-jump"
-                    onClick={() => onSeekToTime?.(pin.time)}
-                    title={`Jump playhead to ${formatMentionTime(pin.time)} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%)`}
-                  >
-                    <MapPin size={11} color="var(--accent)" />
-                    <span className="chat-pin-label">Pin {pin.index}</span>
-                    <span className="chat-att-size">
-                      {formatMentionTime(pin.time)} · {Math.round(pin.x * 100)}%,{Math.round(pin.y * 100)}%
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className="chat-att-remove"
-                    onClick={() => onRemovePin?.(pin.id)}
-                    aria-label={`Remove Pin ${pin.index}`}
-                  >
-                    <X size={10} />
-                  </button>
+                  <div className="chat-pin-row-top">
+                    <button
+                      type="button"
+                      className="chat-pin-jump"
+                      onClick={() => onSeekToTime?.(pin.time)}
+                      title={`Jump playhead to ${formatMentionTime(pin.time)} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%)`}
+                    >
+                      <MapPin size={11} color="var(--accent)" />
+                      <span className="chat-pin-label">Pin {pin.index}</span>
+                      <span className="chat-att-size">
+                        {formatMentionTime(pin.time)} · {Math.round(pin.x * 100)}%,{Math.round(pin.y * 100)}%
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-att-remove"
+                      onClick={() => onRemovePin?.(pin.id)}
+                      aria-label={`Remove Pin ${pin.index}`}
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    className="chat-pin-note-input"
+                    data-testid="review-pin-note-input"
+                    aria-label={`Review note for Pin ${pin.index}`}
+                    placeholder="Add review note (e.g. move above face)..."
+                    value={pin.note ?? ""}
+                    onChange={(e) => onUpdatePinNote?.(pin.id, e.target.value)}
+                  />
                 </div>
               ))}
+              {pinnedTargets.length > 0 && onResolveReviewNotes && (
+                <button
+                  type="button"
+                  className="btn btn-sm chat-resolve-pins-btn"
+                  data-testid="resolve-review-notes-btn"
+                  disabled={busy}
+                  onClick={onResolveReviewNotes}
+                  title="Send all pinned canvas notes to the Director in a single batch TimelineDiff"
+                >
+                  <CheckCheck size={12} />
+                  <span>Resolve All Notes ({pinnedTargets.length})</span>
+                </button>
+              )}
               {attachments.map((att) => (
                 <div key={att.id} className="chat-att-chip">
                   {att.kind === "image" && att.dataUrl ? (

@@ -6,6 +6,7 @@ use video_core::media::{
     build_contact_sheet_jpeg, classify_extension, extract_video_contact_sheet, fetch_audio_from_url,
     ingest_media_batch, IndexOptions,
 };
+use video_core::reference::analyze_reference_video;
 use video_core::render::{
     export_fcpxml, render_timeline_to_mp4, sanitize_path_segment, RenderOptions,
 };
@@ -110,6 +111,15 @@ enum Commands {
         project: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Analyze a reference video into an objective visual, pacing, color, and audio fingerprint JSON
+    AnalyzeReference {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        out_sheet: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        max_frames: usize,
     },
 }
 
@@ -351,6 +361,14 @@ fn main() -> Result<()> {
                     "output": out.to_string_lossy(),
                 })
             );
+        }
+        Commands::AnalyzeReference {
+            file,
+            out_sheet,
+            max_frames,
+        } => {
+            let fp = analyze_reference_video(&file, out_sheet.as_deref(), max_frames)?;
+            println!("{}", serde_json::to_string(&fp)?);
         }
     }
 

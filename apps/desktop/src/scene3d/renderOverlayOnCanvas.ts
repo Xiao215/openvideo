@@ -1,4 +1,4 @@
-import type { OverlayClip } from "@video-editor/shared";
+import { evaluatePrivacyBoxAtTime, type OverlayClip } from "@video-editor/shared";
 import { runCustomCanvasOverlay } from "./customCanvasRunner";
 import {
   solveCubicBezier,
@@ -198,10 +198,54 @@ function drawMaskedLine(
   }
 }
 
+let privacyScratchCanvas: HTMLCanvasElement | null = null;
+
+function getPrivacyScratchCanvas(w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") {
+    return null;
+  }
+  if (!privacyScratchCanvas) {
+    privacyScratchCanvas = document.createElement("canvas");
+  }
+  if (privacyScratchCanvas.width !== w) privacyScratchCanvas.width = w;
+  if (privacyScratchCanvas.height !== h) privacyScratchCanvas.height = h;
+  return privacyScratchCanvas;
+}
+
+function isDrawableCanvasSource(canvas: unknown): canvas is HTMLCanvasElement {
+  if (!canvas || typeof canvas !== "object") return false;
+  if (typeof HTMLCanvasElement !== "undefined" && canvas instanceof HTMLCanvasElement) {
+    return canvas.width > 0 && canvas.height > 0;
+  }
+  if (typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas) {
+    return canvas.width > 0 && canvas.height > 0;
+  }
+  return false;
+}
+
+function resolveOpaquePrivacyColor(bgColor: string | null | undefined): string {
+  const raw = typeof bgColor === "string" ? bgColor.trim() : "";
+  if (!raw || raw.toLowerCase() === "transparent") return "#0b0e14";
+  if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw)) return raw;
+  const rgbaMatch = raw.match(
+    /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$/i
+  );
+  if (rgbaMatch) {
+    const alpha = rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]);
+    if (Number.isFinite(alpha) && alpha >= 0.85) return raw;
+  }
+  return "#0b0e14";
+}
+
+export interface RenderOverlayOptions {
+  /** When true (preview selection only), draws a subtle dashed guide + corner pill for privacy_blur. */
+  selected?: boolean;
+}
+
 /**
  * Single source of truth for rendering ANY OpenVideo overlay (custom_canvas OR built-in
- * title / subtitle / lower_third / spotlight / stinger_wipe / kinetic_intro / chapter_bumper /
- * route_progress / viewfinder / callout / stat_counter) onto a Canvas2D context.
+ * title / subtitle / lower_third / spotlight / privacy_blur / stinger_wipe / kinetic_intro /
+ * chapter_bumper / route_progress / viewfinder / callout / stat_counter) onto a Canvas2D context.
  * Shared identically by PreviewCanvas (60fps live preview) and SceneRenderHarness (export).
  */
 export function renderOverlayOnCanvas(
@@ -211,7 +255,8 @@ export function renderOverlayOnCanvas(
   ch: number,
   elapsed: number,
   timelineTime: number,
-  assetImgMap?: Map<string, HTMLImageElement>
+  assetImgMap?: Map<string, HTMLImageElement>,
+  opts?: RenderOverlayOptions
 ): RenderedOverlayHitBox | null {
   if (!Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
     return null;
@@ -247,6 +292,194 @@ export function renderOverlayOnCanvas(
       ctx.restore();
     }
     return null;
+  }
+
+  // ── PRIVACY BLUR (Real-time editable & motion-tracked redaction) ───────────
+  if (ov.kind === "privacy_blur") {
+    try {
+      const box = evaluatePrivacyBoxAtTime(ov, safeElapsed);
+      const rawW = box.box_width * cw;
+      const rawH = box.box_height * ch;
+      const x0 = Math.max(0, Math.min(cw, Math.round(box.x * cw - rawW / 2)));
+      const y0 = Math.max(0, Math.min(ch, Math.round(box.y * ch - rawH / 2)));
+      const x1 = Math.max(0, Math.min(cw, Math.round(box.x * cw + rawW / 2)));
+      const y1 = Math.max(0, Math.min(ch, Math.round(box.y * ch + rawH / 2)));
+      const rx = x0;
+      const ry = y0;
+      const rw = x1 - x0;
+      const rh = y1 - y0;
+
+      if (rw < 2 || rh < 2) {
+        return null;
+      }
+
+      hitBox = {
+        id: ov.id,
+        x0: rx / cw,
+        y0: ry / ch,
+        x1: (rx + rw) / cw,
+        y1: (ry + rh) / ch,
+      };
+
+      const style =
+        ov.privacy_style === "gaussian" || ov.privacy_style === "solid"
+          ? ov.privacy_style
+          : "pixelate";
+      const strength =
+        typeof ov.blur_strength === "number" && Number.isFinite(ov.blur_strength)
+          ? Math.max(0.1, Math.min(1, ov.blur_strength))
+          : 0.65;
+      const normStrength = (strength - 0.1) / 0.9; // 0..1
+      const cornerR = Math.min(8 * scaleFactor, rw / 4, rh / 4);
+
+      ctx.save();
+      try {
+        if (style === "solid") {
+          ctx.fillStyle = resolveOpaquePrivacyColor(ov.bg_color);
+          ctx.beginPath();
+          ctx.roundRect(rx, ry, rw, rh, cornerR);
+          ctx.fill();
+        } else if (style === "gaussian") {
+          const radiusPx = Math.max(
+            4,
+            Math.round((6 + normStrength * 22) * Math.max(0.5, scaleFactor))
+          );
+          ctx.beginPath();
+          ctx.roundRect(rx, ry, rw, rh, cornerR);
+          ctx.clip();
+
+          let drewRealBlur = false;
+          if (isDrawableCanvasSource(ctx.canvas) && typeof ctx.drawImage === "function") {
+            const prevFilter = typeof ctx.filter === "string" ? ctx.filter : "none";
+            try {
+              ctx.filter = `blur(${radiusPx}px)`;
+              ctx.drawImage(ctx.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
+              drewRealBlur = true;
+            } catch {
+              drewRealBlur = false;
+            } finally {
+              ctx.filter = prevFilter;
+            }
+          }
+
+          if (!drewRealBlur) {
+            // Graceful frosted-glass fallback for headless / mock 2D contexts
+            const frostAlpha = (0.72 + normStrength * 0.2).toFixed(3);
+            ctx.fillStyle = `rgba(18, 22, 32, ${frostAlpha})`;
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+            ctx.fillRect(rx, ry, rw, Math.max(1, Math.round(rh * 0.18)));
+          }
+        } else {
+          // Default: "pixelate"
+          const blockSize = Math.max(
+            4,
+            Math.round((6 + normStrength * 18) * Math.max(0.5, scaleFactor))
+          );
+          const tinyW = Math.max(1, Math.round(rw / blockSize));
+          const tinyH = Math.max(1, Math.round(rh / blockSize));
+          ctx.beginPath();
+          ctx.roundRect(rx, ry, rw, rh, cornerR);
+          ctx.clip();
+
+          let drewRealPixelate = false;
+          if (isDrawableCanvasSource(ctx.canvas) && typeof ctx.drawImage === "function") {
+            const scratch = getPrivacyScratchCanvas(tinyW, tinyH);
+            const sctx = scratch?.getContext("2d") ?? null;
+            if (scratch && sctx) {
+              try {
+                sctx.imageSmoothingEnabled = true;
+                sctx.clearRect(0, 0, tinyW, tinyH);
+                sctx.drawImage(ctx.canvas, rx, ry, rw, rh, 0, 0, tinyW, tinyH);
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(scratch, 0, 0, tinyW, tinyH, rx, ry, rw, rh);
+                drewRealPixelate = true;
+              } catch {
+                drewRealPixelate = false;
+              }
+            }
+          }
+
+          if (!drewRealPixelate) {
+            // Deterministic mosaic grid fallback for unit-test / headless mock contexts
+            const cols = Math.min(24, Math.max(2, Math.ceil(rw / blockSize)));
+            const rows = Math.min(24, Math.max(2, Math.ceil(rh / blockSize)));
+            const cellW = rw / cols;
+            const cellH = rh / rows;
+            const shades = [
+              "rgba(18, 22, 32, 0.90)",
+              "rgba(31, 38, 52, 0.88)",
+              "rgba(24, 30, 42, 0.90)",
+              "rgba(42, 50, 66, 0.86)",
+            ];
+            for (let row = 0; row < rows; row++) {
+              for (let col = 0; col < cols; col++) {
+                const shadeIdx = (row * 3 + col * 5) % shades.length;
+                ctx.fillStyle = shades[shadeIdx]!;
+                ctx.fillRect(
+                  rx + col * cellW,
+                  ry + row * cellH,
+                  Math.ceil(cellW),
+                  Math.ceil(cellH)
+                );
+              }
+            }
+          }
+        }
+      } finally {
+        ctx.restore();
+      }
+
+      // Selection-only editing chrome (dashed guide + compact corner label pill)
+      if (opts?.selected === true) {
+        ctx.save();
+        try {
+          ctx.setLineDash([Math.max(4, 6 * scaleFactor), Math.max(3, 4 * scaleFactor)]);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
+          ctx.beginPath();
+          ctx.roundRect(rx + 0.5, ry + 0.5, Math.max(1, rw - 1), Math.max(1, rh - 1), cornerR);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const pillLabel = safeText.trim() || "Privacy";
+          const pillFontPx = Math.max(10, Math.round(12 * scaleFactor));
+          ctx.font = `600 ${pillFontPx}px ${GOOGLE_SANS}`;
+          const maxPillTextW = Math.max(40, cw * 0.35);
+          const rawLabelW = ctx.measureText(pillLabel).width;
+          const displayLabel =
+            rawLabelW > maxPillTextW ? `${pillLabel.slice(0, 18).trimEnd()}…` : pillLabel;
+          const textW = Math.min(maxPillTextW, ctx.measureText(displayLabel).width);
+          const padX = Math.max(6, Math.round(8 * scaleFactor));
+          const pillW = Math.min(cw - 8, textW + padX * 2);
+          const pillH = Math.max(18, Math.round(pillFontPx + 8 * scaleFactor));
+          const pillX = Math.max(4, Math.min(cw - pillW - 4, rx));
+          const pillY =
+            ry >= pillH + 6
+              ? ry - pillH - 4
+              : Math.max(4, Math.min(ch - pillH - 4, ry + 4));
+
+          ctx.fillStyle = "rgba(11, 14, 20, 0.88)";
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, Math.min(6 * scaleFactor, pillH / 2));
+          ctx.fill();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          ctx.fillStyle = "#f8fafc";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(displayLabel, pillX + padX, pillY + pillH / 2);
+        } finally {
+          ctx.restore();
+        }
+      }
+
+      return hitBox;
+    } finally {
+      ctx.restore();
+    }
   }
 
   // ── SPOTLIGHT ──────────────────────────────────────────────────────────────

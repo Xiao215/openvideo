@@ -42,6 +42,23 @@ import {
   smartAutoReframeTimeline,
   syncTimelineAndSubtitlesToVoiceover,
 } from "./studioFeatures";
+import { assembleBestTakesPlan } from "./bestTake";
+import {
+  applyLocalizedBranch,
+  extractLocalizableContent,
+  type LocalizedVoiceoverReplacement,
+  type OverlayTranslationPatch,
+} from "./localize";
+import {
+  buildPrivacyBlurOverlay,
+  parseVlmPrivacyDetections,
+} from "./privacyRedaction";
+import {
+  buildStyleBlueprintFromFingerprint,
+  formatStyleBlueprintForDirector,
+  normalizeStyleBlueprint,
+  summarizeFingerprintToMarkdown,
+} from "./styleBlueprint";
 import type {
   AudioClip,
   CaptionStyle,
@@ -50,12 +67,16 @@ import type {
   ColorLook,
   KeyframePoint,
   LintReport,
+  MediaAsset,
   MotionTemplateId,
   OverlayClip,
   OverlayKind,
+  ReferenceVideoFingerprint,
   RenderedFrameSample,
   SpeedRampPreset,
   SpeedRampSpec,
+  StyleBlueprint,
+  StyleBlueprintEditorialNotes,
   Timeline,
   TimelineMarker,
   VideoClip,
@@ -73,10 +94,13 @@ import {
   normalizeCrudOp,
   round2,
   runLocalFallbackLinter,
+  sanitizeBlurStrength,
   sanitizeKeyframeList,
   sanitizeLutPreset,
   sanitizeOverlayAnimation,
   sanitizeOverlayKind,
+  sanitizePrivacyStyle,
+  sanitizePrivacyTrackList,
 } from "./agentTools/helpers";
 import { mcpSafeToolName } from "./agentTools/schemas";
 import type {
@@ -112,6 +136,7 @@ export async function executeDirectorTool(
       ok: res.ok,
       summary: res.summary,
       durationMs: Math.max(1, Date.now() - startedAt),
+      ...(res.readOnly ? { readOnly: true } : {}),
     });
     return res;
   };
@@ -1722,8 +1747,18 @@ export async function executeDirectorTool(
               ? sanitizeOverlayKind(opObj.kind)
               : existing?.kind ?? "title";
 
+            const isPrivacy = kind === "privacy_blur";
             const rawBoxW = opObj.box_width === null ? null : coerceFiniteNum(opObj.box_width);
             const rawBoxH = opObj.box_height === null ? null : coerceFiniteNum(opObj.box_height);
+            const resolvedDuration = clamp(
+              round2(coerceFiniteNum(opObj.duration) ?? existing?.duration ?? 3.0),
+              isPrivacy ? 0.1 : kind === "custom_canvas" || kind === "stinger_wipe" ? 0.35 : 0.6,
+              180
+            );
+            const sanitizedPrivacyTrack =
+              opObj.motion_track !== undefined
+                ? sanitizePrivacyTrackList(opObj.motion_track, resolvedDuration)
+                : existing?.motion_track;
             const ov: OverlayClip = {
               id,
               kind,
@@ -1731,11 +1766,7 @@ export async function executeDirectorTool(
                 0,
                 round2(coerceFiniteNum(opObj.timeline_start) ?? existing?.timeline_start ?? 0)
               ),
-              duration: clamp(
-                round2(coerceFiniteNum(opObj.duration) ?? existing?.duration ?? 3.0),
-                kind === "custom_canvas" || kind === "stinger_wipe" ? 0.35 : 0.6,
-                180
-              ),
+              duration: resolvedDuration,
               text:
                 opObj.text !== undefined
                   ? String(opObj.text).trim().slice(0, 320)
@@ -1746,10 +1777,18 @@ export async function executeDirectorTool(
                     ? String(opObj.subtext).slice(0, 320)
                     : null
                   : existing?.subtext ?? null,
-              x: clamp(coerceFiniteNum(opObj.x) ?? existing?.x ?? 0.5, 0.08, 0.92),
-              y: clamp(coerceFiniteNum(opObj.y) ?? existing?.y ?? 0.8, 0.08, 0.92),
+              x: clamp(
+                coerceFiniteNum(opObj.x) ?? existing?.x ?? 0.5,
+                isPrivacy ? 0 : 0.08,
+                isPrivacy ? 1 : 0.92
+              ),
+              y: clamp(
+                coerceFiniteNum(opObj.y) ?? existing?.y ?? (isPrivacy ? 0.5 : 0.8),
+                isPrivacy ? 0 : 0.08,
+                isPrivacy ? 1 : 0.92
+              ),
               font_size: Math.round(
-                clamp(coerceFiniteNum(opObj.font_size) ?? existing?.font_size ?? 46, 20, 84)
+                clamp(coerceFiniteNum(opObj.font_size) ?? existing?.font_size ?? (isPrivacy ? 16 : 46), 14, 84)
               ),
               color: typeof opObj.color === "string" ? opObj.color : existing?.color ?? "#FFFFFF",
               bg_color:
@@ -1771,23 +1810,43 @@ export async function executeDirectorTool(
                   ? rawBoxW === null
                     ? null
                     : rawBoxW !== undefined
-                    ? clamp(rawBoxW, 0.08, 0.9)
-                    : existing?.box_width ?? null
-                  : existing?.box_width ?? null,
+                    ? clamp(rawBoxW, isPrivacy ? 0.02 : 0.08, isPrivacy ? 1 : 0.9)
+                    : existing?.box_width ?? (isPrivacy ? 0.18 : null)
+                  : existing?.box_width ?? (isPrivacy ? 0.18 : null),
               box_height:
                 opObj.box_height !== undefined
                   ? rawBoxH === null
                     ? null
                     : rawBoxH !== undefined
-                    ? clamp(rawBoxH, 0.08, 0.9)
-                    : existing?.box_height ?? null
-                  : existing?.box_height ?? null,
+                    ? clamp(rawBoxH, isPrivacy ? 0.02 : 0.08, isPrivacy ? 1 : 0.9)
+                    : existing?.box_height ?? (isPrivacy ? 0.12 : null)
+                  : existing?.box_height ?? (isPrivacy ? 0.12 : null),
               render_code: renderCode,
               // Preserve MOGRT template linkage on timing/position updates so Inspector Props never break!
               ...(existing?.template_id && opObj.render_code === undefined && kind === "custom_canvas"
                 ? {
                     template_id: existing.template_id,
                     template_props: existing.template_props,
+                  }
+                : {}),
+              // Preserve or update privacy_blur fields cleanly
+              ...(isPrivacy
+                ? {
+                    privacy_style:
+                      opObj.privacy_style !== undefined
+                        ? opObj.privacy_style === null
+                          ? null
+                          : sanitizePrivacyStyle(opObj.privacy_style)
+                        : existing?.privacy_style ?? "pixelate",
+                    blur_strength:
+                      opObj.blur_strength !== undefined
+                        ? opObj.blur_strength === null
+                          ? null
+                          : sanitizeBlurStrength(opObj.blur_strength, existing?.blur_strength ?? 0.65)
+                        : existing?.blur_strength ?? 0.65,
+                    ...(sanitizedPrivacyTrack && sanitizedPrivacyTrack.length > 0
+                      ? { motion_track: sanitizedPrivacyTrack }
+                      : {}),
                   }
                 : {}),
             };
@@ -2753,6 +2812,764 @@ export async function executeDirectorTool(
           summary: ctx.proposal.title,
           data: { ok: true, presented_to_user: true },
           terminateLoop: true,
+        });
+      }
+
+      case "assemble_best_takes": {
+        if (isTrackLocked(ctx.timeline, "V", 1)) {
+          return finish({
+            ok: false,
+            label: "Track V1 is locked",
+            summary: "Cannot assemble best takes onto locked track V1",
+            data: {
+              ok: false,
+              error: "Track V1 is locked; unlock it via edit_audio_and_style before assembling best takes.",
+            },
+          });
+        }
+        const filterIds = Array.isArray(rawArgs.asset_ids)
+          ? rawArgs.asset_ids.map(String).map((s) => s.trim()).filter(Boolean)
+          : null;
+        const candidateAssets = filterIds
+          ? ctx.project.assets.filter((a) => filterIds.includes(a.id))
+          : ctx.project.assets;
+        if (filterIds && candidateAssets.length === 0) {
+          return finish({
+            ok: false,
+            label: "No matching assets for best takes",
+            summary: "None of the requested asset_ids were found",
+            data: {
+              ok: false,
+              error: `None of the requested asset_ids (${filterIds.join(", ")}) exist in the Media Bin.`,
+            },
+          });
+        }
+
+        const plan = assembleBestTakesPlan(candidateAssets, ctx.timeline);
+        if (plan.groups.length === 0) {
+          return finish({
+            ok: false,
+            label: "No transcribed takes found",
+            summary: "Transcribe video clips before assembling best takes",
+            data: {
+              ok: false,
+              error:
+                "No video assets with spoken transcripts or take_group metadata were found. Run transcribe_assets first so repeated takes can be clustered and scored.",
+            },
+          });
+        }
+        if (plan.multi_take_group_count === 0) {
+          return finish({
+            ok: false,
+            label: "No multi-take groups found",
+            summary: `Detected ${plan.groups.length} single take${plan.groups.length === 1 ? "" : "s"} with no repeated takes`,
+            data: {
+              ok: false,
+              error:
+                "Only single takes were found (0 multi-take groups with 2+ matching takes). Run transcribe_assets on remaining clips if some takes lack transcripts, or arrange single takes directly with edit_clips.",
+              single_take_groups: plan.groups.map((g) => ({
+                id: g.id,
+                label: g.label,
+                asset_id: g.best_asset_id,
+                score: g.ranked[0]?.score ?? null,
+              })),
+            },
+          });
+        }
+
+        // Persist signals.take_group onto matched assets immutably
+        const assetTakeGroupMap = new Map<string, string>();
+        for (const group of plan.groups) {
+          for (const aid of group.asset_ids) {
+            assetTakeGroupMap.set(aid, group.id);
+          }
+        }
+        const nextAssets = ctx.project.assets.map((a) => {
+          const assigned = assetTakeGroupMap.get(a.id);
+          if (!assigned) return a;
+          return {
+            ...a,
+            signals: {
+              ...a.signals,
+              take_group: a.signals.take_group?.trim() || assigned,
+            },
+          };
+        });
+
+        const includeDuels = coerceBool(rawArgs.include_duel_cards) !== false;
+        const existingNonTakeDuels = (ctx.project.duel_cards ?? []).filter(
+          (d) => !d.id.startsWith("duel-take-")
+        );
+        const nextDuels = includeDuels
+          ? [...existingNonTakeDuels, ...plan.duel_cards]
+          : ctx.project.duel_cards;
+
+        ctx.project = {
+          ...ctx.project,
+          assets: nextAssets,
+          duel_cards: nextDuels,
+        };
+        ctx.timeline = plan.proposed_timeline;
+
+        return finish({
+          ok: true,
+          label: `Assembled ${plan.selected_asset_ids.length} best take${plan.selected_asset_ids.length === 1 ? "" : "s"} (${plan.multi_take_group_count} multi-take group${plan.multi_take_group_count === 1 ? "" : "s"})`,
+          summary: plan.summary,
+          data: {
+            ok: true,
+            summary: plan.summary,
+            multi_take_group_count: plan.multi_take_group_count,
+            selected_asset_ids: plan.selected_asset_ids,
+            duel_card_count: includeDuels ? plan.duel_cards.length : 0,
+            groups: plan.groups.map((g) => ({
+              id: g.id,
+              label: g.label,
+              clip_id: g.clip_id ?? null,
+              best_asset_id: g.best_asset_id,
+              runner_up_ids: g.runner_up_ids,
+              scores: g.ranked.map((r) => ({
+                asset_id: r.asset_id,
+                score: r.score,
+                reason: r.reason,
+              })),
+            })),
+          },
+        });
+      }
+
+      case "localize_timeline": {
+        const mode = String(rawArgs.mode || "").trim().toLowerCase();
+        if (mode !== "extract" && mode !== "apply") {
+          return finish({
+            ok: false,
+            label: "Invalid localize_timeline mode",
+            summary: "mode must be 'extract' or 'apply'",
+            data: { ok: false, error: "mode must be 'extract' or 'apply'." },
+          });
+        }
+
+        if (mode === "extract") {
+          const extracted = extractLocalizableContent(ctx.timeline, ctx.project.assets);
+          return finish({
+            ok: true,
+            readOnly: true,
+            label: `Extracted localizable content (${extracted.overlays.length} overlays, ${extracted.speech_segments.length} speech)`,
+            summary: `${extracted.total_items} localizable item${extracted.total_items === 1 ? "" : "s"}`,
+            data: {
+              ok: true,
+              mode: "extract",
+              ...extracted,
+            },
+          });
+        }
+
+        // mode === "apply"
+        const language = typeof rawArgs.language === "string" ? rawArgs.language.trim() : "";
+        if (!language) {
+          return finish({
+            ok: false,
+            label: "Missing target language",
+            summary: "language is required for mode='apply'",
+            data: { ok: false, error: "Provide a non-empty 'language' (e.g. 'en', 'ja', 'es') for mode='apply'." },
+          });
+        }
+
+        const rawOverlayPatches = Array.isArray(rawArgs.overlay_translations)
+          ? rawArgs.overlay_translations
+          : [];
+        const overlayTranslations: OverlayTranslationPatch[] = [];
+        for (const item of rawOverlayPatches) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const overlay_id = typeof rec.overlay_id === "string" ? rec.overlay_id.trim() : "";
+          if (!overlay_id) continue;
+          const patch: OverlayTranslationPatch = { overlay_id };
+          if (typeof rec.text === "string") patch.text = rec.text;
+          if (rec.subtext !== undefined) {
+            patch.subtext = rec.subtext === null ? null : String(rec.subtext);
+          }
+          if (rec.template_props && typeof rec.template_props === "object" && !Array.isArray(rec.template_props)) {
+            patch.template_props = rec.template_props as Record<string, unknown>;
+          }
+          overlayTranslations.push(patch);
+        }
+
+        const rawVoSegs = Array.isArray(rawArgs.voiceover_segments)
+          ? rawArgs.voiceover_segments
+          : [];
+        const voiceoverRequests = rawVoSegs
+          .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+          .map((s) => ({
+            timeline_start: Math.max(0, coerceFiniteNum(s.timeline_start) ?? 0),
+            target_duration_sec: coerceFiniteNum(s.target_duration_sec),
+            text: String(s.text || "").trim(),
+            voice: typeof s.voice === "string" && s.voice.trim() ? s.voice.trim() : "auto",
+            speed: coerceFiniteNum(s.speed),
+          }))
+          .filter((s) => s.text.length > 0)
+          .slice(0, 40);
+
+        const synthesizedReplacements: LocalizedVoiceoverReplacement[] = [];
+        const extraAssets: MediaAsset[] = [];
+        const warnings: string[] = [];
+
+        if (voiceoverRequests.length > 0) {
+          if (!ctx.hosts?.synthesizeVoiceover) {
+            if (overlayTranslations.length === 0) {
+              return finish({
+                ok: false,
+                label: "Voiceover synthesis unavailable",
+                summary: "TTS host hook unavailable for localized voiceover",
+                data: {
+                  ok: false,
+                  error:
+                    "Voiceover synthesis host is unavailable and no overlay_translations were supplied.",
+                },
+              });
+            }
+            warnings.push(
+              "Voiceover synthesis host unavailable; applied overlay translations only."
+            );
+          } else {
+            for (const seg of voiceoverRequests) {
+              const clampedSpeed =
+                seg.speed !== undefined ? round2(clamp(seg.speed, 0.75, 1.35)) : undefined;
+              try {
+                let tts = await ctx.hosts.synthesizeVoiceover({
+                  voice: seg.voice,
+                  speed: clampedSpeed,
+                  segments: [{ start_sec: 0, text: seg.text }],
+                });
+                if (
+                  tts &&
+                  tts.asset &&
+                  seg.target_duration_sec !== undefined &&
+                  seg.target_duration_sec > 0 &&
+                  tts.total_duration_sec > seg.target_duration_sec * 1.12
+                ) {
+                  const firstSpeed = clampedSpeed ?? 1.0;
+                  const adaptiveSpeed = round2(
+                    clamp(
+                      firstSpeed * (tts.total_duration_sec / seg.target_duration_sec),
+                      0.75,
+                      1.35
+                    )
+                  );
+                  if (Math.abs(adaptiveSpeed - firstSpeed) >= 0.02) {
+                    const retried = await ctx.hosts.synthesizeVoiceover({
+                      voice: seg.voice,
+                      speed: adaptiveSpeed,
+                      segments: [{ start_sec: 0, text: seg.text }],
+                    });
+                    if (retried && retried.asset) {
+                      tts = retried;
+                    }
+                  }
+                }
+                if (!tts || !tts.asset) {
+                  warnings.push(`Voiceover synthesis returned empty audio for segment @ ${seg.timeline_start}s.`);
+                  continue;
+                }
+                for (const a of tts.project.assets) {
+                  if (!extraAssets.some((x) => x.id === a.id)) extraAssets.push(a);
+                }
+                if (!extraAssets.some((x) => x.id === tts.asset.id)) {
+                  extraAssets.push(tts.asset);
+                }
+                synthesizedReplacements.push({
+                  asset_id: tts.asset.id,
+                  timeline_start: seg.timeline_start,
+                  target_duration_sec:
+                    seg.target_duration_sec !== undefined && seg.target_duration_sec > 0
+                      ? seg.target_duration_sec
+                      : tts.total_duration_sec,
+                  audio_duration_sec: tts.total_duration_sec,
+                });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                warnings.push(`Voiceover synthesis failed @ ${seg.timeline_start}s: ${msg}`);
+              }
+            }
+          }
+        }
+
+        // Fork from the current working timeline WITHOUT overwriting the committed source branch
+        const snapshotProject = {
+          ...ctx.project,
+          branches: {
+            ...ctx.project.branches,
+            [ctx.project.active_branch]: ctx.timeline,
+          },
+        };
+        const branchOverride =
+          typeof rawArgs.branch_name === "string" && rawArgs.branch_name.trim().length > 0
+            ? rawArgs.branch_name.trim()
+            : undefined;
+        const localized = applyLocalizedBranch(snapshotProject, {
+          targetLanguage: language,
+          branchName: branchOverride,
+          overlayTranslations,
+          voiceoverClips: synthesizedReplacements,
+          newAssets: extraAssets,
+        });
+
+        let finalTimeline = JSON.parse(
+          JSON.stringify(localized.nextProject.branches[localized.branchName]!)
+        ) as Timeline;
+
+        let generatedCaptionCount = 0;
+        const wantCaptions = coerceBool(rawArgs.generate_captions) !== false;
+        const captionStyle: CaptionStyle =
+          rawArgs.caption_style === "pop" || rawArgs.caption_style === "cinema"
+            ? rawArgs.caption_style
+            : "clean";
+        if (
+          wantCaptions &&
+          synthesizedReplacements.length > 0 &&
+          buildTimelineTranscript(finalTimeline, localized.nextProject.assets).length > 0
+        ) {
+          const capRes = generateWordCaptions(
+            finalTimeline,
+            localized.nextProject.assets,
+            captionStyle
+          );
+          finalTimeline = capRes.timeline;
+          generatedCaptionCount = capRes.count;
+        }
+
+        // Preserve original committed branches untouched and register the new localized branch
+        ctx.project = {
+          ...ctx.project,
+          assets: localized.nextProject.assets,
+          branches: {
+            ...ctx.project.branches,
+            [localized.branchName]: JSON.parse(JSON.stringify(finalTimeline)) as Timeline,
+          },
+          active_branch: localized.branchName,
+          pending_diff: null,
+        };
+        ctx.timeline = finalTimeline;
+        ctx.branchForked = localized.branchName;
+
+        return finish({
+          ok: true,
+          label: `Localized timeline → ${localized.branchName}`,
+          summary: `${localized.updatedOverlays} overlays · ${localized.updatedAudioClips} VO clips${generatedCaptionCount > 0 ? ` · ${generatedCaptionCount} captions` : ""}`,
+          data: {
+            ok: true,
+            mode: "apply",
+            language,
+            branch_name: localized.branchName,
+            updated_overlays: localized.updatedOverlays,
+            updated_audio_clips: localized.updatedAudioClips,
+            audio_fits: localized.audioFits,
+            generated_captions: generatedCaptionCount,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          },
+        });
+      }
+
+      case "analyze_reference_video": {
+        const action = String(rawArgs.action || "analyze").trim().toLowerCase();
+        if (action !== "analyze" && action !== "list_recipes" && action !== "save_recipe") {
+          return finish({
+            ok: false,
+            label: "Invalid analyze_reference_video action",
+            summary: "action must be 'analyze', 'list_recipes', or 'save_recipe'",
+            data: { ok: false, error: "action must be 'analyze', 'list_recipes', or 'save_recipe'." },
+          });
+        }
+
+        if (action === "list_recipes") {
+          if (!ctx.hosts?.listStyleRecipes) {
+            return finish({
+              ok: false,
+              label: "Style recipe storage unavailable",
+              summary: "listStyleRecipes host hook unavailable",
+              data: { ok: false, error: "listStyleRecipes host hook is unavailable in this environment." },
+            });
+          }
+          const recipes = await ctx.hosts.listStyleRecipes();
+          return finish({
+            ok: true,
+            readOnly: true,
+            label: `Listed ${recipes.length} style recipe${recipes.length === 1 ? "" : "s"}`,
+            summary: recipes.length > 0 ? recipes.map((r) => r.name).slice(0, 4).join(", ") : "No saved recipes",
+            data: {
+              ok: true,
+              action: "list_recipes",
+              count: recipes.length,
+              recipes: recipes.map((bp) => ({
+                id: bp.id,
+                name: bp.name,
+                source_filename: bp.source_filename,
+                tags: bp.tags ?? [],
+                director_guidance: formatStyleBlueprintForDirector(bp),
+              })),
+            },
+          });
+        }
+
+        const parseEditorialNotes = (raw: unknown): StyleBlueprintEditorialNotes | undefined => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+          const obj = raw as Record<string, unknown>;
+          const out: StyleBlueprintEditorialNotes = {};
+          for (const k of [
+            "pacing_summary",
+            "framing_and_layout",
+            "typography_style",
+            "color_and_lighting",
+            "audio_and_rhythm",
+            "do_not_copy",
+          ] as const) {
+            if (typeof obj[k] === "string" && obj[k]!.trim().length > 0) {
+              out[k] = obj[k]!.trim();
+            }
+          }
+          return Object.keys(out).length > 0 ? out : undefined;
+        };
+        const parseTags = (raw: unknown): string[] | undefined =>
+          Array.isArray(raw)
+            ? raw.map(String).map((s) => s.trim()).filter(Boolean)
+            : undefined;
+
+        if (action === "save_recipe") {
+          if (!ctx.hosts?.saveStyleRecipe) {
+            return finish({
+              ok: false,
+              label: "Style recipe storage unavailable",
+              summary: "saveStyleRecipe host hook unavailable",
+              data: { ok: false, error: "saveStyleRecipe host hook is unavailable in this environment." },
+            });
+          }
+          let fp: ReferenceVideoFingerprint | null = null;
+          if (rawArgs.fingerprint && typeof rawArgs.fingerprint === "object") {
+            const normalized = normalizeStyleBlueprint({
+              id: "tmp",
+              name: "tmp",
+              created_at: new Date().toISOString(),
+              source_filename: "",
+              fingerprint: rawArgs.fingerprint,
+            });
+            fp = normalized?.fingerprint ?? null;
+          } else if (ctx.lastReferenceFingerprint) {
+            fp = ctx.lastReferenceFingerprint;
+          }
+          if (!fp) {
+            return finish({
+              ok: false,
+              label: "No reference fingerprint to save",
+              summary: "Analyze a reference video before saving a recipe",
+              data: {
+                ok: false,
+                error:
+                  "No analyzed reference video fingerprint found in this session. Call analyze_reference_video with action='analyze' and file_path first, or pass a valid fingerprint object.",
+              },
+            });
+          }
+          const recipeName =
+            typeof rawArgs.recipe_name === "string" && rawArgs.recipe_name.trim().length > 0
+              ? rawArgs.recipe_name.trim()
+              : undefined;
+          const bp = buildStyleBlueprintFromFingerprint(fp, {
+            name: recipeName,
+            editorial_notes: parseEditorialNotes(rawArgs.editorial_notes),
+            tags: parseTags(rawArgs.tags),
+          });
+          const saved = await ctx.hosts.saveStyleRecipe(bp);
+          if (!saved) {
+            return finish({
+              ok: false,
+              label: "Failed to save style recipe",
+              summary: "Storage hook returned null",
+              data: { ok: false, error: "Failed to persist style blueprint recipe." },
+            });
+          }
+          return finish({
+            ok: true,
+            label: `Saved style recipe "${saved.name}"`,
+            summary: `Recipe ${saved.id} saved`,
+            data: {
+              ok: true,
+              action: "save_recipe",
+              recipe: saved,
+              director_guidance: formatStyleBlueprintForDirector(saved),
+            },
+          });
+        }
+
+        // action === "analyze"
+        const filePath = typeof rawArgs.file_path === "string" ? rawArgs.file_path.trim() : "";
+        if (!filePath) {
+          return finish({
+            ok: false,
+            label: "Missing reference file_path",
+            summary: "file_path is required for action='analyze'",
+            data: { ok: false, error: "Provide a non-empty local 'file_path' for action='analyze'." },
+          });
+        }
+        if (!ctx.hosts?.analyzeReferenceVideo) {
+          return finish({
+            ok: false,
+            label: "Reference analyzer unavailable",
+            summary: "analyzeReferenceVideo host hook unavailable",
+            data: { ok: false, error: "analyzeReferenceVideo host hook is unavailable in this environment." },
+          });
+        }
+
+        const maxFramesRaw = coerceFiniteNum(rawArgs.max_frames);
+        const maxFrames =
+          maxFramesRaw !== undefined ? Math.max(3, Math.min(12, Math.round(maxFramesRaw))) : undefined;
+        const analyzed = await ctx.hosts.analyzeReferenceVideo({ filePath, maxFrames });
+        if (!analyzed || !analyzed.fingerprint) {
+          return finish({
+            ok: false,
+            label: "Reference video analysis failed",
+            summary: `Could not analyze ${filePath}`,
+            data: { ok: false, error: `Failed to analyze reference video at '${filePath}'.` },
+          });
+        }
+
+        ctx.lastReferenceFingerprint = analyzed.fingerprint;
+        const summaryMd = summarizeFingerprintToMarkdown(analyzed.fingerprint);
+        const frames: RenderedFrameSample[] = [];
+        if (
+          typeof analyzed.contactSheetDataUrl === "string" &&
+          analyzed.contactSheetDataUrl.trim().length > 0
+        ) {
+          const sample: RenderedFrameSample = {
+            timestamp_sec: analyzed.fingerprint.sampled_timestamps?.[0] ?? 0,
+            label: `Reference Contact Sheet: ${analyzed.fingerprint.filename}`,
+            data_url: analyzed.contactSheetDataUrl,
+          };
+          ctx.pendingVisualFrames.push(sample);
+          frames.push(sample);
+        }
+
+        let savedRecipe: StyleBlueprint | null = null;
+        const inlineRecipeName =
+          typeof rawArgs.recipe_name === "string" ? rawArgs.recipe_name.trim() : "";
+        if (inlineRecipeName && ctx.hosts?.saveStyleRecipe) {
+          const bp = buildStyleBlueprintFromFingerprint(analyzed.fingerprint, {
+            name: inlineRecipeName,
+            editorial_notes: parseEditorialNotes(rawArgs.editorial_notes),
+            tags: parseTags(rawArgs.tags),
+          });
+          savedRecipe = await ctx.hosts.saveStyleRecipe(bp);
+        }
+
+        return finish({
+          ok: true,
+          readOnly: !savedRecipe,
+          label: savedRecipe
+            ? `Analyzed & saved style recipe "${savedRecipe.name}"`
+            : `Analyzed reference video "${analyzed.fingerprint.filename}"`,
+          summary: `${analyzed.fingerprint.shot_count} shots · ${round2(analyzed.fingerprint.avg_shot_sec)}s avg shot · ${analyzed.fingerprint.aspect_ratio}`,
+          data: {
+            ok: true,
+            action: "analyze",
+            summary_markdown: summaryMd,
+            fingerprint: analyzed.fingerprint,
+            has_contact_sheet: frames.length > 0,
+            ...(savedRecipe
+              ? {
+                  saved_recipe: savedRecipe,
+                  director_guidance: formatStyleBlueprintForDirector(savedRecipe),
+                }
+              : {}),
+            note:
+              frames.length > 0
+                ? "Reference contact sheet is attached for visual inspection. Extract structural pacing/layout rules without copying reference subject matter."
+                : "No contact sheet image was returned; rely on the objective fingerprint metrics above.",
+          },
+          ...(frames.length > 0 ? { frames } : {}),
+        });
+      }
+
+      case "detect_and_redact_privacy": {
+        const mode = String(rawArgs.mode || "").trim().toLowerCase();
+        if (mode !== "sample" && mode !== "apply") {
+          return finish({
+            ok: false,
+            label: "Invalid detect_and_redact_privacy mode",
+            summary: "mode must be 'sample' or 'apply'",
+            data: { ok: false, error: "mode must be 'sample' or 'apply'." },
+          });
+        }
+
+        if (mode === "sample") {
+          const assetId = typeof rawArgs.asset_id === "string" ? rawArgs.asset_id.trim() : "";
+          if (assetId) {
+            const asset = assetById(ctx.project.assets, assetId);
+            if (!asset) {
+              return finish({
+                ok: false,
+                label: `Asset ${assetId} not found`,
+                summary: "Unknown asset_id",
+                data: { ok: false, error: `Asset '${assetId}' not found in Media Bin.` },
+              });
+            }
+            if (!ctx.hosts?.inspectAssetFrames) {
+              return finish({
+                ok: false,
+                label: "Source Monitor unavailable",
+                summary: "inspectAssetFrames host hook unavailable",
+                data: { ok: false, error: "inspectAssetFrames host hook unavailable." },
+              });
+            }
+            const startSec = Math.max(0, coerceFiniteNum(rawArgs.start_sec) ?? 0);
+            const endSec = Math.max(0, coerceFiniteNum(rawArgs.end_sec) ?? 0);
+            const count = Math.max(1, Math.min(9, Math.round(coerceFiniteNum(rawArgs.count) ?? 6)));
+            const shot = await ctx.hosts.inspectAssetFrames({
+              assetId: asset.id,
+              startSec,
+              endSec,
+              count,
+            });
+            if (!shot || !shot.dataUrl) {
+              return finish({
+                ok: false,
+                label: `Could not sample ${asset.id}`,
+                summary: "Frame extraction returned no image",
+                data: { ok: false, error: `Failed to sample frames for asset '${asset.id}'.` },
+              });
+            }
+            const sample: RenderedFrameSample = {
+              timestamp_sec: shot.timestamps[0] ?? startSec,
+              label: shot.label,
+              data_url: shot.dataUrl,
+            };
+            ctx.pendingVisualFrames.push(sample);
+            return finish({
+              ok: true,
+              readOnly: true,
+              label: `Sampled ${shot.timestamps.length} privacy frame${shot.timestamps.length === 1 ? "" : "s"} (${asset.id})`,
+              summary: shot.timestamps.map((t) => `${t.toFixed(1)}s`).join(", "),
+              data: {
+                ok: true,
+                mode: "sample",
+                asset_id: asset.id,
+                timestamps: shot.timestamps,
+                note: "Sampled frames are attached. Locate sensitive regions in normalized 0..1 coordinates and call detect_and_redact_privacy with mode='apply'.",
+              },
+              frames: [sample],
+            });
+          }
+
+          if (!ctx.hosts?.captureFrames) {
+            return finish({
+              ok: false,
+              label: "Preview capture unavailable",
+              summary: "captureFrames host hook unavailable",
+              data: { ok: false, error: "Preview frame capture host hook is unavailable." },
+            });
+          }
+          const total = Math.max(0.5, timelineDuration(ctx.timeline));
+          const startSec = clamp(coerceFiniteNum(rawArgs.start_sec) ?? 0, 0, Math.max(0, total - 0.1));
+          const endSec = clamp(coerceFiniteNum(rawArgs.end_sec) ?? total, startSec + 0.1, total);
+          const count = Math.max(1, Math.min(6, Math.round(coerceFiniteNum(rawArgs.count) ?? 4)));
+          const timestamps: number[] = [];
+          if (count === 1) {
+            timestamps.push(round2(clamp((startSec + endSec) / 2, 0.05, Math.max(0.1, total - 0.05))));
+          } else {
+            for (let i = 0; i < count; i++) {
+              const frac = (i + 0.5) / count;
+              timestamps.push(
+                round2(clamp(startSec + (endSec - startSec) * frac, 0.05, Math.max(0.1, total - 0.05)))
+              );
+            }
+          }
+          const frames = await ctx.hosts.captureFrames(ctx.timeline, timestamps);
+          ctx.pendingVisualFrames.push(...frames);
+          return finish({
+            ok: true,
+            readOnly: true,
+            label: `Sampled ${frames.length} privacy frame${frames.length === 1 ? "" : "s"}`,
+            summary: `Captured at ${timestamps.map((t) => `${t}s`).join(", ")}`,
+            data: {
+              ok: true,
+              mode: "sample",
+              captured_timestamps: frames.map((f) => f.timestamp_sec),
+              note: "Composited timeline frames are attached. Locate sensitive regions in normalized 0..1 coordinates and call detect_and_redact_privacy with mode='apply'.",
+            },
+            frames,
+          });
+        }
+
+        // mode === "apply"
+        const rawRegions = Array.isArray(rawArgs.regions) ? rawArgs.regions : [];
+        if (rawRegions.length === 0) {
+          return finish({
+            ok: false,
+            label: "No privacy regions provided",
+            summary: "regions[] must be non-empty for mode='apply'",
+            data: {
+              ok: false,
+              error: "Provide at least one region in regions[] when calling detect_and_redact_privacy with mode='apply'.",
+            },
+          });
+        }
+
+        const maxRequestedEnd = rawRegions.reduce((m, r) => {
+          const end = r && typeof r === "object" ? coerceFiniteNum((r as Record<string, unknown>).end_sec) : undefined;
+          return end !== undefined ? Math.max(m, end) : m;
+        }, 0);
+        const durationBound = Math.max(1, timelineDuration(ctx.timeline), maxRequestedEnd);
+        const validatedRegions = parseVlmPrivacyDetections(rawRegions, durationBound);
+        if (validatedRegions.length === 0) {
+          return finish({
+            ok: false,
+            label: "Invalid privacy region coordinates",
+            summary: "All supplied regions had malformed coordinates",
+            data: {
+              ok: false,
+              error:
+                "No valid privacy regions remained after validation (x, y must be in 0..1 and box_width, box_height > 0).",
+            },
+          });
+        }
+
+        const replaceExisting = coerceBool(rawArgs.replace_existing) === true;
+        const baseOverlays = replaceExisting
+          ? ctx.timeline.overlays.filter((o) => o.kind !== "privacy_blur")
+          : [...ctx.timeline.overlays];
+        const usedIds = new Set(baseOverlays.map((o) => o.id));
+
+        const created: OverlayClip[] = [];
+        for (let i = 0; i < validatedRegions.length; i++) {
+          const built = buildPrivacyBlurOverlay(validatedRegions[i]!, i);
+          if (usedIds.has(built.id)) {
+            built.id = nextUniqueId(usedIds, "ov_priv_");
+          }
+          usedIds.add(built.id);
+          created.push(built);
+        }
+
+        ctx.timeline = {
+          ...ctx.timeline,
+          overlays: [...baseOverlays, ...created],
+        };
+
+        return finish({
+          ok: true,
+          label: `Applied ${created.length} privacy redaction${created.length === 1 ? "" : "s"}`,
+          summary: created.map((c) => `${c.id} (${c.text})`).slice(0, 4).join(", "),
+          data: {
+            ok: true,
+            mode: "apply",
+            created_count: created.length,
+            replaced_existing: replaceExisting,
+            overlay_ids: created.map((c) => c.id),
+            overlays: created.map((c) => ({
+              id: c.id,
+              label: c.text,
+              timeline_start: c.timeline_start,
+              duration: c.duration,
+              privacy_style: c.privacy_style ?? "pixelate",
+              blur_strength: c.blur_strength ?? 0.65,
+              tracked_points: c.motion_track?.length ?? 0,
+            })),
+          },
         });
       }
 

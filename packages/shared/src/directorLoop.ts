@@ -890,8 +890,13 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     ctx.toolLog.length === 0 ||
     ctx.toolLog.every(
       (entry) =>
+        entry.readOnly === true ||
         READ_ONLY_TOOL_NAMES.has(entry.name) ||
-        (entry.name === "manage_branches" && /^Listed \d+ branch/i.test(entry.label))
+        (entry.name === "manage_branches" && /^Listed \d+ branch/i.test(entry.label)) ||
+        (entry.name === "localize_timeline" && /^Extracted localizable\b/i.test(entry.label)) ||
+        (entry.name === "analyze_reference_video" &&
+          /^(Analyzed reference video|Listed \d+ style recipe)/i.test(entry.label)) ||
+        (entry.name === "detect_and_redact_privacy" && /^Sampled \d+ privacy\b/i.test(entry.label))
     );
   if (
     turnDiff.hunks.length === 0 &&

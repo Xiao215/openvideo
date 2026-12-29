@@ -11,14 +11,17 @@ import {
   type Timeline,
 } from "@video-editor/shared";
 import {
+  analyzeLocalReferenceVideo,
   browseLocalFolder,
   buildAssetContactSheet,
   callMcpToolApi,
   fetchCandidateThumbnails,
   importLocalMediaPaths,
   importOnlineResource,
+  listStyleRecipes,
   readProjectDataAsset,
   readThumbBase64,
+  saveStyleRecipe,
   searchOnlineResources,
   synthesizeSfx,
   synthesizeVoiceover,
@@ -38,6 +41,9 @@ export interface DirectorHostApi {
   searchOnlineResources: typeof searchOnlineResources;
   fetchCandidateThumbnails: typeof fetchCandidateThumbnails;
   importOnlineResource: typeof importOnlineResource;
+  analyzeLocalReferenceVideo: typeof analyzeLocalReferenceVideo;
+  listStyleRecipes: typeof listStyleRecipes;
+  saveStyleRecipe: typeof saveStyleRecipe;
   callMcpTool: typeof callMcpToolApi;
 }
 
@@ -53,6 +59,9 @@ const DEFAULT_HOST_API: DirectorHostApi = {
   searchOnlineResources,
   fetchCandidateThumbnails,
   importOnlineResource,
+  analyzeLocalReferenceVideo,
+  listStyleRecipes,
+  saveStyleRecipe,
   callMcpTool: callMcpToolApi,
 };
 
@@ -317,6 +326,27 @@ export function createDirectorHostHooks(deps: DirectorHostDeps): DirectorHostHoo
             discardAsset: deps.discardSourcedAsset,
           })
         : undefined,
+    analyzeReferenceVideo: async ({ filePath, maxFrames }) => {
+      deps.progress.step(`Analyzing reference video style: ${filePath}...`);
+      const out = await api.analyzeLocalReferenceVideo({
+        filePath,
+        projectDir: deps.projectDir,
+        maxFrames,
+      });
+      if (!out?.ok || !out.fingerprint) return null;
+      return {
+        fingerprint: out.fingerprint,
+        contactSheetDataUrl: out.contactSheetDataUrl ?? null,
+      };
+    },
+    listStyleRecipes: async () => {
+      deps.progress.step("Loading saved style blueprints...");
+      return api.listStyleRecipes();
+    },
+    saveStyleRecipe: async (recipe) => {
+      deps.progress.step(`Saving style blueprint "${recipe.name}"...`);
+      return api.saveStyleRecipe(recipe);
+    },
     mcpConnectors: deps.connectors,
     callMcpTool: async (conn, toolName, args) => {
       const out = await api.callMcpTool({

@@ -1745,6 +1745,22 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .chat-pin-chip {
   border-color: rgba(91, 140, 255, 0.42);
   background: rgba(91, 140, 255, 0.11);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 5px 7px;
+  min-width: 190px;
+  max-width: 100%;
+  flex: 1 1 210px;
+}
+
+.chat-pin-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
 }
 
 .chat-pin-jump {
@@ -1757,12 +1773,53 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 0;
   cursor: pointer;
   font: inherit;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .chat-pin-label {
   font-weight: 600;
   color: var(--text-1);
   white-space: nowrap;
+}
+
+.chat-pin-note-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(9, 12, 18, 0.56);
+  color: var(--text-1);
+  font-size: 11px;
+  line-height: 1.35;
+  outline: none;
+}
+
+.chat-pin-note-input:focus {
+  border-color: var(--accent);
+  background: rgba(9, 12, 18, 0.8);
+}
+
+.chat-pin-note-input::placeholder {
+  color: var(--text-3);
+}
+
+.chat-resolve-pins-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(91, 140, 255, 0.52);
+  background: rgba(91, 140, 255, 0.18);
+  color: var(--text-1);
+  font-weight: 600;
+  align-self: center;
+  white-space: nowrap;
+}
+
+.chat-resolve-pins-btn:hover:not(:disabled) {
+  background: rgba(91, 140, 255, 0.28);
+  border-color: var(--accent);
 }
 
 .transport-bar {
@@ -7680,6 +7737,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
 /* ── 3-Stage Export Modal (Configure -> Exporting -> Ready/Download) ── */
 .export-modal-card {
   width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
+}
+
+.export-modal-card.is-publish-tab {
+  width: min(680px, calc(100vw - 32px));
 }
 
 .export-modal-header {
@@ -7687,7 +7751,54 @@ input[type="range"]::-webkit-slider-thumb:hover {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.export-modal-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.export-modal-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.export-modal-tab:hover {
+  color: var(--text-1);
+}
+
+.export-modal-tab.active {
+  background: rgba(91, 140, 255, 0.18);
+  border-color: rgba(91, 140, 255, 0.42);
+  color: var(--text-1);
+}
+
+.export-publish-body {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding-right: 4px;
+  margin-bottom: 10px;
 }
 
 .export-modal-title-wrap {

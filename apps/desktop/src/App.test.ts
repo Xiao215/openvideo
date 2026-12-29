@@ -7,6 +7,7 @@ import {
   createPosterBackfillTracker,
   createScopedThinkingCallbacks,
   findLockedTrackForClipMove,
+  formatPinnedTargetsContext,
   isTrackLocked,
   mergeAssetTranscriptIntoProject,
   mergeFocalPointsIntoProject,
@@ -885,6 +886,18 @@ describe("reduceNativeDragDropState", () => {
     expect(dropped.next).toEqual({ fileCount: 0, overlay: null });
     expect(dropped.dropPaths).toEqual(["/Users/a/shot1.mp4", "/Users/a/shot2.mp4"]);
     expect(dropped.dropZone).toBe("timeline");
+  });
+
+  it("preserves inline review notes in formatPinnedTargetsContext on normal chat sends", () => {
+    expect(formatPinnedTargetsContext([])).toBe("");
+    const text = formatPinnedTargetsContext([
+      { id: "p1", index: 1, time: 2.5, x: 0.42, y: 0.68, note: "Move title above face" },
+      { id: "p2", index: 2, time: 6.0, x: 0.8, y: 0.2, note: "   " },
+    ]);
+    expect(text).toContain('Pin 1 at t=2.5s');
+    expect(text).toContain('— note: "Move title above face"');
+    expect(text).toContain('Pin 2 at t=6.0s');
+    expect(text).not.toContain('— note: ""');
   });
 });
 

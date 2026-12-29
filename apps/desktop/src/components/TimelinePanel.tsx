@@ -137,6 +137,7 @@ interface TimelinePanelProps {
   onDetachAudio?: (clipId: string) => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
   onAddGraphic: (atTime: number) => void;
+  onAddPrivacyBlur?: (atTime: number) => void;
   onAddMotionTemplate?: (templateId: MotionTemplateId, atTime: number) => void;
   onRecordVoiceover?: (blob: Blob, startSec: number, durationSec: number) => Promise<void>;
   onDuplicateOverlay?: (overlayId: string) => void;
@@ -221,6 +222,7 @@ export function TimelinePanel({
   onSplitAtPlayhead,
   onDetachAudio,
   onAddGraphic,
+  onAddPrivacyBlur,
   onRecordVoiceover,
   onDuplicateOverlay,
   onUpdateOverlay,
@@ -1790,6 +1792,20 @@ export function TimelinePanel({
             <Plus size={12} />
             Text
           </button>
+
+          {onAddPrivacyBlur && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onAddPrivacyBlur(currentTime)}
+              disabled={!timeline}
+              title="Add editable, trackable Privacy Blur region at playhead"
+              data-testid="add-privacy-blur-btn"
+            >
+              <EyeOff size={12} />
+              Blur
+            </button>
+          )}
 
           {onRecordVoiceover && (
             <button

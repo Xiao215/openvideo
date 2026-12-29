@@ -2,6 +2,7 @@ pub mod diff;
 pub mod graphics;
 pub mod linter;
 pub mod media;
+pub mod reference;
 pub mod render;
 pub mod schema;
 pub mod signals;

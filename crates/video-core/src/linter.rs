@@ -84,7 +84,8 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
             });
         } else if asset.kind == MediaKind::Photo && clip.duration > 9.5 {
             let has_cover_overlay = timeline.overlays.iter().any(|ov| {
-                ov.timeline_start < clip.timeline_start + clip.duration
+                ov.kind != crate::schema::OverlayKind::PrivacyBlur
+                    && ov.timeline_start < clip.timeline_start + clip.duration
                     && ov.timeline_start + ov.duration > clip.timeline_start
             });
             if !has_cover_overlay {
@@ -258,9 +259,10 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
             });
         }
         // Check 9:16 social safe zones (avoid TikTok/Reels/Shorts top/bottom chrome),
-        // skipping full-frame canvas/stinger/bumper/viewfinder overlays.
+        // skipping full-frame canvas/stinger/bumper/viewfinder overlays and pixel-anchored privacy redactions.
         if is_vertical
             && !is_full_frame_overlay(ov.kind)
+            && ov.kind != crate::schema::OverlayKind::PrivacyBlur
             && (ov.y > 0.84 || ov.y < 0.14 || ov.x < 0.18 || ov.x > 0.82)
         {
             issues.push(LintIssue {
@@ -286,12 +288,14 @@ pub fn lint_timeline(timeline: &Timeline, assets: &[MediaAsset]) -> LintReport {
                     | crate::schema::OverlayKind::StingerWipe
                     | crate::schema::OverlayKind::Viewfinder
                     | crate::schema::OverlayKind::CustomCanvas
+                    | crate::schema::OverlayKind::PrivacyBlur
             ) && !matches!(
                 other.kind,
                 crate::schema::OverlayKind::Spotlight
                     | crate::schema::OverlayKind::StingerWipe
                     | crate::schema::OverlayKind::Viewfinder
                     | crate::schema::OverlayKind::CustomCanvas
+                    | crate::schema::OverlayKind::PrivacyBlur
             );
             if time_overlap && y_close && both_cards {
                 issues.push(LintIssue {
@@ -399,7 +403,10 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
 
     let has_voiceover = timeline.audio_clips.iter().any(|ac| ac.track == 1);
     let has_timed_graphics = timeline.overlays.iter().any(|ov| {
-        matches!(ov.kind, crate::schema::OverlayKind::CustomCanvas)
+        matches!(
+            ov.kind,
+            crate::schema::OverlayKind::CustomCanvas | crate::schema::OverlayKind::PrivacyBlur
+        )
     });
 
     let mut cursor = 0.0f64;
@@ -458,7 +465,10 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
             ov.duration = round2((v_end - ov.timeline_start).max(0.5));
             fixes += 1;
         }
-        if is_vertical && !is_full_frame_overlay(ov.kind) {
+        if is_vertical
+            && !is_full_frame_overlay(ov.kind)
+            && ov.kind != crate::schema::OverlayKind::PrivacyBlur
+        {
             let clamped_x = ov.x.clamp(0.22, 0.78);
             let clamped_y = ov.y.clamp(0.16, 0.80);
             if (clamped_x - ov.x).abs() > 0.01 || (clamped_y - ov.y).abs() > 0.01 {
@@ -794,6 +804,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         tl.overlays.push(OverlayClip {
             id: "ov2".into(),
@@ -814,6 +825,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         let assets = vec![MediaAsset {
             id: "p01".into(),
@@ -896,6 +908,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
 
         let before = lint_timeline(&tl, std::slice::from_ref(&asset));
@@ -929,6 +942,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         let motion_report = lint_timeline(&motion_tl, &[]);
         assert!(!motion_report.issues.iter().any(|i| i.code == "OVERLAY_OUT_OF_BOUNDS"));
@@ -1228,6 +1242,7 @@ mod tests {
                 render_code: None,
                 template_id: None,
                 template_props: None,
+                ..OverlayClip::default()
             });
         }
         let assets = vec![MediaAsset {
@@ -1447,6 +1462,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         let rep2 = lint_timeline(&tl, &assets);
         assert!(!rep2.issues.iter().any(|i| i.code == "CLIP_TOO_LONG"));
@@ -1538,6 +1554,7 @@ mod tests {
             render_code: Some("ctx.fillRect(0,0,10,10);".into()),
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
 
         auto_fix_timeline(&mut tl, &assets);
@@ -1581,5 +1598,94 @@ mod tests {
             tl.audio_clips[0].timeline_start + tl.audio_clips[0].duration <= 6.01,
             "delayed BGM must not extend beyond timeline end"
         );
+    }
+
+    #[test]
+    fn linter_exempts_privacy_blur_from_vertical_safe_zone_and_overlay_collisions() {
+        use crate::schema::{OverlayClip, OverlayKind};
+
+        let mut tl = Timeline::new("shorts-privacy", 1080, 1920, 30);
+        tl.video_clips.push(VideoClip {
+            id: "c1".into(),
+            asset_id: "p01".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 5.0,
+            ..VideoClip::default()
+        });
+        // Two privacy redactions near vertical edges & same Y, plus a Title overlapping in time/Y
+        tl.overlays.push(OverlayClip {
+            id: "pb_edge".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 4.0,
+            text: "Badge".into(),
+            x: 0.08,
+            y: 0.92,
+            box_width: Some(0.16),
+            box_height: Some(0.06),
+            privacy_style: Some("pixelate".into()),
+            blur_strength: Some(0.7),
+            ..OverlayClip::default()
+        });
+        tl.overlays.push(OverlayClip {
+            id: "pb_face".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.5,
+            duration: 3.0,
+            text: "Face".into(),
+            x: 0.50,
+            y: 0.50,
+            box_width: Some(0.20),
+            box_height: Some(0.12),
+            privacy_style: Some("gaussian".into()),
+            ..OverlayClip::default()
+        });
+        tl.overlays.push(OverlayClip {
+            id: "title_mid".into(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.5,
+            duration: 3.0,
+            text: "HEADLINE".into(),
+            x: 0.50,
+            y: 0.52,
+            ..OverlayClip::default()
+        });
+
+        let assets = vec![MediaAsset {
+            id: "p01".into(),
+            path: "".into(),
+            filename: "p01.jpg".into(),
+            kind: MediaKind::Photo,
+            width: 1080,
+            height: 1920,
+            duration_sec: 5.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: "".into(),
+            thumb_path: "".into(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        }];
+
+        let report = lint_timeline(&tl, &assets);
+        assert!(
+            !report.issues.iter().any(|i| i.code == "SAFE_ZONE_MARGIN"),
+            "PrivacyBlur near 9:16 edge must not emit SAFE_ZONE_MARGIN: {:?}",
+            report.issues
+        );
+        assert!(
+            !report.issues.iter().any(|i| i.code == "OVERLAY_COLLISION"),
+            "PrivacyBlur must not emit OVERLAY_COLLISION: {:?}",
+            report.issues
+        );
+
+        let _ = auto_fix_timeline(&mut tl, &assets);
+        assert!((tl.overlays[0].x - 0.08).abs() < 1e-6);
+        assert!((tl.overlays[0].y - 0.92).abs() < 1e-6);
     }
 }

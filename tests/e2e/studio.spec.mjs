@@ -640,11 +640,62 @@ async function run() {
       await loudnormToggle.waitFor({ state: "visible", timeout: 5_000 });
       assert.equal(await loudnormToggle.getAttribute("aria-checked"), "true");
       await page.locator('[data-testid="export-srt-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+
+      // Switch to Publish Kit tab and verify Cover Studio, Chapters (00:00), and Markdown/PNG actions
+      const publishTabBtn = page.locator('[data-testid="export-tab-publish"]');
+      const mp4TabBtn = page.locator('[data-testid="export-tab-mp4"]');
+      await publishTabBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await publishTabBtn.click();
+      const coverCandidates = page.locator('[data-testid="publish-cover-candidate"]');
+      await coverCandidates.first().waitFor({ state: "visible", timeout: 5_000 });
+      assert.ok(
+        (await coverCandidates.count()) >= 1,
+        "Expected >= 1 cover frame candidate in Publish Kit"
+      );
+      const chaptersList = page.locator('[data-testid="publish-chapters-list"]');
+      await chaptersList.waitFor({ state: "visible", timeout: 5_000 });
+      const chaptersVal = await chaptersList.inputValue();
+      assert.ok(
+        chaptersVal.includes("00:00"),
+        `Expected Publish Kit chapters to include 00:00, got: ${chaptersVal}`
+      );
+      await page.locator('[data-testid="publish-download-cover-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="publish-copy-md-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+      await mp4TabBtn.click();
+      await loudnormToggle.waitFor({ state: "visible", timeout: 5_000 });
+
       await page.keyboard.press("Escape");
       await loudnormToggle.waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
         await page.getByRole("button", { name: "Close modal" }).click();
       });
-      console.log("✓ Export Modal Broadcast Loudness (-14 LUFS) switch & Export .srt button verified");
+      console.log("✓ Export Modal Broadcast Loudness (-14 LUFS), Export .srt & Publish Kit tab verified");
+
+      // Check Canvas Review Pin -> inline note input -> Resolve All Notes (1) -> clean pin removal (no LLM network call)
+      const pinBtn = page.locator('[data-testid="transport-pin-btn"]');
+      await pinBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await pinBtn.click();
+      const previewCanvasBox = await page.locator(".canvas-frame canvas").boundingBox();
+      assert.ok(previewCanvasBox && previewCanvasBox.width > 100, "Expected visible preview canvas for pinning");
+      await page.mouse.click(
+        previewCanvasBox.x + previewCanvasBox.width * 0.52,
+        previewCanvasBox.y + previewCanvasBox.height * 0.44
+      );
+      const pinChip1 = page.locator('[data-testid="chat-pin-chip-1"]');
+      await pinChip1.waitFor({ state: "visible", timeout: 5_000 });
+      const pinNoteInput = pinChip1.locator('[data-testid="review-pin-note-input"]');
+      await pinNoteInput.waitFor({ state: "visible", timeout: 5_000 });
+      await pinNoteInput.fill("Move title above face");
+      assert.equal(await pinNoteInput.inputValue(), "Move title above face");
+      const resolveNotesBtn = page.locator('[data-testid="resolve-review-notes-btn"]');
+      await resolveNotesBtn.waitFor({ state: "visible", timeout: 5_000 });
+      assert.ok(
+        ((await resolveNotesBtn.textContent()) || "").includes("(1)"),
+        `Expected Resolve All Notes button to show (1), got: ${await resolveNotesBtn.textContent()}`
+      );
+      await pinChip1.getByRole("button", { name: "Remove Pin 1" }).click();
+      await pinChip1.waitFor({ state: "hidden", timeout: 5_000 });
+      await resolveNotesBtn.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log("✓ Canvas Review Pin -> inline note -> Resolve All Notes (1) -> clear pin verified");
 
       // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit + 2-Step Reset Defaults Guard
       const settingsBtn = page.locator('[data-testid="studio-settings-btn"]').first();

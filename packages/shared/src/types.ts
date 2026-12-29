@@ -85,7 +85,16 @@ export type OverlayKind =
   | "chapter_bumper"
   | "route_progress"
   | "viewfinder"
-  | "custom_canvas";
+  | "custom_canvas"
+  | "privacy_blur";
+export type PrivacyBlurStyle = "pixelate" | "gaussian" | "solid";
+export interface PrivacyTrackPoint {
+  time_sec: number;
+  x: number;
+  y: number;
+  box_width?: number | null;
+  box_height?: number | null;
+}
 export type DiffHunkStatus = "pending" | "accepted" | "rejected";
 export type DiffHunkKind =
   | "add_clip"
@@ -425,6 +434,12 @@ export interface OverlayClip {
   template_id?: MotionTemplateId | null;
   /** Phase 3 structured editable properties for template_id */
   template_props?: Record<string, unknown> | null;
+  /** Privacy redaction rendering style for kind="privacy_blur" */
+  privacy_style?: PrivacyBlurStyle | null;
+  /** Normalized blur/pixelation intensity 0.1..1.0 (default 0.65) for kind="privacy_blur" */
+  blur_strength?: number | null;
+  /** Optional clip-local motion tracking keyframes for kind="privacy_blur" */
+  motion_track?: PrivacyTrackPoint[];
 }
 
 export interface TimelineMarker {
@@ -761,4 +776,69 @@ export interface AgentMessage {
   run_status?: "cancelled" | "interrupted";
   /** Original user prompt attached to a cancelled/interrupted notice so one-click Retry re-runs cleanly. */
   retry_prompt?: string;
+}
+
+export interface ReviewNote {
+  id: string;
+  time: number;
+  x: number;
+  y: number;
+  box_width?: number;
+  box_height?: number;
+  note: string;
+  resolved?: boolean;
+  created_at: number;
+}
+
+export interface ReferenceVideoFingerprint {
+  source_path: string;
+  filename: string;
+  width: number;
+  height: number;
+  aspect_ratio: string;
+  duration_sec: number;
+  fps: number;
+  shot_count: number;
+  cut_timestamps: number[];
+  avg_shot_sec: number;
+  median_shot_sec: number;
+  min_shot_sec: number;
+  max_shot_sec: number;
+  cuts_per_minute: number;
+  opening_5s_cuts: number;
+  avg_brightness: number;
+  avg_contrast: number;
+  avg_saturation: number;
+  warmth_bias: number;
+  dark_frame_ratio: number;
+  bright_frame_ratio: number;
+  dominant_palette: string[];
+  has_audio: boolean;
+  bpm?: number | null;
+  audio_class?: AudioClass | string | null;
+  speech_ratio: number;
+  pause_count: number;
+  avg_pause_sec: number;
+  energy_dynamic_range: number;
+  contact_sheet_path?: string | null;
+  sampled_timestamps: number[];
+}
+
+export interface StyleBlueprintEditorialNotes {
+  pacing_summary?: string;
+  framing_and_layout?: string;
+  typography_style?: string;
+  color_and_lighting?: string;
+  audio_and_rhythm?: string;
+  do_not_copy?: string;
+}
+
+export interface StyleBlueprint {
+  id: string;
+  name: string;
+  created_at: string;
+  source_filename: string;
+  fingerprint: ReferenceVideoFingerprint;
+  editorial_notes?: StyleBlueprintEditorialNotes;
+  tags?: string[];
 }

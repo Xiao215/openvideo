@@ -7,8 +7,10 @@ import {
   assembleTimelineFromPlan,
   autoColorMatchTimeline,
   autoMatchBRollCutaways,
+  buildBatchReviewPrompt,
   buildCreditsTextBlock,
   buildDeterministicCut,
+  buildPrivacyBlurOverlay,
   buildRefinementInstruction,
   CANVAS_PRESETS,
   canvasDimensionsForPreset,
@@ -87,6 +89,7 @@ import {
   type ProjectSettingsOverride,
   type ResourceCandidate,
   type ResourcePickerPayload,
+  type ReviewNote,
   type SessionMemory,
   type SettingsTabId,
   type SkillId,
@@ -698,6 +701,21 @@ export function resolvePosterTimeline(proj: Project): Timeline | null {
   return proj.pending_diff ? materializeDiff(baseTl, proj.pending_diff, true) : baseTl;
 }
 
+/**
+ * Formats active canvas pin targets (including any inline review note typed by the user)
+ * into a structured Set-of-Mark context block so notes are preserved on normal Enter sends.
+ */
+export function formatPinnedTargetsContext(pins: ReadonlyArray<PinnedTarget>): string {
+  if (pins.length === 0) return "";
+  return `[PINNED FRAME TARGETS REFERENCED BY USER — numbered hollow target reticles ("Pin 1", "Pin 2", ...) are drawn directly on the attached captured frames!]\n${pins
+    .map((p) => {
+      const noteText = p.note?.trim();
+      const noteSuffix = noteText ? ` — note: "${noteText}"` : "";
+      return `- Pin ${p.index} at t=${p.time.toFixed(1)}s: normalized coordinates x=${p.x.toFixed(2)} (${Math.round(p.x * 100)}% from left), y=${p.y.toFixed(2)} (${Math.round(p.y * 100)}% from top)${noteSuffix}`;
+    })
+    .join("\n")}`;
+}
+
 export type NativeDropZone = "stage" | "mediabin" | "timeline" | "agent";
 
 export interface NativeDragOverState {
@@ -1015,6 +1033,10 @@ export default function App() {
 
   const handleRemovePinnedTarget = useCallback((id: string) => {
     setPinnedTargets((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+
+  const handleUpdatePinnedNote = useCallback((id: string, note: string) => {
+    setPinnedTargets((prev) => prev.map((p) => (p.id === id ? { ...p, note } : p)));
   }, []);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [selectedAudioId, setSelectedAudioId] = useState<string | null>(null);
@@ -3784,15 +3806,7 @@ export default function App() {
             effectiveAttachments.push(...pinFrames);
           }
 
-          const pinNotes =
-            turnPins.length > 0
-              ? `[PINNED FRAME TARGETS REFERENCED BY USER — numbered hollow target reticles ("Pin 1", "Pin 2", ...) are drawn directly on the attached captured frames!]\n${turnPins
-                  .map(
-                    (p) =>
-                      `- Pin ${p.index} at t=${p.time.toFixed(1)}s: normalized coordinates x=${p.x.toFixed(2)} (${Math.round(p.x * 100)}% from left), y=${p.y.toFixed(2)} (${Math.round(p.y * 100)}% from top)`
-                  )
-                  .join("\n")}`
-              : "";
+          const pinNotes = formatPinnedTargetsContext(turnPins);
           const directorPrompt = [prompt, pinNotes].filter(Boolean).join("\n\n");
 
           opThinking.step(forceExecute ? "Building approved cut..." : "Thinking...");
@@ -5283,6 +5297,39 @@ export default function App() {
       delivery?: "send" | "queue"
     ) => void handleSendPrompt(text, attachments, autonomyOverride, delivery)
   );
+  const stableResolveReviewNotes = useStableCallback(() => {
+    const pins = pinnedTargetsRef.current;
+    const curProj = projectRef.current;
+    const baseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    const curTl =
+      baseTl && curProj?.pending_diff
+        ? materializeDiff(baseTl, curProj.pending_diff, true)
+        : baseTl;
+    if (pins.length === 0 || !curTl) return;
+    const now = Date.now();
+    const notes: ReviewNote[] = pins.map((p, idx) => ({
+      id: p.id,
+      time: p.time,
+      x: p.x,
+      y: p.y,
+      note: p.note?.trim() || "Review and refine this spot",
+      resolved: false,
+      created_at: now + idx,
+    }));
+    const batchPrompt = buildBatchReviewPrompt(notes, curTl);
+    if (!batchPrompt) return;
+    void handleSendPrompt(batchPrompt);
+  });
+  const stableCaptureCoverFrame = useStableCallback(async (timeSec: number) => {
+    const curProj = projectRef.current;
+    const baseTl = curProj ? curProj.branches[curProj.active_branch] ?? null : null;
+    const curTl =
+      baseTl && curProj?.pending_diff
+        ? materializeDiff(baseTl, curProj.pending_diff, true)
+        : baseTl;
+    if (!curTl) return null;
+    return (await previewCanvasRef.current?.captureSingleFrame(timeSec, curTl)) ?? null;
+  });
   const stableCreateBranch = useStableCallback((name?: string) => handleCreateNamedBranch(name));
   const stableCompactChat = useStableCallback(() => handleCompactChat());
   const stableClearChat = useStableCallback(() => handleClearChat());
@@ -6101,6 +6148,7 @@ export default function App() {
         selectedClip={inspectedClip}
         selectedAudio={inspectedAudio}
         assets={projectAssets}
+        currentTime={currentTime}
         isLocked={inspectedLocked}
         lockedTrackKey={inspectedTrackKey}
         onUpdateOverlay={(ov, opts) =>
@@ -6243,6 +6291,7 @@ export default function App() {
       beforeTimeline={activeBaseTimeline}
       assets={projectAssets}
       currentTime={currentTime}
+      selectedOverlayId={selectedOverlayId}
       isPlaying={isPlaying}
       playbackRate={playbackRate}
       onPlaybackRateChange={setPlaybackRate}
@@ -6418,6 +6467,8 @@ export default function App() {
       onSendPrompt={stableSendPrompt}
       pinnedTargets={pinnedTargets}
       onRemovePin={handleRemovePinnedTarget}
+      onUpdatePinNote={handleUpdatePinnedNote}
+      onResolveReviewNotes={stableResolveReviewNotes}
       onAttachFiles={handleAttachFiles}
       onOpenFolder={stableOpenFolder}
       onOpenExport={stableOpenExport}
@@ -6847,6 +6898,42 @@ export default function App() {
         // Nudge playhead +0.45s past entrance fade so the new title is immediately visible on canvas!
         handleUserSeek(Math.round((tStart + 0.45) * 100) / 100);
         window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: newId }));
+      }}
+      onAddPrivacyBlur={(atTime: number) => {
+        if (isTrackLocked(displayTimeline, "FX")) {
+          flashToast("Track FX is locked — unlock header to add Privacy Blur");
+          return;
+        }
+        const tStart = Math.max(0, Math.round(atTime * 10) / 10);
+        const existingCount = displayTimeline?.overlays.filter((o) => o.kind === "privacy_blur").length ?? 0;
+        const baseOv = buildPrivacyBlurOverlay(
+          {
+            label: `Privacy Region ${existingCount + 1}`,
+            start_sec: tStart,
+            end_sec: tStart + 3.0,
+            x: 0.5,
+            y: 0.5,
+            box_width: 0.24,
+            box_height: 0.16,
+            style: "pixelate",
+            strength: 0.65,
+          },
+          existingCount
+        );
+        const newOverlay: OverlayClip = {
+          ...baseOv,
+          id: `ov_priv_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 6)}`,
+        };
+        void updateActiveTimeline((tl) =>
+          isTrackLocked(tl, "FX")
+            ? tl
+            : {
+                ...tl,
+                overlays: [...tl.overlays, newOverlay],
+              }
+        );
+        handleSelectOverlayId(newOverlay.id);
+        flashToast("Added Privacy Blur region — drag box on preview or adjust in Inspector");
       }}
       onAddMotionTemplate={(templateId: MotionTemplateId, atTime: number) => {
         const def = MOTION_TEMPLATES[templateId];
@@ -7863,6 +7950,11 @@ export default function App() {
           }
           defaultCrf={effectiveSettings.studio.defaultExportCrf}
           defaultExportDir={effectiveSettings.studio.defaultExportDir}
+          project={project}
+          timeline={displayTimeline}
+          onCaptureCoverFrame={stableCaptureCoverFrame}
+          aiConfig={aiConfig}
+          aiConnected={aiConnected}
           job={exportJob}
           onUpdateJobConfig={handleUpdateExportConfig}
           onStartRenderMp4={handleStartExportRender}

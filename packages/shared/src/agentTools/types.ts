@@ -8,9 +8,11 @@ import type {
   LintReport,
   MediaAsset,
   Project,
+  ReferenceVideoFingerprint,
   RenderedFrameSample,
   SourcedResourceSummary,
   SpatialPin,
+  StyleBlueprint,
   Timeline,
 } from "../types";
 
@@ -129,6 +131,18 @@ export interface DirectorHostHooks {
     imported: SourcedResourceSummary[];
     notes: string[];
   }>;
+  /** Extract objective pacing, visual, color, and audio metrics + contact sheet from a reference video file. */
+  analyzeReferenceVideo?: (opts: {
+    filePath: string;
+    maxFrames?: number;
+  }) => Promise<{
+    fingerprint: ReferenceVideoFingerprint;
+    contactSheetDataUrl?: string | null;
+  } | null>;
+  /** List saved reusable style blueprints/recipes from local storage. */
+  listStyleRecipes?: () => Promise<StyleBlueprint[]>;
+  /** Persist a reusable style blueprint/recipe to local storage. */
+  saveStyleRecipe?: (recipe: StyleBlueprint) => Promise<StyleBlueprint | null>;
   /** Invoke a tool on a connected Streamable HTTP MCP server. */
   callMcpTool?: (
     connector: ConnectorConfig,
@@ -145,6 +159,8 @@ export interface DirectorToolLogEntry {
   ok: boolean;
   summary: string;
   durationMs: number;
+  /** True when this specific tool invocation was purely read-only (no timeline/project mutations). */
+  readOnly?: boolean;
 }
 
 export interface DirectorToolContext {
@@ -166,6 +182,8 @@ export interface DirectorToolContext {
     totalSec: number;
   };
   branchForked?: string;
+  /** Cached fingerprint from the most recent analyze_reference_video call in this session */
+  lastReferenceFingerprint?: ReferenceVideoFingerprint | null;
   /** Frames captured mid-turn via inspect_preview_frames (injected as multimodal follow-up images) */
   pendingVisualFrames: RenderedFrameSample[];
   toolLog: DirectorToolLogEntry[];
@@ -178,7 +196,9 @@ export interface ToolExecutionResult {
   data: Record<string, unknown>;
   /** If true, the Director loop should stop immediately (e.g., clarify or propose returned to user) */
   terminateLoop?: boolean;
-  /** Optional images to attach on the next LLM turn (from inspect_preview_frames) */
+  /** Optional images to attach on the next LLM turn (from inspect_preview_frames / inspect_asset_frames / reference contact sheets) */
   frames?: RenderedFrameSample[];
+  /** True when this specific tool invocation was purely read-only (no timeline/project mutations). */
+  readOnly?: boolean;
 }
 

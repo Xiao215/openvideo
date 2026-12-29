@@ -63,6 +63,9 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
       a.signals.speech_segments.length > 0 ||
       a.signals.audio_class === "speech"
   );
+  const hasVideoAssets = ctx.project.assets.some(
+    (a) => a.kind === "video" && !a.signals.culled
+  );
   const hasVisualAssets = ctx.project.assets.some(
     (a) => (a.kind === "video" || a.kind === "photo" || a.kind === "scene_3d") && !a.signals.culled
   );
@@ -600,6 +603,7 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                       "route_progress",
                       "viewfinder",
                       "custom_canvas",
+                      "privacy_blur",
                     ],
                   },
                   timeline_start: { type: "number" },
@@ -615,6 +619,30 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
                   animation: { type: "string", enum: ["fade", "slide_up", "pop", "typewriter"] },
                   box_width: { type: "number" },
                   box_height: { type: "number" },
+                  privacy_style: {
+                    type: "string",
+                    enum: ["pixelate", "gaussian", "solid"],
+                    description: "Redaction style for kind='privacy_blur' (default 'pixelate').",
+                  },
+                  blur_strength: {
+                    type: "number",
+                    description: "Normalized blur/pixelation intensity 0.1..1.0 for kind='privacy_blur' (default 0.65).",
+                  },
+                  motion_track: {
+                    type: "array",
+                    description: "Optional clip-local tracking keyframes [{time_sec, x, y, box_width?, box_height?}] for kind='privacy_blur'.",
+                    items: {
+                      type: "object",
+                      properties: {
+                        time_sec: { type: "number" },
+                        x: { type: "number" },
+                        y: { type: "number" },
+                        box_width: { type: "number" },
+                        box_height: { type: "number" },
+                      },
+                      required: ["time_sec", "x", "y"],
+                    },
+                  },
                   render_code: {
                     type: "string",
                     description:
@@ -1194,6 +1222,230 @@ export function buildDirectorToolDefinitions(ctx: DirectorToolContext): ToolDefi
             },
           },
           required: ["tasks"],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  // ── AI-NATIVE WORKFLOW TOOLS ──────────────────────────────────────────────
+  if (hasVideoAssets) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "assemble_best_takes",
+        description:
+          "Cluster repeated spoken/narrated video takes by transcript similarity or take_group metadata, score each take transparently on filler words, pauses/stutters, speaking pace, and visual clarity, assemble the winning takes onto Track V1 with runner-ups in alternatives, and generate 1-click A/B DuelCards.",
+        parameters: {
+          type: "object",
+          properties: {
+            asset_ids: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional subset of video asset IDs to evaluate (defaults to all video assets in the Media Bin).",
+            },
+            include_duel_cards: {
+              type: "boolean",
+              description: "Generate 1-click A/B DuelCards comparing the top two takes per multi-take group (default true).",
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  tools.push({
+    type: "function",
+    function: {
+      name: "localize_timeline",
+      description:
+        "Localize and dub the timeline into another language without overwriting the active branch. Call mode='extract' (read-only) first to list all translatable overlays and spoken dialogue segments with duration budgets, then call mode='apply' to fork a clean language branch (e.g. 'dub-en'), apply translated overlay text/template_props, and optionally synthesize localized A1 voiceover and word captions.",
+      parameters: {
+        type: "object",
+        properties: {
+          mode: {
+            type: "string",
+            enum: ["extract", "apply"],
+            description: "'extract' (read-only) inspects translatable overlays and spoken segments; 'apply' forks a localized branch and applies translations.",
+          },
+          language: {
+            type: "string",
+            description: "Target language code or name for mode='apply' (e.g. 'en', 'ja', 'es', 'zh-CN').",
+          },
+          branch_name: {
+            type: "string",
+            description: "Optional custom branch name override for mode='apply' (defaults to 'dub-<language>').",
+          },
+          overlay_translations: {
+            type: "array",
+            description: "Translated overlay text patches matching overlay_id values from mode='extract'.",
+            items: {
+              type: "object",
+              properties: {
+                overlay_id: { type: "string" },
+                text: { type: "string" },
+                subtext: { type: "string" },
+                template_props: {
+                  type: "object",
+                  additionalProperties: { type: "string" },
+                },
+              },
+              required: ["overlay_id"],
+            },
+          },
+          voiceover_segments: {
+            type: "array",
+            description: "Optional translated spoken segments to synthesize onto Track A1 in the localized branch.",
+            items: {
+              type: "object",
+              properties: {
+                timeline_start: { type: "number" },
+                target_duration_sec: { type: "number" },
+                text: { type: "string" },
+                voice: { type: "string" },
+                speed: { type: "number" },
+              },
+              required: ["timeline_start", "text"],
+            },
+          },
+          generate_captions: {
+            type: "boolean",
+            description: "Generate word-synced captions in the localized branch when localized speech exists (default true).",
+          },
+          caption_style: {
+            type: "string",
+            enum: ["clean", "pop", "cinema"],
+            description: "Caption preset style when generate_captions is true (default 'clean').",
+          },
+        },
+        required: ["mode"],
+        additionalProperties: false,
+      },
+    },
+  });
+
+  if (
+    ctx.hosts?.analyzeReferenceVideo ||
+    ctx.hosts?.listStyleRecipes ||
+    ctx.hosts?.saveStyleRecipe
+  ) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "analyze_reference_video",
+        description:
+          "Inspect a local reference video's objective pacing, shot lengths, luminance/color profile, audio cadence, and visual contact sheet (read-only), or list/save reusable StyleBlueprint recipes so structural editing rhythms can be transferred onto the user's own footage without copying reference content.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["analyze", "list_recipes", "save_recipe"],
+              description: "'analyze' (default) extracts metrics + contact sheet from file_path; 'list_recipes' lists saved blueprints; 'save_recipe' persists a blueprint.",
+            },
+            file_path: {
+              type: "string",
+              description: "Local path to the reference video file (required for action='analyze').",
+            },
+            max_frames: {
+              type: "integer",
+              description: "Number of frames to sample into the reference contact sheet (default 9, range 3..12).",
+            },
+            recipe_name: {
+              type: "string",
+              description: "Human-readable name for the StyleBlueprint when saving.",
+            },
+            editorial_notes: {
+              type: "object",
+              description: "Genre-neutral structural observations extracted from the reference video.",
+              properties: {
+                pacing_summary: { type: "string" },
+                framing_and_layout: { type: "string" },
+                typography_style: { type: "string" },
+                color_and_lighting: { type: "string" },
+                audio_and_rhythm: { type: "string" },
+                do_not_copy: { type: "string" },
+              },
+              additionalProperties: false,
+            },
+            tags: {
+              type: "array",
+              items: { type: "string" },
+            },
+            fingerprint: {
+              type: "object",
+              description: "Optional explicit ReferenceVideoFingerprint payload for action='save_recipe' (defaults to last analyzed video in this session).",
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (hasVisualClipsOrAssets) {
+    tools.push({
+      type: "function",
+      function: {
+        name: "detect_and_redact_privacy",
+        description:
+          "Two-step visual privacy redaction workflow: call mode='sample' (read-only) to inspect raw asset or composited timeline frames and locate sensitive regions (faces, license plates, emails, API keys, personal screens), then call mode='apply' with normalized 0..1 boxes (and optional motion tracks) to place privacy_blur overlays.",
+        parameters: {
+          type: "object",
+          properties: {
+            mode: {
+              type: "string",
+              enum: ["sample", "apply"],
+              description: "'sample' (read-only) captures frames for visual inspection; 'apply' adds privacy_blur overlays to the timeline.",
+            },
+            asset_id: {
+              type: "string",
+              description: "Optional Media Bin asset ID to sample directly in mode='sample' (omit to sample the composited timeline).",
+            },
+            start_sec: { type: "number", description: "Optional start timestamp in seconds for mode='sample'." },
+            end_sec: { type: "number", description: "Optional end timestamp in seconds for mode='sample'." },
+            count: { type: "integer", description: "Number of frames to sample in mode='sample' (default 4 timeline / 6 asset)." },
+            regions: {
+              type: "array",
+              description: "Normalized redaction regions for mode='apply' (center x/y and box_width/box_height in 0..1).",
+              items: {
+                type: "object",
+                properties: {
+                  label: { type: "string" },
+                  start_sec: { type: "number" },
+                  end_sec: { type: "number" },
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  box_width: { type: "number" },
+                  box_height: { type: "number" },
+                  style: { type: "string", enum: ["pixelate", "gaussian", "solid"] },
+                  strength: { type: "number", description: "Normalized intensity 0.1..1.0 (default 0.65)." },
+                  track: {
+                    type: "array",
+                    description: "Optional clip-local motion tracking keyframes [{time_sec, x, y, box_width?, box_height?}].",
+                    items: {
+                      type: "object",
+                      properties: {
+                        time_sec: { type: "number" },
+                        x: { type: "number" },
+                        y: { type: "number" },
+                        box_width: { type: "number" },
+                        box_height: { type: "number" },
+                      },
+                      required: ["time_sec", "x", "y"],
+                    },
+                  },
+                },
+                required: ["label", "start_sec", "end_sec", "x", "y", "box_width", "box_height"],
+              },
+            },
+            replace_existing: {
+              type: "boolean",
+              description: "If true in mode='apply', remove existing privacy_blur overlays before applying new regions (default false).",
+            },
+          },
+          required: ["mode"],
           additionalProperties: false,
         },
       },

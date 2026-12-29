@@ -645,6 +645,18 @@ pub enum OverlayKind {
     RouteProgress,
     Viewfinder,
     CustomCanvas,
+    PrivacyBlur,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrivacyTrackPoint {
+    pub time_sec: f64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub box_width: Option<f64>,
+    #[serde(default)]
+    pub box_height: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -680,6 +692,48 @@ pub struct OverlayClip {
     pub template_id: Option<String>,
     #[serde(default)]
     pub template_props: Option<serde_json::Value>,
+    #[serde(default)]
+    pub privacy_style: Option<String>,
+    #[serde(default)]
+    pub blur_strength: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub motion_track: Vec<PrivacyTrackPoint>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl Default for OverlayClip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: OverlayKind::Title,
+            timeline_start: 0.0,
+            duration: 2.0,
+            text: String::new(),
+            subtext: None,
+            x: default_half(),
+            y: default_overlay_y(),
+            font_size: default_font_size(),
+            color: default_white(),
+            bg_color: default_bg(),
+            animation: OverlayAnimation::default(),
+            accent_color: None,
+            box_width: None,
+            box_height: None,
+            render_code: None,
+            template_id: None,
+            template_props: None,
+            privacy_style: None,
+            blur_strength: None,
+            motion_track: Vec::new(),
+        }
+    }
 }
 
 fn default_half() -> f64 {
@@ -1081,6 +1135,9 @@ mod tests {
         assert!((ov.y - 0.82).abs() < 1e-6);
         assert_eq!(ov.font_size, 44);
         assert_eq!(ov.color, "#FFFFFF");
+        assert_eq!(ov.privacy_style, None);
+        assert_eq!(ov.blur_strength, None);
+        assert!(ov.motion_track.is_empty());
     }
 
     #[test]
@@ -1091,6 +1148,11 @@ mod tests {
         assert_eq!(serde_json::to_string(&TransitionKind::WhipPan).unwrap(), "\"whip_pan\"");
         assert_eq!(serde_json::to_string(&EasingKind::ExpoOut).unwrap(), "\"expo_out\"");
         assert_eq!(serde_json::to_string(&OverlayKind::CustomCanvas).unwrap(), "\"custom_canvas\"");
+        assert_eq!(serde_json::to_string(&OverlayKind::PrivacyBlur).unwrap(), "\"privacy_blur\"");
+        assert_eq!(
+            serde_json::from_str::<OverlayKind>("\"privacy_blur\"").unwrap(),
+            OverlayKind::PrivacyBlur
+        );
         assert_eq!(serde_json::to_string(&LutPreset::Kodak2383).unwrap(), "\"kodak_2383\"");
         assert_eq!(serde_json::from_str::<LutPreset>("\"kodak_2383\"").unwrap(), LutPreset::Kodak2383);
         assert_eq!(serde_json::from_str::<LutPreset>("\"kodak2383\"").unwrap(), LutPreset::Kodak2383);
@@ -1100,6 +1162,40 @@ mod tests {
             serde_json::from_str::<OverlayKind>("\"chapter_bumper\"").unwrap(),
             OverlayKind::ChapterBumper
         );
+
+        let privacy_ov = OverlayClip {
+            id: "pb01".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 1.0,
+            duration: 2.5,
+            text: "License plate".into(),
+            x: 0.42,
+            y: 0.65,
+            box_width: Some(0.22),
+            box_height: Some(0.10),
+            privacy_style: Some("gaussian".into()),
+            blur_strength: Some(0.8),
+            motion_track: vec![
+                PrivacyTrackPoint {
+                    time_sec: 0.0,
+                    x: 0.30,
+                    y: 0.65,
+                    box_width: None,
+                    box_height: None,
+                },
+                PrivacyTrackPoint {
+                    time_sec: 2.0,
+                    x: 0.70,
+                    y: 0.62,
+                    box_width: Some(0.24),
+                    box_height: Some(0.12),
+                },
+            ],
+            ..OverlayClip::default()
+        };
+        let encoded = serde_json::to_string(&privacy_ov).unwrap();
+        let decoded: OverlayClip = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, privacy_ov);
     }
 
     #[test]
@@ -1154,6 +1250,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         assert!((tl.total_duration() - 8.0).abs() < 1e-6);
 
@@ -1162,6 +1259,26 @@ mod tests {
         proj.active_branch = "missing".into();
         assert!(proj.active_timeline().is_none());
         assert!(proj.active_timeline_mut().is_none());
+    }
+
+    #[test]
+    fn overlay_clip_deserializes_explicit_null_motion_track_as_empty_vec() {
+        let json = r#"{
+            "id": "pb_null_track",
+            "kind": "privacy_blur",
+            "timeline_start": 0.5,
+            "duration": 2.0,
+            "text": "Sensitive",
+            "privacy_style": "pixelate",
+            "blur_strength": 0.7,
+            "motion_track": null
+        }"#;
+        let ov: OverlayClip =
+            serde_json::from_str(json).expect("explicit motion_track: null must deserialize");
+        assert_eq!(ov.kind, OverlayKind::PrivacyBlur);
+        assert!(ov.motion_track.is_empty());
+        assert_eq!(ov.privacy_style.as_deref(), Some("pixelate"));
+        assert_eq!(ov.blur_strength, Some(0.7));
     }
 }
 

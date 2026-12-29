@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_APP_SETTINGS, type ConnectorConfig, type MediaAsset, type Project } from "@video-editor/shared";
+import {
+  DEFAULT_APP_SETTINGS,
+  type ConnectorConfig,
+  type MediaAsset,
+  type Project,
+  type ReferenceVideoFingerprint,
+  type StyleBlueprint,
+} from "@video-editor/shared";
 import { createDirectorHostHooks, type DirectorHostApi } from "./directorHostHooks";
 
 const makeAsset = (id: string, kind: MediaAsset["kind"], overrides: Partial<MediaAsset> = {}): MediaAsset =>
@@ -194,5 +201,105 @@ describe("createDirectorHostHooks", () => {
     await expect(
       hooks.callMcpTool!({ mcpUrl: "http://mcp", authToken: "" } as ConnectorConfig, "fetch", {})
     ).rejects.toThrow("tool boom");
+  });
+
+  it("wires analyzeReferenceVideo, listStyleRecipes, and saveStyleRecipe with projectDir and progress steps", async () => {
+    const proj = makeProject([]);
+    const fp = {
+      source_path: "/refs/sample.mp4",
+      filename: "sample.mp4",
+      width: 1920,
+      height: 1080,
+      aspect_ratio: "16:9",
+      duration_sec: 12,
+      fps: 30,
+      shot_count: 5,
+      cut_timestamps: [2, 5, 8, 10],
+      avg_shot_sec: 2.4,
+      median_shot_sec: 2.5,
+      min_shot_sec: 2,
+      max_shot_sec: 3,
+      cuts_per_minute: 20,
+      opening_5s_cuts: 2,
+      avg_brightness: 0.45,
+      avg_contrast: 0.55,
+      avg_saturation: 0.5,
+      warmth_bias: 0,
+      dark_frame_ratio: 0.1,
+      bright_frame_ratio: 0.1,
+      dominant_palette: ["#112233"],
+      has_audio: true,
+      bpm: 118,
+      audio_class: "music",
+      speech_ratio: 0.1,
+      pause_count: 0,
+      avg_pause_sec: 0,
+      energy_dynamic_range: 0.4,
+      contact_sheet_path: null,
+      sampled_timestamps: [1, 6, 11],
+    } as ReferenceVideoFingerprint;
+
+    const recipe: StyleBlueprint = {
+      id: "bp-sample",
+      name: "Sample Rhythm",
+      created_at: "2026-01-01T00:00:00.000Z",
+      source_filename: "sample.mp4",
+      fingerprint: fp,
+    };
+
+    const stepSpy = vi.fn();
+    const analyzeSpy = vi.fn(async () => ({
+      ok: true,
+      fingerprint: fp,
+      contactSheetDataUrl: "data:image/jpeg;base64,SHEET",
+    }));
+    const listSpy = vi.fn(async () => [recipe]);
+    const saveSpy = vi.fn(async (r: StyleBlueprint) => r);
+
+    const hooks = createDirectorHostHooks({
+      projectDir: "/my/proj",
+      initialProject: proj,
+      getLiveProject: () => proj,
+      persistProject: vi.fn(async () => {}),
+      flushProjectSaves: vi.fn(async () => {}),
+      mergeTranscriptIntoProject: (p) => p,
+      appendAsset: (list, a) => [...list, a],
+      appendAssets: (list, inc) => [...list, ...inc],
+      discardSourcedAsset: async () => proj,
+      aiConfig: { baseUrl: "http://127.0.0.1:9", apiKey: "k", model: "m" },
+      aiConnected: true,
+      signal: new AbortController().signal,
+      briefContext: "demo",
+      sourcingPolicy: "auto",
+      audioSettings: DEFAULT_APP_SETTINGS.audio,
+      integrations: DEFAULT_APP_SETTINGS.integrations,
+      connectors: [],
+      progress: { step: stepSpy, reasoning: vi.fn() },
+      api: {
+        analyzeLocalReferenceVideo: analyzeSpy,
+        listStyleRecipes: listSpy,
+        saveStyleRecipe: saveSpy,
+      },
+    });
+
+    const analyzed = await hooks.analyzeReferenceVideo!({
+      filePath: "/refs/sample.mp4",
+      maxFrames: 9,
+    });
+    expect(analyzeSpy).toHaveBeenCalledWith({
+      filePath: "/refs/sample.mp4",
+      projectDir: "/my/proj",
+      maxFrames: 9,
+    });
+    expect(analyzed?.fingerprint.filename).toBe("sample.mp4");
+    expect(analyzed?.contactSheetDataUrl).toBe("data:image/jpeg;base64,SHEET");
+
+    const listed = await hooks.listStyleRecipes!();
+    expect(listed).toEqual([recipe]);
+
+    const saved = await hooks.saveStyleRecipe!(recipe);
+    expect(saveSpy).toHaveBeenCalledWith(recipe);
+    expect(saved?.id).toBe("bp-sample");
+    expect(stepSpy).toHaveBeenCalledTimes(3);
   });
 });

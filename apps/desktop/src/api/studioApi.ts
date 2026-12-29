@@ -9,8 +9,10 @@ import {
   type MediaAsset,
   type Project,
   type ProjectSettingsOverride,
+  type ReferenceVideoFingerprint,
   type ResourceCandidate,
   type SessionMemory,
+  type StyleBlueprint,
   type UpdateChannel,
 } from "@video-editor/shared";
 
@@ -1417,4 +1419,54 @@ export async function openExternalUrl(url: string): Promise<void> {
   if (typeof window !== "undefined") {
     window.open(trimmed, "_blank", "noopener,noreferrer");
   }
+}
+
+export async function analyzeLocalReferenceVideo(params: {
+  filePath: string;
+  projectDir?: string;
+  maxFrames?: number;
+}): Promise<{
+  ok: boolean;
+  fingerprint: ReferenceVideoFingerprint;
+  contactSheetDataUrl?: string | null;
+}> {
+  if (isTauri()) {
+    return invoke("analyze_local_reference_video", {
+      filePath: params.filePath,
+      projectDir: params.projectDir ?? null,
+      maxFrames: params.maxFrames ?? null,
+    });
+  }
+  return postJson("/api/reference/analyze-local", params);
+}
+
+export async function listStyleRecipes(): Promise<StyleBlueprint[]> {
+  if (isTauri()) {
+    return invoke<StyleBlueprint[]>("list_style_recipes");
+  }
+  const res = await fetch(apiUrl("/api/reference/recipes"));
+  const data = await readJsonResponse<{ ok?: boolean; recipes?: StyleBlueprint[] }>(res);
+  return Array.isArray(data.recipes) ? data.recipes : [];
+}
+
+export async function saveStyleRecipe(recipe: StyleBlueprint): Promise<StyleBlueprint> {
+  if (isTauri()) {
+    return invoke<StyleBlueprint>("save_style_recipe", { recipe });
+  }
+  const data = await postJson<{ ok?: boolean; recipe?: StyleBlueprint }>(
+    "/api/reference/recipes",
+    { recipe }
+  );
+  return data.recipe ?? recipe;
+}
+
+export async function deleteStyleRecipe(id: string): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("delete_style_recipe", { id });
+  }
+  const data = await postJson<{ ok?: boolean; deleted?: boolean }>(
+    "/api/reference/recipes/delete",
+    { id }
+  );
+  return Boolean(data.deleted);
 }

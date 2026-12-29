@@ -60,6 +60,7 @@ export interface PreviewCanvasHandle {
     targetTimeline: Timeline,
     moments: InspectionMoment[]
   ) => Promise<CapturedStripResult>;
+  captureSingleFrame: (timeSec: number, targetTimeline?: Timeline) => Promise<string | null>;
   capturePosterDataUrl: (targetTimeline?: Timeline) => string | null;
   toggleMute: () => boolean;
   startPlayback: (rate?: number) => void;
@@ -70,6 +71,7 @@ export interface PreviewCanvasHandle {
 export interface PinnedTarget extends SpatialPin {
   id: string;
   index: number;
+  note?: string;
 }
 
 interface PreviewCanvasProps {
@@ -78,6 +80,7 @@ interface PreviewCanvasProps {
   beforeTimeline?: Timeline | null;
   assets: MediaAsset[];
   currentTime: number;
+  selectedOverlayId?: string | null;
   isPlaying: boolean;
   playbackRate?: number;
   onPlaybackRateChange?: (rate: number) => void;
@@ -124,6 +127,21 @@ export function isPipClipTrackLocked(
   const clip = timeline.video_clips.find((c) => c.id === clipId);
   if (!clip) return false;
   return Boolean(timeline.track_states?.[`V${clip.track}`]?.locked);
+}
+
+/**
+ * Returns active overlays visible at `atTime` sorted in canonical Z-order.
+ * When track `FX` is muted, decorative overlays are hidden while `privacy_blur`
+ * overlays stay rendered so redacted content can never leak (matching Rust render.rs).
+ */
+export function selectVisibleOverlaysAt(
+  timeline: Timeline,
+  atTime: number
+): OverlayClip[] {
+  const fxMuted = Boolean(timeline.track_states?.FX?.muted);
+  return findActiveOverlaysAt(timeline, atTime)
+    .filter((o) => !fxMuted || o.kind === "privacy_blur")
+    .sort((a, b) => overlayZRank(a) - overlayZRank(b));
 }
 
 function detectVideoPillarbox(vid: HTMLVideoElement): BakedCropBox | null {
@@ -262,6 +280,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     beforeTimeline,
     assets,
     currentTime,
+    selectedOverlayId = null,
     isPlaying,
     playbackRate = 1,
     onPlaybackRateChange,
@@ -2599,9 +2618,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
     // Render active programmatic animated overlays via shared single-source-of-truth renderer
     if (!captureMode && !pipHitFound) pipHitRef.current = null;
-    const activeOverlays = [...findActiveOverlaysAt(timeline, currentTime)].sort(
-      (a, b) => overlayZRank(a) - overlayZRank(b)
-    );
+    const activeOverlays = selectVisibleOverlaysAt(timeline, currentTime);
     const nextHits: OverlayHitBox[] = [];
     // Build asset image map at most ONCE per frame (only when a custom_canvas overlay is active)
     let sharedAssetImgMap: Map<string, HTMLImageElement> | undefined;
@@ -2643,7 +2660,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (!captureMode && inlineEditOverlayIdRef.current === ov.id) {
         continue;
       }
-      const hit = renderOverlayOnCanvas(ctx, ov, cw, ch, elapsed, currentTime, assetImgMap);
+      const hit = renderOverlayOnCanvas(
+        ctx,
+        ov,
+        cw,
+        ch,
+        elapsed,
+        currentTime,
+        assetImgMap,
+        !captureMode && selectedOverlayId === ov.id ? { selected: true } : undefined
+      );
       if (hit) nextHits.push(hit);
     }
     if (!captureMode) {
@@ -2744,7 +2770,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         ? lastTickTimeRef.current
         : currentTime;
     renderSceneOnCanvas(canvas, timeline, renderAt, false);
-  }, [timeline, beforeTimeline, assets, currentTime, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePipPos, livePipScale]);
+  }, [timeline, beforeTimeline, assets, currentTime, selectedOverlayId, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePipPos, livePipScale]);
 
   // Expose real-pixel composited strip capture for OpenVideo's Closed-Loop VLM Visual Critic!
   useImperativeHandle(
@@ -2984,6 +3010,133 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           contactSheetDataUrl: sheet.toDataURL("image/jpeg", 0.9),
         };
       },
+      captureSingleFrame: async (timeSec, targetTimeline) => {
+        const tl = targetTimeline ?? timeline;
+        if (!tl || !renderSceneRef.current) return null;
+        const dur = Math.max(0, timelineDuration(tl));
+        const clampedT = Number.isFinite(timeSec)
+          ? Math.max(0, Math.min(dur > 0 ? Math.max(0, dur - 0.02) : 0, timeSec))
+          : 0;
+        const { width: capW, height: capH } = computePreviewCanvasSize(tl.width, tl.height);
+        const off = document.createElement("canvas");
+        off.width = capW;
+        off.height = capH;
+
+        const v1Clip = findActiveClipAt(tl, clampedT, 1);
+        const upperClips = findActiveOverlayClipsAt(tl, clampedT);
+        const activeClips = [...(v1Clip ? [v1Clip] : []), ...upperClips];
+        await Promise.all(
+          activeClips.map(async (clip) => {
+            const asset = assetById(assets, clip.asset_id);
+            if (!asset) return;
+            if (asset.kind === "video") {
+              const vSrc = mediaUrl(asset.proxy_path || asset.path);
+              if (!vSrc) return;
+              const vid = getOrCreateVideoEl(vSrc);
+              if (!vid.paused) vid.pause();
+              pendingSeekRef.current.delete(vSrc);
+              if (vid.readyState < 2) {
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    vid.removeEventListener("loadeddata", finish);
+                    vid.removeEventListener("canplay", finish);
+                    vid.removeEventListener("error", finish);
+                    resolve();
+                  };
+                  vid.addEventListener("loadeddata", finish, { once: true });
+                  vid.addEventListener("canplay", finish, { once: true });
+                  vid.addEventListener("error", finish, { once: true });
+                  setTimeout(finish, 1100);
+                });
+              }
+              if (vid.readyState >= 1) {
+                const elapsed = Math.max(0, clampedT - clip.timeline_start);
+                const spd = clip.speed || 1;
+                const rampedOffset = evaluateSpeedRampSourceOffset(
+                  clip.speed_ramp,
+                  elapsed,
+                  spd
+                );
+                const targetT = clip.freeze_frame
+                  ? clip.source_in
+                  : clip.reverse
+                  ? Math.max(0, clip.source_in + (clip.duration - elapsed) * spd)
+                  : clip.source_in + rampedOffset;
+                const clampedVidT =
+                  Number.isFinite(vid.duration) && vid.duration > 0
+                    ? Math.max(0, Math.min(Math.max(0, vid.duration - 0.02), targetT))
+                    : Math.max(0, targetT);
+                if (Math.abs(vid.currentTime - clampedVidT) > 0.06) {
+                  await new Promise<void>((resolve) => {
+                    let done = false;
+                    const finish = () => {
+                      if (done) return;
+                      done = true;
+                      vid.removeEventListener("seeked", finish);
+                      resolve();
+                    };
+                    vid.addEventListener("seeked", finish, { once: true });
+                    try {
+                      vid.currentTime = clampedVidT;
+                    } catch {
+                      finish();
+                    }
+                    setTimeout(finish, 450);
+                  });
+                }
+                if (!vid.seeking && vid.readyState >= 2) {
+                  snapshotVideoToCanvas(lastFrameCacheRef.current, vSrc, vid);
+                }
+              }
+            } else if (asset.kind === "photo") {
+              const pSrc = mediaUrl(asset.proxy_path || asset.thumb_path || asset.path);
+              if (!pSrc) return;
+              let img = imgCacheRef.current.get(pSrc);
+              if (!img) {
+                img = new Image();
+                img.crossOrigin = "anonymous";
+                img.src = pSrc;
+                imgCacheRef.current.set(pSrc, img);
+              }
+              if (!img.complete) {
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    img!.removeEventListener("load", finish);
+                    img!.removeEventListener("error", finish);
+                    resolve();
+                  };
+                  img!.addEventListener("load", finish, { once: true });
+                  img!.addEventListener("error", finish, { once: true });
+                  setTimeout(finish, 900);
+                });
+              }
+            } else if (asset.kind === "scene_3d" && globeRendererRef.current) {
+              await globeRendererRef.current.waitUntilReady();
+            }
+          })
+        );
+
+        renderSceneRef.current(off, tl, clampedT, true);
+        let dataUrl: string | null = null;
+        try {
+          dataUrl = off.toDataURL("image/jpeg", 0.9);
+        } catch {
+          dataUrl = null;
+        }
+        if (canvasRef.current && globeRendererRef.current) {
+          globeRendererRef.current.resize(canvasRef.current.width, canvasRef.current.height);
+          if (timeline) {
+            renderSceneRef.current(canvasRef.current, timeline, currentTime, false);
+          }
+        }
+        return dataUrl;
+      },
       capturePosterDataUrl: (targetTimeline) => {
         const tl = targetTimeline ?? timeline;
         if (!tl) return null;
@@ -3135,7 +3288,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         y: Math.min(0.95, Math.max(0.05, ny)),
         time: currentTime,
       });
-      setPinMode(false);
+      if (!e.shiftKey) {
+        setPinMode(false);
+      }
       return;
     }
     if (onMoveOverlay) {
@@ -3813,7 +3968,8 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           <button
             className={`btn btn-sm transport-pin ${pinMode ? "toolbar-btn-active" : ""}`}
             onClick={() => setPinMode((v) => !v)}
-            title="Click anywhere on the video frame to zoom or direct the agent spatially"
+            title="Click anywhere on the video frame to pin a review note or direct the agent spatially (hold Shift to add multiple)"
+            data-testid="transport-pin-btn"
           >
             <Crosshair size={13} />
             <span className="transport-pin-label">{pinMode ? "Click Frame…" : "Pin Target"}</span>

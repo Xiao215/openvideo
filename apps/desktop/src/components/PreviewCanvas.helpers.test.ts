@@ -6,9 +6,10 @@ import {
   isPipClipTrackLocked,
   resolveAudioElementCrossOrigin,
   selectAudioClipForLane,
+  selectVisibleOverlaysAt,
 } from "./PreviewCanvas";
 import { computeClipEnvelopeGain, computeSpeechDuckFactor } from "./previewAudioMath";
-import { makeAsset, makeTimeline, makeVideoClip } from "../test/fixtures";
+import { makeAsset, makeOverlay, makeTimeline, makeVideoClip } from "../test/fixtures";
 
 function makeAudioClip(id: string, start: number, duration: number, track = 3): AudioClip {
   return {
@@ -288,6 +289,22 @@ describe("PreviewCanvas audio helpers", () => {
         duckMultiplier: 0.26,
       })
     ).toBeCloseTo(0.26, 3);
+  });
+
+  it("keeps privacy_blur overlays visible when FX track is muted while hiding decorative overlays", () => {
+    const titleOv = makeOverlay({ id: "ov_title", kind: "title", timeline_start: 0, duration: 5 });
+    const privOv = makeOverlay({ id: "ov_priv", kind: "privacy_blur", timeline_start: 0, duration: 5 });
+    const unmutedTl = makeTimeline({ overlays: [titleOv, privOv] });
+    const mutedFxTl = makeTimeline({
+      overlays: [titleOv, privOv],
+      track_states: { FX: { muted: true } },
+    });
+
+    expect(selectVisibleOverlaysAt(unmutedTl, 2.0).map((o) => o.id)).toEqual([
+      "ov_title",
+      "ov_priv",
+    ]);
+    expect(selectVisibleOverlaysAt(mutedFxTl, 2.0).map((o) => o.id)).toEqual(["ov_priv"]);
   });
 });
 

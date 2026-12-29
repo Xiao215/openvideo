@@ -16,11 +16,13 @@ import {
   InspectorPanel,
   applyInspectorClipUpdate,
   clampAudioFade,
+  clearPrivacyTrack,
   computeClipTransitionPatch,
   formatAudioTrackLabel,
   parseFiniteNumber,
   resolveClipSpeedSelectState,
   resolveClipTransitionSelectState,
+  upsertPrivacyTrackPoint,
 } from "./InspectorPanel";
 
 function makeClip(overrides: Partial<VideoClip> = {}): VideoClip {
@@ -487,5 +489,90 @@ describe("InspectorPanel clamping, track labeling, lock UI & accessibility", () 
     expect(auHtml).not.toContain("A2 Music");
     expect(auHtml).toContain('max="2.2"');
     expect(auHtml).toMatch(/<label class="inspector-label" for="[^"]+-audio-fade-in">Fade In \(s\)<\/label>/);
+  });
+
+  it("renders dedicated privacy_blur redaction & motion-track controls and manages track keyframes cleanly", () => {
+    const basePriv = makeOverlay({
+      id: "ov-priv-1",
+      kind: "privacy_blur",
+      timeline_start: 2,
+      duration: 5,
+      text: "License Plate",
+      x: 0.35,
+      y: 0.62,
+      box_width: 0.24,
+      box_height: 0.14,
+      privacy_style: "gaussian",
+      blur_strength: 0.75,
+    });
+
+    // Helper: append, sort, update near-duplicate within 0.05s, clamp bounds, and clear
+    const pinned1 = upsertPrivacyTrackPoint(basePriv, 4.5); // local 2.5s
+    expect(pinned1.motion_track).toEqual([
+      { time_sec: 2.5, x: 0.35, y: 0.62, box_width: 0.24, box_height: 0.14 },
+    ]);
+
+    const pinned2 = upsertPrivacyTrackPoint({ ...pinned1, x: 0.2, y: 0.5 }, 1.0); // before start -> clamps to 0
+    expect(pinned2.motion_track?.map((p) => p.time_sec)).toEqual([0, 2.5]);
+
+    const updatedSame = upsertPrivacyTrackPoint({ ...pinned2, x: 0.6, y: 0.7 }, 4.52); // replaces 2.5s
+    expect(updatedSame.motion_track).toHaveLength(2);
+    expect(updatedSame.motion_track?.[1]?.x).toBe(0.6);
+
+    const cleared = clearPrivacyTrack(updatedSame);
+    expect(cleared.motion_track).toBeUndefined();
+
+    // Render static privacy_blur (no Clear Track button yet)
+    const staticHtml = renderToStaticMarkup(
+      createElement(InspectorPanel, {
+        selectedOverlay: basePriv,
+        selectedClip: null,
+        selectedAudio: null,
+        assets: [],
+        currentTime: 3.5,
+        onUpdateOverlay: vi.fn(),
+        onDeleteOverlay: vi.fn(),
+        onUpdateClip: vi.fn(),
+        onDeleteClip: vi.fn(),
+        onUpdateAudio: vi.fn(),
+        onDeleteAudio: vi.fn(),
+        onAskAgent: vi.fn(),
+        onClearSelection: vi.fn(),
+      })
+    );
+    expect(staticHtml).toContain("Privacy Blur");
+    expect(staticHtml).toContain('data-testid="inspector-privacy-section"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-style-pixelate"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-style-gaussian"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-style-solid"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-strength-slider"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-width-slider"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-height-slider"');
+    expect(staticHtml).toContain('data-testid="inspector-privacy-pin-btn"');
+    expect(staticHtml).toContain("Pin Position at Playhead");
+    expect(staticHtml).toContain("Static");
+    expect(staticHtml).not.toContain('data-testid="inspector-privacy-clear-track-btn"');
+
+    // Render tracked privacy_blur (shows keyframe count & Clear Track button)
+    const trackedHtml = renderToStaticMarkup(
+      createElement(InspectorPanel, {
+        selectedOverlay: updatedSame,
+        selectedClip: null,
+        selectedAudio: null,
+        assets: [],
+        currentTime: 4.5,
+        onUpdateOverlay: vi.fn(),
+        onDeleteOverlay: vi.fn(),
+        onUpdateClip: vi.fn(),
+        onDeleteClip: vi.fn(),
+        onUpdateAudio: vi.fn(),
+        onDeleteAudio: vi.fn(),
+        onAskAgent: vi.fn(),
+        onClearSelection: vi.fn(),
+      })
+    );
+    expect(trackedHtml).toContain("2 keyframes");
+    expect(trackedHtml).toContain('data-testid="inspector-privacy-clear-track-btn"');
+    expect(trackedHtml).toContain("Clear Track");
   });
 });

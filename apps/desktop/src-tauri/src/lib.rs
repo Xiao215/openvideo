@@ -151,6 +151,14 @@ struct ReferenceVideoAnalysis {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalReferenceAnalysisResponse {
+    ok: bool,
+    fingerprint: video_core::reference::ReferenceVideoFingerprint,
+    contact_sheet_data_url: Option<String>,
+}
+
 /// Ensure GUI-launched desktop apps on macOS/Linux can locate Homebrew and user CLI tools
 /// such as `ffmpeg`, `ffprobe`, and `yt-dlp`.
 fn ensure_tool_path() {
@@ -4386,6 +4394,446 @@ async fn analyze_reference_video(url: String) -> ReferenceVideoAnalysis {
         })
 }
 
+const MAX_REF_CONTACT_SHEET_BYTES: u64 = 8 * 1024 * 1024;
+const ALLOWED_REF_VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi"];
+static REF_BLUEPRINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_valid_style_recipe_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let upper = id.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn style_recipes_dirs() -> Result<(PathBuf, PathBuf), String> {
+    let home = resolve_home_dir().ok_or_else(|| "Home directory unavailable".to_string())?;
+    let openvideo_dir = PathBuf::from(home).join(".openvideo");
+    let recipes_dir = openvideo_dir.join("style_recipes");
+    Ok((openvideo_dir, recipes_dir))
+}
+
+fn format_iso8601_utc_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+fn parse_iso8601_to_epoch_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19
+        || !b[..19].is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's algorithm inverse)
+    let yr = y - if m <= 2 { 1 } else { 0 };
+    let era = if yr >= 0 { yr } else { yr - 399 } / 400;
+    let yoe = (yr - era * 400) as u64;
+    let mp = (m + if m > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    let mut ms: i64 = 0;
+    if b.len() > 19 && b[19] == b'.' {
+        let frac: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+        if !frac.is_empty() {
+            let mut padded = frac;
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            ms = padded.parse().unwrap_or(0);
+        }
+    }
+    Some(secs * 1000 + ms)
+}
+
+fn recipe_created_at_sort_key(val: &serde_json::Value) -> (i64, String) {
+    match val.get("created_at") {
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                (i, i.to_string())
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                (f.round() as i64, format!("{f}"))
+            } else {
+                (0, String::new())
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Some(ms) = parse_iso8601_to_epoch_ms(trimmed) {
+                (ms, trimmed.to_string())
+            } else if let Ok(num) = trimmed.parse::<i64>() {
+                (num, trimmed.to_string())
+            } else {
+                (0, trimmed.to_string())
+            }
+        }
+        _ => (0, String::new()),
+    }
+}
+
+fn analyze_local_reference_video_blocking(
+    file_path: String,
+    project_dir: Option<String>,
+    max_frames: Option<usize>,
+) -> Result<LocalReferenceAnalysisResponse, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing filePath".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("Forbidden reference file path".to_string());
+    }
+    let expanded = expand_home_path(trimmed);
+    if is_blocked_sensitive_path(Path::new(trimmed)) || is_blocked_sensitive_path(&expanded) {
+        return Err("Forbidden reference file path".to_string());
+    }
+    let resolved = resolve_real_path_safe(&expanded);
+    if is_blocked_sensitive_path(&resolved) {
+        return Err("Forbidden reference file path".to_string());
+    }
+    let meta = fs::metadata(&resolved)
+        .map_err(|_| format!("Reference video file not found: {}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Reference path is not a regular file: {}",
+            resolved.display()
+        ));
+    }
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_REF_VIDEO_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Unsupported reference video extension '.{ext}'. Supported formats: .mp4, .mov, .mkv, .webm, .m4v, .avi"
+        ));
+    }
+
+    let clamped_frames = max_frames.unwrap_or(12).clamp(3, 12);
+    let mut sheet_dir = std::env::temp_dir();
+    let mut is_temp_sheet = true;
+    if let Some(raw_pdir) = project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(valid_pdir) = validate_safe_project_dir(raw_pdir, true) {
+            let cache_dir = valid_pdir.join("cache");
+            if !is_symlink_path(&cache_dir) && fs::create_dir_all(&cache_dir).is_ok() {
+                let cache_ok = fs::symlink_metadata(&cache_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false);
+                if cache_ok {
+                    sheet_dir = cache_dir;
+                    is_temp_sheet = false;
+                }
+            }
+        }
+    }
+
+    let seq = REF_BLUEPRINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sheet_path = sheet_dir.join(format!(
+        "ref_sheet_{}_{}_{}.jpg",
+        std::process::id(),
+        seq,
+        now_millis()
+    ));
+
+    let analysis_res = video_core::reference::analyze_reference_video(
+        &resolved,
+        Some(&sheet_path),
+        clamped_frames,
+    );
+
+    let mut contact_sheet_data_url: Option<String> = None;
+    let mut fingerprint = match analysis_res {
+        Ok(fp) => fp,
+        Err(err) => {
+            if is_temp_sheet {
+                let _ = fs::remove_file(&sheet_path);
+            }
+            return Err(format!("Failed to analyze reference video: {err}"));
+        }
+    };
+
+    if let Ok(sheet_meta) = fs::symlink_metadata(&sheet_path) {
+        if sheet_meta.is_file()
+            && !sheet_meta.file_type().is_symlink()
+            && sheet_meta.len() > 0
+            && sheet_meta.len() <= MAX_REF_CONTACT_SHEET_BYTES
+        {
+            if let Ok(bytes) = fs::read(&sheet_path) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                contact_sheet_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
+            }
+        }
+    }
+
+    if is_temp_sheet {
+        let _ = fs::remove_file(&sheet_path);
+        fingerprint.contact_sheet_path = None;
+    }
+
+    Ok(LocalReferenceAnalysisResponse {
+        ok: true,
+        fingerprint,
+        contact_sheet_data_url,
+    })
+}
+
+#[tauri::command]
+async fn analyze_local_reference_video(
+    file_path: String,
+    project_dir: Option<String>,
+    max_frames: Option<usize>,
+) -> Result<LocalReferenceAnalysisResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_local_reference_video_blocking(file_path, project_dir, max_frames)
+    })
+    .await
+    .map_err(|e| format!("Local reference analysis task failed: {e}"))?
+}
+
+fn list_style_recipes_in(openvideo_dir: &Path, recipes_dir: &Path) -> Vec<serde_json::Value> {
+    if is_symlink_path(openvideo_dir) || is_symlink_path(recipes_dir) {
+        return Vec::new();
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(recipes_dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(recipes_dir) else {
+        return Vec::new();
+    };
+    let mut recipes: Vec<serde_json::Value> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_json = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".json"))
+            .unwrap_or(false);
+        if !is_json {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if parsed.is_object() {
+                recipes.push(parsed);
+            }
+        }
+    }
+    recipes.sort_by_key(|r| std::cmp::Reverse(recipe_created_at_sort_key(r)));
+    recipes
+}
+
+#[tauri::command]
+async fn list_style_recipes() -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (openvideo_dir, recipes_dir) = style_recipes_dirs()?;
+        Ok(list_style_recipes_in(&openvideo_dir, &recipes_dir))
+    })
+    .await
+    .map_err(|e| format!("List style recipes task failed: {e}"))?
+}
+
+fn save_style_recipe_in(
+    openvideo_dir: &Path,
+    recipes_dir: &Path,
+    recipe: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut obj = match recipe {
+        serde_json::Value::Object(map) => map,
+        _ => return Err("Missing or invalid recipe object".to_string()),
+    };
+    let trimmed_name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Recipe name is required".to_string())?
+        .to_string();
+
+    let raw_id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let id = if is_valid_style_recipe_id(raw_id) {
+        raw_id.to_string()
+    } else {
+        let seq = REF_BLUEPRINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("bp_{}_{:08x}", now_millis(), (seq & 0xffff_ffff) as u32)
+    };
+
+    let now_iso = format_iso8601_utc_now();
+    let created_at = match obj.get("created_at") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+            serde_json::Value::String(s.trim().to_string())
+        }
+        Some(serde_json::Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => {
+            serde_json::Value::Number(n.clone())
+        }
+        _ => serde_json::Value::String(now_iso.clone()),
+    };
+
+    obj.insert("id".to_string(), serde_json::Value::String(id.clone()));
+    obj.insert("name".to_string(), serde_json::Value::String(trimmed_name));
+    obj.insert("created_at".to_string(), created_at);
+    obj.insert("updated_at".to_string(), serde_json::Value::String(now_iso));
+    let saved = serde_json::Value::Object(obj);
+
+    if is_symlink_path(openvideo_dir) || is_symlink_path(recipes_dir) {
+        return Err("Refusing to write to symlinked recipes directory".to_string());
+    }
+    fs::create_dir_all(recipes_dir)
+        .map_err(|e| format!("Failed creating recipes directory: {e}"))?;
+    if is_symlink_path(recipes_dir) {
+        return Err("Refusing to write to symlinked recipes directory".to_string());
+    }
+
+    let target_path = recipes_dir.join(format!("{id}.json"));
+    if let Ok(meta) = fs::symlink_metadata(&target_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing to overwrite symlinked or non-regular recipe file".to_string());
+        }
+    }
+
+    write_json_atomic(&target_path, &saved, Some(0o600), Some(0o700))?;
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn save_style_recipe(recipe: serde_json::Value) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (openvideo_dir, recipes_dir) = style_recipes_dirs()?;
+        save_style_recipe_in(&openvideo_dir, &recipes_dir, recipe)
+    })
+    .await
+    .map_err(|e| format!("Save style recipe task failed: {e}"))?
+}
+
+fn delete_style_recipe_in(
+    openvideo_dir: &Path,
+    recipes_dir: &Path,
+    id: String,
+) -> Result<bool, String> {
+    let trimmed = id.trim();
+    if !is_valid_style_recipe_id(trimmed) {
+        return Err("Invalid recipe id".to_string());
+    }
+    if is_symlink_path(openvideo_dir) || is_symlink_path(recipes_dir) {
+        return Err("Refusing to delete from symlinked recipes directory".to_string());
+    }
+    let target_path = recipes_dir.join(format!("{trimmed}.json"));
+    match fs::symlink_metadata(&target_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("Failed inspecting recipe file: {err}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing to delete symlinked or non-regular recipe file".to_string());
+            }
+            fs::remove_file(&target_path)
+                .map_err(|e| format!("Failed deleting recipe file: {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
+#[tauri::command]
+async fn delete_style_recipe(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (openvideo_dir, recipes_dir) = style_recipes_dirs()?;
+        delete_style_recipe_in(&openvideo_dir, &recipes_dir, id)
+    })
+    .await
+    .map_err(|e| format!("Delete style recipe task failed: {e}"))?
+}
+
 fn lint_and_fix_blocking(project_dir: String, autofix: bool) -> Result<(Project, LintReport), String> {
     let pdir = validate_safe_project_dir(&project_dir, true)?;
     let mut proj = load_project(&pdir).map_err(|e| e.to_string())?;
@@ -5241,6 +5689,10 @@ pub fn run() {
             import_project_paths,
             remove_project_asset,
             analyze_reference_video,
+            analyze_local_reference_video,
+            list_style_recipes,
+            save_style_recipe,
+            delete_style_recipe,
             lint_and_fix,
             render_mp4,
             export_xml,
@@ -6774,6 +7226,181 @@ mod tests {
                 item.name
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn style_recipe_id_validation_rejects_traversal_and_windows_reserved_names() {
+        assert!(is_valid_style_recipe_id("bp_12345_abcd"));
+        assert!(is_valid_style_recipe_id("editorial-dark-01"));
+        assert!(is_valid_style_recipe_id("A"));
+        assert!(!is_valid_style_recipe_id(""));
+        assert!(!is_valid_style_recipe_id("-leading-dash"));
+        assert!(!is_valid_style_recipe_id("_leading_underscore"));
+        assert!(!is_valid_style_recipe_id("../escape"));
+        assert!(!is_valid_style_recipe_id("foo/bar"));
+        assert!(!is_valid_style_recipe_id("has space"));
+        assert!(!is_valid_style_recipe_id("a".repeat(65).as_str()));
+        for reserved in ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9"] {
+            assert!(
+                !is_valid_style_recipe_id(reserved),
+                "Windows reserved name {reserved} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn style_recipes_crud_sorting_corrupt_skip_and_symlink_guards() {
+        let base = std::env::temp_dir().join(format!("ov_style_recipes_test_{}", now_millis()));
+        let ov_dir = base.join(".openvideo");
+        let recipes_dir = ov_dir.join("style_recipes");
+
+        // Reject invalid payloads
+        assert!(save_style_recipe_in(&ov_dir, &recipes_dir, serde_json::json!("bad")).is_err());
+        assert!(
+            save_style_recipe_in(&ov_dir, &recipes_dir, serde_json::json!({"name": "   "}))
+                .is_err()
+        );
+
+        // Save two recipes (one with invalid id -> sanitized auto-id, one with valid id)
+        let r1 = save_style_recipe_in(
+            &ov_dir,
+            &recipes_dir,
+            serde_json::json!({
+                "id": "CON",
+                "name": "  Older Recipe  ",
+                "created_at": "2025-01-01T00:00:00.000Z",
+                "pacing": "calm"
+            }),
+        )
+        .expect("save r1");
+        let r1_id = r1["id"].as_str().unwrap().to_string();
+        assert_ne!(r1_id.to_ascii_uppercase(), "CON");
+        assert!(is_valid_style_recipe_id(&r1_id));
+        assert_eq!(r1["name"], "Older Recipe");
+
+        let r2 = save_style_recipe_in(
+            &ov_dir,
+            &recipes_dir,
+            serde_json::json!({
+                "id": "recipe_newer",
+                "name": "Newer Recipe",
+                "created_at": "2026-06-15T12:00:00.000Z"
+            }),
+        )
+        .expect("save r2");
+        assert_eq!(r2["id"], "recipe_newer");
+
+        // Drop a corrupt JSON file and a non-object JSON file -> must be skipped
+        fs::write(recipes_dir.join("corrupt.json"), "{ not valid").unwrap();
+        fs::write(recipes_dir.join("array.json"), "[1,2,3]").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = base.join("outside.json");
+            fs::write(&outside, r#"{"id":"outside","name":"Outside"}"#).unwrap();
+            symlink(&outside, recipes_dir.join("sym_recipe.json")).unwrap();
+            assert!(save_style_recipe_in(
+                &ov_dir,
+                &recipes_dir,
+                serde_json::json!({"id": "sym_recipe", "name": "Overwrite Attempt"})
+            )
+            .is_err());
+            assert!(delete_style_recipe_in(&ov_dir, &recipes_dir, "sym_recipe".into()).is_err());
+        }
+
+        let listed = list_style_recipes_in(&ov_dir, &recipes_dir);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["id"], "recipe_newer");
+        assert_eq!(listed[1]["id"], r1_id);
+
+        // Delete existing returns true, missing returns false, invalid ID returns Err
+        assert!(delete_style_recipe_in(&ov_dir, &recipes_dir, "recipe_newer".into()).unwrap());
+        assert!(!delete_style_recipe_in(&ov_dir, &recipes_dir, "recipe_newer".into()).unwrap());
+        assert!(delete_style_recipe_in(&ov_dir, &recipes_dir, "../bad".into()).is_err());
+        assert!(delete_style_recipe_in(&ov_dir, &recipes_dir, "NUL".into()).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn analyze_local_reference_video_blocking_validates_paths_and_cleans_temp_sheet() {
+        let base = std::env::temp_dir().join(format!("ov_local_ref_test_{}", now_millis()));
+        fs::create_dir_all(&base).unwrap();
+
+        // Reject sensitive paths and unsupported extensions
+        assert!(analyze_local_reference_video_blocking("/etc/passwd".into(), None, None).is_err());
+        let txt = base.join("notes.txt");
+        fs::write(&txt, "hello").unwrap();
+        assert!(
+            analyze_local_reference_video_blocking(txt.to_string_lossy().into(), None, None)
+                .is_err()
+        );
+
+        // Generate a real 2s MP4 and analyze using a temp contact sheet (project_dir = None)
+        let mp4 = base.join("ref_clip.mp4");
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x2288dd:s=320x180:r=24:d=2.0",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mp4)
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(st.success());
+
+        let before_sheets = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("ref_sheet_{}_", std::process::id()))
+            })
+            .count();
+
+        let resp = analyze_local_reference_video_blocking(
+            mp4.to_string_lossy().into(),
+            None,
+            Some(4),
+        )
+        .expect("local reference analysis must succeed");
+
+        let after_sheets = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("ref_sheet_{}_", std::process::id()))
+            })
+            .count();
+
+        assert!(resp.ok);
+        assert_eq!(resp.fingerprint.filename, "ref_clip.mp4");
+        assert_eq!(resp.fingerprint.contact_sheet_path, None);
+        assert!(resp
+            .contact_sheet_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+        assert_eq!(
+            after_sheets, before_sheets,
+            "temporary contact sheet JPEG must be removed"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

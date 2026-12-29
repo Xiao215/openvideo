@@ -137,6 +137,34 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     argHint: "[kodak | fuji | teal | bw]",
   },
   {
+    command: "/localize",
+    label: "Localize & Dub",
+    description: "Fork a localized branch with translated titles, voiceover & captions",
+    category: "video",
+    argHint: "[lang, e.g. en / ja / es]",
+  },
+  {
+    command: "/besttakes",
+    label: "Best-Take Cut",
+    description: "Cluster repeated takes by transcript and assemble the strongest takes",
+    category: "video",
+    instant: true,
+  },
+  {
+    command: "/blueprint",
+    label: "Style Blueprint",
+    description: "Extract pacing, palette & rhythm DNA from a reference video",
+    category: "video",
+    argHint: "[local video path or 'list']",
+  },
+  {
+    command: "/redact",
+    label: "Privacy Blur",
+    description: "Detect and apply editable, trackable privacy blur regions",
+    category: "video",
+    argHint: "[faces / plates / api keys]",
+  },
+  {
     command: "/branch",
     label: "New Branch",
     description: "Fork a new timeline version (e.g. vertical 9:16)",
@@ -402,6 +430,25 @@ export function expandPromptSlashCommand(command: string, args: string): string 
       return rest
         ? `Apply a cinematic Film LUT or Adjustment Layer color grade: ${rest}`
         : "Apply a cohesive Film LUT (such as Kodak 2383 or Fuji Eternal) that elevates the mood of this footage.";
+    case "/localize":
+      return rest
+        ? `Use localize_timeline (mode="extract" first, then mode="apply") to fork a localized timeline branch for target language "${rest}", translating on-screen titles, lower thirds, and captions, and synthesize matching localized voiceover on track A1 VO if narration is present.`
+        : `Use localize_timeline (mode="extract" first, then mode="apply") to inspect translatable overlays and dialogue and fork a localized timeline branch with translated titles, captions, and optional dubbed voiceover.`;
+    case "/besttakes":
+      return rest
+        ? `Transcribe any untranscribed speech clips if needed, cluster repeated takes by transcript, and assemble the cleanest strongest takes using assemble_best_takes: ${rest}`
+        : "Transcribe any untranscribed speech clips if needed, cluster repeated takes by transcript, and assemble the cleanest strongest takes on the timeline using assemble_best_takes.";
+    case "/blueprint":
+      if (rest && /^list$/i.test(rest)) {
+        return `List all saved reusable Style Blueprints using analyze_reference_video (action="list_recipes") and summarize their pacing, luminance, and audio cadence.`;
+      }
+      return rest
+        ? `Analyze the local reference video "${rest}" using analyze_reference_video (action="analyze") to extract its objective pacing, palette, and audio rhythm DNA, then summarize the reusable style blueprint without copying any reference subject matter or text.`
+        : `List saved Style Blueprints using analyze_reference_video (action="list_recipes") or extract pacing, palette, and rhythm DNA from a user-provided local reference video path.`;
+    case "/redact":
+      return rest
+        ? `Use detect_and_redact_privacy (mode="sample" first to inspect frames, then mode="apply") to detect and blur sensitive regions (${rest}) with editable, trackable privacy_blur overlays.`
+        : `Use detect_and_redact_privacy (mode="sample" first to inspect frames, then mode="apply") to detect sensitive regions (faces, license plates, emails, personal screens, or API keys) and apply editable, trackable privacy_blur overlays.`;
     default:
       return null;
   }

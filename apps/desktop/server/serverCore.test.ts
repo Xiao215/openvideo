@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,11 @@ import {
   tryAcquireRenderLock,
   withProjectLock,
 } from "./projectLock.mjs";
+import {
+  buildPrivacyBlurFfmpegFilter,
+  filterCanvasCompositedOverlays,
+  renderCustomCanvasBatchMovs,
+} from "./render3dScene.mjs";
 import { classifyIpAddress, parseSafeBaseUrl } from "./safeFetch.mjs";
 import { clearRenderCache, expandHomePath, getRenderCacheStats } from "./settingsStore.mjs";
 import { synthesizeSfxTrack } from "./sfxSynth.mjs";
@@ -193,5 +199,203 @@ describe("Desktop server pure unit tests (fast, zero subprocesses)", () => {
     const s2 = fs.readFileSync(scorePath2);
     expect(s1.byteLength).toBeGreaterThan(44);
     expect(s1.equals(s2)).toBe(true);
+  });
+
+  it("filterCanvasCompositedOverlays excludes privacy_blur and renderCustomCanvasBatchMovs skips Chrome when only privacy_blur is present", async () => {
+    const privacyBlur = {
+      id: "pb1",
+      kind: "privacy_blur",
+      timeline_start: 1.0,
+      duration: 3.0,
+      x: 0.4,
+      y: 0.3,
+      box_width: 0.2,
+      box_height: 0.15,
+    };
+    const titleOv = {
+      id: "t1",
+      kind: "title",
+      text: "Chapter One",
+      timeline_start: 0,
+      duration: 2.5,
+    };
+    const emptyCanvas = {
+      id: "cc_empty",
+      kind: "custom_canvas",
+      render_code: "   ",
+      timeline_start: 0,
+      duration: 2.0,
+    };
+    const validCanvas = {
+      id: "cc_ok",
+      kind: "custom_canvas",
+      render_code: "ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);",
+      timeline_start: 2.0,
+      duration: 2.0,
+    };
+
+    // Mixed list keeps only Canvas2D-composited graphics and strips privacy_blur / empty custom_canvas
+    const filtered = filterCanvasCompositedOverlays([
+      null,
+      privacyBlur,
+      titleOv,
+      emptyCanvas,
+      validCanvas,
+    ]);
+    expect(filtered.map((o: any) => o.id)).toEqual(["t1", "cc_ok"]);
+
+    // Timeline with ONLY privacy_blur overlays yields empty batch and never launches Chrome or creates tmpDir
+    expect(filterCanvasCompositedOverlays([privacyBlur])).toEqual([]);
+    const neverCreatedTmpDir = path.join(tmpRoot, "should-not-exist-chrome-batch");
+    const movs = await renderCustomCanvasBatchMovs({
+      overlays: [privacyBlur],
+      tmpDir: neverCreatedTmpDir,
+    });
+    expect(movs).toEqual([]);
+    expect(fs.existsSync(neverCreatedTmpDir)).toBe(false);
+  });
+
+  it("buildPrivacyBlurFfmpegFilter generates valid FFmpeg filter graphs and irreversibly redacts pixelate, gaussian, solid, and tracked regions", () => {
+    const w = 160;
+    const h = 120;
+    // Build a 40-point track to also verify the 32-keyframe cap stays valid and preserves endpoints
+    const denseTrack = Array.from({ length: 40 }, (_, i) => {
+      const frac = i / 39;
+      return {
+        time_sec: frac * 2.0,
+        x: 0.55 + frac * 0.25, // moves from x=0.55 at t=0 to x=0.80 at t=2.0
+        y: 0.75,
+      };
+    });
+
+    const overlays = [
+      {
+        id: "pb_pix",
+        kind: "privacy_blur",
+        privacy_style: "pixelate",
+        blur_strength: 0.85,
+        timeline_start: 0,
+        duration: 2.0,
+        x: 0.25,
+        y: 0.25,
+        box_width: 0.24,
+        box_height: 0.24,
+      },
+      {
+        id: "pb_gauss",
+        kind: "privacy_blur",
+        privacy_style: "gaussian",
+        blur_strength: 0.85,
+        timeline_start: 0,
+        duration: 2.0,
+        x: 0.75,
+        y: 0.25,
+        box_width: 0.24,
+        box_height: 0.24,
+      },
+      {
+        id: "pb_solid",
+        kind: "privacy_blur",
+        privacy_style: "solid",
+        timeline_start: 0,
+        duration: 2.0,
+        x: 0.25,
+        y: 0.75,
+        box_width: 0.24,
+        box_height: 0.24,
+      },
+      {
+        id: "pb_track",
+        kind: "privacy_blur",
+        privacy_style: "gaussian",
+        blur_strength: 0.85,
+        timeline_start: 0,
+        duration: 2.0,
+        x: 0.55,
+        y: 0.75,
+        box_width: 0.22,
+        box_height: 0.22,
+        motion_track: denseTrack,
+      },
+    ];
+
+    const { filterParts, outputLabel } = buildPrivacyBlurFfmpegFilter(overlays, w, h, "[src]");
+    expect(filterParts).toHaveLength(4);
+    expect(outputLabel).toBe("[pbo_3]");
+
+    // Verify 32-keyframe cap on the tracked expression (at most 32 `if(lte(` clauses per axis)
+    const trackExprIfCount = (filterParts[3].match(/if\(lte\(/g) || []).length;
+    // 2 axes (x, y) * 2 (crop + overlay) * <= 32 clauses each
+    expect(trackExprIfCount).toBeLessThanOrEqual(4 * 32);
+
+    // Execute live FFmpeg against a high-contrast 2x2 checkerboard frame and inspect frame at t=1.6s
+    const filterComplex = [
+      `[0:v]geq=lum='if(mod(floor(X/2)+floor(Y/2),2),235,16)':cb=128:cr=128,format=yuv420p[src]`,
+      ...filterParts,
+    ].join(";");
+
+    const rawGray = execFileSync(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=c=black:s=${w}x${h}:r=10:d=2`,
+        "-filter_complex",
+        filterComplex,
+        "-map",
+        outputLabel,
+        "-ss",
+        "1.6",
+        "-vframes",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "pipe:1",
+      ],
+      { maxBuffer: 2 * 1024 * 1024 }
+    );
+    expect(rawGray.byteLength).toBe(w * h);
+
+    // Measure mean luma and local pixel-to-pixel contrast inside a 16x16 patch centered at (nx, ny)
+    const measurePatch = (nx: number, ny: number) => {
+      const cx = Math.round(nx * w);
+      const cy = Math.round(ny * h);
+      let sum = 0;
+      let diffSum = 0;
+      let count = 0;
+      for (let y = cy - 8; y < cy + 8; y++) {
+        for (let x = cx - 8; x < cx + 8; x++) {
+          const val = rawGray[y * w + x];
+          const right = rawGray[y * w + (x + 1)];
+          const down = rawGray[(y + 1) * w + x];
+          sum += val;
+          diffSum += Math.abs(val - right) + Math.abs(val - down);
+          count++;
+        }
+      }
+      return { mean: sum / count, contrast: diffSum / (count * 2) };
+    };
+
+    const untouched = measurePatch(0.5, 0.5);
+    const pixelated = measurePatch(0.25, 0.25);
+    const gaussian = measurePatch(0.75, 0.25);
+    const solid = measurePatch(0.25, 0.75);
+    // At t=1.6s, denseTrack is at x = 0.55 + (1.6/2.0)*0.25 = 0.75, y = 0.75
+    const tracked = measurePatch(0.75, 0.75);
+
+    // Untouched checkerboard retains sharp pixel-to-pixel contrast
+    expect(untouched.contrast).toBeGreaterThan(80);
+    // Pixelated, gaussian, and tracked regions collapse high-frequency checkerboard contrast
+    expect(pixelated.contrast).toBeLessThan(20);
+    expect(gaussian.contrast).toBeLessThan(20);
+    expect(tracked.contrast).toBeLessThan(20);
+    // Solid redaction fills box with pure black
+    expect(solid.mean).toBeLessThan(25);
+    expect(solid.contrast).toBeLessThan(5);
   });
 });

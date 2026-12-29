@@ -714,6 +714,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         base.audio_clips.push(AudioClip {
             id: "au1".into(),
@@ -754,6 +755,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..OverlayClip::default()
         });
         proposed.audio_clips.clear();
         proposed.audio_clips.push(AudioClip {

@@ -24,6 +24,8 @@ import type {
   MotionSpec,
   OverlayAnimation,
   OverlayKind,
+  PrivacyBlurStyle,
+  PrivacyTrackPoint,
   Timeline,
   TransitionKind,
   VideoClip,
@@ -105,12 +107,64 @@ export function sanitizeOverlayKind(k: unknown): OverlayKind {
     k === "chapter_bumper" ||
     k === "route_progress" ||
     k === "viewfinder" ||
-    k === "custom_canvas"
+    k === "custom_canvas" ||
+    k === "privacy_blur"
   ) {
     return k;
   }
   if (k === "custom" || k === "canvas") return "custom_canvas";
+  if (k === "privacy" || k === "redact" || k === "blur_box") return "privacy_blur";
   return "title";
+}
+
+export function sanitizePrivacyStyle(raw: unknown): PrivacyBlurStyle {
+  if (raw === "gaussian" || raw === "solid" || raw === "pixelate") return raw;
+  if (raw === "blur") return "gaussian";
+  if (raw === "mosaic" || raw === "pixel") return "pixelate";
+  if (raw === "black" || raw === "box" || raw === "mask") return "solid";
+  return "pixelate";
+}
+
+export function sanitizeBlurStrength(raw: unknown, fallback = 0.65): number {
+  const n = coerceFiniteNum(raw);
+  if (n === undefined) return fallback;
+  const normalized = n > 1 && n <= 100 ? n / 100 : n;
+  return round2(clamp(normalized, 0.1, 1.0));
+}
+
+export function sanitizePrivacyTrackList(
+  raw: unknown,
+  maxDurationSec?: number
+): PrivacyTrackPoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const pts: PrivacyTrackPoint[] = [];
+  for (const item of raw.slice(0, 64)) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const t = coerceFiniteNum(o.time_sec ?? o.t);
+    const x = coerceFiniteNum(o.x);
+    const y = coerceFiniteNum(o.y);
+    if (t === undefined || x === undefined || y === undefined) continue;
+    const bw = coerceFiniteNum(o.box_width ?? o.w);
+    const bh = coerceFiniteNum(o.box_height ?? o.h);
+    const clampedT =
+      maxDurationSec !== undefined && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+        ? clamp(t, 0, maxDurationSec)
+        : Math.max(0, t);
+    pts.push({
+      time_sec: Math.round(clampedT * 1000) / 1000,
+      x: Math.round(clamp(x, 0, 1) * 10000) / 10000,
+      y: Math.round(clamp(y, 0, 1) * 10000) / 10000,
+      ...(bw !== undefined && bw > 0
+        ? { box_width: Math.round(clamp(bw, 0.02, 1) * 10000) / 10000 }
+        : {}),
+      ...(bh !== undefined && bh > 0
+        ? { box_height: Math.round(clamp(bh, 0.02, 1) * 10000) / 10000 }
+        : {}),
+    });
+  }
+  pts.sort((a, b) => a.time_sec - b.time_sec);
+  return pts;
 }
 
 export function sanitizeOverlayAnimation(a: unknown): OverlayAnimation {

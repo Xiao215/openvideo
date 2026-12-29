@@ -3,6 +3,7 @@ import type { OverlayClip, OverlayKind } from "@video-editor/shared";
 import { renderOverlayOnCanvas } from "./renderOverlayOnCanvas";
 import { createMotionEffectsPrimitives } from "./motionEffectsToolkit";
 import { createNarrativePrimitives } from "./narrativeToolkit";
+import { classifyFxOverlay } from "../components/fxOverlayMeta";
 import { makeOverlay } from "../test/fixtures";
 
 interface RecordedCanvas {
@@ -96,6 +97,14 @@ describe("renderOverlayOnCanvas full overlay coverage, canvas state balance, and
   it("renders every built-in overlay kind with balanced ctx.save/restore, bounded hitBox, and zero NaN/undefined text", () => {
     const cases: Array<Partial<OverlayClip> & { kind: OverlayKind }> = [
       { kind: "spotlight", text: "Focus Region", box_width: 0.3, box_height: 0.25 },
+      {
+        kind: "privacy_blur",
+        text: "License Plate",
+        box_width: 0.22,
+        box_height: 0.14,
+        privacy_style: "pixelate",
+        blur_strength: 0.7,
+      },
       { kind: "kinetic_intro", text: "OPENVIDEO", subtext: "STUDIO CUT" },
       { kind: "stinger_wipe", text: "ACT II" },
       { kind: "chapter_bumper", text: "CHAPTER 02", subtext: "THE JOURNEY" },
@@ -276,5 +285,103 @@ describe("renderOverlayOnCanvas full overlay coverage, canvas state balance, and
       // Check no unpaired high/low surrogate exists in any rendered text
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(drawn)).toBe(false);
     }
+  });
+
+  it("renders privacy_blur across pixelate, gaussian, solid styles with motion_track interpolation and selection-only chrome", () => {
+    const styles = ["pixelate", "gaussian", "solid"] as const;
+    for (const style of styles) {
+      const rec = createRecordingCanvas(1280, 720);
+      const ov = makeOverlay({
+        id: `priv_${style}`,
+        kind: "privacy_blur",
+        text: "API Key",
+        x: 0.4,
+        y: 0.5,
+        box_width: 0.24,
+        box_height: 0.16,
+        privacy_style: style,
+        blur_strength: 0.8,
+        bg_color: style === "solid" ? "#10141c" : "transparent",
+      });
+      const hitBox = renderOverlayOnCanvas(rec.ctx, ov, 1280, 720, 0.5, 2.5);
+      expect(rec.saveCount, `${style} save/restore mismatch`).toBe(rec.restoreCount);
+      expect(rec.saveCount).toBeGreaterThanOrEqual(2);
+      expect(hitBox).not.toBeNull();
+      expect(hitBox!.x0).toBeGreaterThanOrEqual(0);
+      expect(hitBox!.y0).toBeGreaterThanOrEqual(0);
+      expect(hitBox!.x1).toBeLessThanOrEqual(1);
+      expect(hitBox!.y1).toBeLessThanOrEqual(1);
+      expect(hitBox!.x1).toBeGreaterThan(hitBox!.x0);
+      expect(hitBox!.y1).toBeGreaterThan(hitBox!.y0);
+      // Normal playback/export MUST NOT render selection badge text
+      expect(rec.texts).toEqual([]);
+      if (style === "pixelate" || style === "gaussian") {
+        expect(rec.fillRects.length).toBeGreaterThan(0);
+      }
+    }
+
+    // Selected state renders corner label pill cleanly without NaN/undefined
+    const selRec = createRecordingCanvas(1280, 720);
+    const tracked = makeOverlay({
+      id: "priv_tracked",
+      kind: "privacy_blur",
+      text: "Driver Face",
+      x: 0.2,
+      y: 0.3,
+      box_width: 0.2,
+      box_height: 0.2,
+      privacy_style: "pixelate",
+      blur_strength: 0.65,
+      motion_track: [
+        { time_sec: 0, x: 0.2, y: 0.3, box_width: 0.18, box_height: 0.18 },
+        { time_sec: 2, x: 0.8, y: 0.7, box_width: 0.26, box_height: 0.22 },
+      ],
+    });
+    const hbStart = renderOverlayOnCanvas(selRec.ctx, tracked, 1280, 720, 0, 1.0, undefined, {
+      selected: true,
+    });
+    expect(selRec.saveCount).toBe(selRec.restoreCount);
+    expect(selRec.texts).toContain("Driver Face");
+    for (const drawn of selRec.texts) {
+      expect(drawn).not.toContain("NaN");
+      expect(drawn).not.toContain("undefined");
+    }
+
+    const midRec = createRecordingCanvas(1280, 720);
+    const hbMid = renderOverlayOnCanvas(midRec.ctx, tracked, 1280, 720, 1.0, 2.0);
+    const endRec = createRecordingCanvas(1280, 720);
+    const hbEnd = renderOverlayOnCanvas(endRec.ctx, tracked, 1280, 720, 2.0, 3.0);
+
+    expect(midRec.saveCount).toBe(midRec.restoreCount);
+    expect(endRec.saveCount).toBe(endRec.restoreCount);
+    expect(hbStart && hbMid && hbEnd).toBeTruthy();
+
+    const cxStart = (hbStart!.x0 + hbStart!.x1) / 2;
+    const cxMid = (hbMid!.x0 + hbMid!.x1) / 2;
+    const cxEnd = (hbEnd!.x0 + hbEnd!.x1) / 2;
+    expect(cxStart).toBeCloseTo(0.2, 2);
+    expect(cxMid).toBeCloseTo(0.5, 2);
+    expect(cxEnd).toBeCloseTo(0.8, 2);
+
+    // Fallback default label "Privacy" when selected overlay text is empty
+    const emptyLabelRec = createRecordingCanvas(1280, 720);
+    renderOverlayOnCanvas(
+      emptyLabelRec.ctx,
+      makeOverlay({ id: "priv_empty", kind: "privacy_blur", text: "" }),
+      1280,
+      720,
+      0.2,
+      0.2,
+      undefined,
+      { selected: true }
+    );
+    expect(emptyLabelRec.texts).toContain("Privacy");
+    expect(emptyLabelRec.saveCount).toBe(emptyLabelRec.restoreCount);
+
+    // fxOverlayMeta classifies privacy_blur cleanly without emojis
+    const meta = classifyFxOverlay(tracked);
+    expect(meta.category).toBe("vfx");
+    expect(meta.categoryLabel).toBe("Privacy");
+    expect(/\p{Emoji_Presentation}/u.test(`${meta.categoryLabel} ${meta.summary}`)).toBe(false);
   });
 });

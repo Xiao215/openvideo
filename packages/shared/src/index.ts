@@ -14,3 +14,10 @@ export * from "./directorLoop";
 export * from "./keyframes";
 export * from "./motionTemplates";
 export * from "./canvasSandbox";
+export * from "./reviewNotes";
+export * from "./bestTake";
+export * from "./localize";
+export * from "./publishKit";
+export * from "./styleBlueprint";
+export * from "./privacyRedaction";
+

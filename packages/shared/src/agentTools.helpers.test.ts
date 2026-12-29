@@ -12,11 +12,15 @@ import {
   round2,
   runLocalFallbackLinter,
   sanitizeBlendMode,
+  sanitizeBlurStrength,
   sanitizeEasing,
   sanitizeKeyframeList,
   sanitizeLayout,
   sanitizeLutPreset,
   sanitizeMaskShape,
+  sanitizeOverlayKind,
+  sanitizePrivacyStyle,
+  sanitizePrivacyTrackList,
   sanitizeTransition,
 } from "./agentTools/helpers";
 import { makeAsset, makeAudioClip, makeOverlay, makeTimeline, makeVideoClip } from "./test/fixtures";
@@ -304,5 +308,34 @@ describe("Round-2 coverage: overlay sanitizers, recommendSkill, filler words & w
     const badHexAsset = makeAsset({ id: "w2", signals: { dominant_hex: "not-hex" } });
     const wbFallback = extractAssetWhiteBalance(badHexAsset);
     expect(wbFallback).toEqual({ warmth: 0, tint: 0 });
+  });
+
+  it("sanitizes privacy_blur overlay kind, blur styles, normalized blur_strength, and motion tracks", () => {
+    expect(sanitizeOverlayKind("privacy_blur")).toBe("privacy_blur");
+    expect(sanitizeOverlayKind("privacy")).toBe("privacy_blur");
+    expect(sanitizeOverlayKind("redact")).toBe("privacy_blur");
+
+    expect(sanitizePrivacyStyle("gaussian")).toBe("gaussian");
+    expect(sanitizePrivacyStyle("solid")).toBe("solid");
+    expect(sanitizePrivacyStyle("mosaic")).toBe("pixelate");
+    expect(sanitizePrivacyStyle("unknown")).toBe("pixelate");
+
+    expect(sanitizeBlurStrength(0.8)).toBe(0.8);
+    expect(sanitizeBlurStrength(85)).toBe(0.85);
+    expect(sanitizeBlurStrength(0.01)).toBe(0.1);
+    expect(sanitizeBlurStrength(NaN)).toBe(0.65);
+
+    const track = sanitizePrivacyTrackList(
+      [
+        { time_sec: 5, x: 1.4, y: -0.2, box_width: 0.3, box_height: 0.15 },
+        { time_sec: 0.5, x: 0.25, y: 0.6 },
+        { time_sec: Number.NaN, x: 0.5, y: 0.5 },
+      ],
+      3.0
+    );
+    expect(track).toEqual([
+      { time_sec: 0.5, x: 0.25, y: 0.6 },
+      { time_sec: 3, x: 1, y: 0, box_width: 0.3, box_height: 0.15 },
+    ]);
   });
 });

@@ -309,3 +309,88 @@ fn cli_covers_index_filters_add_audio_contact_sheet_and_bare_relative_render() {
     assert!(rendered_mp4.exists());
     assert!(fs::metadata(&rendered_mp4).unwrap().len() > 1000);
 }
+
+#[test]
+fn cli_analyze_reference_generates_fingerprint_and_bare_relative_sheet() {
+    let tmp = tempdir().unwrap();
+    let ref_mp4 = tmp.path().join("sample_ref.mp4");
+    let out_cwd = tmp.path().join("ref_cwd");
+    fs::create_dir_all(&out_cwd).unwrap();
+
+    // Generate a 6s multi-color synthetic MP4 (2s red -> 2s dark blue -> 2s green) with audio
+    let gen = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xe82020:s=320x180:r=24:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x101c58:s=320x180:r=24:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x18c434:s=320x180:r=24:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=44100:duration=6.0",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+        ])
+        .arg(&ref_mp4)
+        .status()
+        .expect("ffmpeg must be installed");
+    assert!(gen.success(), "failed to generate multi-color reference mp4");
+
+    // Run `video-cli analyze-reference` with bare relative `--out-sheet ref_sheet.jpg`
+    let out = Command::new(cli_bin())
+        .current_dir(&out_cwd)
+        .args(["analyze-reference", "--file"])
+        .arg(&ref_mp4)
+        .args(["--out-sheet", "ref_sheet.jpg", "--max-frames", "6"])
+        .output()
+        .expect("failed to run video-cli analyze-reference");
+    assert!(
+        out.status.success(),
+        "video-cli analyze-reference failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let fp: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("analyze-reference stdout must be valid JSON");
+    assert_eq!(fp["filename"], "sample_ref.mp4");
+    assert_eq!(fp["width"], 320);
+    assert_eq!(fp["height"], 180);
+    assert_eq!(fp["aspect_ratio"], "16:9");
+    assert_eq!(fp["shot_count"], 3);
+    assert_eq!(fp["cut_timestamps"].as_array().unwrap().len(), 2);
+    assert_eq!(fp["opening_5s_cuts"], 2);
+    assert_eq!(fp["has_audio"], true);
+    assert_eq!(fp["sampled_timestamps"].as_array().unwrap().len(), 6);
+    assert!(fp["dominant_palette"].as_array().unwrap().len() >= 3);
+    assert_eq!(fp["contact_sheet_path"], "ref_sheet.jpg");
+
+    let sheet = out_cwd.join("ref_sheet.jpg");
+    assert!(sheet.exists(), "bare relative ref_sheet.jpg must be created in cwd");
+    assert!(fs::metadata(&sheet).unwrap().len() > 2000);
+}
+

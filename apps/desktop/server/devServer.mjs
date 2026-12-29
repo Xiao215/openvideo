@@ -26,7 +26,12 @@ import {
   renderOAuthCallbackHtml,
   saveGoogleOAuthApp,
 } from "./googleOAuth.mjs";
-import { hasChromeExecutable, renderCustomCanvasBatchMovs } from "./render3dScene.mjs";
+import {
+  buildPrivacyBlurFfmpegFilter,
+  filterCanvasCompositedOverlays,
+  hasChromeExecutable,
+  renderCustomCanvasBatchMovs,
+} from "./render3dScene.mjs";
 import { synthesizeMotionSfxWav } from "./synthDocumentarySfx.mjs";
 import { synthesizeSfxTrack } from "./sfxSynth.mjs";
 import {
@@ -56,6 +61,7 @@ import { handleAiProxyRoute } from "./routes/aiProxyRoute.mjs";
 import { handleConnectorRoutes } from "./routes/connectorRoutes.mjs";
 import { handleLocalMediaRoutes } from "./routes/localMediaRoutes.mjs";
 import { handleProjectStateRoutes } from "./routes/projectStateRoutes.mjs";
+import { handleReferenceBlueprintRoutes } from "./routes/referenceBlueprintRoutes.mjs";
 import { handleSettingsAndUtilityRoutes } from "./routes/settingsRoutes.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1605,13 +1611,15 @@ const server = http.createServer(async (req, res) => {
         }
         return 1;
       };
-      const allValidOverlays = (activeTl?.overlays ?? []).filter((o) => {
-        if (!o) return false;
-        if (o.kind === "custom_canvas") {
-          return typeof o.render_code === "string" && o.render_code.trim().length > 10;
-        }
-        return true;
-      });
+      const allTimelineOverlays = Array.isArray(activeTl?.overlays) ? activeTl.overlays : [];
+      const privacyOverlays = allTimelineOverlays.filter(
+        (o) =>
+          o &&
+          o.kind === "privacy_blur" &&
+          Number.isFinite(Number(o.duration)) &&
+          Number(o.duration) > 0
+      );
+      const allValidOverlays = filterCanvasCompositedOverlays(allTimelineOverlays);
       const hasCustomCanvas = allValidOverlays.some((o) => o.kind === "custom_canvas");
       // Whenever custom_canvas layers exist, timeline is pure-motion, OR local Chrome is available,
       // composite ALL overlays through the unified Canvas2D harness in exact PreviewCanvas Z-order
@@ -1625,7 +1633,9 @@ const server = http.createServer(async (req, res) => {
       const estimatedTotalDur = Math.max(
         1,
         ...v1Clips.map((c) => (Number(c.timeline_start) || 0) + (Number(c.duration) || 0)),
-        ...allValidOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
+        ...allTimelineOverlays
+          .filter((o) => o && typeof o === "object")
+          .map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
       );
       const hasCustom = customOverlays.length > 0;
       updateRenderJob(renderId, {
@@ -1649,7 +1659,8 @@ const server = http.createServer(async (req, res) => {
         const fps = Number(activeTl?.fps) || 30;
         const totalDur = Math.max(
           1,
-          ...customOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3))
+          ...customOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 3)),
+          ...privacyOverlays.map((o) => (Number(o.timeline_start) || 0) + (Number(o.duration) || 0))
         );
         fs.mkdirSync(path.dirname(baseOut), { recursive: true });
         const baseArgs = [
@@ -1946,6 +1957,13 @@ const server = http.createServer(async (req, res) => {
             );
             curV = outV;
           });
+          if (privacyOverlays.length > 0) {
+            const pbChain = buildPrivacyBlurFfmpegFilter(privacyOverlays, w, h, curV);
+            if (pbChain.filterParts.length > 0) {
+              filters.push(...pbChain.filterParts);
+              curV = pbChain.outputLabel;
+            }
+          }
           filters.push(
             `${curV}format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v709]`
           );
@@ -2985,6 +3003,20 @@ const server = http.createServer(async (req, res) => {
           error: refErr instanceof Error ? refErr.message : String(refErr),
         });
       }
+    }
+
+    if (
+      await handleReferenceBlueprintRoutes(req, res, url, pathname, {
+        readJsonBody,
+        sendJson,
+        runCli,
+        isBlockedSensitivePath,
+        isPathInside,
+        isAllowedProjectDir,
+        resolveRealPathSafe,
+      })
+    ) {
+      return;
     }
 
     if (

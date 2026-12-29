@@ -469,8 +469,9 @@ pub fn render_timeline_to_mp4(
     let mut graphic_assets: Vec<(AnimatedGraphicAsset, f64, f64)> = Vec::new();
     if !opts.skip_overlays {
         for (idx, ov) in timeline.overlays.iter().enumerate() {
-            // CustomCanvas overlays are rendered by OpenVideo's WebGL/Canvas2D alpha exporter in devServer
-            if ov.kind == OverlayKind::CustomCanvas {
+            // CustomCanvas overlays are rendered by OpenVideo's WebGL/Canvas2D alpha exporter in devServer;
+            // PrivacyBlur overlays are baked irreversibly directly in FFmpeg filter_complex below.
+            if matches!(ov.kind, OverlayKind::CustomCanvas | OverlayKind::PrivacyBlur) {
                 continue;
             }
             let mov_path = opts.work_dir.join(format!("graphic_{idx:02}.mov"));
@@ -866,6 +867,23 @@ pub fn render_timeline_to_mp4(
     if let Some(look_vf) = build_finishing_filter(timeline, h) {
         filter_parts.push(format!("{current_v}{look_vf}[vlook]"));
         current_v = "[vlook]".to_string();
+    }
+
+    // Native irreversible FFmpeg pixel redaction for OverlayKind::PrivacyBlur (always applied
+    // regardless of skip_overlays so exported MP4 pixels are genuinely redacted).
+    for (pb_idx, ov) in timeline
+        .overlays
+        .iter()
+        .filter(|o| o.kind == OverlayKind::PrivacyBlur)
+        .enumerate()
+    {
+        let out_v = format!("[vpb_{pb_idx}]");
+        if let Some(pb_filter) =
+            build_privacy_blur_filter(ov, pb_idx, &current_v, &out_v, w, h, total_dur)
+        {
+            filter_parts.push(pb_filter);
+            current_v = out_v;
+        }
     }
 
     // Composite pure-Rust programmatic motion graphics & chapter progress bar
@@ -2030,6 +2048,272 @@ fn build_keyframe_expr_with_var(
         "if(lte({time_var},{:.3}),{:.4},{expr})",
         sorted[0].time_sec, sorted[0].value
     )
+}
+
+/// Compute clamped, even-aligned pixel rectangle `(x, y, w, h)` for a privacy redaction region.
+pub(crate) fn compute_privacy_blur_rect(
+    x: f64,
+    y: f64,
+    box_width: Option<f64>,
+    box_height: Option<f64>,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> (u32, u32, u32, u32) {
+    let cw = (canvas_w & !1).max(4);
+    let ch = (canvas_h & !1).max(4);
+    let nx = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 };
+    let ny = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.5 };
+    let bw = box_width
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.18)
+        .clamp(0.02, 1.0);
+    let bh = box_height
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.12)
+        .clamp(0.02, 1.0);
+
+    let rw = (((bw * cw as f64).round() as u32).clamp(4, cw) & !1).max(4).min(cw);
+    let rh = (((bh * ch as f64).round() as u32).clamp(4, ch) & !1).max(4).min(ch);
+    let max_x = cw.saturating_sub(rw);
+    let max_y = ch.saturating_sub(rh);
+    let raw_x = ((nx * cw as f64 - rw as f64 * 0.5).round() as i32).clamp(0, max_x as i32) as u32;
+    let raw_y = ((ny * ch as f64 - rh as f64 * 0.5).round() as i32).clamp(0, max_y as i32) as u32;
+    let rx = (raw_x & !1).min(max_x);
+    let ry = (raw_y & !1).min(max_y);
+    (rx, ry, rw, rh)
+}
+
+const MAX_PRIVACY_TRACK_POINTS: usize = 32;
+
+/// Filter finite track points, clamp timestamps to >= 0 before sorting/deduplicating,
+/// and cap dense tracks to at most 32 keyframes preserving the first and last points.
+pub(crate) fn prepare_privacy_motion_track(
+    points: &[crate::schema::PrivacyTrackPoint],
+) -> Vec<crate::schema::PrivacyTrackPoint> {
+    let mut track: Vec<crate::schema::PrivacyTrackPoint> = points
+        .iter()
+        .filter(|p| p.time_sec.is_finite() && p.x.is_finite() && p.y.is_finite())
+        .map(|p| crate::schema::PrivacyTrackPoint {
+            time_sec: p.time_sec.max(0.0),
+            x: p.x.clamp(0.0, 1.0),
+            y: p.y.clamp(0.0, 1.0),
+            box_width: p.box_width,
+            box_height: p.box_height,
+        })
+        .collect();
+    track.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let mut deduped: Vec<crate::schema::PrivacyTrackPoint> = Vec::with_capacity(track.len());
+    for pt in track {
+        if let Some(last) = deduped.last_mut() {
+            if (pt.time_sec - last.time_sec).abs() < 0.001 {
+                *last = pt;
+                continue;
+            }
+        }
+        deduped.push(pt);
+    }
+    if deduped.len() > MAX_PRIVACY_TRACK_POINTS {
+        let last = deduped.len() - 1;
+        deduped = (0..MAX_PRIVACY_TRACK_POINTS)
+            .map(|i| {
+                let idx = ((i as f64 * last as f64) / (MAX_PRIVACY_TRACK_POINTS - 1) as f64)
+                    .round() as usize;
+                deduped[idx.min(last)].clone()
+            })
+            .collect();
+    }
+    deduped
+}
+
+/// Build a piecewise-linear FFmpeg expression interpolating sorted `(time_sec, norm_value)` points.
+fn build_privacy_track_linear_expr(points: &[(f64, f64)], time_var: &str) -> String {
+    if points.is_empty() {
+        return "0.5000".to_string();
+    }
+    if points.len() == 1 {
+        return format!("{:.4}", points[0].1);
+    }
+    let mut expr = format!("{:.4}", points.last().unwrap().1);
+    for idx in (0..points.len() - 1).rev() {
+        let (t0, v0) = points[idx];
+        let (t1, v1) = points[idx + 1];
+        let span = (t1 - t0).max(0.001);
+        let dv = v1 - v0;
+        let seg_val = if dv.abs() < 1e-5 {
+            format!("{v0:.4}")
+        } else {
+            format!("({v0:.4}+({dv:.4})*clip(({time_var}-{t0:.3})/{span:.3},0,1))")
+        };
+        expr = format!("if(lte({time_var},{t1:.3}),{seg_val},{expr})");
+    }
+    format!(
+        "if(lte({time_var},{:.3}),{:.4},{expr})",
+        points[0].0, points[0].1
+    )
+}
+
+/// Build an FFmpeg `filter_complex` segment that irreversibly redacts a static or tracked
+/// `OverlayKind::PrivacyBlur` region (`pixelate`, `gaussian`, or `solid`).
+pub(crate) fn build_privacy_blur_filter(
+    ov: &crate::schema::OverlayClip,
+    idx: usize,
+    input_label: &str,
+    out_label: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    total_dur: f64,
+) -> Option<String> {
+    if ov.kind != OverlayKind::PrivacyBlur {
+        return None;
+    }
+    let st = if ov.timeline_start.is_finite() {
+        ov.timeline_start.max(0.0)
+    } else {
+        0.0
+    };
+    let dur = if ov.duration.is_finite() {
+        ov.duration.max(0.05)
+    } else {
+        0.5
+    };
+    let max_end = if total_dur.is_finite() && total_dur > 0.0 {
+        total_dur
+    } else {
+        st + dur
+    };
+    if st >= max_end {
+        return None;
+    }
+    let en = (st + dur).min(max_end).max(st + 0.05);
+
+    let style = match ov
+        .privacy_style
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gaussian") => "gaussian",
+        Some("solid") => "solid",
+        _ => "pixelate",
+    };
+    let strength = ov
+        .blur_strength
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.65)
+        .clamp(0.1, 1.0);
+
+    let deduped = prepare_privacy_motion_track(&ov.motion_track);
+
+    let cw = (canvas_w & !1).max(4);
+    let ch = (canvas_h & !1).max(4);
+    let base_bw = ov.box_width.filter(|v| v.is_finite() && *v > 0.0);
+    let base_bh = ov.box_height.filter(|v| v.is_finite() && *v > 0.0);
+
+    if deduped.len() >= 2 {
+        let eff_bw = deduped
+            .iter()
+            .filter_map(|p| {
+                p.box_width
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(base_bw)
+            })
+            .fold(0.0_f64, f64::max);
+        let eff_bh = deduped
+            .iter()
+            .filter_map(|p| {
+                p.box_height
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(base_bh)
+            })
+            .fold(0.0_f64, f64::max);
+        let bw_opt = if eff_bw > 0.0 { Some(eff_bw) } else { base_bw };
+        let bh_opt = if eff_bh > 0.0 { Some(eff_bh) } else { base_bh };
+        let (_, _, rw, rh) = compute_privacy_blur_rect(0.5, 0.5, bw_opt, bh_opt, cw, ch);
+        let max_x = cw.saturating_sub(rw);
+        let max_y = ch.saturating_sub(rh);
+
+        let local_t = format!("(t-{st:.3})");
+        let nx_pts: Vec<(f64, f64)> = deduped
+            .iter()
+            .map(|p| (p.time_sec, p.x))
+            .collect();
+        let ny_pts: Vec<(f64, f64)> = deduped
+            .iter()
+            .map(|p| (p.time_sec, p.y))
+            .collect();
+        let nx_expr = build_privacy_track_linear_expr(&nx_pts, &local_t);
+        let ny_expr = build_privacy_track_linear_expr(&ny_pts, &local_t);
+        let x_expr = format!(
+            "trunc(clip(({nx_expr})*{cw}-{:.1},0,{max_x})/2)*2",
+            rw as f64 * 0.5
+        );
+        let y_expr = format!(
+            "trunc(clip(({ny_expr})*{ch}-{:.1},0,{max_y})/2)*2",
+            rh as f64 * 0.5
+        );
+
+        let patch_filter = match style {
+            "solid" => format!(
+                "crop=w={rw}:h={rh}:x=0:y=0,drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill"
+            ),
+            "gaussian" => {
+                let max_r = (rw.min(rh) / 2).saturating_sub(1).max(1);
+                let lr = ((strength * 28.0).round() as u32).clamp(2, 36).min(max_r);
+                format!(
+                    "crop=w={rw}:h={rh}:x='{x_expr}':y='{y_expr}',format=yuv444p,boxblur=lr={lr}:lp=2,format=yuv420p"
+                )
+            }
+            _ => {
+                let block = ((strength * 20.0).round() as u32).clamp(3, 24);
+                let down_w = (rw / block).clamp(2, (rw / 2).max(2));
+                let down_h = (rh / block).clamp(2, (rh / 2).max(2));
+                format!(
+                    "crop=w={rw}:h={rh}:x='{x_expr}':y='{y_expr}',format=yuv444p,scale={down_w}:{down_h}:flags=area,scale={rw}:{rh}:flags=neighbor,format=yuv420p"
+                )
+            }
+        };
+
+        Some(format!(
+            "{input_label}split=2[pbb_{idx}][pbs_{idx}];[pbs_{idx}]{patch_filter}[pbf_{idx}];[pbb_{idx}][pbf_{idx}]overlay=x='{x_expr}':y='{y_expr}':enable='between(t,{st:.3},{en:.3})'{out_label}"
+        ))
+    } else {
+        let (eff_x, eff_y, eff_bw, eff_bh) = if let Some(pt) = deduped.first() {
+            (
+                pt.x,
+                pt.y,
+                pt.box_width
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(base_bw),
+                pt.box_height
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(base_bh),
+            )
+        } else {
+            (ov.x, ov.y, base_bw, base_bh)
+        };
+        let (rx, ry, rw, rh) = compute_privacy_blur_rect(eff_x, eff_y, eff_bw, eff_bh, cw, ch);
+
+        match style {
+            "solid" => Some(format!(
+                "{input_label}drawbox=x={rx}:y={ry}:w={rw}:h={rh}:color=black@1:t=fill:enable='between(t,{st:.3},{en:.3})'{out_label}"
+            )),
+            "gaussian" => {
+                let max_r = (rw.min(rh) / 2).saturating_sub(1).max(1);
+                let lr = ((strength * 28.0).round() as u32).clamp(2, 36).min(max_r);
+                Some(format!(
+                    "{input_label}split=2[pbb_{idx}][pbs_{idx}];[pbs_{idx}]crop=w={rw}:h={rh}:x={rx}:y={ry},format=yuv444p,boxblur=lr={lr}:lp=2,format=yuv420p[pbf_{idx}];[pbb_{idx}][pbf_{idx}]overlay=x={rx}:y={ry}:enable='between(t,{st:.3},{en:.3})'{out_label}"
+                ))
+            }
+            _ => {
+                let block = ((strength * 20.0).round() as u32).clamp(3, 24);
+                let down_w = (rw / block).clamp(2, (rw / 2).max(2));
+                let down_h = (rh / block).clamp(2, (rh / 2).max(2));
+                Some(format!(
+                    "{input_label}split=2[pbb_{idx}][pbs_{idx}];[pbs_{idx}]crop=w={rw}:h={rh}:x={rx}:y={ry},format=yuv444p,scale={down_w}:{down_h}:flags=area,scale={rw}:{rh}:flags=neighbor,format=yuv420p[pbf_{idx}];[pbb_{idx}][pbf_{idx}]overlay=x={rx}:y={ry}:enable='between(t,{st:.3},{en:.3})'{out_label}"
+                ))
+            }
+        }
+    }
 }
 
 fn build_lut_preset_filter(lut: LutPreset) -> Option<&'static str> {
@@ -3448,6 +3732,7 @@ mod tests {
             render_code: None,
             template_id: None,
             template_props: None,
+            ..crate::schema::OverlayClip::default()
         });
         assert!((compute_overlay_only_duration(&tl) - 1.5).abs() < 1e-6);
 
@@ -3724,6 +4009,7 @@ LUT_3D_SIZE 2
             render_code: None,
             template_id: None,
             template_props: None,
+            ..crate::schema::OverlayClip::default()
         });
         let out_mp4 = dir.path().join("odd.mp4");
         render_timeline_to_mp4(
@@ -4302,6 +4588,7 @@ LUT_3D_SIZE 2
             render_code: None,
             template_id: None,
             template_props: None,
+            ..crate::schema::OverlayClip::default()
         };
 
         let overlays = vec![
@@ -4354,5 +4641,437 @@ LUT_3D_SIZE 2
             path_to_file_uri(r"\\nas\share\cut.mp4"),
             "file://nas/share/cut.mp4"
         );
+    }
+
+    #[test]
+    fn compute_privacy_blur_rect_clamps_bounds_and_handles_non_finite() {
+        let (x, y, w, h) = compute_privacy_blur_rect(f64::NAN, f64::INFINITY, None, None, 1920, 1080);
+        assert!(w >= 4 && w.is_multiple_of(2) && h >= 4 && h.is_multiple_of(2));
+        assert!(x + w <= 1920 && y + h <= 1080);
+
+        let (ex, ey, ew, eh) = compute_privacy_blur_rect(1.5, -0.5, Some(0.001), Some(2.0), 320, 180);
+        assert!(ew >= 4 && ew.is_multiple_of(2) && eh == 180);
+        assert_eq!(ex + ew, 320);
+        assert_eq!(ey, 0);
+    }
+
+    #[test]
+    fn render_timeline_applies_static_pixelate_solid_and_tracked_gaussian_privacy_blur() {
+        use crate::schema::{OverlayClip, PrivacyTrackPoint};
+
+        let dir = tempdir().unwrap();
+        let w = 640u32;
+        let h = 360u32;
+        // High-contrast 4x4 checkerboard pattern so unredacted regions have huge adjacent-pixel contrast
+        let checker_png = dir.path().join("checker.png");
+        let checker = image::RgbImage::from_fn(w, h, |x, y| {
+            if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                image::Rgb([245, 245, 245])
+            } else {
+                image::Rgb([10, 10, 10])
+            }
+        });
+        checker.save(&checker_png).unwrap();
+
+        let asset = MediaAsset {
+            id: "p_chk".into(),
+            path: checker_png.to_string_lossy().to_string(),
+            filename: "checker.png".into(),
+            kind: MediaKind::Photo,
+            width: w,
+            height: h,
+            duration_sec: 3.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: checker_png.to_string_lossy().to_string(),
+            thumb_path: checker_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        let mut tl = Timeline::new("privacy-test", w, h, 24);
+        let mut clip = mk_clip("c1", 2.0, TransitionKind::Cut, 0.0);
+        clip.asset_id = "p_chk".into();
+        // Keep photo completely static so pixel coordinates match 1:1
+        clip.motion = crate::schema::MotionSpec {
+            start_scale: 1.0,
+            end_scale: 1.0,
+            start_x: 0.5,
+            start_y: 0.5,
+            end_x: 0.5,
+            end_y: 0.5,
+            easing: EasingKind::Linear,
+        };
+        tl.video_clips.push(clip);
+
+        // 1. Static pixelate on left-center (0.22, 0.50), 0.24 x 0.34
+        tl.overlays.push(OverlayClip {
+            id: "pb_pix".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 2.0,
+            text: "Badge".into(),
+            x: 0.22,
+            y: 0.50,
+            box_width: Some(0.24),
+            box_height: Some(0.34),
+            privacy_style: Some("pixelate".into()),
+            blur_strength: Some(0.85),
+            ..OverlayClip::default()
+        });
+
+        // 2. Motion-tracked gaussian moving top-right (0.75, 0.25) -> bottom-right (0.75, 0.75)
+        tl.overlays.push(OverlayClip {
+            id: "pb_gauss_track".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 2.0,
+            text: "Moving plate".into(),
+            x: 0.75,
+            y: 0.25,
+            box_width: Some(0.24),
+            box_height: Some(0.28),
+            privacy_style: Some("gaussian".into()),
+            blur_strength: Some(0.90),
+            motion_track: vec![
+                PrivacyTrackPoint {
+                    time_sec: 0.0,
+                    x: 0.75,
+                    y: 0.25,
+                    box_width: None,
+                    box_height: None,
+                },
+                PrivacyTrackPoint {
+                    time_sec: 1.6,
+                    x: 0.75,
+                    y: 0.75,
+                    box_width: None,
+                    box_height: None,
+                },
+            ],
+            ..OverlayClip::default()
+        });
+
+        // 3. Static solid black box at bottom-center (0.48, 0.85)
+        tl.overlays.push(OverlayClip {
+            id: "pb_solid".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 2.0,
+            text: "Secret key".into(),
+            x: 0.48,
+            y: 0.85,
+            box_width: Some(0.16),
+            box_height: Some(0.18),
+            privacy_style: Some("solid".into()),
+            blur_strength: Some(1.0),
+            ..OverlayClip::default()
+        });
+
+        let out_mp4 = dir.path().join("privacy_redacted.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            std::slice::from_ref(&asset),
+            &RenderOptions {
+                out_path: out_mp4.clone(),
+                work_dir: dir.path().join("work_pb"),
+                crf: 18,
+                skip_overlays: false,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .expect("render with PrivacyBlur overlays must succeed");
+        assert!(fs::metadata(&out_mp4).unwrap().len() > 2048);
+
+        let extract_frame = |ts: f64, name: &str| -> image::RgbImage {
+            let p = dir.path().join(name);
+            let st = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-ss", &format!("{ts:.2}"), "-i"])
+                .arg(&out_mp4)
+                .args(["-frames:v", "1"])
+                .arg(&p)
+                .status()
+                .expect("ffmpeg frame extract");
+            assert!(st.success(), "failed to extract frame at {ts}");
+            image::open(&p).unwrap().to_rgb8()
+        };
+
+        // Measure local high-frequency detail (mean horizontal+vertical neighbor diff) & mean luma in a rect
+        let region_stats = |img: &image::RgbImage, x0: u32, y0: u32, rw: u32, rh: u32| -> (f64, f64) {
+            let mut diff_sum = 0.0f64;
+            let mut luma_sum = 0.0f64;
+            let mut n = 0.0f64;
+            for y in y0..(y0 + rh - 1).min(img.height() - 1) {
+                for x in x0..(x0 + rw - 1).min(img.width() - 1) {
+                    let c = img.get_pixel(x, y)[0] as f64;
+                    let r = img.get_pixel(x + 1, y)[0] as f64;
+                    let d = img.get_pixel(x, y + 1)[0] as f64;
+                    diff_sum += (c - r).abs() + (c - d).abs();
+                    luma_sum += c;
+                    n += 1.0;
+                }
+            }
+            (diff_sum / n.max(1.0), luma_sum / n.max(1.0))
+        };
+
+        let f_early = extract_frame(0.15, "early.png");
+        let f_late = extract_frame(1.65, "late.png");
+
+        // Unredacted middle-top checkerboard control patch: (280..352, 24..96)
+        let (ctrl_contrast, _) = region_stats(&f_early, 280, 24, 72, 72);
+        assert!(
+            ctrl_contrast > 35.0,
+            "unredacted checkerboard must retain high local contrast, got {ctrl_contrast:.2}"
+        );
+
+        // Static pixelate region interior: center (141, 180), inset box (92..188, 136..224)
+        let (pix_contrast, _) = region_stats(&f_early, 92, 136, 96, 88);
+        assert!(
+            pix_contrast < ctrl_contrast * 0.25,
+            "pixelated region must drastically suppress checkerboard contrast (got {pix_contrast:.2} vs control {ctrl_contrast:.2})"
+        );
+
+        // Static solid black region interior: center (307, 306), inset (272..342, 286..326)
+        let (solid_contrast, solid_luma) = region_stats(&f_early, 272, 286, 70, 40);
+        assert!(
+            solid_luma < 20.0 && solid_contrast < 5.0,
+            "solid redaction must be uniform near-black (luma={solid_luma:.2}, contrast={solid_contrast:.2})"
+        );
+
+        // Tracked gaussian at t=0.15s: near top-right (480, 90) is blurred, bottom-right (480, 270) is sharp
+        let (early_top_c, _) = region_stats(&f_early, 428, 60, 104, 60);
+        let (early_bot_c, _) = region_stats(&f_early, 428, 240, 104, 60);
+        assert!(
+            early_top_c < early_bot_c * 0.30,
+            "tracked gaussian at early frame must blur top-right ({early_top_c:.2}) while leaving bottom-right sharp ({early_bot_c:.2})"
+        );
+
+        // Tracked gaussian at t=1.65s: now bottom-right (480, 270) is blurred, top-right (480, 90) is sharp again
+        let (late_top_c, _) = region_stats(&f_late, 428, 60, 104, 60);
+        let (late_bot_c, _) = region_stats(&f_late, 428, 240, 104, 60);
+        assert!(
+            late_bot_c < late_top_c * 0.30,
+            "tracked gaussian at late frame must blur bottom-right ({late_bot_c:.2}) while top-right is sharp ({late_top_c:.2})"
+        );
+
+        // Also verify skip_overlays=true STILL bakes irreversible PrivacyBlur into the exported MP4
+        let out_skip_mp4 = dir.path().join("privacy_skip_overlays.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            std::slice::from_ref(&asset),
+            &RenderOptions {
+                out_path: out_skip_mp4.clone(),
+                work_dir: dir.path().join("work_pb_skip"),
+                crf: 18,
+                skip_overlays: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .expect("render with skip_overlays=true must still redact PrivacyBlur");
+        let skip_png = dir.path().join("skip_early.png");
+        assert!(Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-ss", "0.15", "-i"])
+            .arg(&out_skip_mp4)
+            .args(["-frames:v", "1"])
+            .arg(&skip_png)
+            .status()
+            .unwrap()
+            .success());
+        let f_skip = image::open(&skip_png).unwrap().to_rgb8();
+        let (skip_pix_c, _) = region_stats(&f_skip, 92, 136, 96, 88);
+        assert!(
+            skip_pix_c < ctrl_contrast * 0.25,
+            "PrivacyBlur must remain irreversibly baked even when skip_overlays=true (got {skip_pix_c:.2})"
+        );
+    }
+
+    #[test]
+    fn privacy_blur_track_edge_cases_default_height_inheritance_negative_times_and_32_cap() {
+        use crate::schema::{OverlayClip, PrivacyTrackPoint};
+
+        // Default box_height is 0.12 (aligned with TS privacyRedaction.ts)
+        let (_, _, dw, dh) = compute_privacy_blur_rect(0.5, 0.5, None, None, 1000, 1000);
+        assert_eq!(dw, 180);
+        assert_eq!(dh, 120);
+
+        // (a) Partial box_width: None track point inherits ov.box_width instead of shrinking to smaller override
+        let ov_inherit = OverlayClip {
+            id: "pb_inherit".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 2.0,
+            box_width: Some(0.30),
+            box_height: Some(0.20),
+            privacy_style: Some("solid".into()),
+            motion_track: vec![
+                PrivacyTrackPoint {
+                    time_sec: 0.0,
+                    x: 0.2,
+                    y: 0.5,
+                    box_width: None,
+                    box_height: Some(0.0), // non-positive must fall back to base 0.20
+                },
+                PrivacyTrackPoint {
+                    time_sec: 1.5,
+                    x: 0.8,
+                    y: 0.5,
+                    box_width: Some(0.10), // smaller than base 0.30 -> inherited 0.30 wins
+                    box_height: Some(0.05),
+                },
+            ],
+            ..OverlayClip::default()
+        };
+        let vf = build_privacy_blur_filter(&ov_inherit, 0, "[0:v]", "[vpb]", 1000, 1000, 2.0)
+            .expect("filter must build");
+        assert!(
+            vf.contains("crop=w=300:h=200:"),
+            "partial override must inherit ov.box_width=0.30/ov.box_height=0.20, got {vf}"
+        );
+
+        // (b) Negative timestamps clamp to 0.0 BEFORE dedup so multiple negatives collapse cleanly
+        let neg_pts = vec![
+            PrivacyTrackPoint {
+                time_sec: -2.0,
+                x: 0.1,
+                y: 0.2,
+                box_width: None,
+                box_height: None,
+            },
+            PrivacyTrackPoint {
+                time_sec: -0.5,
+                x: 0.3,
+                y: 0.4,
+                box_width: None,
+                box_height: None,
+            },
+            PrivacyTrackPoint {
+                time_sec: 1.0,
+                x: 0.7,
+                y: 0.8,
+                box_width: None,
+                box_height: None,
+            },
+        ];
+        let cleaned = prepare_privacy_motion_track(&neg_pts);
+        assert_eq!(cleaned.len(), 2, "two negative times must collapse into single t=0 point");
+        assert!((cleaned[0].time_sec - 0.0).abs() < 1e-9);
+        assert!((cleaned[0].x - 0.3).abs() < 1e-9);
+        assert!((cleaned[1].time_sec - 1.0).abs() < 1e-9);
+
+        // (c) 60-point dense track is capped to <= 32 keyframes preserving first and last points
+        let dense: Vec<PrivacyTrackPoint> = (0..60)
+            .map(|i| PrivacyTrackPoint {
+                time_sec: i as f64 * 0.1,
+                x: 0.1 + (i as f64 / 59.0) * 0.8,
+                y: 0.2 + (i as f64 / 59.0) * 0.6,
+                box_width: None,
+                box_height: None,
+            })
+            .collect();
+        let capped = prepare_privacy_motion_track(&dense);
+        assert_eq!(capped.len(), 32);
+        assert!((capped[0].time_sec - 0.0).abs() < 1e-9);
+        assert!((capped[0].x - 0.1).abs() < 1e-9);
+        assert!((capped[31].time_sec - 5.9).abs() < 1e-9);
+        assert!((capped[31].x - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn privacy_blur_tiny_gaussian_and_zero_video_pure_privacy_timeline_render_in_live_ffmpeg() {
+        use crate::schema::OverlayClip;
+
+        let dir = tempdir().unwrap();
+
+        // (d) Tiny 0.02 x 0.02 gaussian boxblur on 320x320 renders cleanly in live FFmpeg
+        let photo_png = dir.path().join("tiny_bg.png");
+        image::RgbImage::from_pixel(320, 320, image::Rgb([180, 120, 60]))
+            .save(&photo_png)
+            .unwrap();
+        let asset = MediaAsset {
+            id: "p_tiny".into(),
+            path: photo_png.to_string_lossy().to_string(),
+            filename: "tiny_bg.png".into(),
+            kind: MediaKind::Photo,
+            width: 320,
+            height: 320,
+            duration_sec: 1.0,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: photo_png.to_string_lossy().to_string(),
+            thumb_path: photo_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+        let mut tiny_tl = Timeline::new("tiny-gauss", 320, 320, 24);
+        let mut clip = mk_clip("c1", 0.6, TransitionKind::Cut, 0.0);
+        clip.asset_id = "p_tiny".into();
+        tiny_tl.video_clips.push(clip);
+        tiny_tl.overlays.push(OverlayClip {
+            id: "pb_tiny".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 0.6,
+            x: 0.5,
+            y: 0.5,
+            box_width: Some(0.02),
+            box_height: Some(0.02),
+            privacy_style: Some("gaussian".into()),
+            blur_strength: Some(1.0),
+            ..OverlayClip::default()
+        });
+        let tiny_mp4 = dir.path().join("tiny_gauss.mp4");
+        render_timeline_to_mp4(
+            &tiny_tl,
+            std::slice::from_ref(&asset),
+            &RenderOptions {
+                out_path: tiny_mp4.clone(),
+                work_dir: dir.path().join("work_tiny"),
+                skip_overlays: false,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .expect("tiny 0.02x0.02 gaussian PrivacyBlur must render cleanly");
+        assert!(fs::metadata(&tiny_mp4).unwrap().len() > 512);
+
+        // (e) Zero-video pure-PrivacyBlur timeline renders cleanly
+        let mut pure_pb_tl = Timeline::new("pure-privacy", 320, 320, 24);
+        pure_pb_tl.overlays.push(OverlayClip {
+            id: "pb_only".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 0.6,
+            x: 0.5,
+            y: 0.5,
+            box_width: Some(0.25),
+            box_height: Some(0.25),
+            privacy_style: Some("pixelate".into()),
+            blur_strength: Some(0.7),
+            ..OverlayClip::default()
+        });
+        let pure_mp4 = dir.path().join("pure_privacy.mp4");
+        render_timeline_to_mp4(
+            &pure_pb_tl,
+            &[],
+            &RenderOptions {
+                out_path: pure_mp4.clone(),
+                work_dir: dir.path().join("work_pure_pb"),
+                skip_overlays: false,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .expect("zero-video pure-PrivacyBlur timeline must render cleanly");
+        assert!(fs::metadata(&pure_mp4).unwrap().len() > 512);
     }
 }

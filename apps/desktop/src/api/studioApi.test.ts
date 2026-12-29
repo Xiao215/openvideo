@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ReferenceVideoFingerprint, StyleBlueprint } from "@video-editor/shared";
 import {
+  analyzeLocalReferenceVideo,
+  deleteStyleRecipe,
   downloadMediaUrl,
   getHealth,
   getRevealInFolderLabel,
   isDesktopApp,
+  listStyleRecipes,
   loadProject,
   mediaUrl,
   saveProject,
+  saveStyleRecipe,
 } from "./studioApi";
 import { makeProject } from "../test/fixtures";
 
@@ -157,5 +162,159 @@ describe("studioApi media URL routing, Web/Tauri detection, and response error h
     expect(url).toContain("lat=35.68");
     expect(url).toContain("lon=139.76");
     expect(url).toContain("style=terrain");
+  });
+
+  it("calls reference style blueprint endpoints cleanly (analyze, list, save, delete)", async () => {
+    const fingerprint = {
+      source_path: "/tmp/ref.mp4",
+      filename: "ref.mp4",
+      width: 1920,
+      height: 1080,
+      aspect_ratio: "16:9",
+      duration_sec: 15,
+      fps: 30,
+      shot_count: 6,
+      cut_timestamps: [2.5, 5, 7.5, 10, 12.5],
+      avg_shot_sec: 2.5,
+      median_shot_sec: 2.5,
+      min_shot_sec: 2.5,
+      max_shot_sec: 2.5,
+      cuts_per_minute: 20,
+      opening_5s_cuts: 2,
+      avg_brightness: 0.5,
+      avg_contrast: 0.6,
+      avg_saturation: 0.55,
+      warmth_bias: 0.1,
+      dark_frame_ratio: 0.1,
+      bright_frame_ratio: 0.1,
+      dominant_palette: ["#1e293b", "#f97316"],
+      has_audio: true,
+      bpm: 120,
+      audio_class: "music",
+      speech_ratio: 0.2,
+      pause_count: 1,
+      avg_pause_sec: 0.4,
+      energy_dynamic_range: 0.5,
+      contact_sheet_path: null,
+      sampled_timestamps: [1, 5, 10],
+    } as ReferenceVideoFingerprint;
+
+    const recipe: StyleBlueprint = {
+      id: "bp-clean-cut",
+      name: "Clean Cut",
+      created_at: "2026-01-01T00:00:00.000Z",
+      source_filename: "ref.mp4",
+      fingerprint,
+    };
+
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ url, method, body });
+
+        if (url === "/api/reference/analyze-local") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              fingerprint,
+              contactSheetDataUrl: "data:image/jpeg;base64,REF",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "/api/reference/recipes" && method === "GET") {
+          return new Response(JSON.stringify({ ok: true, recipes: [recipe] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/reference/recipes" && method === "POST") {
+          return new Response(JSON.stringify({ ok: true, recipe: { ...recipe, id: "bp-saved" } }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/reference/recipes/delete") {
+          return new Response(JSON.stringify({ ok: true, deleted: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const analyzed = await analyzeLocalReferenceVideo({
+      filePath: "/tmp/ref.mp4",
+      projectDir: "/tmp/proj",
+      maxFrames: 9,
+    });
+    expect(analyzed.ok).toBe(true);
+    expect(analyzed.fingerprint.filename).toBe("ref.mp4");
+    expect(analyzed.contactSheetDataUrl).toBe("data:image/jpeg;base64,REF");
+
+    const listed = await listStyleRecipes();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.id).toBe("bp-clean-cut");
+
+    const saved = await saveStyleRecipe(recipe);
+    expect(saved.id).toBe("bp-saved");
+
+    const deleted = await deleteStyleRecipe("bp-saved");
+    expect(deleted).toBe(true);
+
+    expect(calls[0]).toEqual({
+      url: "/api/reference/analyze-local",
+      method: "POST",
+      body: { filePath: "/tmp/ref.mp4", projectDir: "/tmp/proj", maxFrames: 9 },
+    });
+    expect(calls[1]).toEqual({ url: "/api/reference/recipes", method: "GET", body: undefined });
+    expect(calls[2]).toEqual({
+      url: "/api/reference/recipes",
+      method: "POST",
+      body: { recipe },
+    });
+    expect(calls[3]).toEqual({
+      url: "/api/reference/recipes/delete",
+      method: "POST",
+      body: { id: "bp-saved" },
+    });
+
+    // Tauri desktop runtime routes all 4 Style Blueprint APIs through native invoke(...)
+    const invokeCalls: Array<{ cmd: string; args: unknown }> = [];
+    (globalThis as Record<string, unknown>).window = {
+      __TAURI_INTERNALS__: {
+        invoke: vi.fn(async (cmd: string, args?: unknown) => {
+          invokeCalls.push({ cmd, args });
+          if (cmd === "analyze_local_reference_video") {
+            return { ok: true, fingerprint, contactSheetDataUrl: null };
+          }
+          if (cmd === "list_style_recipes") return [recipe];
+          if (cmd === "save_style_recipe") return recipe;
+          if (cmd === "delete_style_recipe") return true;
+          return null;
+        }),
+      },
+    };
+
+    const tauriAnalyzed = await analyzeLocalReferenceVideo({ filePath: "/tmp/ref.mp4" });
+    expect(tauriAnalyzed.ok).toBe(true);
+    expect(await listStyleRecipes()).toEqual([recipe]);
+    expect(await saveStyleRecipe(recipe)).toEqual(recipe);
+    expect(await deleteStyleRecipe("bp-clean-cut")).toBe(true);
+
+    expect(invokeCalls).toEqual([
+      {
+        cmd: "analyze_local_reference_video",
+        args: { filePath: "/tmp/ref.mp4", projectDir: null, maxFrames: null },
+      },
+      { cmd: "list_style_recipes", args: {} },
+      { cmd: "save_style_recipe", args: { recipe } },
+      { cmd: "delete_style_recipe", args: { id: "bp-clean-cut" } },
+    ]);
   });
 });

@@ -594,6 +594,219 @@ export function isOpaqueCanvasOverlay(overlay, opts = {}) {
   return hasUnconditionalOpaqueBackdrop(code);
 }
 
+/**
+ * Filter timeline overlays eligible for offscreen transparent Canvas2D overlay MOV compositing.
+ * - `privacy_blur` is always baked directly into the video stream by Rust FFmpeg (`render.rs`)
+ *   for irreversible pixel redaction even when `--skip-overlays` is passed, so it must NEVER
+ *   be drawn onto an offscreen Canvas2D overlay MOV (or trigger headless Chrome launch).
+ * - `custom_canvas` overlays require non-trivial `render_code`.
+ */
+export function filterCanvasCompositedOverlays(overlays) {
+  if (!Array.isArray(overlays)) return [];
+  return overlays.filter((o) => {
+    if (!o || typeof o !== "object") return false;
+    if (o.kind === "privacy_blur") return false;
+    if (o.kind === "custom_canvas") {
+      return typeof o.render_code === "string" && o.render_code.trim().length > 10;
+    }
+    return true;
+  });
+}
+
+function computePrivacyBlurRect(x, y, boxWidth, boxHeight, canvasW, canvasH) {
+  const cw = Math.max(4, Math.floor(Number(canvasW) || 1920) & ~1);
+  const ch = Math.max(4, Math.floor(Number(canvasH) || 1080) & ~1);
+  const nx = Number.isFinite(Number(x)) ? Math.max(0, Math.min(1, Number(x))) : 0.5;
+  const ny = Number.isFinite(Number(y)) ? Math.max(0, Math.min(1, Number(y))) : 0.5;
+  const rawBw = boxWidth !== undefined && boxWidth !== null ? Number(boxWidth) : NaN;
+  const rawBh = boxHeight !== undefined && boxHeight !== null ? Number(boxHeight) : NaN;
+  const bw = Math.max(0.02, Math.min(1.0, Number.isFinite(rawBw) ? rawBw : 0.18));
+  const bh = Math.max(0.02, Math.min(1.0, Number.isFinite(rawBh) ? rawBh : 0.12));
+
+  const rw = Math.min(cw, Math.max(4, Math.max(4, Math.min(cw, Math.round(bw * cw))) & ~1));
+  const rh = Math.min(ch, Math.max(4, Math.max(4, Math.min(ch, Math.round(bh * ch))) & ~1));
+  const maxX = Math.max(0, cw - rw);
+  const maxY = Math.max(0, ch - rh);
+  const rawX = Math.max(0, Math.min(maxX, Math.round(nx * cw - rw * 0.5)));
+  const rawY = Math.max(0, Math.min(maxY, Math.round(ny * ch - rh * 0.5)));
+  const rx = Math.min(maxX, rawX & ~1);
+  const ry = Math.min(maxY, rawY & ~1);
+  return { rx, ry, rw, rh, cw, ch };
+}
+
+function buildPrivacyTrackLinearExpr(points, timeVar) {
+  if (!points.length) return "0.5000";
+  if (points.length === 1) return points[0][1].toFixed(4);
+  let expr = points[points.length - 1][1].toFixed(4);
+  for (let i = points.length - 2; i >= 0; i--) {
+    const [t0, v0] = points[i];
+    const [t1, v1] = points[i + 1];
+    const span = Math.max(0.001, t1 - t0);
+    const dv = v1 - v0;
+    const segVal =
+      Math.abs(dv) < 1e-5
+        ? v0.toFixed(4)
+        : `(${v0.toFixed(4)}+(${dv.toFixed(4)})*clip((${timeVar}-${t0.toFixed(3)})/${span.toFixed(3)},0,1))`;
+    expr = `if(lte(${timeVar},${t1.toFixed(3)}),${segVal},${expr})`;
+  }
+  return `if(lte(${timeVar},${points[0][0].toFixed(3)}),${points[0][1].toFixed(4)},${expr})`;
+}
+
+/**
+ * Build FFmpeg `filter_complex` chain segments applying irreversible pixel redaction
+ * (`pixelate`, `gaussian`, or `solid`, static or `motion_track`-interpolated) on top of
+ * `inputLabel`. Used in Pass 2 compositing so `privacy_blur` is never dropped on zero-V1
+ * timelines and always masks overlapping `custom_canvas` overlays.
+ */
+export function buildPrivacyBlurFfmpegFilter(
+  privacyOverlays,
+  width,
+  height,
+  inputLabel = "[vout]"
+) {
+  const filterParts = [];
+  let curIn = inputLabel;
+  if (!Array.isArray(privacyOverlays) || privacyOverlays.length === 0) {
+    return { filterParts, outputLabel: curIn };
+  }
+
+  const cw = Math.max(4, Math.floor(Number(width) || 1920) & ~1);
+  const ch = Math.max(4, Math.floor(Number(height) || 1080) & ~1);
+
+  privacyOverlays.forEach((ov, idx) => {
+    if (!ov || ov.kind !== "privacy_blur") return;
+    const rawStart = Number(ov.timeline_start);
+    const rawDur = Number(ov.duration);
+    if (!Number.isFinite(rawDur) || rawDur <= 0) return;
+    const st = Number.isFinite(rawStart) ? Math.max(0, rawStart) : 0;
+    const dur = Math.max(0.05, rawDur);
+    const en = st + dur;
+
+    const rawStyle = String(ov.privacy_style || "pixelate").trim().toLowerCase();
+    const style =
+      rawStyle === "gaussian" ? "gaussian" : rawStyle === "solid" ? "solid" : "pixelate";
+    const rawStrength =
+      ov.blur_strength !== undefined && ov.blur_strength !== null ? Number(ov.blur_strength) : NaN;
+    const strength = Math.max(0.1, Math.min(1.0, Number.isFinite(rawStrength) ? rawStrength : 0.65));
+
+    const rawTrack = Array.isArray(ov.motion_track) ? ov.motion_track : [];
+    const sortedTrack = rawTrack
+      .filter(
+        (p) =>
+          p &&
+          Number.isFinite(Number(p.time_sec)) &&
+          Number.isFinite(Number(p.x)) &&
+          Number.isFinite(Number(p.y))
+      )
+      .map((p) => ({
+        time_sec: Number(p.time_sec),
+        x: Number(p.x),
+        y: Number(p.y),
+        box_width:
+          p.box_width !== undefined && p.box_width !== null && Number.isFinite(Number(p.box_width))
+            ? Number(p.box_width)
+            : null,
+        box_height:
+          p.box_height !== undefined &&
+          p.box_height !== null &&
+          Number.isFinite(Number(p.box_height))
+            ? Number(p.box_height)
+            : null,
+      }))
+      .sort((a, b) => a.time_sec - b.time_sec);
+
+    let deduped = [];
+    for (const pt of sortedTrack) {
+      if (deduped.length > 0 && Math.abs(pt.time_sec - deduped[deduped.length - 1].time_sec) < 0.001) {
+        deduped[deduped.length - 1] = pt;
+      } else {
+        deduped.push(pt);
+      }
+    }
+    // Cap piecewise-linear FFmpeg expression complexity at 32 keyframes while keeping start & end.
+    if (deduped.length > 32) {
+      const sampled = [];
+      for (let i = 0; i < 32; i++) {
+        const srcIdx = Math.round((i * (deduped.length - 1)) / 31);
+        sampled.push(deduped[srcIdx]);
+      }
+      deduped = sampled;
+    }
+
+    const outLabel = `[pbo_${idx}]`;
+
+    if (deduped.length >= 2) {
+      let maxTrackBw = 0;
+      let maxTrackBh = 0;
+      for (const p of deduped) {
+        if (p.box_width !== null && p.box_width > maxTrackBw) maxTrackBw = p.box_width;
+        if (p.box_height !== null && p.box_height > maxTrackBh) maxTrackBh = p.box_height;
+      }
+      const bwOpt = maxTrackBw > 0 ? maxTrackBw : ov.box_width;
+      const bhOpt = maxTrackBh > 0 ? maxTrackBh : ov.box_height;
+      const { rw, rh } = computePrivacyBlurRect(0.5, 0.5, bwOpt, bhOpt, cw, ch);
+      const maxX = Math.max(0, cw - rw);
+      const maxY = Math.max(0, ch - rh);
+
+      const localT = `(t-${st.toFixed(3)})`;
+      const nxPts = deduped.map((p) => [Math.max(0, p.time_sec), Math.max(0, Math.min(1, p.x))]);
+      const nyPts = deduped.map((p) => [Math.max(0, p.time_sec), Math.max(0, Math.min(1, p.y))]);
+      const nxExpr = buildPrivacyTrackLinearExpr(nxPts, localT);
+      const nyExpr = buildPrivacyTrackLinearExpr(nyPts, localT);
+      const xExpr = `trunc(clip((${nxExpr})*${cw}-${(rw * 0.5).toFixed(1)},0,${maxX})/2)*2`;
+      const yExpr = `trunc(clip((${nyExpr})*${ch}-${(rh * 0.5).toFixed(1)},0,${maxY})/2)*2`;
+
+      let patchFilter;
+      if (style === "solid") {
+        patchFilter = `crop=w=${rw}:h=${rh}:x=0:y=0,drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill`;
+      } else if (style === "gaussian") {
+        const maxR = Math.max(1, Math.floor(Math.min(rw, rh) / 2) - 1);
+        const lr = Math.min(maxR, Math.max(2, Math.min(36, Math.round(strength * 28))));
+        patchFilter = `crop=w=${rw}:h=${rh}:x='${xExpr}':y='${yExpr}',format=yuv444p,boxblur=lr=${lr}:lp=2,format=yuv420p`;
+      } else {
+        const block = Math.max(3, Math.min(24, Math.round(strength * 20)));
+        const downW = Math.max(2, Math.min(Math.max(2, Math.floor(rw / 2)), Math.floor(rw / block)));
+        const downH = Math.max(2, Math.min(Math.max(2, Math.floor(rh / 2)), Math.floor(rh / block)));
+        patchFilter = `crop=w=${rw}:h=${rh}:x='${xExpr}':y='${yExpr}',format=yuv444p,scale=${downW}:${downH}:flags=area,scale=${rw}:${rh}:flags=neighbor,format=yuv420p`;
+      }
+
+      filterParts.push(
+        `${curIn}split=2[pbb_${idx}][pbs_${idx}];[pbs_${idx}]${patchFilter}[pbf_${idx}];[pbb_${idx}][pbf_${idx}]overlay=x='${xExpr}':y='${yExpr}':enable='between(t,${st.toFixed(3)},${en.toFixed(3)})'${outLabel}`
+      );
+      curIn = outLabel;
+    } else {
+      const firstPt = deduped[0] || null;
+      const effX = firstPt ? firstPt.x : ov.x;
+      const effY = firstPt ? firstPt.y : ov.y;
+      const effBw = firstPt && firstPt.box_width !== null ? firstPt.box_width : ov.box_width;
+      const effBh = firstPt && firstPt.box_height !== null ? firstPt.box_height : ov.box_height;
+      const { rx, ry, rw, rh } = computePrivacyBlurRect(effX, effY, effBw, effBh, cw, ch);
+
+      if (style === "solid") {
+        filterParts.push(
+          `${curIn}drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@1:t=fill:enable='between(t,${st.toFixed(3)},${en.toFixed(3)})'${outLabel}`
+        );
+      } else if (style === "gaussian") {
+        const maxR = Math.max(1, Math.floor(Math.min(rw, rh) / 2) - 1);
+        const lr = Math.min(maxR, Math.max(2, Math.min(36, Math.round(strength * 28))));
+        filterParts.push(
+          `${curIn}split=2[pbb_${idx}][pbs_${idx}];[pbs_${idx}]crop=w=${rw}:h=${rh}:x=${rx}:y=${ry},format=yuv444p,boxblur=lr=${lr}:lp=2,format=yuv420p[pbf_${idx}];[pbb_${idx}][pbf_${idx}]overlay=x=${rx}:y=${ry}:enable='between(t,${st.toFixed(3)},${en.toFixed(3)})'${outLabel}`
+        );
+      } else {
+        const block = Math.max(3, Math.min(24, Math.round(strength * 20)));
+        const downW = Math.max(2, Math.min(Math.max(2, Math.floor(rw / 2)), Math.floor(rw / block)));
+        const downH = Math.max(2, Math.min(Math.max(2, Math.floor(rh / 2)), Math.floor(rh / block)));
+        filterParts.push(
+          `${curIn}split=2[pbb_${idx}][pbs_${idx}];[pbs_${idx}]crop=w=${rw}:h=${rh}:x=${rx}:y=${ry},format=yuv444p,scale=${downW}:${downH}:flags=area,scale=${rw}:${rh}:flags=neighbor,format=yuv420p[pbf_${idx}];[pbb_${idx}][pbf_${idx}]overlay=x=${rx}:y=${ry}:enable='between(t,${st.toFixed(3)},${en.toFixed(3)})'${outLabel}`
+        );
+      }
+      curIn = outLabel;
+    }
+  });
+
+  return { filterParts, outputLabel: curIn };
+}
+
 async function renderOverlayFrameShard({
   browser,
   overlay,
@@ -962,10 +1175,11 @@ export async function renderCustomCanvasBatchMovs({
   childSet = null,
   globalChildSet = null,
 }) {
-  if (!Array.isArray(overlays) || overlays.length === 0) return [];
+  const renderableOverlays = filterCanvasCompositedOverlays(overlays);
+  if (renderableOverlays.length === 0) return [];
   throwIfAborted(signal);
   fs.mkdirSync(tmpDir, { recursive: true });
-  const totalFrames = overlays.reduce((acc, ov) => {
+  const totalFrames = renderableOverlays.reduce((acc, ov) => {
     const dur = Math.max(0.5, Number(ov?.duration) || 3.0);
     return acc + (isStaticCanvasOverlay(ov) ? 1 : Math.ceil(dur * fps));
   }, 0);
@@ -978,7 +1192,7 @@ export async function renderCustomCanvasBatchMovs({
       completedFrames: Math.min(totalFrames, completedFrames),
       totalFrames: Math.max(1, totalFrames),
       completedOverlays,
-      totalOverlays: overlays.length,
+      totalOverlays: renderableOverlays.length,
       currentLabel: activeLabel,
     });
   };
@@ -1004,19 +1218,19 @@ export async function renderCustomCanvasBatchMovs({
     signal.addEventListener("abort", onAbort, { once: true });
   }
   try {
-    const results = new Array(overlays.length);
+    const results = new Array(renderableOverlays.length);
     let nextIdx = 0;
-    const workerCount = Math.max(1, Math.min(concurrency, overlays.length));
+    const workerCount = Math.max(1, Math.min(concurrency, renderableOverlays.length));
     const workers = Array.from({ length: workerCount }, async () => {
       while (true) {
         throwIfAborted(signal);
         const idx = nextIdx++;
-        if (idx >= overlays.length) break;
-        const ov = overlays[idx];
+        if (idx >= renderableOverlays.length) break;
+        const ov = renderableOverlays[idx];
         const label = String(ov?.text || ov?.id || `Layer ${idx + 1}`).trim().slice(0, 28);
         activeLabel = label;
         const outMov = path.join(tmpDir, `custom_${idx}.mov`);
-        const hasLowerOverlay = overlays
+        const hasLowerOverlay = renderableOverlays
           .slice(0, idx)
           .some((lowerOv) => overlaysOverlap(lowerOv, ov));
         const rendered = await renderOneOverlayOnBrowser({
@@ -1028,7 +1242,7 @@ export async function renderCustomCanvasBatchMovs({
           fps,
           viteUrl,
           assetUrls,
-          maxShards: overlays.length <= 4 ? 3 : 2,
+          maxShards: renderableOverlays.length <= 4 ? 3 : 2,
           videoClips,
           hasUnderlyingVideo,
           hasLowerOverlay,

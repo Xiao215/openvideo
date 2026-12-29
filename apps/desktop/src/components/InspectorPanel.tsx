@@ -4,11 +4,14 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Crosshair,
+  EyeOff,
   Film,
   Layers,
   Lock,
   RotateCcw,
   Scissors,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -29,6 +32,8 @@ import {
   type OverlayAnimation,
   type OverlayClip,
   type OverlayKind,
+  type PrivacyBlurStyle,
+  type PrivacyTrackPoint,
   type SpeedRampPreset,
   type Timeline,
   type TransitionKind,
@@ -46,6 +51,8 @@ export interface InspectorPanelProps {
   selectedClip: VideoClip | null;
   selectedAudio: AudioClip | null;
   assets: MediaAsset[];
+  /** Current timeline playhead in seconds (used for motion-track pinning). */
+  currentTime?: number;
   isLocked?: boolean;
   lockedTrackKey?: string | null;
   onUpdateOverlay: (ov: OverlayClip, opts?: InspectorUpdateOptions) => void;
@@ -230,6 +237,65 @@ export function computeClipTransitionPatch(
   };
 }
 
+const PRIVACY_STYLE_OPTIONS: Array<{ value: PrivacyBlurStyle; label: string }> = [
+  { value: "pixelate", label: "Pixelate" },
+  { value: "gaussian", label: "Gaussian" },
+  { value: "solid", label: "Solid" },
+];
+
+/**
+ * Appends or updates a `PrivacyTrackPoint` at the current timeline playhead
+ * (clamped into `[0, overlay.duration]`), keeping `motion_track` sorted chronologically.
+ */
+export function upsertPrivacyTrackPoint(
+  overlay: OverlayClip,
+  currentTimeSec: number
+): OverlayClip {
+  const safeDur =
+    typeof overlay.duration === "number" && Number.isFinite(overlay.duration) && overlay.duration > 0
+      ? overlay.duration
+      : 0;
+  const rawLocal = Number.isFinite(currentTimeSec)
+    ? Math.max(0, currentTimeSec - (Number.isFinite(overlay.timeline_start) ? overlay.timeline_start : 0))
+    : 0;
+  const clampedLocal = safeDur > 0 ? Math.min(safeDur, rawLocal) : rawLocal;
+  const timeSec = Math.round(clampedLocal * 1000) / 1000;
+
+  const boxWidth =
+    typeof overlay.box_width === "number" && Number.isFinite(overlay.box_width)
+      ? Math.max(0.04, Math.min(0.95, overlay.box_width))
+      : 0.18;
+  const boxHeight =
+    typeof overlay.box_height === "number" && Number.isFinite(overlay.box_height)
+      ? Math.max(0.04, Math.min(0.95, overlay.box_height))
+      : 0.12;
+  const nextPoint: PrivacyTrackPoint = {
+    time_sec: timeSec,
+    x: Math.max(0, Math.min(1, Number.isFinite(overlay.x) ? overlay.x : 0.5)),
+    y: Math.max(0, Math.min(1, Number.isFinite(overlay.y) ? overlay.y : 0.5)),
+    box_width: Math.round(boxWidth * 1000) / 1000,
+    box_height: Math.round(boxHeight * 1000) / 1000,
+  };
+
+  const existing = Array.isArray(overlay.motion_track) ? overlay.motion_track : [];
+  const filtered = existing.filter(
+    (pt) => Math.abs((pt?.time_sec ?? -999) - timeSec) > 0.05
+  );
+  const nextTrack = [...filtered, nextPoint].sort((a, b) => a.time_sec - b.time_sec);
+  return {
+    ...overlay,
+    motion_track: nextTrack,
+  };
+}
+
+/** Clears all motion tracking keyframes on a `privacy_blur` overlay back to static placement. */
+export function clearPrivacyTrack(overlay: OverlayClip): OverlayClip {
+  return {
+    ...overlay,
+    motion_track: undefined,
+  };
+}
+
 /**
  * Applies a VideoClip update from InspectorPanel safely:
  * - Refuses edits on locked tracks
@@ -325,6 +391,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   selectedClip,
   selectedAudio,
   assets,
+  currentTime = 0,
   isLocked = false,
   lockedTrackKey = null,
   onUpdateOverlay,
@@ -351,6 +418,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   // ── 1. Overlay / Text / AI Motion Template Inspector ────────────────────────
   if (selectedOverlay) {
     const isCustomCanvas = selectedOverlay.kind === "custom_canvas";
+    const isPrivacyBlur = selectedOverlay.kind === "privacy_blur";
     const templateId =
       selectedOverlay.template_id && isMotionTemplateId(selectedOverlay.template_id)
         ? selectedOverlay.template_id
@@ -358,6 +426,8 @@ export const InspectorPanel = memo(function InspectorPanel({
     const templateDef = templateId ? MOTION_TEMPLATES[templateId] : null;
     const headerTitle = templateDef
       ? templateDef.label
+      : isPrivacyBlur
+      ? "Privacy Blur"
       : isCustomCanvas
       ? "AI Graphic"
       : "Text";
@@ -380,12 +450,22 @@ export const InspectorPanel = memo(function InspectorPanel({
     const posYId = `${idPrefix}-ov-y`;
     const startId = `${idPrefix}-ov-start`;
     const durationId = `${idPrefix}-ov-duration`;
+    const privacyLabelId = `${idPrefix}-ov-priv-label`;
+    const privacyStrengthId = `${idPrefix}-ov-priv-strength`;
+    const privacyWidthId = `${idPrefix}-ov-priv-width`;
+    const privacyHeightId = `${idPrefix}-ov-priv-height`;
 
     return (
       <aside className="inspector-panel" data-testid="studio-inspector-panel">
         <div className="inspector-header">
           <div className="inspector-header-title">
-            {isCustomCanvas ? <Layers size={13} /> : <Type size={13} />}
+            {isPrivacyBlur ? (
+              <EyeOff size={13} />
+            ) : isCustomCanvas ? (
+              <Layers size={13} />
+            ) : (
+              <Type size={13} />
+            )}
             <span>{headerTitle}</span>
             <span className="inspector-id-chip">{selectedOverlay.id.slice(0, 12)}</span>
             {isLocked && (
@@ -551,8 +631,266 @@ export const InspectorPanel = memo(function InspectorPanel({
             );
           })()}
 
+          {/* B0. Dedicated Privacy Blur Redaction & Motion Track controls */}
+          {isPrivacyBlur && (() => {
+            const activeStyle: PrivacyBlurStyle =
+              selectedOverlay.privacy_style === "gaussian" ||
+              selectedOverlay.privacy_style === "solid"
+                ? selectedOverlay.privacy_style
+                : "pixelate";
+            const strengthPct = Math.round(
+              Math.max(
+                0.1,
+                Math.min(
+                  1,
+                  typeof selectedOverlay.blur_strength === "number" &&
+                    Number.isFinite(selectedOverlay.blur_strength)
+                    ? selectedOverlay.blur_strength
+                    : 0.65
+                )
+              ) * 100
+            );
+            const widthPct = Math.round(
+              Math.max(
+                0.04,
+                Math.min(
+                  0.95,
+                  typeof selectedOverlay.box_width === "number" &&
+                    Number.isFinite(selectedOverlay.box_width)
+                    ? selectedOverlay.box_width
+                    : 0.18
+                )
+              ) * 100
+            );
+            const heightPct = Math.round(
+              Math.max(
+                0.04,
+                Math.min(
+                  0.95,
+                  typeof selectedOverlay.box_height === "number" &&
+                    Number.isFinite(selectedOverlay.box_height)
+                    ? selectedOverlay.box_height
+                    : 0.12
+                )
+              ) * 100
+            );
+            const trackCount = selectedOverlay.motion_track?.length ?? 0;
+
+            return (
+              <>
+                <section className="inspector-section" data-testid="inspector-privacy-section">
+                  <div className="inspector-section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <Shield size={12} />
+                    <span>Privacy Redaction</span>
+                  </div>
+                  <div className="inspector-fields">
+                    <div className="inspector-field">
+                      <label className="inspector-label" htmlFor={privacyLabelId}>
+                        Region Label
+                      </label>
+                      <input
+                        id={privacyLabelId}
+                        type="text"
+                        className="inspector-input"
+                        aria-label="Privacy region label"
+                        placeholder="e.g. Face, Plate, API Key"
+                        disabled={isLocked}
+                        value={selectedOverlay.text}
+                        onChange={(e) =>
+                          updateOverlaySafe(
+                            { ...selectedOverlay, text: e.target.value },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:text` }
+                          )
+                        }
+                      />
+                    </div>
+
+                    <div className="inspector-field">
+                      <span className="inspector-label" id={`${idPrefix}-priv-style-label`}>
+                        Redaction Style
+                      </span>
+                      <div
+                        className="inspector-seg"
+                        role="group"
+                        aria-labelledby={`${idPrefix}-priv-style-label`}
+                      >
+                        {PRIVACY_STYLE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={activeStyle === opt.value ? "active" : ""}
+                            aria-pressed={activeStyle === opt.value}
+                            disabled={isLocked}
+                            data-testid={`inspector-privacy-style-${opt.value}`}
+                            onClick={() =>
+                              updateOverlaySafe({
+                                ...selectedOverlay,
+                                privacy_style: opt.value,
+                              })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="inspector-field">
+                      <div className="inspector-row-between">
+                        <label className="inspector-label" htmlFor={privacyStrengthId}>
+                          Blur Strength
+                        </label>
+                        <span className="inspector-value-mono">{strengthPct}%</span>
+                      </div>
+                      <input
+                        id={privacyStrengthId}
+                        type="range"
+                        className="inspector-slider"
+                        aria-label="Blur strength percentage"
+                        min={10}
+                        max={100}
+                        step={1}
+                        disabled={isLocked}
+                        value={strengthPct}
+                        data-testid="inspector-privacy-strength-slider"
+                        onChange={(e) => {
+                          const parsed = parseFiniteNumber(e.target.value);
+                          if (parsed === null) return;
+                          const clamped = Math.max(10, Math.min(100, parsed));
+                          updateOverlaySafe(
+                            {
+                              ...selectedOverlay,
+                              blur_strength: Math.round(clamped) / 100,
+                            },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:blur_strength` }
+                          );
+                        }}
+                      />
+                    </div>
+
+                    <div className="inspector-field">
+                      <div className="inspector-row-between">
+                        <label className="inspector-label" htmlFor={privacyWidthId}>
+                          Region Width
+                        </label>
+                        <span className="inspector-value-mono">{widthPct}%</span>
+                      </div>
+                      <input
+                        id={privacyWidthId}
+                        type="range"
+                        className="inspector-slider"
+                        aria-label="Privacy region width percentage"
+                        min={4}
+                        max={95}
+                        step={1}
+                        disabled={isLocked}
+                        value={widthPct}
+                        data-testid="inspector-privacy-width-slider"
+                        onChange={(e) => {
+                          const parsed = parseFiniteNumber(e.target.value);
+                          if (parsed === null) return;
+                          const clamped = Math.max(4, Math.min(95, parsed));
+                          updateOverlaySafe(
+                            {
+                              ...selectedOverlay,
+                              box_width: Math.round(clamped) / 100,
+                            },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:box_width` }
+                          );
+                        }}
+                      />
+                    </div>
+
+                    <div className="inspector-field">
+                      <div className="inspector-row-between">
+                        <label className="inspector-label" htmlFor={privacyHeightId}>
+                          Region Height
+                        </label>
+                        <span className="inspector-value-mono">{heightPct}%</span>
+                      </div>
+                      <input
+                        id={privacyHeightId}
+                        type="range"
+                        className="inspector-slider"
+                        aria-label="Privacy region height percentage"
+                        min={4}
+                        max={95}
+                        step={1}
+                        disabled={isLocked}
+                        value={heightPct}
+                        data-testid="inspector-privacy-height-slider"
+                        onChange={(e) => {
+                          const parsed = parseFiniteNumber(e.target.value);
+                          if (parsed === null) return;
+                          const clamped = Math.max(4, Math.min(95, parsed));
+                          updateOverlaySafe(
+                            {
+                              ...selectedOverlay,
+                              box_height: Math.round(clamped) / 100,
+                            },
+                            { coalesceKey: `overlay:${selectedOverlay.id}:box_height` }
+                          );
+                        }}
+                      />
+                    </div>
+                  </div>
+                </section>
+
+                <section className="inspector-section" data-testid="inspector-privacy-track-section">
+                  <div className="inspector-row-between">
+                    <div className="inspector-section-title" style={{ marginBottom: 0 }}>
+                      Motion Track
+                    </div>
+                    <span className="inspector-value-mono" data-testid="inspector-privacy-track-count">
+                      {trackCount === 0
+                        ? "Static"
+                        : `${trackCount} keyframe${trackCount === 1 ? "" : "s"}`}
+                    </span>
+                  </div>
+                  <div className="inspector-fields" style={{ marginTop: 8 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="inspector-ai-btn"
+                        style={{ flex: 1, minWidth: 140 }}
+                        disabled={isLocked}
+                        data-testid="inspector-privacy-pin-btn"
+                        onClick={() =>
+                          updateOverlaySafe(upsertPrivacyTrackPoint(selectedOverlay, currentTime))
+                        }
+                      >
+                        <Crosshair size={12} />
+                        <span>Pin Position at Playhead</span>
+                      </button>
+                      {trackCount > 0 && (
+                        <button
+                          type="button"
+                          className="inspector-link-btn"
+                          style={{
+                            padding: "6px 10px",
+                            borderRadius: 6,
+                            border: "1px solid var(--border)",
+                          }}
+                          disabled={isLocked}
+                          data-testid="inspector-privacy-clear-track-btn"
+                          onClick={() => updateOverlaySafe(clearPrivacyTrack(selectedOverlay))}
+                        >
+                          <Trash2 size={12} />
+                          <span>Clear Track</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="inspector-hint">
+                      Drag the box on preview, scrub to a new timestamp, and pin keyframes to follow moving subjects.
+                    </div>
+                  </div>
+                </section>
+              </>
+            );
+          })()}
+
           {/* B. Plain Text / Lower-Third / Subtitle Typography controls */}
-          {!isCustomCanvas && (
+          {!isCustomCanvas && !isPrivacyBlur && (
             <>
               <section className="inspector-section">
                 <div className="inspector-section-title">Text</div>
@@ -939,7 +1277,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           </section>
 
           {/* E. Collapsible Animation section for plain text */}
-          {!isCustomCanvas && (
+          {!isCustomCanvas && !isPrivacyBlur && (
             <section className="inspector-section">
               <button
                 type="button"
