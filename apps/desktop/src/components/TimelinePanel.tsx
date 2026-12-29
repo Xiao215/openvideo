@@ -145,6 +145,7 @@ interface TimelinePanelProps {
   onDeleteOverlay: (overlayId: string) => void;
   onColorLookChange: (look: ColorLook) => void;
   onLutPresetChange?: (lut: LutPreset) => void;
+  onOpenStyleBlueprints?: () => void;
   onAddAdjustmentLayer?: (atTime: number) => void;
   onToggleTrackMute?: (trackKey: string) => void;
   onToggleTrackLock?: (trackKey: string) => void;
@@ -229,6 +230,7 @@ export function TimelinePanel({
   onDeleteOverlay,
   onColorLookChange,
   onLutPresetChange,
+  onOpenStyleBlueprints,
   onAddAdjustmentLayer,
   onToggleTrackMute,
   onToggleTrackLock,
@@ -1920,6 +1922,19 @@ export function TimelinePanel({
                 </button>
               </div>
             ))}
+
+          {timeline && onOpenStyleBlueprints && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenStyleBlueprints}
+              title="Extract pacing, palette & rhythm DNA from a reference video or apply a saved Style Blueprint"
+              data-testid="open-style-blueprints-btn"
+            >
+              <Layers size={12} />
+              Blueprint
+            </button>
+          )}
 
           {timeline && (v1.length > 0 || (timeline.overlays?.length ?? 0) > 0) && (
             <>

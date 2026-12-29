@@ -20,6 +20,7 @@ import {
   computeClipTransitionPatch,
   formatAudioTrackLabel,
   parseFiniteNumber,
+  removePrivacyTrackPoint,
   resolveClipSpeedSelectState,
   resolveClipTransitionSelectState,
   upsertPrivacyTrackPoint,
@@ -512,10 +513,10 @@ describe("InspectorPanel clamping, track labeling, lock UI & accessibility", () 
       { time_sec: 2.5, x: 0.35, y: 0.62, box_width: 0.24, box_height: 0.14 },
     ]);
 
-    const pinned2 = upsertPrivacyTrackPoint({ ...pinned1, x: 0.2, y: 0.5 }, 1.0); // before start -> clamps to 0
+    const pinned2 = upsertPrivacyTrackPoint(pinned1, 1.0, { x: 0.2, y: 0.5 }); // before start -> clamps to 0
     expect(pinned2.motion_track?.map((p) => p.time_sec)).toEqual([0, 2.5]);
 
-    const updatedSame = upsertPrivacyTrackPoint({ ...pinned2, x: 0.6, y: 0.7 }, 4.52); // replaces 2.5s
+    const updatedSame = upsertPrivacyTrackPoint(pinned2, 4.52, { x: 0.6, y: 0.7 }); // replaces 2.5s
     expect(updatedSame.motion_track).toHaveLength(2);
     expect(updatedSame.motion_track?.[1]?.x).toBe(0.6);
 
@@ -553,7 +554,7 @@ describe("InspectorPanel clamping, track labeling, lock UI & accessibility", () 
     expect(staticHtml).toContain("Static");
     expect(staticHtml).not.toContain('data-testid="inspector-privacy-clear-track-btn"');
 
-    // Render tracked privacy_blur (shows keyframe count & Clear Track button)
+    // Render tracked privacy_blur (shows keyframe count, chips, and evaluated position/size at playhead)
     const trackedHtml = renderToStaticMarkup(
       createElement(InspectorPanel, {
         selectedOverlay: updatedSame,
@@ -573,6 +574,77 @@ describe("InspectorPanel clamping, track labeling, lock UI & accessibility", () 
     );
     expect(trackedHtml).toContain("2 keyframes");
     expect(trackedHtml).toContain('data-testid="inspector-privacy-clear-track-btn"');
+    expect(trackedHtml).toContain('data-testid="privacy-track-kf-chip"');
+    expect(trackedHtml).toContain("0.0s");
+    expect(trackedHtml).toContain("2.5s");
     expect(trackedHtml).toContain("Clear Track");
+    // At currentTime=4.5 (local 2.5s), evaluated x is ~0.60 (60%) instead of stale static 0.35 (35%)
+    expect(trackedHtml).toContain('value="60"');
+
+    // removePrivacyTrackPoint removes only the targeted keyframe and returns undefined when last removed
+    const afterRemoveFirst = removePrivacyTrackPoint(updatedSame.motion_track, 0);
+    expect(afterRemoveFirst).toHaveLength(1);
+    expect(afterRemoveFirst?.[0]?.time_sec).toBe(2.52);
+    expect(removePrivacyTrackPoint(afterRemoveFirst, 0)).toBeUndefined();
+  });
+
+  it("preserves interpolated motion_track fields on partial resize/move overrides and no-override pins", () => {
+    const tracked = makeOverlay({
+      id: "ov-priv-track",
+      kind: "privacy_blur",
+      timeline_start: 1,
+      duration: 4,
+      // Intentionally distant static fallback fields to catch any static overwrite bug
+      x: 0.1,
+      y: 0.1,
+      box_width: 0.1,
+      box_height: 0.1,
+      motion_track: [
+        { time_sec: 0, x: 0.2, y: 0.4, box_width: 0.2, box_height: 0.12 },
+        { time_sec: 2, x: 0.8, y: 0.6, box_width: 0.4, box_height: 0.28 },
+      ],
+    });
+
+    // At timeline time 2.0s (local 1.0s), interpolated box is x=0.5, y=0.5, box_width=0.3, box_height=0.2
+    // 1. Resize-only override MUST keep interpolated (x=0.5, y=0.5) and NOT jump to static (0.1, 0.1)
+    const resized = upsertPrivacyTrackPoint(tracked, 2.0, {
+      box_width: 0.52,
+      box_height: 0.34,
+    });
+    expect(resized.motion_track?.[1]).toEqual({
+      time_sec: 1,
+      x: 0.5,
+      y: 0.5,
+      box_width: 0.52,
+      box_height: 0.34,
+    });
+
+    // 2. Move-only override MUST keep interpolated (box_width=0.3, box_height=0.2) and NOT reset to static (0.1, 0.1)
+    const moved = upsertPrivacyTrackPoint(tracked, 2.0, { x: 0.72, y: 0.25 });
+    expect(moved.motion_track?.[1]).toEqual({
+      time_sec: 1,
+      x: 0.72,
+      y: 0.25,
+      box_width: 0.3,
+      box_height: 0.2,
+    });
+
+    // 3. No-override pin MUST snapshot the exact interpolated position & dimensions at playhead
+    const pinnedMid = upsertPrivacyTrackPoint(tracked, 2.0);
+    expect(pinnedMid.motion_track?.[1]).toEqual({
+      time_sec: 1,
+      x: 0.5,
+      y: 0.5,
+      box_width: 0.3,
+      box_height: 0.2,
+    });
+
+    // 4. Clearing track at playhead MUST bake the evaluated box into static x/y/box_width/box_height (zero jump-back)
+    const clearedAtMid = clearPrivacyTrack(tracked, 2.0);
+    expect(clearedAtMid.motion_track).toBeUndefined();
+    expect(clearedAtMid.x).toBe(0.5);
+    expect(clearedAtMid.y).toBe(0.5);
+    expect(clearedAtMid.box_width).toBe(0.3);
+    expect(clearedAtMid.box_height).toBe(0.2);
   });
 });

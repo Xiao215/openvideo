@@ -143,7 +143,11 @@ import { AgentPanel } from "./components/AgentPanel";
 import { formatMentionTime } from "./components/composerCommands";
 import { ConnectorsModal } from "./components/ConnectorsModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { applyInspectorClipUpdate, InspectorPanel } from "./components/InspectorPanel";
+import {
+  applyInspectorClipUpdate,
+  InspectorPanel,
+  upsertPrivacyTrackPoint,
+} from "./components/InspectorPanel";
 import { MediaBin, type PendingMediaUpload } from "./components/MediaBin";
 import {
   defaultExportFileStem,
@@ -156,6 +160,7 @@ import {
 import { PreviewCanvas, type PinnedTarget, type PreviewCanvasHandle } from "./components/PreviewCanvas";
 import { ProjectGallery } from "./components/ProjectGallery";
 import { SettingsModal } from "./components/SettingsModal";
+import { StyleBlueprintsModal } from "./components/StyleBlueprintsModal";
 import { TimelinePanel } from "./components/TimelinePanel";
 import { TopBar, type TopBarExportStatus } from "./components/TopBar";
 import { UpdateModal } from "./components/UpdateModal";
@@ -1216,6 +1221,7 @@ export default function App() {
   const [showOpenModal, setShowOpenModal] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showStyleBlueprintsModal, setShowStyleBlueprintsModal] = useState(false);
   const [showUntitledExitModal, setShowUntitledExitModal] = useState(false);
   const showExportModalRef = useRef(false);
   showExportModalRef.current = showExportModal;
@@ -2150,6 +2156,7 @@ export default function App() {
         showUpdateModal ||
           showShortcutsModal ||
           showExportModal ||
+          showStyleBlueprintsModal ||
           showUntitledExitModal ||
           settingsModalTab ||
           showOpenModal ||
@@ -2165,6 +2172,10 @@ export default function App() {
         }
         if (showShortcutsModal) {
           setShowShortcutsModal(false);
+          return;
+        }
+        if (showStyleBlueprintsModal) {
+          setShowStyleBlueprintsModal(false);
           return;
         }
         if (showUntitledExitModal) {
@@ -2705,6 +2716,7 @@ export default function App() {
     updateState.phase,
     showShortcutsModal,
     showExportModal,
+    showStyleBlueprintsModal,
     showUntitledExitModal,
     settingsModalTab,
     showOpenModal,
@@ -6149,6 +6161,7 @@ export default function App() {
         selectedAudio={inspectedAudio}
         assets={projectAssets}
         currentTime={currentTime}
+        onSeek={handleUserSeek}
         isLocked={inspectedLocked}
         lockedTrackKey={inspectedTrackKey}
         onUpdateOverlay={(ov, opts) =>
@@ -6318,9 +6331,17 @@ export default function App() {
             ? tl
             : {
                 ...tl,
-                overlays: tl.overlays.map((o) =>
-                  o.id === overlayId ? { ...o, x, y } : o
-                ),
+                overlays: tl.overlays.map((o) => {
+                  if (o.id !== overlayId) return o;
+                  if (
+                    o.kind === "privacy_blur" &&
+                    Array.isArray(o.motion_track) &&
+                    o.motion_track.length > 0
+                  ) {
+                    return upsertPrivacyTrackPoint(o, currentTimeRef.current, { x, y });
+                  }
+                  return { ...o, x, y };
+                }),
               }
         );
       }}
@@ -6333,6 +6354,27 @@ export default function App() {
                 overlays: tl.overlays.map((o) =>
                   o.id === overlayId ? { ...o, font_size: fontSize } : o
                 ),
+              }
+        );
+      }}
+      onResizePrivacyBox={(overlayId, boxWidth, boxHeight) => {
+        const clampedW = Math.max(0.04, Math.min(0.95, boxWidth));
+        const clampedH = Math.max(0.04, Math.min(0.95, boxHeight));
+        void updateActiveTimeline((tl) =>
+          isTrackLocked(tl, "FX")
+            ? tl
+            : {
+                ...tl,
+                overlays: tl.overlays.map((o) => {
+                  if (o.id !== overlayId || o.kind !== "privacy_blur") return o;
+                  if (Array.isArray(o.motion_track) && o.motion_track.length > 0) {
+                    return upsertPrivacyTrackPoint(o, currentTimeRef.current, {
+                      box_width: clampedW,
+                      box_height: clampedH,
+                    });
+                  }
+                  return { ...o, box_width: clampedW, box_height: clampedH };
+                }),
               }
         );
       }}
@@ -6933,8 +6975,12 @@ export default function App() {
               }
         );
         handleSelectOverlayId(newOverlay.id);
+        selectWideRightTab("inspector");
+        if (layoutMode === "medium") selectMediumRightTab("inspector");
+        if (layoutMode === "compact") selectCompactTab("inspector");
         flashToast("Added Privacy Blur region — drag box on preview or adjust in Inspector");
       }}
+      onOpenStyleBlueprints={() => setShowStyleBlueprintsModal(true)}
       onAddMotionTemplate={(templateId: MotionTemplateId, atTime: number) => {
         const def = MOTION_TEMPLATES[templateId];
         if (!def) return;
@@ -7962,6 +8008,23 @@ export default function App() {
           onResetRendered={handleResetExportRendered}
           onMarkDownloaded={handleMarkExportDownloaded}
           onClose={() => setShowExportModal(false)}
+        />
+      )}
+      {showStyleBlueprintsModal && project && (
+        <StyleBlueprintsModal
+          projectDir={project.project_dir}
+          onApplyBlueprint={(directive, recipe) => {
+            setShowStyleBlueprintsModal(false);
+            selectWideRightTab("agent");
+            if (layoutMode === "medium") selectMediumRightTab("agent");
+            if (layoutMode === "compact") selectCompactTab("agent");
+            setComposerDraft({
+              id: Date.now(),
+              text: `Apply Style Blueprint "${recipe.name}" to my footage:\n\n${directive}`,
+            });
+            flashToast(`Loaded "${recipe.name}" Style Blueprint into Director`);
+          }}
+          onClose={() => setShowStyleBlueprintsModal(false)}
         />
       )}
       {nativeDragOver && nativeDragOver.count > 0 && (

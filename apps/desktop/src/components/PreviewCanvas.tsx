@@ -18,6 +18,7 @@ import {
   colorGradeToCssFilter,
   colorGradeToTintOverlay,
   evaluateKeyframeTrack,
+  evaluatePrivacyBoxAtTime,
   evaluateSpeedRampSourceOffset,
   findActiveClipAt,
   findActiveOverlayClipsAt,
@@ -96,6 +97,7 @@ interface PreviewCanvasProps {
   onRemovePin?: (id: string) => void;
   onMoveOverlay?: (overlayId: string, x: number, y: number) => void;
   onResizeOverlay?: (overlayId: string, fontSize: number) => void;
+  onResizePrivacyBox?: (overlayId: string, boxWidth: number, boxHeight: number) => void;
   onUpdateOverlay?: (ov: OverlayClip, opts?: { coalesceKey?: string }) => void;
   onMovePip?: (clipId: string, x: number, y: number) => void;
   onResizePip?: (clipId: string, scale: number) => void;
@@ -127,6 +129,11 @@ export function isPipClipTrackLocked(
   const clip = timeline.video_clips.find((c) => c.id === clipId);
   if (!clip) return false;
   return Boolean(timeline.track_states?.[`V${clip.track}`]?.locked);
+}
+
+/** Returns true when the FX overlay track is locked in `timeline.track_states`. */
+export function isFxTrackLocked(timeline: Timeline | null | undefined): boolean {
+  return Boolean(timeline?.track_states?.FX?.locked);
 }
 
 /**
@@ -295,6 +302,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     onRemovePin,
     onMoveOverlay,
     onResizeOverlay,
+    onResizePrivacyBox,
     onUpdateOverlay,
     onMovePip,
     onResizePip,
@@ -332,6 +340,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   const pipHitRef = useRef<OverlayHitBox | null>(null);
   const dragOverlayRef = useRef<{
     id: string;
+    isPrivacy?: boolean;
     x: number;
     y: number;
     startClientX: number;
@@ -347,11 +356,16 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     moved: boolean;
   } | null>(null);
   const resizeTargetRef = useRef<{
-    kind: "overlay" | "pip";
+    kind: "overlay" | "pip" | "privacy_box";
     id: string;
     startClientX: number;
+    startClientY: number;
     baseValue: number;
     currentValue: number;
+    baseWidth?: number;
+    baseHeight?: number;
+    currentWidth?: number;
+    currentHeight?: number;
   } | null>(null);
   const [snapGuides, setSnapGuides] = useState<{ x: number | null; y: number | null }>({
     x: null,
@@ -425,10 +439,22 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     const onEditOv = (e: Event) => {
       const id = (e as CustomEvent<string>).detail;
       if (!id || !onUpdateOverlay) return;
+      if (isFxTrackLocked(timelineRef.current)) {
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", {
+            detail: "Track FX is locked — unlock header to edit overlays",
+          })
+        );
+        return;
+      }
       // Wait 1 animation frame so newly created overlays are present in timelineRef.current
       requestAnimationFrame(() => {
+        if (isFxTrackLocked(timelineRef.current)) {
+          setInlineEditOverlayId(null);
+          return;
+        }
         const ov = timelineRef.current?.overlays.find((o) => o.id === id);
-        if (ov && ov.kind !== "custom_canvas") {
+        if (ov && ov.kind !== "custom_canvas" && ov.kind !== "privacy_blur") {
           setInlineEditOverlayId(id);
           requestAnimationFrame(() => {
             const ta = inlineTextRef.current;
@@ -474,6 +500,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
   }, [inlineEditOverlayId]);
   const [liveOverlayPos, setLiveOverlayPos] = useState<{ id: string; x: number; y: number } | null>(null);
   const [liveOverlaySize, setLiveOverlaySize] = useState<{ id: string; size: number } | null>(null);
+  const [livePrivacyBox, setLivePrivacyBox] = useState<{ id: string; box_width: number; box_height: number } | null>(null);
   const [draggingPipId, setDraggingPipId] = useState<string | null>(null);
   const [livePipPos, setLivePipPos] = useState<{ id: string; x: number; y: number } | null>(null);
   const [livePipScale, setLivePipScale] = useState<{ id: string; scale: number } | null>(null);
@@ -2624,13 +2651,36 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     let sharedAssetImgMap: Map<string, HTMLImageElement> | undefined;
     for (const rawOv of activeOverlays) {
       let ov = rawOv;
+      const elapsed = currentTime - ov.timeline_start;
       if (liveOverlayPos && liveOverlayPos.id === rawOv.id) {
-        ov = { ...ov, x: liveOverlayPos.x, y: liveOverlayPos.y };
+        if (rawOv.kind === "privacy_blur") {
+          const evalBox = evaluatePrivacyBoxAtTime(rawOv, Math.max(0, elapsed));
+          ov = {
+            ...ov,
+            motion_track: undefined,
+            x: liveOverlayPos.x,
+            y: liveOverlayPos.y,
+            box_width: evalBox.box_width,
+            box_height: evalBox.box_height,
+          };
+        } else {
+          ov = { ...ov, x: liveOverlayPos.x, y: liveOverlayPos.y };
+        }
       }
       if (liveOverlaySize && liveOverlaySize.id === rawOv.id) {
         ov = { ...ov, font_size: liveOverlaySize.size };
       }
-      const elapsed = currentTime - ov.timeline_start;
+      if (livePrivacyBox && livePrivacyBox.id === rawOv.id && rawOv.kind === "privacy_blur") {
+        const evalBox = evaluatePrivacyBoxAtTime(rawOv, Math.max(0, elapsed));
+        ov = {
+          ...ov,
+          motion_track: undefined,
+          x: liveOverlayPos && liveOverlayPos.id === rawOv.id ? liveOverlayPos.x : evalBox.x,
+          y: liveOverlayPos && liveOverlayPos.id === rawOv.id ? liveOverlayPos.y : evalBox.y,
+          box_width: livePrivacyBox.box_width,
+          box_height: livePrivacyBox.box_height,
+        };
+      }
       let assetImgMap: Map<string, HTMLImageElement> | undefined;
       if (ov.kind === "custom_canvas" && ov.render_code) {
         if (!sharedAssetImgMap) {
@@ -2660,6 +2710,12 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       if (!captureMode && inlineEditOverlayIdRef.current === ov.id) {
         continue;
       }
+      const domGuideActiveForOv =
+        !captureMode &&
+        !pinMode &&
+        (hoveredOverlayBox?.id === ov.id ||
+          draggingOverlayId === ov.id ||
+          resizeTargetRef.current?.id === ov.id);
       const hit = renderOverlayOnCanvas(
         ctx,
         ov,
@@ -2668,7 +2724,9 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         elapsed,
         currentTime,
         assetImgMap,
-        !captureMode && selectedOverlayId === ov.id ? { selected: true } : undefined
+        !captureMode && selectedOverlayId === ov.id && !domGuideActiveForOv
+          ? { selected: true }
+          : undefined
       );
       if (hit) nextHits.push(hit);
     }
@@ -2770,7 +2828,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         ? lastTickTimeRef.current
         : currentTime;
     renderSceneOnCanvas(canvas, timeline, renderAt, false);
-  }, [timeline, beforeTimeline, assets, currentTime, selectedOverlayId, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePipPos, livePipScale]);
+  }, [timeline, beforeTimeline, assets, currentTime, selectedOverlayId, hoveredOverlayBox?.id, draggingOverlayId, pinMode, imgLoadTick, isPlaying, totalDur, muted, masterVol, hasPendingDiff, diffPreviewMode, splitPos, liveOverlayPos, liveOverlaySize, livePrivacyBox, livePipPos, livePipScale]);
 
   // Expose real-pixel composited strip capture for OpenVideo's Closed-Loop VLM Visual Critic!
   useImperativeHandle(
@@ -3298,17 +3356,27 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         .reverse()
         .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
       if (hit) {
+        window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: hit.id }));
+        if (isFxTrackLocked(timeline)) {
+          window.dispatchEvent(
+            new CustomEvent("cutgraph:toast", {
+              detail: "Track FX is locked — unlock header to edit overlays",
+            })
+          );
+          return;
+        }
         const curOv = timeline.overlays.find((o) => o.id === hit.id);
+        const isPrivacy = curOv?.kind === "privacy_blur";
         dragOverlayRef.current = {
           id: hit.id,
-          x: curOv?.x ?? (hit.x0 + hit.x1) / 2,
-          y: curOv?.y ?? (hit.y0 + hit.y1) / 2,
+          isPrivacy,
+          x: isPrivacy ? (hit.x0 + hit.x1) / 2 : curOv?.x ?? (hit.x0 + hit.x1) / 2,
+          y: isPrivacy ? (hit.y0 + hit.y1) / 2 : curOv?.y ?? (hit.y0 + hit.y1) / 2,
           startClientX: e.clientX,
           startClientY: e.clientY,
           moved: false,
         };
         setDraggingOverlayId(hit.id);
-        window.dispatchEvent(new CustomEvent("cutgraph:select-overlay", { detail: hit.id }));
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
       }
@@ -3396,7 +3464,20 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
     const rz = resizeTargetRef.current;
     if (rz) {
       const dx = e.clientX - rz.startClientX;
-      if (rz.kind === "overlay" && onResizeOverlay) {
+      const dy = e.clientY - rz.startClientY;
+      if (rz.kind === "privacy_box" && onResizePrivacyBox) {
+        const nextW =
+          Math.round(Math.max(0.04, Math.min(0.95, (rz.baseWidth ?? 0.24) + (dx * 2) / safeW)) * 1000) /
+          1000;
+        const nextH =
+          Math.round(Math.max(0.04, Math.min(0.95, (rz.baseHeight ?? 0.16) + (dy * 2) / safeH)) * 1000) /
+          1000;
+        rz.currentWidth = nextW;
+        rz.currentHeight = nextH;
+        setLivePrivacyBox({ id: rz.id, box_width: nextW, box_height: nextH });
+        const hit = overlayHitsRef.current.find((b) => b.id === rz.id) ?? null;
+        if (hit) setHoveredOverlayBox(hit);
+      } else if (rz.kind === "overlay" && onResizeOverlay) {
         const nextSize = Math.round(Math.max(18, Math.min(110, rz.baseValue + dx * 0.28)));
         rz.currentValue = nextSize;
         setLiveOverlaySize({ id: rz.id, size: nextSize });
@@ -3417,8 +3498,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       drag.moved = true;
       const rawX = (e.clientX - rect.left) / safeW;
       const rawY = (e.clientY - rect.top) / safeH;
-      const sx = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawX)) * 100) / 100, guide: null } : snapNormalizedCoord(rawX, 0.1, 0.9);
-      const sy = e.altKey ? { snapped: Math.round(Math.min(0.9, Math.max(0.1, rawY)) * 100) / 100, guide: null } : snapNormalizedCoord(rawY, 0.1, 0.9);
+      const minBound = drag.isPrivacy ? 0.02 : 0.1;
+      const maxBound = drag.isPrivacy ? 0.98 : 0.9;
+      const sx = e.altKey
+        ? { snapped: Math.round(Math.min(maxBound, Math.max(minBound, rawX)) * 100) / 100, guide: null }
+        : snapNormalizedCoord(rawX, minBound, maxBound);
+      const sy = e.altKey
+        ? { snapped: Math.round(Math.min(maxBound, Math.max(minBound, rawY)) * 100) / 100, guide: null }
+        : snapNormalizedCoord(rawY, minBound, maxBound);
       drag.x = sx.snapped;
       drag.y = sy.snapped;
       setSnapGuides({ x: sx.guide, y: sy.guide });
@@ -3469,8 +3556,15 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       const finalResize = resizeTargetRef.current;
       resizeTargetRef.current = null;
       setLiveOverlaySize(null);
+      setLivePrivacyBox(null);
       setLivePipScale(null);
-      if (finalResize.currentValue !== finalResize.baseValue) {
+      if (finalResize.kind === "privacy_box" && onResizePrivacyBox) {
+        const nextW = finalResize.currentWidth ?? finalResize.baseWidth ?? 0.24;
+        const nextH = finalResize.currentHeight ?? finalResize.baseHeight ?? 0.16;
+        if (nextW !== finalResize.baseWidth || nextH !== finalResize.baseHeight) {
+          onResizePrivacyBox(finalResize.id, nextW, nextH);
+        }
+      } else if (finalResize.currentValue !== finalResize.baseValue) {
         if (finalResize.kind === "overlay" && onResizeOverlay) {
           onResizeOverlay(finalResize.id, finalResize.currentValue);
         } else if (
@@ -3512,6 +3606,14 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
       .find((b) => nx >= b.x0 && nx <= b.x1 && ny >= b.y0 && ny <= b.y1);
     if (hit) {
       e.preventDefault();
+      if (isFxTrackLocked(timeline)) {
+        window.dispatchEvent(
+          new CustomEvent("cutgraph:toast", {
+            detail: "Track FX is locked — unlock header to edit overlays",
+          })
+        );
+        return;
+      }
       window.dispatchEvent(new CustomEvent("cutgraph:edit-overlay", { detail: hit.id }));
     }
   };
@@ -3752,7 +3854,7 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
           {/* Direct On-Canvas Inline Text Editor (Premiere Pro / CapCut / Figma style) */}
           {inlineEditOverlayId && onUpdateOverlay && (() => {
             const editOv = timeline?.overlays.find((o) => o.id === inlineEditOverlayId);
-            if (!editOv || editOv.kind === "custom_canvas") return null;
+            if (!editOv || editOv.kind === "custom_canvas" || editOv.kind === "privacy_blur") return null;
             const canvasRect = canvasRef.current?.getBoundingClientRect();
             const displayScale =
               canvasRect && timeline && timeline.height > 0
@@ -3798,11 +3900,50 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
 
           {/* Direct Canvas Overlay / PiP Hover & Drag Bounding Guide */}
           {(hoveredOverlayBox || hoveredPipBox) && !pinMode && !inlineEditOverlayId && (() => {
-            const box = hoveredOverlayBox || hoveredPipBox!;
+            const rawBox = hoveredOverlayBox || hoveredPipBox!;
             const isPipGuide = !hoveredOverlayBox && Boolean(hoveredPipBox);
+            const hoveredOv = !isPipGuide
+              ? timeline?.overlays.find((o) => o.id === rawBox.id) ?? null
+              : null;
+            const isPrivacyGuide = hoveredOv?.kind === "privacy_blur";
+            const fxLocked = !isPipGuide && isFxTrackLocked(timeline);
+
+            // Synchronously compute live normalized privacy rect during active drag/resize so DOM guide never lags Canvas by 1 frame
+            let box = rawBox;
+            if (
+              isPrivacyGuide &&
+              hoveredOv &&
+              (liveOverlayPos?.id === rawBox.id || livePrivacyBox?.id === rawBox.id)
+            ) {
+              const evalBox = evaluatePrivacyBoxAtTime(
+                hoveredOv,
+                Math.max(0, currentTime - hoveredOv.timeline_start)
+              );
+              const cx = liveOverlayPos?.id === rawBox.id ? liveOverlayPos.x : evalBox.x;
+              const cy = liveOverlayPos?.id === rawBox.id ? liveOverlayPos.y : evalBox.y;
+              const bw = livePrivacyBox?.id === rawBox.id ? livePrivacyBox.box_width : evalBox.box_width;
+              const bh = livePrivacyBox?.id === rawBox.id ? livePrivacyBox.box_height : evalBox.box_height;
+              box = {
+                id: rawBox.id,
+                x0: Math.max(0, Math.min(1, cx - bw / 2)),
+                y0: Math.max(0, Math.min(1, cy - bh / 2)),
+                x1: Math.max(0, Math.min(1, cx + bw / 2)),
+                y1: Math.max(0, Math.min(1, cy + bh / 2)),
+              };
+            }
+
             const canResize = isPipGuide
               ? Boolean(onResizePip) && !isPipClipTrackLocked(timeline, box.id)
+              : fxLocked
+              ? false
+              : isPrivacyGuide
+              ? Boolean(onResizePrivacyBox)
               : Boolean(onResizeOverlay);
+            const privacyLabelPrefix = isPrivacyGuide
+              ? `${hoveredOv?.text?.trim() || "Privacy Region"} · `
+              : "";
+            const flipPillBottom = box.y0 < 0.08;
+
             return (
               <div
                 className="canvas-overlay-guide"
@@ -3815,39 +3956,91 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
                 }}
                 data-testid="canvas-overlay-guide"
               >
-                <span className="canvas-overlay-guide-pill">
+                <span
+                  className={`canvas-overlay-guide-pill${flipPillBottom ? " canvas-overlay-guide-pill-bottom" : ""}`}
+                >
                   {draggingPipId
                     ? "Moving PiP (⌥ free)…"
                     : isPipGuide
                     ? "Drag PiP · Corner to resize"
+                    : fxLocked
+                    ? "Track FX locked"
                     : draggingOverlayId
-                    ? "Moving graphic (⌥ free)…"
+                    ? isPrivacyGuide
+                      ? `${privacyLabelPrefix}Moving blur (⌥ free)…`
+                      : "Moving graphic (⌥ free)…"
+                    : isPrivacyGuide
+                    ? `${privacyLabelPrefix}Drag to move · Corner to resize`
                     : "Drag to move · Double-click to edit"}
                 </span>
                 {canResize && (
                   <div
                     className="canvas-resize-corner"
-                    title={isPipGuide ? "Drag to resize PiP scale" : "Drag to resize text size"}
+                    title={
+                      isPipGuide
+                        ? "Drag to resize PiP scale"
+                        : isPrivacyGuide
+                        ? "Drag to resize privacy blur box"
+                        : "Drag to resize text size"
+                    }
                     data-testid="canvas-resize-handle"
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       if (isPipGuide && isPipClipTrackLocked(timeline, box.id)) return;
-                      const baseVal = isPipGuide
-                        ? Math.max(
-                            0.22,
-                            Math.min(
-                              0.55,
-                              timeline?.video_clips.find((c) => c.id === box.id)?.motion.end_scale ?? 0.34
+                      if (!isPipGuide && isFxTrackLocked(timeline)) {
+                        window.dispatchEvent(
+                          new CustomEvent("cutgraph:toast", {
+                            detail: "Track FX is locked — unlock header to edit overlays",
+                          })
+                        );
+                        return;
+                      }
+                      if (isPrivacyGuide) {
+                        const evalPriv = hoveredOv
+                          ? evaluatePrivacyBoxAtTime(
+                              hoveredOv,
+                              Math.max(0, currentTime - hoveredOv.timeline_start)
                             )
-                          )
-                        : timeline?.overlays.find((o) => o.id === box.id)?.font_size ?? 44;
-                      resizeTargetRef.current = {
-                        kind: isPipGuide ? "pip" : "overlay",
-                        id: box.id,
-                        startClientX: e.clientX,
-                        baseValue: baseVal,
-                        currentValue: baseVal,
-                      };
+                          : null;
+                        const baseW = Math.max(
+                          0.04,
+                          Math.min(0.95, evalPriv ? evalPriv.box_width : box.x1 - box.x0)
+                        );
+                        const baseH = Math.max(
+                          0.04,
+                          Math.min(0.95, evalPriv ? evalPriv.box_height : box.y1 - box.y0)
+                        );
+                        resizeTargetRef.current = {
+                          kind: "privacy_box",
+                          id: box.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          baseValue: 0,
+                          currentValue: 0,
+                          baseWidth: baseW,
+                          baseHeight: baseH,
+                          currentWidth: baseW,
+                          currentHeight: baseH,
+                        };
+                      } else {
+                        const baseVal = isPipGuide
+                          ? Math.max(
+                              0.22,
+                              Math.min(
+                                0.55,
+                                timeline?.video_clips.find((c) => c.id === box.id)?.motion.end_scale ?? 0.34
+                              )
+                            )
+                          : hoveredOv?.font_size ?? 44;
+                        resizeTargetRef.current = {
+                          kind: isPipGuide ? "pip" : "overlay",
+                          id: box.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          baseValue: baseVal,
+                          currentValue: baseVal,
+                        };
+                      }
                       e.currentTarget.parentElement?.parentElement?.setPointerCapture?.(e.pointerId);
                     }}
                   />
@@ -3967,7 +4160,13 @@ export const PreviewCanvas = forwardRef<PreviewCanvasHandle, PreviewCanvasProps>
         <div className="transport-left">
           <button
             className={`btn btn-sm transport-pin ${pinMode ? "toolbar-btn-active" : ""}`}
-            onClick={() => setPinMode((v) => !v)}
+            onClick={() => {
+              const next = !pinMode;
+              if (next && isPlaying) {
+                onTogglePlay();
+              }
+              setPinMode(next);
+            }}
             title="Click anywhere on the video frame to pin a review note or direct the agent spatially (hold Shift to add multiple)"
             data-testid="transport-pin-btn"
           >

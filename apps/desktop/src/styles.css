@@ -39,6 +39,18 @@
   box-sizing: border-box;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Sleek macOS-style thin translucent scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -1740,19 +1752,6 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .spatial-pin-dot:hover {
   transform: scale(1.12);
   background: #ef4444;
-}
-
-.chat-pin-chip {
-  border-color: rgba(91, 140, 255, 0.42);
-  background: rgba(91, 140, 255, 0.11);
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 5px;
-  padding: 5px 7px;
-  min-width: 190px;
-  max-width: 100%;
-  flex: 1 1 210px;
 }
 
 .chat-pin-row-top {
@@ -4228,6 +4227,20 @@ input[type="range"]::-webkit-slider-thumb:hover {
   max-width: 190px;
 }
 
+.chat-att-chip.chat-pin-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 6px 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 0 100%;
+  border-color: rgba(91, 140, 255, 0.42);
+  background: rgba(91, 140, 255, 0.11);
+}
+
 .chat-att-thumb {
   width: 22px;
   height: 16px;
@@ -5121,6 +5134,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+}
+
+.canvas-overlay-guide-pill-bottom {
+  top: calc(100% + 5px);
+  bottom: auto;
 }
 
 /* Drag-from-MediaBin-to-Timeline drop glow & insertion hairline */
@@ -7799,6 +7817,238 @@ input[type="range"]::-webkit-slider-thumb:hover {
   flex: 1 1 auto;
   padding-right: 4px;
   margin-bottom: 10px;
+}
+
+.inspector-track-kf-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.inspector-track-kf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(91, 140, 255, 0.36);
+  background: rgba(91, 140, 255, 0.12);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.inspector-track-kf-jump {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.inspector-track-kf-jump:hover {
+  color: var(--accent);
+}
+
+.inspector-track-kf-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-3);
+  padding: 0;
+  cursor: pointer;
+}
+
+.inspector-track-kf-remove:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+/* ── Reference Style Blueprints Modal ── */
+.blueprint-modal-card {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 44px);
+  display: flex;
+  flex-direction: column;
+}
+
+.blueprint-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding-right: 4px;
+  margin-bottom: 12px;
+}
+
+.blueprint-section {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.blueprint-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.blueprint-section-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.blueprint-input-row,
+.blueprint-save-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.blueprint-error {
+  font-size: 11.5px;
+  color: var(--red, #f87171);
+}
+
+.blueprint-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+}
+
+.blueprint-contact-sheet {
+  width: 100%;
+  height: auto;
+  max-height: 240px;
+  object-fit: contain;
+  background: #090b10;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.blueprint-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.blueprint-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.blueprint-metric-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+
+.blueprint-metric-val {
+  font-size: 11.5px;
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.blueprint-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.blueprint-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.blueprint-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  display: inline-block;
+}
+
+.blueprint-empty {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 8px 4px;
+}
+
+.blueprint-recipes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.blueprint-recipe-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+}
+
+.blueprint-recipe-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.blueprint-recipe-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.blueprint-recipe-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blueprint-recipe-meta {
+  font-size: 11px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+.blueprint-recipe-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .export-modal-title-wrap {

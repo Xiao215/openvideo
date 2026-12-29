@@ -697,6 +697,61 @@ async function run() {
       await resolveNotesBtn.waitFor({ state: "hidden", timeout: 5_000 });
       console.log("✓ Canvas Review Pin -> inline note -> Resolve All Notes (1) -> clear pin verified");
 
+      // Check +Blur auto-opens Inspector, Pin Position + Drag auto-keyframes a 2nd point, then Undo cleans up
+      const addBlurBtn = page.locator('[data-testid="add-privacy-blur-btn"]');
+      await addBlurBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await addBlurBtn.click();
+      const privSection = page.locator('[data-testid="inspector-privacy-section"]');
+      await privSection.waitFor({ state: "visible", timeout: 5_000 });
+      const pinTrackBtn = page.locator('[data-testid="inspector-privacy-pin-btn"]');
+      await pinTrackBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await pinTrackBtn.click();
+      const kfChips = page.locator('[data-testid="privacy-track-kf-chip"]');
+      await kfChips.first().waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(await kfChips.count(), 1, "Expected 1 keyframe chip after pinning at playhead");
+
+      // Advance playhead ~0.8s via timeline ruler, then drag privacy blur box on canvas -> auto-adds 2nd keyframe
+      const blurRuler = await page.locator('[data-testid="timeline-ruler"] .timeline-ruler-track').boundingBox();
+      assert.ok(blurRuler && blurRuler.width > 60, "Expected visible ruler track for blur motion tracking");
+      await page.mouse.click(
+        blurRuler.x + Math.min(90, blurRuler.width * 0.25),
+        blurRuler.y + blurRuler.height / 2
+      );
+      await waitTwoFrames();
+      const blurCanvasBox = await page.locator(".canvas-frame canvas").boundingBox();
+      assert.ok(blurCanvasBox && blurCanvasBox.width > 100, "Expected visible preview canvas for blur drag");
+      const startX = blurCanvasBox.x + blurCanvasBox.width * 0.5;
+      const startY = blurCanvasBox.y + blurCanvasBox.height * 0.5;
+      await page.mouse.move(startX, startY);
+      await page.mouse.down();
+      await page.mouse.move(
+        blurCanvasBox.x + blurCanvasBox.width * 0.85,
+        blurCanvasBox.y + blurCanvasBox.height * 0.22,
+        { steps: 8 }
+      );
+      await page.mouse.up();
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-testid="privacy-track-kf-chip"]').length === 2,
+        undefined,
+        { timeout: 5_000 }
+      );
+      // Delete the test privacy blur overlay cleanly from Inspector header
+      await page.locator('[data-testid="studio-inspector-panel"] [aria-label="Delete overlay"]').click();
+      await privSection.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log("✓ +Blur auto-Inspector -> Pin Track -> Canvas drag auto-keyframe (2 keyframes) -> delete verified");
+
+      // Check Reference Style Blueprints modal opens from Timeline Blueprint button and closes cleanly on Escape
+      const blueprintBtn = page.locator('[data-testid="open-style-blueprints-btn"]');
+      await blueprintBtn.waitFor({ state: "visible", timeout: 5_000 });
+      await blueprintBtn.click();
+      const blueprintModal = page.locator('[data-testid="style-blueprints-modal"]');
+      await blueprintModal.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="blueprint-path-input"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="blueprint-analyze-btn"]').waitFor({ state: "visible", timeout: 5_000 });
+      await page.keyboard.press("Escape");
+      await blueprintModal.waitFor({ state: "hidden", timeout: 5_000 });
+      console.log("✓ Reference Style Blueprints modal open & Escape close verified");
+
       // Check Settings → Director & Rules → Auto-Index Uploads + Channel Brand Kit + 2-Step Reset Defaults Guard
       const settingsBtn = page.locator('[data-testid="studio-settings-btn"]').first();
       await settingsBtn.waitFor({ state: "visible", timeout: 5_000 });

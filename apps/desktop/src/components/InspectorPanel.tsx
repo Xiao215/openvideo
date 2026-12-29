@@ -24,6 +24,7 @@ import {
   MOTION_TEMPLATES,
   buildSpeedRampSpec,
   compileMotionTemplateToCode,
+  evaluatePrivacyBoxAtTime,
   isMotionTemplateId,
   repackV1Timeline,
   type AudioClip,
@@ -53,6 +54,8 @@ export interface InspectorPanelProps {
   assets: MediaAsset[];
   /** Current timeline playhead in seconds (used for motion-track pinning). */
   currentTime?: number;
+  /** Seeks timeline playhead to a specific timestamp (e.g. clicking a Motion Track keyframe chip). */
+  onSeek?: (timeSec: number) => void;
   isLocked?: boolean;
   lockedTrackKey?: string | null;
   onUpdateOverlay: (ov: OverlayClip, opts?: InspectorUpdateOptions) => void;
@@ -245,11 +248,14 @@ const PRIVACY_STYLE_OPTIONS: Array<{ value: PrivacyBlurStyle; label: string }> =
 
 /**
  * Appends or updates a `PrivacyTrackPoint` at the current timeline playhead
- * (clamped into `[0, overlay.duration]`), keeping `motion_track` sorted chronologically.
+ * (clamped into `[0, overlay.duration]`), evaluating the interpolated box at `timeSec`
+ * before merging any `override` fields so partial edits (e.g. resizing width/height or
+ * dragging x/y) never overwrite unrelated tracked dimensions with stale static values.
  */
 export function upsertPrivacyTrackPoint(
   overlay: OverlayClip,
-  currentTimeSec: number
+  currentTimeSec: number,
+  override?: Partial<Pick<PrivacyTrackPoint, "x" | "y" | "box_width" | "box_height">>
 ): OverlayClip {
   const safeDur =
     typeof overlay.duration === "number" && Number.isFinite(overlay.duration) && overlay.duration > 0
@@ -261,20 +267,29 @@ export function upsertPrivacyTrackPoint(
   const clampedLocal = safeDur > 0 ? Math.min(safeDur, rawLocal) : rawLocal;
   const timeSec = Math.round(clampedLocal * 1000) / 1000;
 
-  const boxWidth =
-    typeof overlay.box_width === "number" && Number.isFinite(overlay.box_width)
-      ? Math.max(0.04, Math.min(0.95, overlay.box_width))
-      : 0.18;
-  const boxHeight =
-    typeof overlay.box_height === "number" && Number.isFinite(overlay.box_height)
-      ? Math.max(0.04, Math.min(0.95, overlay.box_height))
-      : 0.12;
+  const evaluated = evaluatePrivacyBoxAtTime(overlay, timeSec);
+  const rawX =
+    typeof override?.x === "number" && Number.isFinite(override.x) ? override.x : evaluated.x;
+  const rawY =
+    typeof override?.y === "number" && Number.isFinite(override.y) ? override.y : evaluated.y;
+  const rawW =
+    typeof override?.box_width === "number" && Number.isFinite(override.box_width)
+      ? override.box_width
+      : evaluated.box_width;
+  const rawH =
+    typeof override?.box_height === "number" && Number.isFinite(override.box_height)
+      ? override.box_height
+      : evaluated.box_height;
+
+  const clampDim = (v: number) => Math.round(Math.max(0.04, Math.min(0.95, v)) * 1000) / 1000;
+  const clampCoord = (v: number) => Math.round(Math.max(0, Math.min(1, v)) * 1000) / 1000;
+
   const nextPoint: PrivacyTrackPoint = {
     time_sec: timeSec,
-    x: Math.max(0, Math.min(1, Number.isFinite(overlay.x) ? overlay.x : 0.5)),
-    y: Math.max(0, Math.min(1, Number.isFinite(overlay.y) ? overlay.y : 0.5)),
-    box_width: Math.round(boxWidth * 1000) / 1000,
-    box_height: Math.round(boxHeight * 1000) / 1000,
+    x: clampCoord(rawX),
+    y: clampCoord(rawY),
+    box_width: clampDim(rawW),
+    box_height: clampDim(rawH),
   };
 
   const existing = Array.isArray(overlay.motion_track) ? overlay.motion_track : [];
@@ -288,8 +303,49 @@ export function upsertPrivacyTrackPoint(
   };
 }
 
-/** Clears all motion tracking keyframes on a `privacy_blur` overlay back to static placement. */
-export function clearPrivacyTrack(overlay: OverlayClip): OverlayClip {
+/** Removes a single motion-track keyframe at `index`, returning `undefined` when empty. */
+export function removePrivacyTrackPoint(
+  track: ReadonlyArray<PrivacyTrackPoint> | undefined,
+  index: number
+): PrivacyTrackPoint[] | undefined {
+  if (!Array.isArray(track) || index < 0 || index >= track.length) {
+    return track && track.length > 0 ? [...track] : undefined;
+  }
+  const next = track.filter((_, i) => i !== index);
+  return next.length > 0 ? next : undefined;
+}
+
+/**
+ * Clears all motion tracking keyframes on a `privacy_blur` overlay back to static placement.
+ * When `currentTimeSec` is provided and `motion_track` was active, bakes the current
+ * playhead-evaluated box into static `x / y / box_width / box_height` so the blur region
+ * stays right where the user is looking instead of jumping back to its initial center.
+ */
+export function clearPrivacyTrack(
+  overlay: OverlayClip,
+  currentTimeSec?: number
+): OverlayClip {
+  const hasTrack = Array.isArray(overlay.motion_track) && overlay.motion_track.length > 0;
+  if (hasTrack && typeof currentTimeSec === "number" && Number.isFinite(currentTimeSec)) {
+    const safeDur =
+      typeof overlay.duration === "number" && Number.isFinite(overlay.duration) && overlay.duration > 0
+        ? overlay.duration
+        : 0;
+    const rawLocal = Math.max(
+      0,
+      currentTimeSec - (Number.isFinite(overlay.timeline_start) ? overlay.timeline_start : 0)
+    );
+    const localTime = safeDur > 0 ? Math.min(safeDur, rawLocal) : rawLocal;
+    const evalBox = evaluatePrivacyBoxAtTime(overlay, localTime);
+    return {
+      ...overlay,
+      x: Math.round(evalBox.x * 1000) / 1000,
+      y: Math.round(evalBox.y * 1000) / 1000,
+      box_width: Math.round(Math.max(0.04, Math.min(0.95, evalBox.box_width)) * 1000) / 1000,
+      box_height: Math.round(Math.max(0.04, Math.min(0.95, evalBox.box_height)) * 1000) / 1000,
+      motion_track: undefined,
+    };
+  }
   return {
     ...overlay,
     motion_track: undefined,
@@ -392,6 +448,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   selectedAudio,
   assets,
   currentTime = 0,
+  onSeek,
   isLocked = false,
   lockedTrackKey = null,
   onUpdateOverlay,
@@ -442,6 +499,25 @@ export const InspectorPanel = memo(function InspectorPanel({
       if (isLocked) return;
       onUpdateOverlay(ov, opts);
     };
+
+    const privacyTrackCount = isPrivacyBlur ? selectedOverlay.motion_track?.length ?? 0 : 0;
+    const privacyLocalElapsed = isPrivacyBlur
+      ? Math.max(
+          0,
+          Math.min(
+            Number.isFinite(selectedOverlay.duration) && selectedOverlay.duration > 0
+              ? selectedOverlay.duration
+              : 0,
+            currentTime - (Number.isFinite(selectedOverlay.timeline_start) ? selectedOverlay.timeline_start : 0)
+          )
+        )
+      : 0;
+    const evaluatedPrivacyBox =
+      isPrivacyBlur && privacyTrackCount > 0
+        ? evaluatePrivacyBoxAtTime(selectedOverlay, privacyLocalElapsed)
+        : null;
+    const displayOverlayX = evaluatedPrivacyBox ? evaluatedPrivacyBox.x : selectedOverlay.x ?? 0.5;
+    const displayOverlayY = evaluatedPrivacyBox ? evaluatedPrivacyBox.y : selectedOverlay.y ?? 0.5;
 
     const fontSizeId = `${idPrefix}-ov-font-size`;
     const textColorId = `${idPrefix}-ov-text-color`;
@@ -650,14 +726,19 @@ export const InspectorPanel = memo(function InspectorPanel({
                 )
               ) * 100
             );
+            const rawBoxWidth = evaluatedPrivacyBox
+              ? evaluatedPrivacyBox.box_width
+              : selectedOverlay.box_width;
+            const rawBoxHeight = evaluatedPrivacyBox
+              ? evaluatedPrivacyBox.box_height
+              : selectedOverlay.box_height;
             const widthPct = Math.round(
               Math.max(
                 0.04,
                 Math.min(
                   0.95,
-                  typeof selectedOverlay.box_width === "number" &&
-                    Number.isFinite(selectedOverlay.box_width)
-                    ? selectedOverlay.box_width
+                  typeof rawBoxWidth === "number" && Number.isFinite(rawBoxWidth)
+                    ? rawBoxWidth
                     : 0.18
                 )
               ) * 100
@@ -667,14 +748,13 @@ export const InspectorPanel = memo(function InspectorPanel({
                 0.04,
                 Math.min(
                   0.95,
-                  typeof selectedOverlay.box_height === "number" &&
-                    Number.isFinite(selectedOverlay.box_height)
-                    ? selectedOverlay.box_height
+                  typeof rawBoxHeight === "number" && Number.isFinite(rawBoxHeight)
+                    ? rawBoxHeight
                     : 0.12
                 )
               ) * 100
             );
-            const trackCount = selectedOverlay.motion_track?.length ?? 0;
+            const trackCount = privacyTrackCount;
 
             return (
               <>
@@ -789,14 +869,16 @@ export const InspectorPanel = memo(function InspectorPanel({
                         onChange={(e) => {
                           const parsed = parseFiniteNumber(e.target.value);
                           if (parsed === null) return;
-                          const clamped = Math.max(4, Math.min(95, parsed));
-                          updateOverlaySafe(
-                            {
-                              ...selectedOverlay,
-                              box_width: Math.round(clamped) / 100,
-                            },
-                            { coalesceKey: `overlay:${selectedOverlay.id}:box_width` }
-                          );
+                          const nextW = Math.round(Math.max(4, Math.min(95, parsed))) / 100;
+                          const nextOv =
+                            trackCount > 0
+                              ? upsertPrivacyTrackPoint(selectedOverlay, currentTime, {
+                                  box_width: nextW,
+                                })
+                              : { ...selectedOverlay, box_width: nextW };
+                          updateOverlaySafe(nextOv, {
+                            coalesceKey: `overlay:${selectedOverlay.id}:box_width`,
+                          });
                         }}
                       />
                     </div>
@@ -822,14 +904,16 @@ export const InspectorPanel = memo(function InspectorPanel({
                         onChange={(e) => {
                           const parsed = parseFiniteNumber(e.target.value);
                           if (parsed === null) return;
-                          const clamped = Math.max(4, Math.min(95, parsed));
-                          updateOverlaySafe(
-                            {
-                              ...selectedOverlay,
-                              box_height: Math.round(clamped) / 100,
-                            },
-                            { coalesceKey: `overlay:${selectedOverlay.id}:box_height` }
-                          );
+                          const nextH = Math.round(Math.max(4, Math.min(95, parsed))) / 100;
+                          const nextOv =
+                            trackCount > 0
+                              ? upsertPrivacyTrackPoint(selectedOverlay, currentTime, {
+                                  box_height: nextH,
+                                })
+                              : { ...selectedOverlay, box_height: nextH };
+                          updateOverlaySafe(nextOv, {
+                            coalesceKey: `overlay:${selectedOverlay.id}:box_height`,
+                          });
                         }}
                       />
                     </div>
@@ -852,7 +936,14 @@ export const InspectorPanel = memo(function InspectorPanel({
                       <button
                         type="button"
                         className="inspector-ai-btn"
-                        style={{ flex: 1, minWidth: 140 }}
+                        style={{
+                          flex: 1,
+                          minWidth: 140,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 6,
+                        }}
                         disabled={isLocked}
                         data-testid="inspector-privacy-pin-btn"
                         onClick={() =>
@@ -870,16 +961,60 @@ export const InspectorPanel = memo(function InspectorPanel({
                             padding: "6px 10px",
                             borderRadius: 6,
                             border: "1px solid var(--border)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
                           }}
                           disabled={isLocked}
                           data-testid="inspector-privacy-clear-track-btn"
-                          onClick={() => updateOverlaySafe(clearPrivacyTrack(selectedOverlay))}
+                          onClick={() =>
+                            updateOverlaySafe(clearPrivacyTrack(selectedOverlay, currentTime))
+                          }
                         >
                           <Trash2 size={12} />
                           <span>Clear Track</span>
                         </button>
                       )}
                     </div>
+                    {trackCount > 0 && (
+                      <div className="inspector-track-kf-chips">
+                        {(selectedOverlay.motion_track ?? []).map((pt, idx) => (
+                          <span
+                            key={`${pt.time_sec}-${idx}`}
+                            className="inspector-track-kf-chip"
+                            data-testid="privacy-track-kf-chip"
+                          >
+                            <button
+                              type="button"
+                              className="inspector-track-kf-jump"
+                              title={`Jump to ${(selectedOverlay.timeline_start + pt.time_sec).toFixed(1)}s`}
+                              onClick={() => onSeek?.(selectedOverlay.timeline_start + pt.time_sec)}
+                            >
+                              {pt.time_sec.toFixed(1)}s
+                            </button>
+                            <button
+                              type="button"
+                              className="inspector-track-kf-remove"
+                              disabled={isLocked}
+                              aria-label={`Remove keyframe at ${pt.time_sec.toFixed(1)}s`}
+                              onClick={() => {
+                                const nextTrack = removePrivacyTrackPoint(
+                                  selectedOverlay.motion_track,
+                                  idx
+                                );
+                                updateOverlaySafe(
+                                  nextTrack
+                                    ? { ...selectedOverlay, motion_track: nextTrack }
+                                    : clearPrivacyTrack(selectedOverlay, currentTime)
+                                );
+                              }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="inspector-hint">
                       Drag the box on preview, scrub to a new timestamp, and pin keyframes to follow moving subjects.
                     </div>
@@ -1160,7 +1295,13 @@ export const InspectorPanel = memo(function InspectorPanel({
                 type="button"
                 className="inspector-link-btn"
                 disabled={isLocked}
-                onClick={() => updateOverlaySafe({ ...selectedOverlay, x: 0.5, y: 0.5 })}
+                onClick={() =>
+                  updateOverlaySafe(
+                    isPrivacyBlur && privacyTrackCount > 0
+                      ? upsertPrivacyTrackPoint(selectedOverlay, currentTime, { x: 0.5, y: 0.5 })
+                      : { ...selectedOverlay, x: 0.5, y: 0.5 }
+                  )
+                }
                 title="Center on canvas"
               >
                 <RotateCcw size={10} /> Center
@@ -1180,15 +1321,15 @@ export const InspectorPanel = memo(function InspectorPanel({
                   max={100}
                   step={1}
                   disabled={isLocked}
-                  value={Math.round((selectedOverlay.x ?? 0.5) * 100)}
+                  value={Math.round(displayOverlayX * 100)}
                   onChange={(e) => {
                     const parsed = parseFiniteNumber(e.target.value);
                     if (parsed === null) return;
+                    const nextX = Math.max(0, Math.min(1, parsed / 100));
                     updateOverlaySafe(
-                      {
-                        ...selectedOverlay,
-                        x: Math.max(0, Math.min(1, parsed / 100)),
-                      },
+                      isPrivacyBlur && privacyTrackCount > 0
+                        ? upsertPrivacyTrackPoint(selectedOverlay, currentTime, { x: nextX })
+                        : { ...selectedOverlay, x: nextX },
                       { coalesceKey: `overlay:${selectedOverlay.id}:x` }
                     );
                   }}
@@ -1207,15 +1348,15 @@ export const InspectorPanel = memo(function InspectorPanel({
                   max={100}
                   step={1}
                   disabled={isLocked}
-                  value={Math.round((selectedOverlay.y ?? 0.5) * 100)}
+                  value={Math.round(displayOverlayY * 100)}
                   onChange={(e) => {
                     const parsed = parseFiniteNumber(e.target.value);
                     if (parsed === null) return;
+                    const nextY = Math.max(0, Math.min(1, parsed / 100));
                     updateOverlaySafe(
-                      {
-                        ...selectedOverlay,
-                        y: Math.max(0, Math.min(1, parsed / 100)),
-                      },
+                      isPrivacyBlur && privacyTrackCount > 0
+                        ? upsertPrivacyTrackPoint(selectedOverlay, currentTime, { y: nextY })
+                        : { ...selectedOverlay, y: nextY },
                       { coalesceKey: `overlay:${selectedOverlay.id}:y` }
                     );
                   }}

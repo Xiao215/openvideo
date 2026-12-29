@@ -1654,8 +1654,8 @@ const server = http.createServer(async (req, res) => {
       let result;
       if (v1Clips.length === 0 && customOverlays.length > 0) {
         // Pure-animation / zero-footage documentary mode: synthesize obsidian base canvas + optional audio bed!
-        const w = Number(activeTl?.width) || 1920;
-        const h = Number(activeTl?.height) || 1080;
+        const w = Math.max(320, Math.floor(Number(activeTl?.width) || 1920) & ~1);
+        const h = Math.max(320, Math.floor(Number(activeTl?.height) || 1080) & ~1);
         const fps = Number(activeTl?.fps) || 30;
         const totalDur = Math.max(
           1,
@@ -1854,6 +1854,7 @@ const server = http.createServer(async (req, res) => {
           "--crf",
           String(body.crf ?? 19),
           ...(hasCustom ? ["--skip-overlays"] : []),
+          ...(hasCustom && privacyOverlays.length > 0 ? ["--skip-privacy-blur"] : []),
           ...(body.audioMasterLoudnorm === false ? ["--no-loudnorm"] : []),
         ];
         result = await runCli(args, {
@@ -1877,8 +1878,8 @@ const server = http.createServer(async (req, res) => {
           : new Error("Render cancelled");
       }
       if (customOverlays.length > 0 && fs.existsSync(baseOut)) {
-        const w = Number(activeTl?.width) || 1920;
-        const h = Number(activeTl?.height) || 1080;
+        const w = Math.max(320, Math.floor(Number(activeTl?.width) || 1920) & ~1);
+        const h = Math.max(320, Math.floor(Number(activeTl?.height) || 1080) & ~1);
         const fps = Number(activeTl?.fps) || 30;
         const tmpDir = path.join(projectDir, "exports", `.custom_ov_${Date.now()}`);
         fs.mkdirSync(tmpDir, { recursive: true });

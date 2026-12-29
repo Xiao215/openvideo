@@ -291,4 +291,232 @@ describe("publishKit", () => {
     expect(md).toContain("`00:00`");
     expect(md).toContain("## Cover Frame Candidates");
   });
+
+  it("never leaks internal privacy_blur, viewfinder, stinger_wipe, or raw custom_canvas labels into PublishKit outputs", () => {
+    const timeline: Timeline = {
+      id: "tl-leak-guard",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [],
+      audio_clips: [],
+      overlays: [
+        {
+          id: "ov_title",
+          kind: "title",
+          timeline_start: 0,
+          duration: 3,
+          text: "API Key Leak Demo",
+          x: 0.5,
+          y: 0.2,
+          font_size: 48,
+          color: "#fff",
+          bg_color: "rgba(0,0,0,0.4)",
+        },
+        {
+          id: "ov_canvas_raw",
+          kind: "custom_canvas",
+          timeline_start: 1,
+          duration: 5,
+          text: "Sensitive Card",
+          subtext: "Internal Layer",
+          x: 0.5,
+          y: 0.5,
+          font_size: 32,
+          color: "#fff",
+          bg_color: "transparent",
+          render_code: "ctx.fillRect(0, 0, w, h);",
+        },
+        {
+          id: "ov_priv",
+          kind: "privacy_blur",
+          timeline_start: 1,
+          duration: 5,
+          text: "Privacy Region 1",
+          x: 0.5,
+          y: 0.6,
+          font_size: 16,
+          color: "#fff",
+          bg_color: "#000",
+          box_width: 0.3,
+          box_height: 0.1,
+          privacy_style: "pixelate",
+          blur_strength: 0.75,
+        },
+        {
+          id: "ov_vf",
+          kind: "viewfinder",
+          timeline_start: 0,
+          duration: 6,
+          text: "Camera HUD",
+          x: 0.5,
+          y: 0.5,
+          font_size: 20,
+          color: "#fff",
+          bg_color: "transparent",
+        },
+        {
+          id: "ov_stinger",
+          kind: "stinger_wipe",
+          timeline_start: 3,
+          duration: 0.6,
+          text: "Wipe 1",
+          x: 0.5,
+          y: 0.5,
+          font_size: 20,
+          color: "#fff",
+          bg_color: "#000",
+        },
+        {
+          id: "ov_spot",
+          kind: "spotlight",
+          timeline_start: 2,
+          duration: 2,
+          text: "Spot Focus Ring",
+          x: 0.4,
+          y: 0.4,
+          font_size: 18,
+          color: "#fff",
+          bg_color: "transparent",
+        },
+        {
+          id: "ov_route",
+          kind: "route_progress",
+          timeline_start: 0,
+          duration: 6,
+          text: "Route Progress Bar",
+          x: 0.5,
+          y: 0.9,
+          font_size: 18,
+          color: "#fff",
+          bg_color: "transparent",
+        },
+        {
+          id: "ov_stat",
+          kind: "stat_counter",
+          timeline_start: 2,
+          duration: 2,
+          text: "Counter KPI 42",
+          x: 0.7,
+          y: 0.3,
+          font_size: 28,
+          color: "#fff",
+          bg_color: "transparent",
+        },
+      ],
+      markers: [],
+    };
+    const project: Project = {
+      version: 1,
+      name: "API Key Leak Demo",
+      root_dir: "/proj",
+      project_dir: "/proj/.openvideo",
+      assets: [],
+      branches: { main: timeline },
+      active_branch: "main",
+      duel_cards: [],
+    };
+
+    const kit = buildFallbackPublishCopy(project, timeline);
+    const allOutput = [
+      ...kit.title_hooks.map((h) => h.title),
+      kit.description,
+      ...kit.chapters.map((c) => c.title),
+      ...kit.tags,
+    ].join("\n");
+
+    expect(kit.title_hooks[0]!.title).toBe("API Key Leak Demo");
+    expect(allOutput).not.toMatch(/Privacy Region/i);
+    expect(allOutput).not.toMatch(/Sensitive Card/i);
+    expect(allOutput).not.toMatch(/Internal Layer/i);
+    expect(allOutput).not.toMatch(/Camera HUD/i);
+    expect(allOutput).not.toMatch(/Wipe 1/i);
+    expect(allOutput).not.toMatch(/Spot Focus Ring/i);
+    expect(allOutput).not.toMatch(/Route Progress Bar/i);
+    expect(allOutput).not.toMatch(/Counter KPI 42/i);
+
+    // Typed motion templates with template_id & template_props still contribute human-facing titles cleanly
+    timeline.overlays.push({
+      id: "ov_chapter_tpl",
+      kind: "custom_canvas",
+      timeline_start: 6,
+      duration: 3,
+      text: "Internal Template Label",
+      x: 0.5,
+      y: 0.5,
+      font_size: 36,
+      color: "#fff",
+      bg_color: "transparent",
+      template_id: "chapter_card",
+      template_props: { title: "Secret Rotation", subtitle: "Best Practices" },
+    });
+    const kitWithTemplate = buildFallbackPublishCopy(project, timeline);
+    expect(kitWithTemplate.chapters.map((c) => c.title)).toContain("Secret Rotation");
+    expect(kitWithTemplate.title_hooks.map((h) => h.title).join("\n")).toContain("Secret Rotation");
+    expect(kitWithTemplate.title_hooks.map((h) => h.title).join("\n")).not.toContain(
+      "Internal Template Label"
+    );
+
+    // kinetic_title template (headline + subline) drives both opening 00:00 chapter fallback and description
+    const kineticTl: Timeline = {
+      id: "tl-kinetic",
+      name: "main",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      video_clips: [],
+      audio_clips: [],
+      overlays: [
+        {
+          id: "ov_kt",
+          kind: "custom_canvas",
+          timeline_start: 0.2,
+          duration: 3,
+          text: "Internal Kinetic Layer",
+          x: 0.5,
+          y: 0.5,
+          font_size: 48,
+          color: "#fff",
+          bg_color: "transparent",
+          template_id: "kinetic_title",
+          template_props: {
+            headline: "Zero-Downtime Migrations",
+            subline: "Live Schema Walkthrough",
+          },
+        },
+        {
+          id: "ov_ch2",
+          kind: "chapter_bumper",
+          timeline_start: 8,
+          duration: 2,
+          text: "Rollback Drill",
+          x: 0.5,
+          y: 0.5,
+          font_size: 40,
+          color: "#fff",
+          bg_color: "#000",
+        },
+      ],
+      markers: [],
+    };
+    const kineticProj: Project = {
+      version: 1,
+      name: "DB Ops",
+      root_dir: "/proj",
+      project_dir: "/proj/.openvideo",
+      assets: [],
+      branches: { main: kineticTl },
+      active_branch: "main",
+      duel_cards: [],
+    };
+    const kineticKit = buildFallbackPublishCopy(kineticProj, kineticTl);
+    expect(kineticKit.chapters[0]).toMatchObject({
+      timestamp: "00:00",
+      title: "Zero-Downtime Migrations",
+    });
+    expect(kineticKit.title_hooks[0]!.title).toBe("Zero-Downtime Migrations");
+    expect(kineticKit.description).toContain("Live Schema Walkthrough");
+    expect(kineticKit.description).not.toContain("Internal Kinetic Layer");
+  });
 });

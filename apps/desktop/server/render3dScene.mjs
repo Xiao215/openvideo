@@ -7,6 +7,23 @@ import { synthesizeTravelScoreWav } from "./synthScore.mjs";
 
 const execFileAsync = promisify(execFile);
 
+export function resolveDefaultSceneRenderUrl() {
+  const fallback = "http://localhost:1425/?sceneRender=1";
+  const raw = String(process.env.STUDIO_WEB_URL || "").trim();
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) {
+      return fallback;
+    }
+    if (/^\/+$/.test(u.pathname)) u.pathname = "/";
+    u.searchParams.set("sceneRender", "1");
+    return u.toString();
+  } catch {
+    return fallback;
+  }
+}
+
 export function hasChromeExecutable() {
   return Boolean(findChromeExecutable());
 }
@@ -296,7 +313,7 @@ export async function render3dSceneToMp4({
   fps = 60,
   crf = 17,
   workers = 4,
-  viteUrl = "http://localhost:1425/?sceneRender=1",
+  viteUrl = resolveDefaultSceneRenderUrl(),
   snapshotTimes = [],
   snapshotDir = null,
 }) {
@@ -420,7 +437,7 @@ export async function renderStylePreviewFrames({
   outDir,
   width = 1080,
   height = 1920,
-  viteUrl = "http://localhost:1425/?sceneRender=1",
+  viteUrl = resolveDefaultSceneRenderUrl(),
 }) {
   fs.mkdirSync(outDir, { recursive: true });
   const chromePath = findChromeExecutable();
@@ -613,15 +630,28 @@ export function filterCanvasCompositedOverlays(overlays) {
   });
 }
 
+function toFinite(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toPositiveFinite(v) {
+  const n = toFinite(v);
+  return n !== null && n > 0 ? n : null;
+}
+
+// Contract-aligned with `compute_privacy_blur_rect` in `crates/video-core/src/render.rs`.
 function computePrivacyBlurRect(x, y, boxWidth, boxHeight, canvasW, canvasH) {
-  const cw = Math.max(4, Math.floor(Number(canvasW) || 1920) & ~1);
-  const ch = Math.max(4, Math.floor(Number(canvasH) || 1080) & ~1);
-  const nx = Number.isFinite(Number(x)) ? Math.max(0, Math.min(1, Number(x))) : 0.5;
-  const ny = Number.isFinite(Number(y)) ? Math.max(0, Math.min(1, Number(y))) : 0.5;
-  const rawBw = boxWidth !== undefined && boxWidth !== null ? Number(boxWidth) : NaN;
-  const rawBh = boxHeight !== undefined && boxHeight !== null ? Number(boxHeight) : NaN;
-  const bw = Math.max(0.02, Math.min(1.0, Number.isFinite(rawBw) ? rawBw : 0.18));
-  const bh = Math.max(0.02, Math.min(1.0, Number.isFinite(rawBh) ? rawBh : 0.12));
+  const cw = Math.max(4, Math.floor(toPositiveFinite(canvasW) ?? 1920) & ~1);
+  const ch = Math.max(4, Math.floor(toPositiveFinite(canvasH) ?? 1080) & ~1);
+  const rawXNorm = toFinite(x);
+  const rawYNorm = toFinite(y);
+  const nx = rawXNorm !== null ? Math.max(0, Math.min(1, rawXNorm)) : 0.5;
+  const ny = rawYNorm !== null ? Math.max(0, Math.min(1, rawYNorm)) : 0.5;
+  const bw = Math.max(0.02, Math.min(1.0, toPositiveFinite(boxWidth) ?? 0.18));
+  const bh = Math.max(0.02, Math.min(1.0, toPositiveFinite(boxHeight) ?? 0.12));
 
   const rw = Math.min(cw, Math.max(4, Math.max(4, Math.min(cw, Math.round(bw * cw))) & ~1));
   const rh = Math.min(ch, Math.max(4, Math.max(4, Math.min(ch, Math.round(bh * ch))) & ~1));
@@ -655,8 +685,11 @@ function buildPrivacyTrackLinearExpr(points, timeVar) {
 /**
  * Build FFmpeg `filter_complex` chain segments applying irreversible pixel redaction
  * (`pixelate`, `gaussian`, or `solid`, static or `motion_track`-interpolated) on top of
- * `inputLabel`. Used in Pass 2 compositing so `privacy_blur` is never dropped on zero-V1
- * timelines and always masks overlapping `custom_canvas` overlays.
+ * `inputLabel`. Contract-aligned with `build_privacy_blur_filter` in
+ * `crates/video-core/src/render.rs` (defaults `box_width=0.18`, `box_height=0.12`,
+ * `blur_strength=0.65`, per-point `box_width`/`box_height` fallback to base overlay dims,
+ * 32-keyframe track cap). Used in Pass 2 compositing so `privacy_blur` is never dropped
+ * on zero-V1 timelines and always masks overlapping `custom_canvas` overlays.
  */
 export function buildPrivacyBlurFfmpegFilter(
   privacyOverlays,
@@ -670,53 +703,52 @@ export function buildPrivacyBlurFfmpegFilter(
     return { filterParts, outputLabel: curIn };
   }
 
-  const cw = Math.max(4, Math.floor(Number(width) || 1920) & ~1);
-  const ch = Math.max(4, Math.floor(Number(height) || 1080) & ~1);
+  const cw = Math.max(4, Math.floor(toPositiveFinite(width) ?? 1920) & ~1);
+  const ch = Math.max(4, Math.floor(toPositiveFinite(height) ?? 1080) & ~1);
 
   privacyOverlays.forEach((ov, idx) => {
     if (!ov || ov.kind !== "privacy_blur") return;
-    const rawStart = Number(ov.timeline_start);
-    const rawDur = Number(ov.duration);
-    if (!Number.isFinite(rawDur) || rawDur <= 0) return;
-    const st = Number.isFinite(rawStart) ? Math.max(0, rawStart) : 0;
+    const rawStart = toFinite(ov.timeline_start);
+    const rawDur = toPositiveFinite(ov.duration);
+    if (rawDur === null) return;
+    const st = rawStart !== null ? Math.max(0, rawStart) : 0;
     const dur = Math.max(0.05, rawDur);
     const en = st + dur;
 
     const rawStyle = String(ov.privacy_style || "pixelate").trim().toLowerCase();
     const style =
       rawStyle === "gaussian" ? "gaussian" : rawStyle === "solid" ? "solid" : "pixelate";
-    const rawStrength =
-      ov.blur_strength !== undefined && ov.blur_strength !== null ? Number(ov.blur_strength) : NaN;
-    const strength = Math.max(0.1, Math.min(1.0, Number.isFinite(rawStrength) ? rawStrength : 0.65));
+    const rawStrength = toFinite(ov.blur_strength);
+    const strength = Math.max(0.1, Math.min(1.0, rawStrength !== null ? rawStrength : 0.65));
+
+    const baseBw = toPositiveFinite(ov.box_width);
+    const baseBh = toPositiveFinite(ov.box_height);
 
     const rawTrack = Array.isArray(ov.motion_track) ? ov.motion_track : [];
-    const sortedTrack = rawTrack
-      .filter(
-        (p) =>
-          p &&
-          Number.isFinite(Number(p.time_sec)) &&
-          Number.isFinite(Number(p.x)) &&
-          Number.isFinite(Number(p.y))
-      )
-      .map((p) => ({
-        time_sec: Number(p.time_sec),
-        x: Number(p.x),
-        y: Number(p.y),
-        box_width:
-          p.box_width !== undefined && p.box_width !== null && Number.isFinite(Number(p.box_width))
-            ? Number(p.box_width)
-            : null,
-        box_height:
-          p.box_height !== undefined &&
-          p.box_height !== null &&
-          Number.isFinite(Number(p.box_height))
-            ? Number(p.box_height)
-            : null,
-      }))
-      .sort((a, b) => a.time_sec - b.time_sec);
+    const parsedTrack = [];
+    for (const p of rawTrack) {
+      if (!p || typeof p !== "object") continue;
+      const rawT = toFinite(p.time_sec);
+      const px = toFinite(p.x);
+      const py = toFinite(p.y);
+      if (rawT === null || px === null || py === null) continue;
+      parsedTrack.push({
+        raw_time_sec: rawT,
+        // Clamp negative timestamps to 0 before deduplication so multiple negative
+        // timestamps (e.g. -2.0, -0.5) collapse cleanly to a single t=0.0 keyframe.
+        time_sec: Math.max(0, rawT),
+        x: Math.max(0, Math.min(1, px)),
+        y: Math.max(0, Math.min(1, py)),
+        box_width: toPositiveFinite(p.box_width),
+        box_height: toPositiveFinite(p.box_height),
+      });
+    }
+    // Sort by original timestamp so if multiple negative timestamps collapse to 0.0,
+    // the latest one (closest to t=0) deterministically wins during deduplication.
+    parsedTrack.sort((a, b) => a.raw_time_sec - b.raw_time_sec);
 
     let deduped = [];
-    for (const pt of sortedTrack) {
+    for (const pt of parsedTrack) {
       if (deduped.length > 0 && Math.abs(pt.time_sec - deduped[deduped.length - 1].time_sec) < 0.001) {
         deduped[deduped.length - 1] = pt;
       } else {
@@ -736,21 +768,27 @@ export function buildPrivacyBlurFfmpegFilter(
     const outLabel = `[pbo_${idx}]`;
 
     if (deduped.length >= 2) {
-      let maxTrackBw = 0;
-      let maxTrackBh = 0;
+      let maxTrackBw = null;
+      let maxTrackBh = null;
       for (const p of deduped) {
-        if (p.box_width !== null && p.box_width > maxTrackBw) maxTrackBw = p.box_width;
-        if (p.box_height !== null && p.box_height > maxTrackBh) maxTrackBh = p.box_height;
+        const effPointBw = p.box_width ?? baseBw;
+        const effPointBh = p.box_height ?? baseBh;
+        if (effPointBw !== null && (maxTrackBw === null || effPointBw > maxTrackBw)) {
+          maxTrackBw = effPointBw;
+        }
+        if (effPointBh !== null && (maxTrackBh === null || effPointBh > maxTrackBh)) {
+          maxTrackBh = effPointBh;
+        }
       }
-      const bwOpt = maxTrackBw > 0 ? maxTrackBw : ov.box_width;
-      const bhOpt = maxTrackBh > 0 ? maxTrackBh : ov.box_height;
+      const bwOpt = maxTrackBw ?? baseBw;
+      const bhOpt = maxTrackBh ?? baseBh;
       const { rw, rh } = computePrivacyBlurRect(0.5, 0.5, bwOpt, bhOpt, cw, ch);
       const maxX = Math.max(0, cw - rw);
       const maxY = Math.max(0, ch - rh);
 
       const localT = `(t-${st.toFixed(3)})`;
-      const nxPts = deduped.map((p) => [Math.max(0, p.time_sec), Math.max(0, Math.min(1, p.x))]);
-      const nyPts = deduped.map((p) => [Math.max(0, p.time_sec), Math.max(0, Math.min(1, p.y))]);
+      const nxPts = deduped.map((p) => [p.time_sec, p.x]);
+      const nyPts = deduped.map((p) => [p.time_sec, p.y]);
       const nxExpr = buildPrivacyTrackLinearExpr(nxPts, localT);
       const nyExpr = buildPrivacyTrackLinearExpr(nyPts, localT);
       const xExpr = `trunc(clip((${nxExpr})*${cw}-${(rw * 0.5).toFixed(1)},0,${maxX})/2)*2`;
@@ -778,8 +816,8 @@ export function buildPrivacyBlurFfmpegFilter(
       const firstPt = deduped[0] || null;
       const effX = firstPt ? firstPt.x : ov.x;
       const effY = firstPt ? firstPt.y : ov.y;
-      const effBw = firstPt && firstPt.box_width !== null ? firstPt.box_width : ov.box_width;
-      const effBh = firstPt && firstPt.box_height !== null ? firstPt.box_height : ov.box_height;
+      const effBw = firstPt ? (firstPt.box_width ?? baseBw) : baseBw;
+      const effBh = firstPt ? (firstPt.box_height ?? baseBh) : baseBh;
       const { rx, ry, rw, rh } = computePrivacyBlurRect(effX, effY, effBw, effBh, cw, ch);
 
       if (style === "solid") {
@@ -1103,7 +1141,7 @@ export async function renderCustomCanvasOverlayMov({
   width = 1920,
   height = 1080,
   fps = 30,
-  viteUrl = "http://localhost:1425/?sceneRender=1",
+  viteUrl = resolveDefaultSceneRenderUrl(),
   assetUrls = {},
   videoClips = null,
   hasUnderlyingVideo,
@@ -1165,7 +1203,7 @@ export async function renderCustomCanvasBatchMovs({
   width = 1920,
   height = 1080,
   fps = 30,
-  viteUrl = "http://localhost:1425/?sceneRender=1",
+  viteUrl = resolveDefaultSceneRenderUrl(),
   assetUrls = {},
   videoClips = null,
   hasUnderlyingVideo,

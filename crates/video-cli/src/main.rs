@@ -70,6 +70,9 @@ enum Commands {
         /// Skip built-in Rust overlays when an external Canvas2D compositor handles all overlays in unified Z-order
         #[arg(long, default_value_t = false)]
         skip_overlays: bool,
+        /// Skip built-in PrivacyBlur redaction in Pass 1 when an external 2-pass compositor applies it over the final composite
+        #[arg(long, default_value_t = false)]
+        skip_privacy_blur: bool,
         /// Disable broadcast -14 LUFS audio loudness mastering (use gentle peak limiter only)
         #[arg(long, default_value_t = false)]
         no_loudnorm: bool,
@@ -184,6 +187,7 @@ fn main() -> Result<()> {
             out,
             crf,
             skip_overlays,
+            skip_privacy_blur,
             no_loudnorm,
             duck_multiplier,
         } => {
@@ -202,6 +206,7 @@ fn main() -> Result<()> {
                     work_dir,
                     crf,
                     skip_overlays,
+                    skip_privacy_blur,
                     audio_master_loudnorm: !no_loudnorm,
                     duck_multiplier,
                 },

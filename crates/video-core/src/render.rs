@@ -25,6 +25,9 @@ pub struct RenderOptions {
     pub work_dir: PathBuf,
     pub crf: u8,
     pub skip_overlays: bool,
+    /// Opt-out strictly for Pass 1 of an external 2-pass compositor that applies `PrivacyBlur`
+    /// over the final composited stream (avoiding double blur). Defaults to `false`.
+    pub skip_privacy_blur: bool,
     pub audio_master_loudnorm: bool,
     pub duck_multiplier: f64,
 }
@@ -36,6 +39,7 @@ impl Default for RenderOptions {
             work_dir: PathBuf::new(),
             crf: 19,
             skip_overlays: false,
+            skip_privacy_blur: false,
             audio_master_loudnorm: true,
             duck_multiplier: DEFAULT_DUCK_MULTIPLIER,
         }
@@ -869,20 +873,23 @@ pub fn render_timeline_to_mp4(
         current_v = "[vlook]".to_string();
     }
 
-    // Native irreversible FFmpeg pixel redaction for OverlayKind::PrivacyBlur (always applied
-    // regardless of skip_overlays so exported MP4 pixels are genuinely redacted).
-    for (pb_idx, ov) in timeline
-        .overlays
-        .iter()
-        .filter(|o| o.kind == OverlayKind::PrivacyBlur)
-        .enumerate()
-    {
-        let out_v = format!("[vpb_{pb_idx}]");
-        if let Some(pb_filter) =
-            build_privacy_blur_filter(ov, pb_idx, &current_v, &out_v, w, h, total_dur)
+    // Native irreversible FFmpeg pixel redaction for OverlayKind::PrivacyBlur (applied
+    // regardless of skip_overlays unless skip_privacy_blur is explicitly requested by Pass 1
+    // of a 2-pass external compositor).
+    if !opts.skip_privacy_blur {
+        for (pb_idx, ov) in timeline
+            .overlays
+            .iter()
+            .filter(|o| o.kind == OverlayKind::PrivacyBlur)
+            .enumerate()
         {
-            filter_parts.push(pb_filter);
-            current_v = out_v;
+            let out_v = format!("[vpb_{pb_idx}]");
+            if let Some(pb_filter) =
+                build_privacy_blur_filter(ov, pb_idx, &current_v, &out_v, w, h, total_dur)
+            {
+                filter_parts.push(pb_filter);
+                current_v = out_v;
+            }
         }
     }
 
@@ -5073,5 +5080,138 @@ LUT_3D_SIZE 2
         )
         .expect("zero-video pure-PrivacyBlur timeline must render cleanly");
         assert!(fs::metadata(&pure_mp4).unwrap().len() > 512);
+    }
+
+    #[test]
+    fn skip_privacy_blur_flag_defers_redaction_for_two_pass_compositor() {
+        use crate::schema::OverlayClip;
+
+        assert!(!RenderOptions::default().skip_privacy_blur);
+
+        let dir = tempdir().unwrap();
+        let w = 640u32;
+        let h = 360u32;
+        let checker_png = dir.path().join("checker_optout.png");
+        let checker = image::RgbImage::from_fn(w, h, |x, y| {
+            if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                image::Rgb([245, 245, 245])
+            } else {
+                image::Rgb([10, 10, 10])
+            }
+        });
+        checker.save(&checker_png).unwrap();
+
+        let asset = MediaAsset {
+            id: "p_chk2".into(),
+            path: checker_png.to_string_lossy().to_string(),
+            filename: "checker_optout.png".into(),
+            kind: MediaKind::Photo,
+            width: w,
+            height: h,
+            duration_sec: 1.5,
+            fps: 24.0,
+            has_audio: false,
+            proxy_path: checker_png.to_string_lossy().to_string(),
+            thumb_path: checker_png.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals::default(),
+        };
+
+        let mut tl = Timeline::new("skip-pb-test", w, h, 24);
+        let mut clip = mk_clip("c1", 0.8, TransitionKind::Cut, 0.0);
+        clip.asset_id = "p_chk2".into();
+        clip.motion = crate::schema::MotionSpec {
+            start_scale: 1.0,
+            end_scale: 1.0,
+            start_x: 0.5,
+            start_y: 0.5,
+            end_x: 0.5,
+            end_y: 0.5,
+            easing: EasingKind::Linear,
+        };
+        tl.video_clips.push(clip);
+        tl.overlays.push(OverlayClip {
+            id: "pb_center".into(),
+            kind: OverlayKind::PrivacyBlur,
+            timeline_start: 0.0,
+            duration: 0.8,
+            x: 0.5,
+            y: 0.5,
+            box_width: Some(0.30),
+            box_height: Some(0.30),
+            privacy_style: Some("solid".into()),
+            blur_strength: Some(1.0),
+            ..OverlayClip::default()
+        });
+
+        let measure_center_luma = |mp4: &Path, name: &str| -> f64 {
+            let png = dir.path().join(name);
+            assert!(Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-ss", "0.20", "-i"])
+                .arg(mp4)
+                .args(["-frames:v", "1"])
+                .arg(&png)
+                .status()
+                .unwrap()
+                .success());
+            let img = image::open(&png).unwrap().to_rgb8();
+            let mut sum = 0.0f64;
+            let mut n = 0.0f64;
+            for y in 140..220 {
+                for x in 260..380 {
+                    sum += img.get_pixel(x, y)[0] as f64;
+                    n += 1.0;
+                }
+            }
+            sum / n.max(1.0)
+        };
+
+        // 1. skip_privacy_blur=false (default) bakes solid black redaction even with skip_overlays=true
+        let redacted_mp4 = dir.path().join("redacted.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            std::slice::from_ref(&asset),
+            &RenderOptions {
+                out_path: redacted_mp4.clone(),
+                work_dir: dir.path().join("work_redacted"),
+                crf: 18,
+                skip_overlays: true,
+                skip_privacy_blur: false,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let redacted_luma = measure_center_luma(&redacted_mp4, "redacted.png");
+        assert!(
+            redacted_luma < 20.0,
+            "skip_privacy_blur=false must apply solid redaction, got luma={redacted_luma:.2}"
+        );
+
+        // 2. skip_privacy_blur=true skips Pass 1 privacy redaction (checkerboard stays ~128 mean luma)
+        let deferred_mp4 = dir.path().join("deferred.mp4");
+        render_timeline_to_mp4(
+            &tl,
+            std::slice::from_ref(&asset),
+            &RenderOptions {
+                out_path: deferred_mp4.clone(),
+                work_dir: dir.path().join("work_deferred"),
+                crf: 18,
+                skip_overlays: true,
+                skip_privacy_blur: true,
+                audio_master_loudnorm: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let deferred_luma = measure_center_luma(&deferred_mp4, "deferred.png");
+        assert!(
+            deferred_luma > 95.0,
+            "skip_privacy_blur=true must leave Pass 1 base pixels unredacted, got luma={deferred_luma:.2}"
+        );
     }
 }

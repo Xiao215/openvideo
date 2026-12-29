@@ -14,6 +14,7 @@ import {
   buildPrivacyBlurFfmpegFilter,
   filterCanvasCompositedOverlays,
   renderCustomCanvasBatchMovs,
+  resolveDefaultSceneRenderUrl,
 } from "./render3dScene.mjs";
 import { classifyIpAddress, parseSafeBaseUrl } from "./safeFetch.mjs";
 import { clearRenderCache, expandHomePath, getRenderCacheStats } from "./settingsStore.mjs";
@@ -397,5 +398,166 @@ describe("Desktop server pure unit tests (fast, zero subprocesses)", () => {
     // Solid redaction fills box with pure black
     expect(solid.mean).toBeLessThan(25);
     expect(solid.contrast).toBeLessThan(5);
+  });
+
+  it("resolveDefaultSceneRenderUrl honors STUDIO_WEB_URL with trailing slash / query handling and falls back safely on invalid or non-HTTP(S) values", () => {
+    const prev = process.env.STUDIO_WEB_URL;
+    try {
+      delete process.env.STUDIO_WEB_URL;
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://localhost:1425/?sceneRender=1");
+
+      for (const bad of [
+        "   ",
+        "not-a-url",
+        "://bad",
+        "localhost:51234",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+      ]) {
+        process.env.STUDIO_WEB_URL = bad;
+        expect(resolveDefaultSceneRenderUrl(), `bad STUDIO_WEB_URL ${JSON.stringify(bad)}`).toBe(
+          "http://localhost:1425/?sceneRender=1"
+        );
+      }
+
+      process.env.STUDIO_WEB_URL = "http://127.0.0.1:51234";
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://127.0.0.1:51234/?sceneRender=1");
+
+      process.env.STUDIO_WEB_URL = "http://127.0.0.1:51234/";
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://127.0.0.1:51234/?sceneRender=1");
+
+      process.env.STUDIO_WEB_URL = "http://127.0.0.1:51234///";
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://127.0.0.1:51234/?sceneRender=1");
+
+      process.env.STUDIO_WEB_URL = "http://127.0.0.1:51234/?sceneRender=1";
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://127.0.0.1:51234/?sceneRender=1");
+
+      process.env.STUDIO_WEB_URL = "http://127.0.0.1:51234/?foo=bar";
+      expect(resolveDefaultSceneRenderUrl()).toBe("http://127.0.0.1:51234/?foo=bar&sceneRender=1");
+    } finally {
+      if (prev === undefined) delete process.env.STUDIO_WEB_URL;
+      else process.env.STUDIO_WEB_URL = prev;
+    }
+  });
+
+  it("buildPrivacyBlurFfmpegFilter matches Rust render.rs on partial box_width inheritance, null/non-positive fallbacks, and negative timestamp collapse", () => {
+    // 1) Partial box_width inheritance: ov.box_width=0.30, pt0 omitted, pt1=0.10 -> max must be 0.30 (300px on 1000px canvas)
+    const inherited = buildPrivacyBlurFfmpegFilter(
+      [
+        {
+          id: "pb_inherit",
+          kind: "privacy_blur",
+          privacy_style: "solid",
+          timeline_start: 0,
+          duration: 2.0,
+          box_width: 0.3,
+          box_height: 0.2,
+          motion_track: [
+            { time_sec: 0, x: 0.2, y: 0.5 },
+            { time_sec: 2, x: 0.8, y: 0.5, box_width: 0.1, box_height: 0.08 },
+          ],
+        },
+      ],
+      1000,
+      1000,
+      "[vout]"
+    );
+    expect(inherited.filterParts).toHaveLength(1);
+    expect(inherited.filterParts[0]).toContain("crop=w=300:h=200:");
+
+    // 2) box_width <= 0 and x: null / y: "" fall back to defaults (0.18, 0.12) and center (0.5, 0.5)
+    // On 1000x1000 canvas: w=180, h=120, x=(500-90)=410, y=(500-60)=440
+    const nullFallback = buildPrivacyBlurFfmpegFilter(
+      [
+        {
+          id: "pb_nulls",
+          kind: "privacy_blur",
+          privacy_style: "solid",
+          timeline_start: 0,
+          duration: 1.0,
+          x: null,
+          y: "",
+          box_width: 0,
+          box_height: -0.5,
+        },
+      ],
+      1000,
+      1000,
+      "[vout]"
+    );
+    expect(nullFallback.filterParts).toHaveLength(1);
+    expect(nullFallback.filterParts[0]).toContain("drawbox=x=410:y=440:w=180:h=120:");
+
+    // Single-point motion_track with box_width: 0 falls back to ov.box_width (0.26 -> 260px)
+    const singlePtFallback = buildPrivacyBlurFfmpegFilter(
+      [
+        {
+          id: "pb_single_zero",
+          kind: "privacy_blur",
+          privacy_style: "solid",
+          timeline_start: 0,
+          duration: 1.0,
+          box_width: 0.26,
+          box_height: 0.14,
+          motion_track: [{ time_sec: 0, x: 0.5, y: 0.5, box_width: 0, box_height: -1 }],
+        },
+      ],
+      1000,
+      1000,
+      "[vout]"
+    );
+    expect(singlePtFallback.filterParts[0]).toContain("drawbox=x=370:y=430:w=260:h=140:");
+
+    // 3) Multiple negative timestamps (-2.0, -0.5) collapse to a single t=0.0 keyframe (the later -0.5 wins)
+    const onlyNeg = buildPrivacyBlurFfmpegFilter(
+      [
+        {
+          id: "pb_neg_only",
+          kind: "privacy_blur",
+          privacy_style: "solid",
+          timeline_start: 0,
+          duration: 2.0,
+          box_width: 0.2,
+          box_height: 0.2,
+          motion_track: [
+            { time_sec: -0.5, x: 0.3, y: 0.5 },
+            { time_sec: -2.0, x: 0.1, y: 0.5 },
+          ],
+        },
+      ],
+      1000,
+      1000,
+      "[vout]"
+    );
+    // Collapses to 1 point -> static drawbox centered at x=0.3 (300 - 100 = 200), NOT tracked overlay
+    expect(onlyNeg.filterParts[0]).toContain("drawbox=x=200:y=400:w=200:h=200:");
+    expect(onlyNeg.filterParts[0]).not.toContain("if(lte(");
+
+    // Multiple negative timestamps followed by a positive timestamp collapse to 2 distinct points (0.0 -> 1.0)
+    const negPlusPos = buildPrivacyBlurFfmpegFilter(
+      [
+        {
+          id: "pb_neg_pos",
+          kind: "privacy_blur",
+          privacy_style: "solid",
+          timeline_start: 0,
+          duration: 2.0,
+          box_width: 0.2,
+          box_height: 0.2,
+          motion_track: [
+            { time_sec: -2.0, x: 0.1, y: 0.5 },
+            { time_sec: -0.5, x: 0.3, y: 0.5 },
+            { time_sec: 1.0, x: 0.8, y: 0.5 },
+          ],
+        },
+      ],
+      1000,
+      1000,
+      "[vout]"
+    );
+    // Should interpolate from 0.3000 at t=0.000 to 0.8000 at t=1.000 (not 0.1000)
+    expect(negPlusPos.filterParts[0]).toContain("0.3000");
+    expect(negPlusPos.filterParts[0]).not.toContain("0.1000");
+    expect(negPlusPos.filterParts[0]).toContain("1.000");
   });
 });

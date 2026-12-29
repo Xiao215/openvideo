@@ -3,6 +3,7 @@ import type { AudioClip, Timeline } from "@video-editor/shared";
 import {
   computePreviewCanvasSize,
   computeVideoClipAudioState,
+  isFxTrackLocked,
   isPipClipTrackLocked,
   resolveAudioElementCrossOrigin,
   selectAudioClipForLane,
@@ -305,6 +306,10 @@ describe("PreviewCanvas audio helpers", () => {
       "ov_priv",
     ]);
     expect(selectVisibleOverlaysAt(mutedFxTl, 2.0).map((o) => o.id)).toEqual(["ov_priv"]);
+
+    expect(isFxTrackLocked(unmutedTl)).toBe(false);
+    expect(isFxTrackLocked(makeTimeline({ track_states: { FX: { locked: true } } }))).toBe(true);
+    expect(isFxTrackLocked(null)).toBe(false);
   });
 });
 

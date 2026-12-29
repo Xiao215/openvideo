@@ -381,18 +381,75 @@ function cleanChapterTitle(raw: string, fallback: string): string {
   return cleaned.length > 64 ? `${cleaned.slice(0, 61).trimEnd()}...` : cleaned;
 }
 
+const IGNORED_PUBLISH_OVERLAY_KINDS = new Set<OverlayClip["kind"]>([
+  "privacy_blur",
+  "stinger_wipe",
+  "viewfinder",
+  "spotlight",
+  "route_progress",
+  "stat_counter",
+]);
+
+const EDITORIAL_OVERLAY_PRIORITY: Partial<Record<OverlayClip["kind"], number>> = {
+  title: 5,
+  kinetic_intro: 5,
+  chapter_bumper: 4,
+  lower_third: 3,
+  callout: 2,
+  custom_canvas: 2,
+  subtitle: 1,
+};
+
+function extractTemplateHumanProps(ov: OverlayClip): { heading: string; subheading: string } {
+  if (!ov.template_id || !ov.template_props || typeof ov.template_props !== "object") {
+    return { heading: "", subheading: "" };
+  }
+  const tp = ov.template_props;
+  let heading = "";
+  for (const key of ["title", "headline", "heading"]) {
+    const val = tp[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      heading = val.trim();
+      break;
+    }
+  }
+  let subheading = "";
+  for (const key of ["subtitle", "subheadline", "subline"]) {
+    const val = tp[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      subheading = val.trim();
+      break;
+    }
+  }
+  if (!heading && subheading) {
+    heading = subheading;
+    subheading = "";
+  }
+  return { heading, subheading };
+}
+
 function extractOverlayHeading(ov: OverlayClip): string {
+  if (!ov || IGNORED_PUBLISH_OVERLAY_KINDS.has(ov.kind)) return "";
+  if (ov.kind === "custom_canvas") {
+    // Only read human-facing headline/title props from typed Motion Templates;
+    // never fall back to raw ov.text on arbitrary custom_canvas layers (often internal names like "Sensitive Card").
+    return extractTemplateHumanProps(ov).heading;
+  }
   if (typeof ov.text === "string" && ov.text.trim().length > 0) {
     return ov.text.trim();
   }
-  const tp = ov.template_props;
-  if (tp && typeof tp === "object") {
-    for (const key of ["title", "headline", "label", "heading"]) {
-      const val = tp[key];
-      if (typeof val === "string" && val.trim().length > 0) return val.trim();
-    }
-  }
   return "";
+}
+
+function extractOverlayEditorialLine(ov: OverlayClip): string {
+  if (!ov || IGNORED_PUBLISH_OVERLAY_KINDS.has(ov.kind)) return "";
+  if (ov.kind === "custom_canvas") {
+    const { heading, subheading } = extractTemplateHumanProps(ov);
+    return [heading, subheading].filter(Boolean).join(" — ");
+  }
+  const head = typeof ov.text === "string" ? ov.text.trim() : "";
+  const sub = typeof ov.subtext === "string" ? ov.subtext.trim() : "";
+  return [head, sub].filter(Boolean).join(" — ");
 }
 
 /**
@@ -505,9 +562,15 @@ export function generateChapterTimestamps(
   }
 
   // Guarantee a 00:00 opening entry
+  const isOpeningTitleOverlay = (o: OverlayClip, allowLowerThird: boolean): boolean =>
+    o.kind === "title" ||
+    o.kind === "kinetic_intro" ||
+    (allowLowerThird && o.kind === "lower_third") ||
+    (o.kind === "custom_canvas" && o.template_id === "kinetic_title");
+
   if (filtered.length === 0) {
     const openingOverlay = [...timeline.overlays]
-      .filter((o) => o.kind === "title" || o.kind === "kinetic_intro" || o.kind === "lower_third")
+      .filter((o) => isOpeningTitleOverlay(o, true))
       .sort((a, b) => a.timeline_start - b.timeline_start)[0];
     const fallbackTitle = cleanChapterTitle(
       (openingOverlay ? extractOverlayHeading(openingOverlay) : "") || timeline.name || "",
@@ -523,11 +586,7 @@ export function generateChapterTimestamps(
     filtered[0] = { ...filtered[0]!, time_sec: 0 };
   } else {
     const openingOverlay = [...timeline.overlays]
-      .filter(
-        (o) =>
-          o.timeline_start <= 2.5 &&
-          (o.kind === "title" || o.kind === "kinetic_intro")
-      )
+      .filter((o) => o.timeline_start <= 2.5 && isOpeningTitleOverlay(o, false))
       .sort((a, b) => a.timeline_start - b.timeline_start)[0];
     const introTitle = cleanChapterTitle(
       openingOverlay ? extractOverlayHeading(openingOverlay) : "",
@@ -612,16 +671,30 @@ export function buildFallbackPublishCopy(
   const chapters = generateChapterTimestamps(timeline, assets);
   const coverCandidates = selectCoverFrameCandidates(timeline, assets, 3);
 
-  // Gather actual textual signals from the project
-  const overlayTexts = [...timeline.overlays]
-    .sort((a, b) => a.timeline_start - b.timeline_start || a.id.localeCompare(b.id))
-    .filter((o) => o.kind !== "privacy_blur" && o.kind !== "stinger_wipe")
-    .map((o) => {
-      const head = extractOverlayHeading(o);
-      const sub = typeof o.subtext === "string" ? o.subtext.trim() : "";
-      return [head, sub].filter(Boolean).join(" — ");
-    })
-    .filter(Boolean);
+  // Gather real human-facing editorial text signals (strictly ignoring privacy_blur, stinger_wipe, viewfinder, and non-template custom_canvas)
+  const editorialOverlays = [...timeline.overlays]
+    .filter((o) => !IGNORED_PUBLISH_OVERLAY_KINDS.has(o.kind))
+    .map((o) => ({
+      overlay: o,
+      priority: EDITORIAL_OVERLAY_PRIORITY[o.kind] ?? 0,
+      heading: extractOverlayHeading(o),
+      line: extractOverlayEditorialLine(o),
+    }))
+    .filter((entry) => entry.priority > 0 && entry.line.length > 0)
+    .sort(
+      (a, b) =>
+        b.priority - a.priority ||
+        a.overlay.timeline_start - b.overlay.timeline_start ||
+        a.overlay.id.localeCompare(b.overlay.id)
+    );
+
+  const overlayTexts = [...editorialOverlays]
+    .sort(
+      (a, b) =>
+        a.overlay.timeline_start - b.overlay.timeline_start ||
+        a.overlay.id.localeCompare(b.overlay.id)
+    )
+    .map((e) => e.line);
 
   const heroOverlayTitle = [...timeline.overlays]
     .sort((a, b) => a.timeline_start - b.timeline_start || a.id.localeCompare(b.id))
@@ -657,9 +730,13 @@ export function buildFallbackPublishCopy(
     "Untitled Edit";
 
   const nonOpeningChapters = chapters.filter((c) => c.time_sec > 0);
+  const secondaryEditorialOverlay = editorialOverlays
+    .filter((e) => e.priority >= 2 && e.heading.length > 0)
+    .map((e) => e.heading)
+    .find((t) => t.toLowerCase() !== baseTitle.toLowerCase());
   const secondaryTopic =
     nonOpeningChapters[0]?.title ||
-    overlayTexts.find((t) => t.toLowerCase() !== baseTitle.toLowerCase()) ||
+    secondaryEditorialOverlay ||
     "";
 
   const directTitle = baseTitle;

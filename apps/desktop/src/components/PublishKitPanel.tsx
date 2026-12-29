@@ -352,6 +352,7 @@ export const PublishKitPanel = memo(function PublishKitPanel({
       ? `${initialChapters.length} Chapters · ${formatChapterTimestamp(baseKit.duration_sec)}`
       : `${formatChapterTimestamp(baseKit.duration_sec)} · ${baseKit.aspect_ratio}`
   );
+  const [badgeText, setBadgeText] = useState("");
   const [theme, setTheme] = useState<CoverPosterTheme>("contrast_dark");
   const [titleHooks, setTitleHooks] = useState<PublishTitleHook[]>(() => baseKit.title_hooks);
   const [activeHookIdx, setActiveHookIdx] = useState(0);
@@ -368,11 +369,31 @@ export const PublishKitPanel = memo(function PublishKitPanel({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImageRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
   const attemptedCaptureKeysRef = useRef<Set<string>>(new Set());
+  const captureGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const [imageVersion, setImageVersion] = useState(0);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      captureGenRef.current += 1;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    captureGenRef.current += 1;
     attemptedCaptureKeysRef.current.clear();
     setCapturedFrames({});
+    setCapturingKey(null);
   }, [timeline.id, project.project_dir]);
 
   const activeCandidate = coverCandidates[selectedIdx] ?? coverCandidates[0] ?? null;
@@ -385,16 +406,20 @@ export const PublishKitPanel = memo(function PublishKitPanel({
       const key = timeSec.toFixed(2);
       if (attemptedCaptureKeysRef.current.has(key)) return;
       attemptedCaptureKeysRef.current.add(key);
+      const gen = captureGenRef.current;
       setCapturingKey(key);
       try {
         const dataUrl = await onCaptureFrameAt(timeSec);
+        if (!mountedRef.current || captureGenRef.current !== gen) return;
         if (dataUrl) {
           setCapturedFrames((prev) => ({ ...prev, [key]: dataUrl }));
         }
       } catch {
         // Fallback gradient cover remains active cleanly
       } finally {
-        setCapturingKey((cur) => (cur === key ? null : cur));
+        if (mountedRef.current && captureGenRef.current === gen) {
+          setCapturingKey((cur) => (cur === key ? null : cur));
+        }
       }
     },
     [onCaptureFrameAt]
@@ -449,14 +474,12 @@ export const PublishKitPanel = memo(function PublishKitPanel({
       headline,
       subtitle,
       theme,
-      badgeText: activeCandidate
-        ? `${activeCandidate.label} · ${formatChapterTimestamp(activeCandidate.time_sec)}`
-        : baseKit.aspect_ratio,
+      badgeText: badgeText.trim() || undefined,
       frameImage: imgEntry,
       frameWidth: imgEntry?.naturalWidth ?? 0,
       frameHeight: imgEntry?.naturalHeight ?? 0,
     });
-  }, [activeCandidate, activeFrameDataUrl, baseKit.aspect_ratio, headline, imageVersion, subtitle, theme]);
+  }, [activeFrameDataUrl, badgeText, headline, imageVersion, subtitle, theme]);
 
   const currentKit = useMemo<PublishKit>(() => {
     const parsedChapters = parseChaptersText(chaptersText);
@@ -479,8 +502,12 @@ export const PublishKitPanel = memo(function PublishKitPanel({
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
       }
+      if (!mountedRef.current) return;
       setCopiedWhich(which);
-      setTimeout(() => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (!mountedRef.current) return;
         setCopiedWhich((cur) => (cur === which ? null : cur));
       }, 1600);
     } catch {
@@ -513,6 +540,9 @@ export const PublishKitPanel = memo(function PublishKitPanel({
 
   const handleEnhanceWithAi = useCallback(async () => {
     if (!aiConnected || !aiConfig || enhancingAi) return;
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     setEnhancingAi(true);
     setAiError(null);
     try {
@@ -557,8 +587,9 @@ export const PublishKitPanel = memo(function PublishKitPanel({
             content: `Refine title hooks, concise description, and relevant tags for this finished cut:\n${promptContext}`,
           },
         ],
-        { maxTokens: 700 }
+        { maxTokens: 700, signal: controller.signal }
       );
+      if (!mountedRef.current || controller.signal.aborted) return;
 
       if (Array.isArray(refined.title_hooks) && refined.title_hooks.length > 0) {
         const angles: Array<PublishTitleHook["angle"]> = ["direct", "curiosity", "value"];
@@ -590,14 +621,21 @@ export const PublishKitPanel = memo(function PublishKitPanel({
         }
       }
     } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       setAiError(err instanceof Error ? err.message : "Failed to enhance publishing copy.");
     } finally {
-      setEnhancingAi(false);
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setEnhancingAi(false);
+      }
     }
   }, [aiConfig, aiConnected, baseKit.aspect_ratio, baseKit.duration_sec, baseKit.project_name, chaptersText, description, enhancingAi, project.assets, project.name, project.story_plan, timeline.audio_clips, timeline.overlays, timeline.video_clips, titleHooks]);
 
   const headlineId = `${idPrefix}-cover-headline`;
   const subtitleId = `${idPrefix}-cover-subtitle`;
+  const badgeId = `${idPrefix}-cover-badge`;
   const chaptersId = `${idPrefix}-chapters`;
   const descId = `${idPrefix}-desc`;
   const tagsId = `${idPrefix}-tags`;
@@ -801,6 +839,27 @@ export const PublishKitPanel = memo(function PublishKitPanel({
               value={subtitle}
               onChange={(e) => setSubtitle(e.target.value)}
               placeholder="Optional subtitle"
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--bg-1, rgba(0,0,0,0.22))",
+                color: "var(--text-1)",
+                fontSize: 12,
+              }}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, gridColumn: "1 / -1" }}>
+            <label htmlFor={badgeId} style={{ fontSize: 11, color: "var(--text-2, #94a3b8)" }}>
+              Corner Badge (optional)
+            </label>
+            <input
+              id={badgeId}
+              type="text"
+              value={badgeText}
+              onChange={(e) => setBadgeText(e.target.value)}
+              placeholder="Leave blank for clean cover (e.g. EP 04)"
+              data-testid="publish-cover-badge-input"
               style={{
                 padding: "6px 8px",
                 borderRadius: 6,

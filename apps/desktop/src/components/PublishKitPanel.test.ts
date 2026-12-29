@@ -206,7 +206,7 @@ describe("PublishKitPanel and renderCoverPosterCanvas", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders all 3 cover themes with balanced ctx.save/restore and zero NaN/undefined text", () => {
+  it("renders all 3 cover themes with balanced ctx.save/restore, zero NaN/undefined, and zero debug candidate badges by default", () => {
     const themes: CoverPosterTheme[] = ["contrast_dark", "clean_light", "accent_banner"];
     for (const theme of themes) {
       const rec = createRecordingCanvas(1280, 720);
@@ -217,7 +217,6 @@ describe("PublishKitPanel and renderCoverPosterCanvas", () => {
         subtitle: "3 Chapters · 00:28",
         theme,
         accentColor: "#5b8cff",
-        badgeText: "Hook · 00:02",
       });
       expect(rec.saveCount, `${theme} save/restore mismatch`).toBe(rec.restoreCount);
       expect(rec.saveCount).toBeGreaterThan(0);
@@ -226,8 +225,23 @@ describe("PublishKitPanel and renderCoverPosterCanvas", () => {
       for (const drawn of rec.texts) {
         expect(drawn).not.toContain("NaN");
         expect(drawn).not.toContain("undefined");
+        expect(drawn).not.toContain("Hook");
+        expect(drawn).not.toContain("Mid-Peak");
+        expect(drawn).not.toContain("Finale");
       }
     }
+
+    // Explicit user-provided badgeText still renders cleanly when non-empty
+    const badgeRec = createRecordingCanvas(1280, 720);
+    renderCoverPosterCanvas(badgeRec.ctx, {
+      width: 1280,
+      height: 720,
+      headline: "Studio Workflow Guide",
+      theme: "contrast_dark",
+      badgeText: "EP 04",
+    });
+    expect(badgeRec.texts).toContain("EP 04");
+    expect(badgeRec.saveCount).toBe(badgeRec.restoreCount);
 
     // Zero-dimension guard returns early cleanly
     const zeroRec = createRecordingCanvas(0, 0);
