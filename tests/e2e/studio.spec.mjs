@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -95,12 +96,18 @@ async function spawnIsolatedStudio() {
   const desktopDir = path.join(REPO_ROOT, "apps/desktop");
   const apiBase = `http://127.0.0.1:${apiPort}`;
   const studioUrl = `http://127.0.0.1:${webPort}/`;
+  const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-e2e-home-"));
 
   const apiChild = spawn(process.execPath, [path.join(desktopDir, "server/devServer.mjs")], {
     cwd: desktopDir,
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
-    env: { ...process.env, STUDIO_API_PORT: String(apiPort) },
+    env: {
+      ...process.env,
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      STUDIO_API_PORT: String(apiPort),
+    },
   });
 
   const viteBin = path.join(desktopDir, "node_modules/vite/bin/vite.js");
@@ -169,6 +176,7 @@ async function spawnIsolatedStudio() {
   const cleanup = async () => {
     await new Promise((resolve) => proxyServer.close(() => resolve()));
     await Promise.all([stopChildServer(apiChild), stopChildServer(viteChild)]);
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
   };
 
   const readyApi = await waitForUrl(`${apiBase}/api/health`, 25_000);
@@ -200,11 +208,12 @@ async function ensureStudioRunning() {
   }
 
   console.log("ℹ Studio dev server not running — auto-spawning ephemeral dev:full server for E2E…");
+  const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "openvideo-e2e-home-"));
   const child = spawn(process.execPath, [path.join(REPO_ROOT, "apps/desktop/scripts/dev-full.mjs")], {
     cwd: path.join(REPO_ROOT, "apps/desktop"),
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
-    env: { ...process.env },
+    env: { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome },
   });
   let stderrTail = "";
   child.stderr?.on("data", (d) => {
@@ -215,11 +224,19 @@ async function ensureStudioRunning() {
   const readyWeb = await waitForUrl(STUDIO_URL, 25_000);
   if (!readyApi || !readyWeb) {
     await stopChildServer(child);
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
     throw new Error(
       `Auto-spawned Studio server did not become ready (api=${readyApi}, web=${readyWeb}). stderr:\n${stderrTail}`
     );
   }
-  return { studioUrl: STUDIO_URL, apiBase: API_BASE, cleanup: () => stopChildServer(child) };
+  return {
+    studioUrl: STUDIO_URL,
+    apiBase: API_BASE,
+    cleanup: async () => {
+      await stopChildServer(child);
+      fs.rmSync(isolatedHome, { recursive: true, force: true });
+    },
+  };
 }
 
 async function stopChildServer(child) {
@@ -489,7 +506,25 @@ async function run() {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       page.on("pageerror", (err) => pageErrors.push(err.message));
       page.on("response", (res) => {
-        if (res.status() >= 400) failedRequests.push(`${res.status()} ${res.url()}`);
+        if (res.status() >= 400) {
+          failedRequests.push(`${res.status()} ${res.url()}`);
+          return;
+        }
+        const url = res.url();
+        if (
+          res.request().method() === "POST" &&
+          (url.includes("/api/project/create-blank") || url.includes("/api/project/duplicate"))
+        ) {
+          res
+            .json()
+            .then((body) => {
+              const dir = body?.project_dir || body?.project?.project_dir;
+              if (typeof dir === "string" && dir.endsWith(".vproj")) {
+                createdProjectDirs.add(dir);
+              }
+            })
+            .catch(() => {});
+        }
       });
       page.on("console", (msg) => {
         if (msg.type() === "error") consoleErrors.push(msg.text());
@@ -531,7 +566,13 @@ async function run() {
 
       // Verify Preview Canvas strictly preserves its native pixel aspect ratio (no circle -> ellipse stretching!)
       // even when the viewport is short & wide (simulating a tall timeline or compact laptop screen).
+      const waitTwoFrames = async () => {
+        await page.evaluate(
+          () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+        );
+      };
       const checkCanvasAspect = async (label) => {
+        await waitTwoFrames();
         const metrics = await page.evaluate(() => {
           const cv = document.querySelector(".canvas-frame canvas");
           if (!cv) return null;
@@ -555,6 +596,7 @@ async function run() {
       await page.setViewportSize({ width: 1440, height: 600 });
       await checkCanvasAspect("1440x600 constrained height");
       await page.setViewportSize({ width: 1440, height: 900 });
+      await waitTwoFrames();
       console.log(`✓ Studio loaded cleanly with 1:1 true canvas aspect ratio, non-overlapping transport, Export label, dBFS (${dbText.trim()}) & Cover PNG`);
 
       // Check TopBar Undo / Redo: press `t` to add animated title -> Undo -> Redo
@@ -674,13 +716,17 @@ async function run() {
       await page.keyboard.press("Escape");
       await shortcutsModal.waitFor({ state: "hidden", timeout: 5_000 });
 
+      // Ripple toggle must be visible and toggle aria-pressed cleanly (no silent skip)
       const rippleBtn = page.locator('[data-testid="timeline-ripple-btn"]');
-      if (await rippleBtn.isVisible()) {
-        const before = await rippleBtn.getAttribute("aria-pressed");
-        await rippleBtn.click();
-        assert.notEqual(await rippleBtn.getAttribute("aria-pressed"), before, "Ripple toggle should flip aria-pressed");
-        await rippleBtn.click();
-      }
+      await rippleBtn.waitFor({ state: "visible", timeout: 5_000 });
+      const rippleBefore = await rippleBtn.getAttribute("aria-pressed");
+      await rippleBtn.click();
+      assert.notEqual(
+        await rippleBtn.getAttribute("aria-pressed"),
+        rippleBefore,
+        "Ripple toggle should flip aria-pressed"
+      );
+      await rippleBtn.click();
 
       // Check J/K/L variable-speed shuttle playback indicator (L -> 1x, L -> 2x, K -> pause) + ruler scrub
       await page.keyboard.press("l");
@@ -691,10 +737,52 @@ async function run() {
       await page.keyboard.press("k");
       await shuttleBadge.waitFor({ state: "hidden", timeout: 5_000 });
 
-      const ruler = page.locator('[data-testid="timeline-ruler"]');
-      const rulerBox = await ruler.boundingBox();
-      assert.ok(rulerBox && rulerBox.width > 100, "Expected visible timeline ruler");
-      await page.mouse.click(rulerBox.x + Math.min(120, rulerBox.width * 0.4), rulerBox.y + rulerBox.height / 2);
+      // Scrub ruler track near start (0s) and then click forward -> assert timecode actually advances
+      const parseTcSec = (raw) => {
+        const cur = String(raw || "").split("/")[0].trim();
+        const m = /^(\d+):(\d+(?:\.\d+)?)$/.exec(cur);
+        return m ? Number(m[1]) * 60 + Number(m[2]) : Number.NaN;
+      };
+      const rulerTrack = page.locator('[data-testid="timeline-ruler"] .timeline-ruler-track');
+      await rulerTrack.waitFor({ state: "visible", timeout: 5_000 });
+      const rulerTrackBox = await rulerTrack.boundingBox();
+      assert.ok(rulerTrackBox && rulerTrackBox.width > 60, "Expected visible timeline ruler track");
+      await page.mouse.click(rulerTrackBox.x + 1, rulerTrackBox.y + rulerTrackBox.height / 2);
+      const timecodeEl = page.locator('[data-testid="transport-timecode"]');
+      await timecodeEl.waitFor({ state: "visible", timeout: 5_000 });
+      await page.waitForFunction(
+        () => {
+          const cur = (document.querySelector('[data-testid="transport-timecode"]')?.textContent || "")
+            .split("/")[0]
+            .trim();
+          const m = /^(\d+):(\d+(?:\.\d+)?)$/.exec(cur);
+          return Boolean(m && Number(m[1]) * 60 + Number(m[2]) <= 0.25);
+        },
+        undefined,
+        { timeout: 5_000 }
+      );
+      const tcStart = ((await timecodeEl.textContent()) || "").split("/")[0].trim();
+      const secStart = parseTcSec(tcStart);
+      await page.mouse.click(
+        rulerTrackBox.x + Math.min(140, rulerTrackBox.width * 0.45),
+        rulerTrackBox.y + rulerTrackBox.height / 2
+      );
+      await page.waitForFunction(
+        (prevSec) => {
+          const cur = (document.querySelector('[data-testid="transport-timecode"]')?.textContent || "")
+            .split("/")[0]
+            .trim();
+          const m = /^(\d+):(\d+(?:\.\d+)?)$/.exec(cur);
+          return Boolean(m && Number(m[1]) * 60 + Number(m[2]) > prevSec + 0.4);
+        },
+        secStart,
+        { timeout: 5_000 }
+      );
+      const tcAfter = ((await timecodeEl.textContent()) || "").split("/")[0].trim();
+      assert.ok(
+        parseTcSec(tcAfter) > secStart + 0.4,
+        `Expected ruler seek to advance timecode past ${tcStart}, got ${tcAfter}`
+      );
 
       // Check Cmd/Ctrl+K focuses the Video Agent chat composer, then blur cleanly
       const cmdKShortcut = process.platform === "darwin" ? "Meta+k" : "Control+k";
@@ -711,9 +799,9 @@ async function run() {
         const active = document.activeElement;
         if (active && typeof active.blur === "function") active.blur();
       });
-      console.log("✓ Shortcuts modal focus trap & key isolation, Ripple toggle, J/K/L shuttle (2×), ruler seek & Cmd/Ctrl+K verified");
+      console.log(`✓ Shortcuts modal focus trap & key isolation, Ripple toggle, J/K/L shuttle (2×), ruler seek (${tcStart} -> ${tcAfter}) & Cmd/Ctrl+K verified`);
 
-      // Check Timeline Shift+Click multi-clip selection, right-click menus, A2 containment, and internal drag overlay guard
+      // Check Timeline Shift+Click multi-clip selection, Split/Delete+Undo, right-click menus, A2 containment, and internal drag overlay guard
       const v1Clips = page.locator(".clip-block.v1-filmstrip");
       await v1Clips.nth(1).waitFor({ state: "visible", timeout: 10_000 });
       const clipCount = await v1Clips.count();
@@ -754,6 +842,57 @@ async function run() {
       );
       console.log("✓ Internal timeline/asset drag regression guard (0 native-drop-overlay popups) verified");
 
+      // Split clip at playhead ('s') -> count + 1, then Delete Clip via context menu -> count back, then Undo x2 -> original count
+      const secondClipBox = await v1Clips.nth(1).boundingBox();
+      assert.ok(secondClipBox && secondClipBox.width > 20, "Expected visible second V1 clip");
+      const freshRulerTrackBox = await rulerTrack.boundingBox();
+      assert.ok(freshRulerTrackBox, "Expected visible timeline ruler track for split");
+      await page.mouse.click(
+        secondClipBox.x + secondClipBox.width * 0.5,
+        freshRulerTrackBox.y + freshRulerTrackBox.height / 2
+      );
+      await waitTwoFrames();
+      const splitTc = ((await timecodeEl.textContent()) || "").trim();
+      await page.keyboard.press("s");
+      try {
+        await page.waitForFunction(
+          (expected) => document.querySelectorAll(".clip-block.v1-filmstrip").length === expected,
+          clipCount + 1,
+          { timeout: 5_000 }
+        );
+      } catch (err) {
+        const curCount = await v1Clips.count();
+        const curTc = ((await timecodeEl.textContent()) || "").trim();
+        throw new Error(
+          `Split ('s') did not increase V1 clips from ${clipCount} to ${clipCount + 1} (got ${curCount}, tc=${splitTc} -> ${curTc}): ${err}`
+        );
+      }
+      await v1Clips.first().click({ button: "right" });
+      const v1Ctx = page.locator('[data-testid="timeline-context-menu"]');
+      await v1Ctx.waitFor({ state: "visible", timeout: 5_000 });
+      const v1CtxText = await v1Ctx.textContent();
+      assert.ok(v1CtxText?.includes("Delete Clip"), `Expected Delete Clip in V1 context menu, got: ${v1CtxText}`);
+      await v1Ctx.getByRole("button", { name: /Delete Clip/i }).click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll(".clip-block.v1-filmstrip").length === expected,
+        clipCount,
+        { timeout: 5_000 }
+      );
+      // Undo delete -> back to clipCount + 1, Undo split -> back to original clipCount
+      await undoBtn.click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll(".clip-block.v1-filmstrip").length === expected,
+        clipCount + 1,
+        { timeout: 5_000 }
+      );
+      await undoBtn.click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll(".clip-block.v1-filmstrip").length === expected,
+        clipCount,
+        { timeout: 5_000 }
+      );
+      console.log("✓ V1 Split ('s') -> Context Menu Delete Clip -> Undo x2 round-trip verified");
+
       // Shift+Click multi-clip selection & Batch Clip Bar
       await v1Clips.nth(0).click();
       await v1Clips.nth(1).click({ modifiers: ["Shift"] });
@@ -765,7 +904,7 @@ async function run() {
       await batchBar.waitFor({ state: "hidden", timeout: 5_000 });
       console.log(`✓ Timeline Shift+Click multi-clip selection + Escape clear verified (${clipCount} V1 clips)`);
 
-      // Verify A2 soundtrack badges never overflow their parent clip bounds & right-click context menu works
+      // Verify A2 soundtrack badges never overflow their parent clip bounds & right-click context menu works (no silent skip)
       const a2Clips = page.locator(".a2-waveform-clip");
       await a2Clips.first().waitFor({ state: "visible", timeout: 10_000 });
       const a2Count = await a2Clips.count();
@@ -773,12 +912,11 @@ async function run() {
       for (let i = 0; i < a2Count; i++) {
         const clipBox = await a2Clips.nth(i).boundingBox();
         const badgeBox = await a2Clips.nth(i).locator(".a2-track-badge").boundingBox();
-        if (clipBox && badgeBox) {
-          assert.ok(
-            badgeBox.x >= clipBox.x - 1 && badgeBox.x + badgeBox.width <= clipBox.x + clipBox.width + 1,
-            `A2 badge[${i}] overflows clip bounds: badge=[${badgeBox.x.toFixed(1)}, ${(badgeBox.x + badgeBox.width).toFixed(1)}] clip=[${clipBox.x.toFixed(1)}, ${(clipBox.x + clipBox.width).toFixed(1)}]`
-          );
-        }
+        assert.ok(clipBox && badgeBox, `Expected non-null bounding boxes for A2 clip[${i}] and its track badge`);
+        assert.ok(
+          badgeBox.x >= clipBox.x - 1 && badgeBox.x + badgeBox.width <= clipBox.x + clipBox.width + 1,
+          `A2 badge[${i}] overflows clip bounds: badge=[${badgeBox.x.toFixed(1)}, ${(badgeBox.x + badgeBox.width).toFixed(1)}] clip=[${clipBox.x.toFixed(1)}, ${(clipBox.x + clipBox.width).toFixed(1)}]`
+        );
       }
       await a2Clips.first().click({ button: "right" });
       const a2Ctx = page.locator('[data-testid="timeline-context-menu"]');
@@ -788,16 +926,6 @@ async function run() {
       await page.keyboard.press("Escape");
       await a2Ctx.waitFor({ state: "hidden", timeout: 5_000 });
       console.log(`✓ A2 soundtrack badge containment (${a2Count} clip${a2Count === 1 ? "" : "s"}) & right-click context menu verified`);
-
-      // V1 clip right-click context menu
-      await v1Clips.first().click({ button: "right" });
-      const v1Ctx = page.locator('[data-testid="timeline-context-menu"]');
-      await v1Ctx.waitFor({ state: "visible", timeout: 5_000 });
-      const v1CtxText = await v1Ctx.textContent();
-      assert.ok(v1CtxText?.includes("Delete Clip"), `Expected Delete Clip in V1 context menu, got: ${v1CtxText}`);
-      await page.keyboard.press("Escape");
-      await v1Ctx.waitFor({ state: "hidden", timeout: 5_000 });
-      console.log("✓ V1 clip right-click context menu verified");
 
       // Verify '< Projects' back button returns smoothly to the Projects Gallery (named project has no untitled modal)
       await page.locator('[data-testid="topbar-projects-btn"]').click();
@@ -824,6 +952,46 @@ async function run() {
         { timeout: 5_000 }
       );
       console.log("✓ Gallery search empty state ('No projects match') & Clear search restore verified");
+
+      // Gallery Card Duplicate -> Inline Rename -> Delete cleanup
+      const dupTitle = `E2E Dup Renamed ${Date.now()}`;
+      const deleteDialog = page.locator('[data-testid="pg-delete-dialog"]');
+      const seededCardInGallery = page
+        .locator(`[data-testid="project-gallery-card"][data-project-name="${seedName}"]`)
+        .first();
+      await seededCardInGallery.waitFor({ state: "visible", timeout: 5_000 });
+      await seededCardInGallery.locator(".pg-card-more-btn").click();
+      await seededCardInGallery.getByRole("menuitem", { name: "Duplicate" }).click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest + 1,
+        { timeout: 10_000 }
+      );
+      const dupCard = page
+        .locator(`[data-testid="project-gallery-card"][data-project-name="${seedName} Copy"]`)
+        .first();
+      await dupCard.waitFor({ state: "visible", timeout: 5_000 });
+      await dupCard.locator(".pg-card-more-btn").click();
+      await dupCard.getByRole("menuitem", { name: "Rename" }).click();
+      const inlineRenameInput = dupCard.locator(".pg-rename-input");
+      await inlineRenameInput.waitFor({ state: "visible", timeout: 5_000 });
+      await inlineRenameInput.fill(dupTitle);
+      await inlineRenameInput.press("Enter");
+      const dupRenamedCard = page
+        .locator(`[data-testid="project-gallery-card"][data-project-name="${dupTitle}"]`)
+        .first();
+      await dupRenamedCard.waitFor({ state: "visible", timeout: 5_000 });
+      await dupRenamedCard.locator(".pg-card-more-btn").click();
+      await dupRenamedCard.getByRole("menuitem", { name: "Delete" }).click();
+      await deleteDialog.waitFor({ state: "visible", timeout: 5_000 });
+      await page.locator('[data-testid="pg-delete-confirm-btn"]').click();
+      await deleteDialog.waitFor({ state: "hidden", timeout: 10_000 });
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid="project-gallery-card"]').length === expected,
+        countBeforeGalleryTest,
+        { timeout: 10_000 }
+      );
+      console.log("✓ Gallery Card Duplicate -> Inline Rename -> Delete flow verified");
 
       // Untouched blank project is auto-discarded when returning to Gallery without adding anything
       await page.locator('[data-testid="gallery-new-project-tile"]').click();
@@ -875,7 +1043,6 @@ async function run() {
       await renamedCard.waitFor({ state: "visible", timeout: 5_000 });
       await renamedCard.locator(".pg-poster-img").waitFor({ state: "visible", timeout: 10_000 });
 
-      const deleteDialog = page.locator('[data-testid="pg-delete-dialog"]');
       // First attempt: open menu -> Delete -> verify role="alertdialog" -> Cancel keeps card intact
       await renamedCard.locator(".pg-card-more-btn").click();
       await renamedCard.getByRole("menuitem", { name: "Delete" }).click();

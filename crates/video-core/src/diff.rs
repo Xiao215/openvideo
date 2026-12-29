@@ -200,6 +200,10 @@ pub fn compute_timeline_diff(
         patch.height = Some(proposed.height);
         style_changes.push(format!("{}x{}", proposed.width, proposed.height));
     }
+    if proposed.fps != base.fps {
+        patch.fps = Some(proposed.fps);
+        style_changes.push(format!("{}fps", proposed.fps));
+    }
     if proposed.color_look != base.color_look {
         patch.color_look = Some(proposed.color_look);
         style_changes.push(format!("{:?}", proposed.color_look));
@@ -363,6 +367,9 @@ pub fn materialize_diff(
                     }
                     if let Some(h) = st.height {
                         out.height = h;
+                    }
+                    if let Some(fps) = st.fps {
+                        out.fps = fps;
                     }
                     if let Some(look) = st.color_look {
                         out.color_look = look;
@@ -810,6 +817,27 @@ mod tests {
         proj.pending_diff = Some(rejected);
         assert_eq!(commit_pending_diff(&mut proj).unwrap(), 0);
         assert!(proj.pending_diff.is_none());
+    }
+
+    #[test]
+    fn style_patch_diffs_and_materializes_fps_changes() {
+        let base = Timeline::new("main", 1920, 1080, 30);
+        let mut proposed = base.clone();
+        proposed.fps = 60;
+
+        let mut diff = compute_timeline_diff("d-fps", "Switch to 60fps", &base, &proposed);
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(diff.hunks[0].kind, DiffHunkKind::ModifyStyle);
+        assert_eq!(diff.hunks[0].after_style.as_ref().and_then(|s| s.fps), Some(60));
+
+        // Rejected keeps 30fps
+        let mut rej = diff.clone();
+        rej.hunks[0].status = DiffHunkStatus::Rejected;
+        assert_eq!(materialize_diff(&base, &rej, true).fps, 30);
+
+        // Accepted applies 60fps
+        diff.hunks[0].status = DiffHunkStatus::Accepted;
+        assert_eq!(materialize_diff(&base, &diff, false).fps, 60);
     }
 }
 

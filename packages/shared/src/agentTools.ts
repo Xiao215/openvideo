@@ -560,11 +560,12 @@ export async function executeDirectorTool(
           });
         }
         const rawText = asset.data_preview ?? "";
-        const allLines = rawText.split("\n");
+        const allLines = rawText.length > 0 ? rawText.split("\n") : [];
         const filtered = query
           ? allLines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))
           : allLines;
         const slice = filtered.slice(startLine - 1, startLine - 1 + limit);
+        const endLine = slice.length > 0 ? startLine + slice.length - 1 : 0;
         const cues = wantSubs ? parseSubtitleCues(rawText) : undefined;
         return finish({
           ok: true,
@@ -573,9 +574,9 @@ export async function executeDirectorTool(
           data: {
             ok: true,
             filename: asset.filename,
-            totalLines: allLines.length,
-            startLine,
-            endLine: startLine + slice.length - 1,
+            totalLines: filtered.length,
+            startLine: slice.length > 0 ? startLine : 0,
+            endLine,
             content: slice.join("\n"),
             cues,
           },
@@ -765,12 +766,12 @@ export async function executeDirectorTool(
         }
         const startSec = Number(rawArgs.start_sec);
         const endSec = Number(rawArgs.end_sec);
-        if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec + 0.06) {
+        if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec + 0.06) {
           return finish({
             ok: false,
             label: "Invalid transcript cut range",
-            summary: "start_sec must be less than end_sec",
-            data: { ok: false, error: "Provide valid start_sec < end_sec (at least 0.08s apart)." },
+            summary: "start_sec must be >= 0 and less than end_sec",
+            data: { ok: false, error: "Provide valid 0 <= start_sec < end_sec (at least 0.08s apart)." },
           });
         }
         ctx.timeline = deleteTranscriptRange(ctx.timeline, ctx.project.assets, startSec, endSec);
@@ -1041,7 +1042,7 @@ export async function executeDirectorTool(
         try {
           tts = await ctx.hosts.synthesizeVoiceover({
             voice: typeof rawArgs.voice === "string" ? rawArgs.voice : "auto",
-            speed: typeof rawArgs.speed === "number" ? rawArgs.speed : undefined,
+            speed: typeof rawArgs.speed === "number" && Number.isFinite(rawArgs.speed) ? rawArgs.speed : undefined,
             segments,
           });
         } catch (err) {
@@ -1131,16 +1132,19 @@ export async function executeDirectorTool(
           });
         }
         const rawCues = Array.isArray(rawArgs.cues) ? rawArgs.cues : [];
+        const finiteOpt = (v: unknown): number | undefined =>
+          typeof v === "number" && Number.isFinite(v) ? v : undefined;
         const cues = rawCues
           .map((c) => {
             const obj = c as Record<string, unknown>;
+            const rawT = Number(obj?.time_sec);
             return {
-              time_sec: Math.max(0, Number(obj?.time_sec) || 0),
+              time_sec: Number.isFinite(rawT) ? Math.max(0, rawT) : 0,
               kind: String(obj?.kind || "pop").trim(),
-              pitch: typeof obj?.pitch === "number" ? obj.pitch : undefined,
-              gain: typeof obj?.gain === "number" ? obj.gain : undefined,
-              duration_sec: typeof obj?.duration_sec === "number" ? obj.duration_sec : undefined,
-              pan: typeof obj?.pan === "number" ? obj.pan : undefined,
+              pitch: finiteOpt(obj?.pitch),
+              gain: finiteOpt(obj?.gain),
+              duration_sec: finiteOpt(obj?.duration_sec),
+              pan: finiteOpt(obj?.pan),
             };
           })
           .filter((c) => c.kind.length > 0)
@@ -1157,8 +1161,8 @@ export async function executeDirectorTool(
         try {
           sfx = await ctx.hosts.synthesizeSfx({
             name: typeof rawArgs.name === "string" ? rawArgs.name : "motion_sfx",
-            duration_sec: typeof rawArgs.duration_sec === "number" ? rawArgs.duration_sec : undefined,
-            room_reverb: typeof rawArgs.room_reverb === "number" ? rawArgs.room_reverb : undefined,
+            duration_sec: finiteOpt(rawArgs.duration_sec),
+            room_reverb: finiteOpt(rawArgs.room_reverb),
             cues,
           });
         } catch (err) {
@@ -2691,6 +2695,18 @@ export async function executeDirectorTool(
           .filter((q) => q.question.length > 0 && q.options.length >= 2)
           .slice(0, 3);
 
+        if (cleanQs.length === 0) {
+          return finish({
+            ok: false,
+            label: "Invalid clarification questions",
+            summary: "Need at least 1 question with 2+ options",
+            data: {
+              ok: false,
+              error: "Provide at least 1 clarification question with a non-empty prompt and at least 2 options.",
+            },
+          });
+        }
+
         ctx.clarify = cleanQs;
         ctx.clarifyReply =
           typeof rawArgs.reply === "string" && rawArgs.reply.trim()
@@ -2706,14 +2722,26 @@ export async function executeDirectorTool(
       }
 
       case "propose_direction": {
+        const executionPrompt = String(rawArgs.execution_prompt || "").trim();
+        if (!executionPrompt) {
+          return finish({
+            ok: false,
+            label: "Incomplete creative proposal",
+            summary: "execution_prompt is required",
+            data: {
+              ok: false,
+              error: "Provide a non-empty execution_prompt so the approved direction can be built.",
+            },
+          });
+        }
         ctx.proposal = {
-          title: String(rawArgs.title || "Creative Direction"),
+          title: String(rawArgs.title || "Creative Direction").trim() || "Creative Direction",
           style_summary: String(rawArgs.style_summary || ""),
           animations: Array.isArray(rawArgs.animations)
             ? rawArgs.animations.map(String).slice(0, 6)
             : [],
           pacing_and_audio: String(rawArgs.pacing_and_audio || ""),
-          execution_prompt: String(rawArgs.execution_prompt || ""),
+          execution_prompt: executionPrompt,
         };
         ctx.proposalReply =
           typeof rawArgs.reply === "string" && rawArgs.reply.trim()

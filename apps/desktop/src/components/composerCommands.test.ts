@@ -185,4 +185,21 @@ describe("composerCommands", () => {
       "@p01 (skyline.jpg)",
     ]);
   });
+
+  it("formats mention timestamps without 00:60.0 rollover or NaN and enforces unique slash commands", async () => {
+    const { formatMentionTime, SLASH_COMMANDS } = await import("./composerCommands");
+    expect(formatMentionTime(59.96)).toBe("01:00.0");
+    expect(formatMentionTime(119.99)).toBe("02:00.0");
+    expect(formatMentionTime(Number.NaN)).toBe("00:00.0");
+    expect(formatMentionTime(-3)).toBe("00:00.0");
+    expect(formatMentionTime(65.4)).toBe("01:05.4");
+
+    const cmds = SLASH_COMMANDS.map((c) => c.command);
+    expect(new Set(cmds).size).toBe(cmds.length);
+    for (const c of SLASH_COMMANDS) {
+      expect(c.command.startsWith("/")).toBe(true);
+      expect(c.label.trim().length).toBeGreaterThan(0);
+      expect(c.description.trim().length).toBeGreaterThan(0);
+    }
+  });
 });

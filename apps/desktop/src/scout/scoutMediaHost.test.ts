@@ -41,26 +41,48 @@ describe("scout host primitives", () => {
   });
 
   it("bounds in-flight work and serializes queued mutations even when one fails", async () => {
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const gates = Array.from({ length: 7 }, () => deferred());
     let inFlight = 0;
     let peak = 0;
-    await runWithConcurrency(7, 3, async () => {
+    const workerPromise = runWithConcurrency(7, 3, async (idx) => {
       inFlight++;
       peak = Math.max(peak, inFlight);
-      await new Promise((r) => setTimeout(r, 5));
+      await gates[idx]!.promise;
       inFlight--;
     });
+    // First 3 slots are immediately occupied; 4th is blocked by concurrency cap
+    await Promise.resolve();
+    expect(inFlight).toBe(3);
+    for (const g of gates) {
+      g.resolve();
+      await Promise.resolve();
+    }
+    await workerPromise;
     expect(peak).toBe(3);
+    expect(inFlight).toBe(0);
 
     const q = createSerialQueue();
     const order: number[] = [];
+    const firstGate = deferred();
     const p1 = q.run(async () => {
-      await new Promise((r) => setTimeout(r, 10));
+      await firstGate.promise;
       order.push(1);
       throw new Error("boom");
     });
     const p2 = q.run(async () => {
       order.push(2);
     });
+    await Promise.resolve();
+    expect(order).toEqual([]);
+    firstGate.resolve();
     await expect(p1).rejects.toThrow("boom");
     await p2;
     await q.drain();

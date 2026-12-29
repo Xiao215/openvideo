@@ -174,11 +174,18 @@ fn parse_fps(rate: Option<&str>) -> f64 {
     if let Some((num, den)) = r.split_once('/') {
         let n: f64 = num.parse().unwrap_or(30.0);
         let d: f64 = den.parse().unwrap_or(1.0);
-        if d > 0.0 && n > 0.0 {
-            return (n / d).clamp(1.0, 240.0);
+        if n.is_finite() && d.is_finite() && d > 0.0 && n > 0.0 {
+            let ratio = n / d;
+            if ratio.is_finite() {
+                return ratio.clamp(1.0, 240.0);
+            }
         }
+        return 30.0;
     }
-    r.parse::<f64>().unwrap_or(30.0).clamp(1.0, 240.0)
+    match r.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => v.clamp(1.0, 240.0),
+        _ => 30.0,
+    }
 }
 
 pub struct MediaProbeInfo {
@@ -219,7 +226,11 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
                     height = h;
                     fps = parse_fps(s.r_frame_rate.as_deref());
                     video_codec = s.codec_name.clone();
-                    if let Some(d) = s.duration.and_then(|v| v.parse::<f64>().ok()) {
+                    if let Some(d) = s
+                        .duration
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                    {
                         stream_dur = stream_dur.max(d);
                     }
                 }
@@ -228,7 +239,11 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
                     if audio_codec.is_none() {
                         audio_codec = s.codec_name.clone();
                     }
-                    if let Some(d) = s.duration.and_then(|v| v.parse::<f64>().ok()) {
+                    if let Some(d) = s
+                        .duration
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                    {
                         stream_dur = stream_dur.max(d);
                     }
                 }
@@ -242,6 +257,7 @@ fn parse_ffprobe_output(parsed: FfprobeOutput) -> MediaProbeInfo {
         .as_ref()
         .and_then(|f| f.duration.as_ref())
         .and_then(|d| d.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
     let duration = format_dur.max(stream_dur);
 
@@ -329,7 +345,7 @@ pub fn generate_photo_proxies(
     thumb_path: &Path,
 ) -> Result<(u32, u32)> {
     if !is_non_empty_file(proxy_path) {
-        if let Some(parent) = proxy_path.parent() {
+        if let Some(parent) = proxy_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let ext = src
@@ -413,7 +429,7 @@ pub fn generate_photo_proxies(
     }
 
     if !is_non_empty_file(thumb_path) {
-        if let Some(parent) = thumb_path.parent() {
+        if let Some(parent) = thumb_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let img = image::open(proxy_path)
@@ -678,7 +694,7 @@ pub fn generate_video_proxies_smart(
     }
 
     if !is_non_empty_file(proxy_path) {
-        if let Some(parent) = proxy_path.parent() {
+        if let Some(parent) = proxy_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let tmp_proxy = unique_sibling_tmp_path(proxy_path, "tmp");
@@ -854,7 +870,7 @@ pub fn build_contact_sheet_jpeg(
         draw_badge_text(&mut sheet, font.as_ref(), &badge, ox + 6, oy + 6);
     }
 
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     sheet.save(out_path)?;
@@ -871,9 +887,14 @@ pub fn extract_video_contact_sheet(
     out_path: &Path,
 ) -> Result<(Vec<f64>, u32, u32)> {
     let info = probe_media_detailed(src)?;
-    let dur = info.duration_sec.max(0.5);
-    let s = start_sec.clamp(0.0, (dur - 0.1).max(0.0));
-    let e = if end_sec > s + 0.1 {
+    let dur = if info.duration_sec.is_finite() {
+        info.duration_sec.max(0.5)
+    } else {
+        0.5
+    };
+    let clean_start = if start_sec.is_finite() { start_sec } else { 0.0 };
+    let s = clean_start.clamp(0.0, (dur - 0.1).max(0.0));
+    let e = if end_sec.is_finite() && end_sec > s + 0.1 {
         end_sec.min(dur)
     } else {
         dur
@@ -889,6 +910,7 @@ pub fn extract_video_contact_sheet(
         .unwrap_or(0);
     let tmp_dir = out_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(format!("_cs_tmp_{stem}_{}_{nanos}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
@@ -1729,6 +1751,26 @@ mod tests {
         assert!((parse_fps(Some("0/0")) - 30.0).abs() < 1e-6);
         assert!((parse_fps(Some("999/1")) - 240.0).abs() < 1e-6);
         assert!((parse_fps(Some("0.2")) - 1.0).abs() < 1e-6);
+        assert!((parse_fps(Some("NaN")) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("inf")) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("NaN/1")) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("1/0")) - 30.0).abs() < 1e-6);
+        assert!((parse_fps(Some("-24")) - 30.0).abs() < 1e-6);
+
+        let non_finite_probe = r#"{
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 640,
+                "height": 360,
+                "r_frame_rate": "NaN",
+                "duration": "NaN"
+            }],
+            "format": { "duration": "inf" }
+        }"#;
+        let nf_info = parse_ffprobe_output(serde_json::from_str(non_finite_probe).unwrap());
+        assert!(nf_info.fps.is_finite() && (nf_info.fps - 30.0).abs() < 1e-6);
+        assert!(nf_info.duration_sec.is_finite() && nf_info.duration_sec == 0.0);
 
         // parse_rotation_deg
         assert_eq!(parse_rotation_deg(&serde_json::json!(-90)), Some(-90));

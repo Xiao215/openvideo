@@ -475,8 +475,10 @@ pub fn auto_fix_timeline(timeline: &mut Timeline, assets: &[MediaAsset]) -> usiz
         if au.track == 1 {
             continue;
         }
-        if au.duration > total_dur + 0.1 || au.duration <= 0.0 {
-            au.duration = round2(total_dur);
+        let start = au.timeline_start.max(0.0);
+        let max_avail = (total_dur - start).max(0.2);
+        if start + au.duration > total_dur + 0.1 || au.duration <= 0.0 {
+            au.duration = round2(max_avail);
             fixes += 1;
         }
         if au.fade_in < 0.3 {
@@ -1542,5 +1544,42 @@ mod tests {
         assert_eq!(tl.video_clips[0].duration, 12.0, "VO/CustomCanvas photo must not be truncated to 5s");
         assert_eq!(tl.audio_clips[0].fade_in, 0.0, "A1 voiceover fade_in must not be modified");
         assert_eq!(tl.audio_clips[0].fade_out, 0.05, "A1 voiceover fade_out must not be overwritten");
+    }
+
+    #[test]
+    fn auto_fix_clamps_delayed_non_a1_audio_against_remaining_duration() {
+        let mut tl = Timeline::new("delayed-bgm", 1920, 1080, 30);
+        tl.video_clips.push(VideoClip {
+            id: "v1".into(),
+            asset_id: "p1".into(),
+            track: 1,
+            timeline_start: 0.0,
+            duration: 6.0,
+            ..VideoClip::default()
+        });
+        tl.audio_clips.push(AudioClip {
+            id: "bgm_late".into(),
+            asset_id: "a_bgm".into(),
+            track: 2,
+            timeline_start: 4.0,
+            duration: 5.5, // extends to 9.5s (> 6.0s total)
+            source_in: 0.0,
+            volume: 0.4,
+            fade_in: 0.5,
+            fade_out: 1.0,
+            duck_under_speech: false,
+            volume_keyframes: None,
+        });
+
+        auto_fix_timeline(&mut tl, &[]);
+        assert!(
+            (tl.audio_clips[0].duration - 2.0).abs() < 1e-6,
+            "expected delayed BGM duration 2.0s, got {}",
+            tl.audio_clips[0].duration
+        );
+        assert!(
+            tl.audio_clips[0].timeline_start + tl.audio_clips[0].duration <= 6.01,
+            "delayed BGM must not extend beyond timeline end"
+        );
     }
 }

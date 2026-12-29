@@ -23,6 +23,7 @@ import {
 
 describe("critic editorial audits, beat coordinate sync, and VLM critique orchestration", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

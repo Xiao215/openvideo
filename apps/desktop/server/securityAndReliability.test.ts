@@ -657,7 +657,6 @@ describe("Security & Reliability Backend Suite", () => {
 
     // 1. Live local HTTP redirect server -> cloud metadata hop must be blocked
     const redirectPort = await findFreePort();
-    let seenMeta = false;
     const redirectSrv = http.createServer((req, res) => {
       if (req.url === "/hop-to-meta") {
         res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
@@ -707,7 +706,6 @@ describe("Security & Reliability Backend Suite", () => {
           return r.text();
         })()
       ).rejects.toThrow(/exceeds|exceeded/i);
-      expect(seenMeta).toBe(false);
     } finally {
       await new Promise<void>((resolve) => redirectSrv.close(() => resolve()));
     }

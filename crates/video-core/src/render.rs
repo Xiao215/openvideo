@@ -342,7 +342,7 @@ pub fn render_timeline_to_mp4(
     }
 
     fs::create_dir_all(&opts.work_dir)?;
-    if let Some(parent) = opts.out_path.parent() {
+    if let Some(parent) = opts.out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
 
@@ -1052,8 +1052,9 @@ pub fn render_timeline_to_mp4(
         cmd.args(["-an"]);
     }
 
+    let crf = opts.crf.min(51);
     if cfg!(target_os = "macos") {
-        let vt_q = (85i32 - (opts.crf as i32 - 17) * 4).clamp(45, 85);
+        let vt_q = (85i32 - (crf as i32 - 17) * 4).clamp(45, 85);
         cmd.args([
             "-c:v",
             "h264_videotoolbox",
@@ -1083,7 +1084,7 @@ pub fn render_timeline_to_mp4(
             "-preset",
             "fast",
             "-crf",
-            &opts.crf.to_string(),
+            &crf.to_string(),
             "-pix_fmt",
             "yuv420p",
             "-colorspace",
@@ -1541,6 +1542,15 @@ fn render_single_segment(
         }
     }
 
+    let tmp_out = out_path.with_file_name(format!(
+        "{}.tmp.{}.mp4",
+        out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seg"),
+        std::process::id()
+    ));
+
     cmd.args([
         "-c:v",
         "libx264",
@@ -1555,16 +1565,28 @@ fn render_single_segment(
         "-video_track_timescale",
         "15360",
     ])
-    .arg(out_path);
+    .arg(&tmp_out);
 
-    let output = cmd.output().context("Failed to run ffmpeg for segment")?;
+    let output = cmd.output().context("Failed to run ffmpeg for segment");
+    let output = match output {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err);
+        }
+    };
     if !output.status.success() {
+        let _ = fs::remove_file(&tmp_out);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
             "Segment render failed for {}: {}",
             clip.id,
             stderr.trim()
         ));
+    }
+    if let Err(err) = fs::rename(&tmp_out, out_path) {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -2194,6 +2216,15 @@ fn stitch_segments(
         .copied()
         .any(clip_has_active_transition);
 
+    let tmp_out = out_path.with_file_name(format!(
+        "{}.tmp.{}.mp4",
+        out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stitched"),
+        std::process::id()
+    ));
+
     if !has_transitions {
         let list_path = out_path.with_extension("txt");
         let list_content: String = segments
@@ -2208,13 +2239,26 @@ fn stitch_segments(
             .args(["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list_path)
             .args(["-c", "copy"])
-            .arg(out_path)
-            .output()?;
+            .arg(&tmp_out)
+            .output();
+        let _ = fs::remove_file(&list_path);
+        let out = match out {
+            Ok(o) => o,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(err.into());
+            }
+        };
         if !out.status.success() {
+            let _ = fs::remove_file(&tmp_out);
             return Err(anyhow!(
                 "Concat stitch failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             ));
+        }
+        if let Err(err) = fs::rename(&tmp_out, out_path) {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err.into());
         }
         return Ok(compute_stitched_duration(clips));
     }
@@ -2300,14 +2344,25 @@ fn stitch_segments(
             "yuv420p",
         ]);
     }
-    cmd.arg(out_path);
+    cmd.arg(&tmp_out);
 
-    let output = cmd.output()?;
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err.into());
+        }
+    };
     if !output.status.success() {
+        let _ = fs::remove_file(&tmp_out);
         return Err(anyhow!(
             "Transition stitch failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
+    }
+    if let Err(err) = fs::rename(&tmp_out, out_path) {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(err.into());
     }
     Ok(running_dur)
 }

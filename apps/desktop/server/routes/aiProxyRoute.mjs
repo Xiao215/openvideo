@@ -194,10 +194,6 @@ export async function handleAiProxyRoute(req, res, pathname, deps) {
     sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, req);
     return true;
   }
-  if (isPassiveProbe && !upstream.ok) {
-    sendJson(res, 200, { data: [], reachable: false, upstreamStatus: upstream.status }, req);
-    return true;
-  }
   res.writeHead(upstream.status, {
     "Content-Type": contentType,
     "Access-Control-Allow-Origin": resolveCorsOrigin(req),

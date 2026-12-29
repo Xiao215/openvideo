@@ -66,10 +66,10 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Fenced code block
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+    // Fenced code block (supports languages like c++, c#, tsx title="a", etc.)
+    const fenceMatch = trimmed.match(/^```([^\n]*)$/);
     if (fenceMatch) {
-      const lang = fenceMatch[1] || "";
+      const lang = (fenceMatch[1] || "").trim().split(/\s+/)[0] || "";
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !lines[i]!.trim().startsWith("```")) {
@@ -148,6 +148,10 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     }
     if (paraLines.length > 0) {
       blocks.push({ kind: "p", text: paraLines.join("\n") });
+    } else {
+      // Defensive progress guarantee: never stall if a line matches a stop predicate but no block parser.
+      blocks.push({ kind: "p", text: trimmed });
+      i++;
     }
   }
 

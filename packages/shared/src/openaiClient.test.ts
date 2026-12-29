@@ -30,6 +30,7 @@ function sseResponse(chunks: string[], status = 200): Response {
 
 describe("openaiClient protocol resilience, SSE streaming, and JSON recovery", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

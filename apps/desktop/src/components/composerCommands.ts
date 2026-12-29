@@ -206,10 +206,12 @@ export interface ActiveTrigger {
 }
 
 export function formatMentionTime(sec: number): string {
-  const s = Math.max(0, sec);
-  const mins = Math.floor(s / 60);
-  const rem = s - mins * 60;
-  return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
+  const safe = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  const totalTenths = Math.round(safe * 10);
+  const mins = Math.floor(totalTenths / 600);
+  const remTenths = totalTenths - mins * 600;
+  const remSec = (remTenths / 10).toFixed(1).padStart(4, "0");
+  return `${String(mins).padStart(2, "0")}:${remSec}`;
 }
 
 /**

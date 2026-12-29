@@ -104,6 +104,7 @@ export function loadInitialSettingsFromStorage(
         typeof parsed.updates === "object" &&
         "channel" in (parsed.updates as Record<string, unknown>);
       let clean = sanitizeAppSettings(parsed);
+      let migratedAutoReview = false;
       // One-time migration: Auto Visual Review is now opt-in ("off" by default, suggested via /review in the composer).
       // Migrate legacy installs that inherited the old "auto_fix" / "major_only" default without overwriting future user choices.
       if (!storage.getItem("openvideo.migratedAutoReviewOptIn")) {
@@ -111,16 +112,24 @@ export function loadInitialSettingsFromStorage(
           storage.setItem("openvideo.migratedAutoReviewOptIn", "1");
           if (clean.director.autoReview === "auto_fix" || clean.director.autoReview === "major_only") {
             clean = { ...clean, director: { ...clean.director, autoReview: "off" } };
-            storage.setItem("openvideo.settings", JSON.stringify(clean));
+            migratedAutoReview = true;
             writeStorageKey("autoReview", "0", storage);
           }
         } catch {
           // ignore storage write errors
         }
       }
-      return hasExplicitChannel
+      const resolved = hasExplicitChannel
         ? clean
         : { ...clean, updates: { ...clean.updates, channel: defaultChannel } };
+      if (migratedAutoReview) {
+        try {
+          storage.setItem("openvideo.settings", JSON.stringify(resolved));
+        } catch {
+          // ignore storage write errors
+        }
+      }
+      return resolved;
     }
     // One-time migration from individual openvideo.* / legacy cutgraph.* localStorage keys
     const legacyAiRaw = readStorageWithLegacyFallback("aiConfig", storage);

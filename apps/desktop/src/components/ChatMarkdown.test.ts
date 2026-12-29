@@ -30,4 +30,19 @@ describe("ChatMarkdown parser & inline list normalization", () => {
     const blocks = parseMarkdownBlocks(raw);
     expect(blocks.map((b) => b.kind)).toEqual(["heading", "ul", "code"]);
   });
+
+  it("never infinite-loops on special-char code fence info strings (c++, tsx title) or unclosed fences", () => {
+    const cppBlocks = parseMarkdownBlocks("Intro\n```c++\nint main() { return 0; }\n```\nOutro");
+    expect(cppBlocks).toEqual([
+      { kind: "p", text: "Intro" },
+      { kind: "code", lang: "c++", text: "int main() { return 0; }" },
+      { kind: "p", text: "Outro" },
+    ]);
+
+    const titledBlocks = parseMarkdownBlocks('```tsx title="demo.tsx"\nconst a = 1;\n```');
+    expect(titledBlocks).toEqual([{ kind: "code", lang: "tsx", text: "const a = 1;" }]);
+
+    const unclosed = parseMarkdownBlocks("```foo.bar\nline 1\nline 2");
+    expect(unclosed).toEqual([{ kind: "code", lang: "foo.bar", text: "line 1\nline 2" }]);
+  });
 });

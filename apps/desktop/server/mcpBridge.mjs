@@ -71,7 +71,12 @@ async function mcpJsonRpc(endpointUrl, method, params = {}, authToken = "") {
         params,
       }),
     },
-    { allowLocalhost: true, timeoutMs: 30_000, maxBytes: 10 * 1024 * 1024 }
+    {
+      allowLocalhost: true,
+      serverPort: Number(process.env.STUDIO_API_PORT || 4242),
+      timeoutMs: 30_000,
+      maxBytes: 10 * 1024 * 1024,
+    }
   );
   const text = await res.text();
   if (!res.ok) {

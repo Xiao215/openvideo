@@ -102,12 +102,13 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_")
         .replace(/^_+|_+$/g, "") || "untitled";
-    const projectDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${Date.now()}.vproj`);
+    const uniq = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const projectDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${uniq}.vproj`);
     fs.mkdirSync(path.join(projectDir, "uploads"), { recursive: true });
     fs.mkdirSync(path.join(projectDir, "exports"), { recursive: true });
     const project = {
       version: 1,
-      id: `proj_${Date.now()}`,
+      id: `proj_${uniq}`,
       name: rawName,
       root_dir: path.join(projectDir, "uploads"),
       project_dir: projectDir,
@@ -387,7 +388,8 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_")
         .replace(/^_+|_+$/g, "") || "project_copy";
-    const dstDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${Date.now()}.vproj`);
+    const uniq = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const dstDir = path.join(REPO_ROOT, "eval", "output", `${slug}_${uniq}.vproj`);
     fs.cpSync(srcDir, dstDir, { recursive: true });
     const rewritePath = (val) =>
       typeof val === "string" && (val === srcDir || val.startsWith(srcDir + path.sep))
@@ -395,7 +397,7 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         : val;
     const nextProj = {
       ...parsed,
-      id: `proj_${Date.now()}`,
+      id: `proj_${uniq}`,
       name: copyName,
       project_dir: dstDir,
       root_dir: rewritePath(parsed.root_dir),
@@ -423,9 +425,24 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
       sendJson(res, 403, { error: "Forbidden project path" }, req);
       return true;
     }
+    const rawResolved = path.resolve(rawDir);
     const safeDir = resolveRealPathSafe(rawDir);
     const managedRoot = resolveRealPathSafe(path.join(REPO_ROOT, "eval", "output"));
-    // Strictly allow deleting managed *.vproj directories directly inside eval/output
+    // Strictly allow deleting managed *.vproj directories directly inside eval/output (never follow symlinks!)
+    try {
+      if (fs.lstatSync(rawResolved).isSymbolicLink()) {
+        sendJson(res, 403, { error: "Refusing to delete symlinked project directory" }, req);
+        return true;
+      }
+      const pjsonPath = path.join(safeDir, "project.json");
+      if (fs.existsSync(pjsonPath) && fs.lstatSync(pjsonPath).isSymbolicLink()) {
+        sendJson(res, 403, { error: "Refusing to delete project with symlinked project.json" }, req);
+        return true;
+      }
+    } catch {
+      sendJson(res, 403, { error: "Forbidden project path" }, req);
+      return true;
+    }
     if (
       path.dirname(safeDir) !== managedRoot ||
       !path.basename(safeDir).endsWith(".vproj") ||
@@ -583,9 +600,24 @@ export async function handleProjectStateRoutes(req, res, url, pathname, deps) {
         pruneOrphanedReviewFrames(projectDir, sanitized, resolveRealPathSafe);
       }
       if (typeof body.memory === "string") {
+        if (fs.existsSync(memoryPath) && fs.lstatSync(memoryPath).isSymbolicLink()) {
+          const err = new Error("Forbidden memory file symlink");
+          err.statusCode = 403;
+          throw err;
+        }
         const tmpMem = `${memoryPath}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmpMem, body.memory, "utf8");
-        fs.renameSync(tmpMem, memoryPath);
+        try {
+          fs.writeFileSync(tmpMem, body.memory, "utf8");
+          fs.renameSync(tmpMem, memoryPath);
+        } finally {
+          if (fs.existsSync(tmpMem)) {
+            try {
+              fs.rmSync(tmpMem, { force: true });
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+        }
       }
       if (body.sessionMemory && typeof body.sessionMemory === "object") {
         const sessionMemoryPath = path.join(projectDir, "session_memory.json");

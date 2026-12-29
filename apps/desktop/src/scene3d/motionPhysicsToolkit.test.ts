@@ -17,8 +17,10 @@ describe("motionPhysicsToolkit deterministic math, physics solvers, and CJK/Lati
   it("produces deterministic bounded hashes and clean impact pulses", () => {
     const h1 = deterministicHash(42);
     const h2 = deterministicHash(42);
+    const hOther = deterministicHash(43);
     expect(h1).toBe(h2);
-    expect(h1).toBeGreaterThanOrEqual(0);
+    expect(h1).not.toBe(hOther);
+    expect(h1).toBeGreaterThan(0);
     expect(h1).toBeLessThan(1);
 
     expect(solvePulse(0.5, 1.0)).toBe(0);

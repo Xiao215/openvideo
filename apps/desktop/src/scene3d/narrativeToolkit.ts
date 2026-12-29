@@ -1053,7 +1053,10 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
   ) => {
     if (!items.length) return;
     const isPaper = opts.theme === "paper";
-    const maxVal = Math.max(1, ...items.map((it) => it.value));
+    const maxVal = Math.max(
+      1,
+      ...items.map((it) => (typeof it?.value === "number" && Number.isFinite(it.value) ? Math.max(0, it.value) : 0))
+    );
     const padX = 28 * s;
     const padTop = opts.title ? 128 * s : 56 * s;
     const padBot = 62 * s;
@@ -1100,8 +1103,10 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
     const barW = Math.min(132 * s, slotW * 0.56);
 
     items.forEach((it, idx) => {
+      const safeVal =
+        typeof it?.value === "number" && Number.isFinite(it.value) ? Math.max(0, it.value) : 0;
       const lp = easeOut(clamp((progress - idx * 0.14) / 0.55, 0, 1));
-      const bh = Math.max(6 * s, (it.value / maxVal) * chartH * lp);
+      const bh = Math.max(6 * s, (safeVal / maxVal) * chartH * lp);
       const bx = innerX + slotW * (idx + 0.5) - barW / 2;
       const by = baseY - bh;
       const col = it.color || (it.highlight ? "#38bdf8" : isPaper ? "#64748b" : "#475569");
@@ -1119,7 +1124,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fill();
 
       // Animated value above bar (guaranteed clear of header title)
-      const shownVal = (it.value * lp).toFixed(it.value % 1 === 0 ? 0 : 1);
+      const shownVal = (safeVal * lp).toFixed(safeVal % 1 === 0 ? 0 : 1);
       ctx.font = `900 ${Math.round((it.highlight ? 30 : 24) * s)}px ${MONO_FONT}`;
       ctx.fillStyle = it.highlight ? col : isPaper ? "#1c1917" : "#f8fafc";
       ctx.textAlign = "center";
@@ -1138,8 +1143,11 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
   };
 
   const subtitleBar: NarrativePrimitives["subtitleBar"] = (primary, secondary, opts = {}) => {
-    if (!primary.trim()) return;
-    const style = opts.style || (secondary ? "bilingual" : "clean");
+    const safePrimary = typeof primary === "string" ? primary : primary == null ? "" : String(primary);
+    const safeSecondary =
+      typeof secondary === "string" ? secondary : secondary == null ? undefined : String(secondary);
+    if (!safePrimary.trim()) return;
+    const style = opts.style || (safeSecondary ? "bilingual" : "clean");
     const cy = h * (opts.yRatio ?? 0.91);
 
     ctx.save();
@@ -1149,11 +1157,11 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.textBaseline = "middle";
       const mainFont = `600 ${Math.round(34 * s)}px ${CJK_SANS}`;
       ctx.font = mainFont;
-      const mainW = Math.min(w * 0.88, ctx.measureText(primary).width);
+      const mainW = Math.min(w * 0.88, ctx.measureText(safePrimary).width);
       // Soft feathered radial-like dark scrim strictly behind text so white letters never vanish on light paper maps
       const padX = 56 * s;
-      const padY = secondary ? 46 * s : 28 * s;
-      const scrimY = secondary ? cy - 8 * s : cy;
+      const padY = safeSecondary ? 46 * s : 28 * s;
+      const scrimY = safeSecondary ? cy - 8 * s : cy;
       const grad = ctx.createRadialGradient(w / 2, scrimY, mainW * 0.08, w / 2, scrimY, mainW * 0.56 + padX);
       grad.addColorStop(0, "rgba(8, 10, 16, 0.52)");
       grad.addColorStop(0.75, "rgba(8, 10, 16, 0.24)");
@@ -1165,18 +1173,18 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.shadowBlur = 14 * s;
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 2 * s;
-      if (secondary) {
+      if (safeSecondary) {
         ctx.font = `500 ${Math.round(21 * s)}px ${CJK_SANS}`;
         ctx.fillStyle = "rgba(226, 232, 240, 0.95)";
-        ctx.fillText(secondary, w / 2, cy - 26 * s, w * 0.86);
+        ctx.fillText(safeSecondary, w / 2, cy - 26 * s, w * 0.86);
       }
       ctx.font = mainFont;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(primary, w / 2, secondary ? cy + 10 * s : cy, w * 0.88);
+      ctx.fillText(safePrimary, w / 2, safeSecondary ? cy + 10 * s : cy, w * 0.88);
     } else if (style === "capsule") {
       ctx.font = `700 ${Math.round(30 * s)}px ${CJK_SANS}`;
       const maxTextW = w * 0.86;
-      const measuredW = Math.min(maxTextW, ctx.measureText(primary).width);
+      const measuredW = Math.min(maxTextW, ctx.measureText(safePrimary).width);
       const tw = measuredW + 48 * s;
       const th = 54 * s;
       ctx.save();
@@ -1194,7 +1202,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillStyle = "#f8fafc";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(primary, w / 2, cy, maxTextW);
+      ctx.fillText(safePrimary, w / 2, cy, maxTextW);
     } else if (style === "bilingual") {
       // Modern cinema bilingual lockup: primary bold on top, secondary translation cleanly below over a soft contrast scrim
       ctx.textAlign = "center";
@@ -1202,13 +1210,13 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       const mainFont = `700 ${Math.round(36 * s)}px ${CJK_SANS}`;
       const subFont = `500 ${Math.round(24 * s)}px ${CJK_SANS}`;
       ctx.font = mainFont;
-      const pW = Math.min(w * 0.88, ctx.measureText(primary).width);
+      const pW = Math.min(w * 0.88, ctx.measureText(safePrimary).width);
       ctx.font = subFont;
-      const sW = secondary ? Math.min(w * 0.86, ctx.measureText(secondary).width) : 0;
+      const sW = safeSecondary ? Math.min(w * 0.86, ctx.measureText(safeSecondary).width) : 0;
       const maxW = Math.max(pW, sW);
       const padX = 48 * s;
-      const padY = secondary ? 46 * s : 28 * s;
-      const scrimY = secondary ? cy - 2 * s : cy;
+      const padY = safeSecondary ? 46 * s : 28 * s;
+      const scrimY = safeSecondary ? cy - 2 * s : cy;
       const grad = ctx.createRadialGradient(w / 2, scrimY, maxW * 0.08, w / 2, scrimY, maxW * 0.58 + padX);
       grad.addColorStop(0, "rgba(6, 8, 14, 0.62)");
       grad.addColorStop(0.75, "rgba(6, 8, 14, 0.28)");
@@ -1222,11 +1230,11 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.shadowOffsetY = 2 * s;
       ctx.font = mainFont;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(primary, w / 2, secondary ? cy - 16 * s : cy, w * 0.88);
-      if (secondary) {
+      ctx.fillText(safePrimary, w / 2, safeSecondary ? cy - 16 * s : cy, w * 0.88);
+      if (safeSecondary) {
         ctx.font = subFont;
         ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
-        ctx.fillText(secondary, w / 2, cy + 20 * s, w * 0.86);
+        ctx.fillText(safeSecondary, w / 2, cy + 20 * s, w * 0.86);
       }
       ctx.shadowColor = "transparent";
       ctx.shadowBlur = 0;
@@ -1235,7 +1243,8 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       // Broadcast lower bar
       const ac = opts.accentColor || "#dc2626";
       ctx.font = `700 ${Math.round(26 * s)}px ${CJK_SANS}`;
-      const tw = ctx.measureText(primary).width + 52 * s;
+      const maxTextW = w * 0.86;
+      const tw = Math.min(maxTextW, ctx.measureText(safePrimary).width) + 52 * s;
       const th = 46 * s;
       const bx = w / 2 - tw / 2;
       rrect(ctx, bx, cy - th / 2, tw, th, 6 * s);
@@ -1246,7 +1255,7 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(primary, w / 2 + 3 * s, cy);
+      ctx.fillText(safePrimary, w / 2 + 3 * s, cy, maxTextW);
     }
     ctx.restore();
   };
@@ -2495,9 +2504,12 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       if (rp <= 0.01) return;
 
       const rowY = rowsTopY + rIdx * rowGap;
+      const labelChars = Array.from(row.label);
       const labelReveal =
-        useTypewriter && row.label.length > 0
-          ? row.label.slice(0, Math.max(1, Math.ceil(row.label.length * easeOut(clamp(rp / 0.65, 0, 1)))))
+        useTypewriter && labelChars.length > 0
+          ? labelChars
+              .slice(0, Math.max(1, Math.ceil(labelChars.length * easeOut(clamp(rp / 0.65, 0, 1)))))
+              .join("")
           : row.label;
 
       ctx.save();
@@ -2533,8 +2545,9 @@ export function createNarrativePrimitives(deps: NarrativeDeps): NarrativePrimiti
       row.items.slice(0, 4).forEach((item, iIdx) => {
         const ip = clamp((p - (rStart + 0.10 + iIdx * 0.08)) / 0.22, 0, 1);
         if (ip <= 0.01) return;
+        const itemChars = Array.from(item);
         const shown = useTypewriter
-          ? item.slice(0, Math.max(1, Math.ceil(item.length * easeOut(ip))))
+          ? itemChars.slice(0, Math.max(1, Math.ceil(itemChars.length * easeOut(ip)))).join("")
           : item;
         ctx.save();
         ctx.globalAlpha = masterAlpha * easeOut(clamp(ip * 2.4, 0, 1));

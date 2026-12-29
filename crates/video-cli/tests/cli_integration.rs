@@ -173,3 +173,139 @@ fn cli_end_to_end_index_ingest_lint_autofix_fcpxml_and_fetch_audio_guard() {
         );
     }
 }
+
+fn write_test_wav(path: &Path, duration_sec: f64) {
+    let sample_rate = 16_000u32;
+    let num_samples = (sample_rate as f64 * duration_sec) as usize;
+    let data_bytes = (num_samples * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let t = i as f32 / sample_rate as f32;
+        let s = (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.4;
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        buf.extend_from_slice(&pcm.to_le_bytes());
+    }
+    fs::write(path, buf).expect("failed to write test wav");
+}
+
+#[test]
+fn cli_covers_index_filters_add_audio_contact_sheet_and_bare_relative_render() {
+    let tmp = tempdir().unwrap();
+    let media_dir = tmp.path().join("media");
+    let proj_dir = tmp.path().join("filtered.vproj");
+    let out_cwd = tmp.path().join("out_cwd");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&out_cwd).unwrap();
+
+    write_test_png(&media_dir.join("a_01.png"));
+    write_test_png(&media_dir.join("b_02.png"));
+    write_test_png(&media_dir.join("c_03.png"));
+
+    // 1. `index --min-name --max-files` filters deterministically
+    let idx = Command::new(cli_bin())
+        .args(["index", "--dir"])
+        .arg(&media_dir)
+        .arg("--out")
+        .arg(&proj_dir)
+        .args(["--min-name", "b_02.png", "--max-files", "1"])
+        .output()
+        .expect("failed to run video-cli index with filters");
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+    let idx_json: serde_json::Value = serde_json::from_slice(&idx.stdout).unwrap();
+    let assets = idx_json["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0]["filename"], "b_02.png");
+    let photo_id = assets[0]["id"].as_str().unwrap().to_string();
+
+    // 2. `add-audio` attaches a local WAV and indexes audio signals
+    let wav_path = tmp.path().join("cue.wav");
+    write_test_wav(&wav_path, 1.5);
+    let add_audio = Command::new(cli_bin())
+        .args(["add-audio", "--file"])
+        .arg(&wav_path)
+        .arg("--project")
+        .arg(&proj_dir)
+        .output()
+        .expect("failed to run video-cli add-audio");
+    assert!(
+        add_audio.status.success(),
+        "add-audio failed: {}",
+        String::from_utf8_lossy(&add_audio.stderr)
+    );
+    let audio_json: serde_json::Value = serde_json::from_slice(&add_audio.stdout).unwrap();
+    assert_eq!(audio_json["kind"], "audio");
+    assert!(audio_json["duration_sec"].as_f64().unwrap_or(0.0) > 1.0);
+
+    // 3. `contact-sheet` with bare relative `--out sheet.jpg` succeeds without ENOENT
+    let cs_out = Command::new(cli_bin())
+        .current_dir(&out_cwd)
+        .args(["contact-sheet", "--project"])
+        .arg(&proj_dir)
+        .args(["--asset-id", &photo_id, "--out", "sheet.jpg"])
+        .output()
+        .expect("failed to run video-cli contact-sheet");
+    assert!(
+        cs_out.status.success(),
+        "contact-sheet failed: {}",
+        String::from_utf8_lossy(&cs_out.stderr)
+    );
+    assert!(out_cwd.join("sheet.jpg").exists());
+
+    // 4. `render` on an empty timeline exits non-zero
+    let render_empty = Command::new(cli_bin())
+        .current_dir(&out_cwd)
+        .args(["render", "--project"])
+        .arg(&proj_dir)
+        .args(["--out", "empty.mp4", "--no-loudnorm"])
+        .output()
+        .expect("failed to run video-cli render on empty timeline");
+    assert!(!render_empty.status.success());
+
+    // 5. Populate a short 1s clip and render to bare relative `out.mp4` with out-of-range `--crf 99`
+    let mut proj = video_core::load_project(&proj_dir).unwrap();
+    let tl = proj.active_timeline_mut().unwrap();
+    tl.width = 320;
+    tl.height = 180;
+    tl.fps = 24;
+    tl.video_clips.push(video_core::schema::VideoClip {
+        id: "c1".into(),
+        asset_id: photo_id,
+        track: 1,
+        timeline_start: 0.0,
+        duration: 1.0,
+        ..Default::default()
+    });
+    video_core::save_project(&proj).unwrap();
+
+    let render_ok = Command::new(cli_bin())
+        .current_dir(&out_cwd)
+        .args(["render", "--project"])
+        .arg(&proj_dir)
+        .args(["--out", "out.mp4", "--crf", "99", "--no-loudnorm"])
+        .output()
+        .expect("failed to run video-cli render");
+    assert!(
+        render_ok.status.success(),
+        "render failed: {}",
+        String::from_utf8_lossy(&render_ok.stderr)
+    );
+    let rendered_mp4 = out_cwd.join("out.mp4");
+    assert!(rendered_mp4.exists());
+    assert!(fs::metadata(&rendered_mp4).unwrap().len() > 1000);
+}

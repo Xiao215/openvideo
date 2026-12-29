@@ -25,6 +25,7 @@ import {
 
 describe("sessionMemory sanitization, watermarks, compaction, and formatting", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

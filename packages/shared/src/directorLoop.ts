@@ -887,7 +887,12 @@ function trimHistoryContentPreservingTail(text: string, maxChars = 4000): string
     "run_timeline_linter",
   ]);
   const onlyReadOnlyToolsUsed =
-    ctx.toolLog.length === 0 || ctx.toolLog.every((entry) => READ_ONLY_TOOL_NAMES.has(entry.name));
+    ctx.toolLog.length === 0 ||
+    ctx.toolLog.every(
+      (entry) =>
+        READ_ONLY_TOOL_NAMES.has(entry.name) ||
+        (entry.name === "manage_branches" && /^Listed \d+ branch/i.test(entry.label))
+    );
   if (
     turnDiff.hunks.length === 0 &&
     !ctx.branchForked &&

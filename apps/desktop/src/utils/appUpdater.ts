@@ -410,20 +410,29 @@ export function createAppUpdaterController(options?: {
     return activeDownloadPromise;
   };
 
+  let activeCheckChannel: UpdateChannel | null = null;
+
   const checkForUpdates = async (opts?: {
     channel?: UpdateChannel;
     silent?: boolean;
     autoDownload?: boolean;
   }): Promise<AppUpdateState> => {
-    if (activeCheckPromise) return activeCheckPromise;
+    const requestedChannel: UpdateChannel = opts?.channel ?? state.channel;
+    if (activeCheckPromise) {
+      if (activeCheckChannel === requestedChannel) {
+        return activeCheckPromise;
+      }
+      await activeCheckPromise.catch(() => {});
+    }
     if (state.phase === "downloading" || state.phase === "installing") {
       return state;
     }
 
-    const channel: UpdateChannel = opts?.channel ?? state.channel;
+    const channel: UpdateChannel = requestedChannel;
     const silent = opts?.silent ?? false;
     const autoDownload = opts?.autoDownload ?? true;
     const channelChanged = channel !== state.channel;
+    activeCheckChannel = channel;
 
     activeCheckPromise = (async () => {
       const status = await getUpdaterStatus(APP_VERSION, APP_COMMIT);
@@ -602,6 +611,7 @@ export function createAppUpdaterController(options?: {
         return state;
       } finally {
         activeCheckPromise = null;
+        activeCheckChannel = null;
       }
     })();
 

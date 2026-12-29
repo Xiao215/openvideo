@@ -351,8 +351,14 @@ function validateAndCollectEdits(trimmed: string):
     if (typeof node.type !== "string") return;
 
     let scopeBindings = localBindings;
-    if (node.type === "BlockStatement" && Array.isArray(node.body)) {
+    if ((node.type === "BlockStatement" || node.type === "StaticBlock") && Array.isArray(node.body)) {
       const added = collectBlockBindings(node.body);
+      if (added.size > 0) scopeBindings = new Set([...localBindings, ...added]);
+    } else if (node.type === "SwitchStatement" && Array.isArray(node.cases)) {
+      const stmts = node.cases.flatMap((c: AnyAstNode) =>
+        Array.isArray(c?.consequent) ? c.consequent : []
+      );
+      const added = collectBlockBindings(stmts);
       if (added.size > 0) scopeBindings = new Set([...localBindings, ...added]);
     } else if (
       node.type === "FunctionDeclaration" ||
@@ -496,8 +502,9 @@ function validateAndCollectEdits(trimmed: string):
           const propStart = node.property.start - offset;
           const propEnd = node.property.end - offset;
           if (propStart >= 0 && propEnd <= trimmed.length && propStart < propEnd) {
-            edits.push({ pos: propStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(` });
-            edits.push({ pos: propEnd, order: 0, text: ")" });
+            const isSeq = node.property?.type === "SequenceExpression";
+            edits.push({ pos: propStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(${isSeq ? "(" : ""}` });
+            edits.push({ pos: propEnd, order: 0, text: `${isSeq ? ")" : ""})` });
           }
         }
         break;
@@ -542,8 +549,9 @@ function validateAndCollectEdits(trimmed: string):
             const keyStart = node.key.start - offset;
             const keyEnd = node.key.end - offset;
             if (keyStart >= 0 && keyEnd <= trimmed.length && keyStart < keyEnd) {
-              edits.push({ pos: keyStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(` });
-              edits.push({ pos: keyEnd, order: 0, text: ")" });
+              const isSeq = node.key?.type === "SequenceExpression";
+              edits.push({ pos: keyStart, order: 1, text: `${SANDBOX_KEY_GUARD_PARAM}(${isSeq ? "(" : ""}` });
+              edits.push({ pos: keyEnd, order: 0, text: `${isSeq ? ")" : ""})` });
             }
           }
         }

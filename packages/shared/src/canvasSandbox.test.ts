@@ -262,6 +262,55 @@ describe("CustomCanvas static security sandbox", () => {
         );
       }
     }
+
+    // Legitimate switch-case local binding shadowing contextual window global (`top`) MUST be allowed
+    const switchCode = `
+      let out = 0;
+      switch (1) {
+        case 1:
+          const top = 24;
+          out = top * 2;
+          break;
+      }
+      if (out !== 48) throw new Error("wrong switch output");
+    `;
+    const switchInst = instrumentCustomCanvasCode(switchCode);
+    expect(switchInst.ok).toBe(true);
+    if (switchInst.ok) {
+      const fn = new Function(
+        "ctx", "w", "h", "t", "dur", "p", "accent", "fx",
+        SANDBOX_KEY_GUARD_PARAM, ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${switchInst.code}`
+      );
+      expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).not.toThrow();
+    }
+
+    // SequenceExpression computed keys preserve JS semantics AND still block unsafe final key!
+    const safeSeq = `const obj = { a: 1, b: 99 }; if (obj[0, "b"] !== 99) throw new Error("seq key broken");`;
+    const safeSeqInst = instrumentCustomCanvasCode(safeSeq);
+    expect(safeSeqInst.ok).toBe(true);
+    if (safeSeqInst.ok) {
+      const fn = new Function(
+        "ctx", "w", "h", "t", "dur", "p", "accent", "fx",
+        SANDBOX_KEY_GUARD_PARAM, ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${safeSeqInst.code}`
+      );
+      expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).not.toThrow();
+    }
+
+    const attackSeq = `const f = (()=>{})[0, "con" + "structor"]; return f;`;
+    const attackSeqInst = instrumentCustomCanvasCode(attackSeq);
+    expect(attackSeqInst.ok).toBe(true);
+    if (attackSeqInst.ok) {
+      const fn = new Function(
+        "ctx", "w", "h", "t", "dur", "p", "accent", "fx",
+        SANDBOX_KEY_GUARD_PARAM, ...SANDBOX_SHADOWED_GLOBALS,
+        `"use strict";\n${attackSeqInst.code}`
+      );
+      expect(() => fn({}, 1920, 1080, 1, 3, 0.3, "#fff", {}, assertSafeSandboxKey)).toThrow(
+        /Blocked unsafe dynamic property access 'constructor'/
+      );
+    }
   });
 
   it("validates `const progress = ...` overlays cleanly in auditCustomCanvasCode without false positives", () => {

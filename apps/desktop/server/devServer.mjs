@@ -453,7 +453,7 @@ function isPathInside(childPath, rootDir, allowSelf = false) {
 }
 
 function isBlockedSensitivePath(targetPath) {
-  if (!targetPath || typeof targetPath !== "string") return true;
+  if (!targetPath || typeof targetPath !== "string" || targetPath.includes("\0")) return true;
   const expanded = expandHomePath(targetPath);
   const candidates = [
     path.resolve(targetPath),
@@ -466,6 +466,10 @@ function isBlockedSensitivePath(targetPath) {
   const blockedPrefixes = [
     "/etc",
     "/private/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/root",
     "/system",
     "/sbin",
     "/usr/sbin",
@@ -671,7 +675,8 @@ async function readJsonBody(req) {
     .toLowerCase()
     .split(";")[0]
     .trim();
-  if (ct && ct !== "application/json") {
+  const declaredLen = Number(req.headers["content-length"] || 0);
+  if ((ct && ct !== "application/json") || (!ct && Number.isFinite(declaredLen) && declaredLen > 0)) {
     const err = new Error("Unsupported Media Type: Content-Type must be application/json");
     err.statusCode = 415;
     throw err;
@@ -694,13 +699,20 @@ async function readJsonBody(req) {
     err.statusCode = 415;
     throw err;
   }
+  let parsed;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch {
     const err = new Error("Malformed JSON request body");
     err.statusCode = 400;
     throw err;
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const err = new Error("JSON request body must be an object");
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
 }
 
 const renderJobs = new Map();
@@ -1310,12 +1322,13 @@ const server = http.createServer(async (req, res) => {
       }
       const realTarget = fs.realpathSync(target);
       const ext = path.extname(realTarget).toLowerCase();
-      if (
-        isBlockedSensitivePath(realTarget) ||
-        !ALLOWED_THUMB_EXTENSIONS.has(ext) ||
-        !fs.statSync(realTarget).isFile()
-      ) {
+      const st = fs.statSync(realTarget);
+      if (isBlockedSensitivePath(realTarget) || !ALLOWED_THUMB_EXTENSIONS.has(ext) || !st.isFile()) {
         return sendJson(res, 403, { error: "Forbidden thumbnail file type" }, req);
+      }
+      const MAX_THUMB_BYTES = 12 * 1024 * 1024;
+      if (st.size > MAX_THUMB_BYTES) {
+        return sendJson(res, 413, { error: "Thumbnail file exceeds 12 MB limit" }, req);
       }
       const b64 = fs.readFileSync(realTarget).toString("base64");
       return sendJson(res, 200, { base64: b64 }, req);
@@ -1324,15 +1337,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/index") {
       const body = await readJsonBody(req);
       const rootDir = String(body.rootDir || "").trim();
-      if (!rootDir || !fs.existsSync(rootDir)) {
-        return sendJson(res, 400, { error: `Folder not found: ${rootDir}` }, req);
+      if (!rootDir) {
+        return sendJson(res, 400, { error: "Missing rootDir" }, req);
       }
       if (isBlockedSensitivePath(rootDir)) {
         return sendJson(res, 403, { error: "Forbidden rootDir" }, req);
       }
+      if (!fs.existsSync(rootDir)) {
+        return sendJson(res, 400, { error: `Folder not found: ${rootDir}` }, req);
+      }
+      const resolvedRootDir = resolveRealPathSafe(rootDir);
+      if (isBlockedSensitivePath(resolvedRootDir)) {
+        return sendJson(res, 403, { error: "Forbidden rootDir" }, req);
+      }
+      const defaultSlug = path.basename(resolvedRootDir);
+      if (!body.projectDir && !defaultSlug) {
+        return sendJson(res, 400, { error: "Invalid rootDir" }, req);
+      }
       const projectDir = body.projectDir
         ? String(body.projectDir).trim()
-        : path.join(REPO_ROOT, "eval/output", `${path.basename(rootDir)}.vproj`);
+        : path.join(REPO_ROOT, "eval/output", `${defaultSlug}.vproj`);
       if (!isAllowedProjectDir(projectDir)) {
         return sendJson(res, 403, { error: "Forbidden projectDir" }, req);
       }
@@ -1340,7 +1364,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { error: "Forbidden audioPath" }, req);
       }
       const resolvedOutDir = resolveRealPathSafe(projectDir);
-      const args = ["index", "--dir", resolveRealPathSafe(rootDir), "--out", resolvedOutDir];
+      const args = ["index", "--dir", resolvedRootDir, "--out", resolvedOutDir];
       if (body.name) args.push("--name", String(body.name));
       if (body.minName) args.push("--min-name", String(body.minName));
       if (body.maxFiles) args.push("--max-files", String(body.maxFiles));
@@ -2788,16 +2812,20 @@ const server = http.createServer(async (req, res) => {
       const proj = JSON.parse(fs.readFileSync(pfile, "utf8"));
       const asset = (proj.assets || []).find((a) => a.id === assetId);
       if (!asset) {
-        return sendJson(res, 404, { error: `Asset ${assetId} not found` });
+        return sendJson(res, 404, { error: `Asset ${assetId} not found` }, req);
       }
-      const mediaPath =
+      const candidatePath =
         asset.path && fs.existsSync(asset.path)
           ? asset.path
           : asset.proxy_path && fs.existsSync(asset.proxy_path)
           ? asset.proxy_path
           : null;
-      if (!mediaPath) {
-        return sendJson(res, 404, { error: "Asset audio source not found on disk" });
+      if (!candidatePath) {
+        return sendJson(res, 404, { error: "Asset audio source not found on disk" }, req);
+      }
+      const mediaPath = resolveRealPathSafe(candidatePath);
+      if (isBlockedSensitivePath(candidatePath) || isBlockedSensitivePath(mediaPath)) {
+        return sendJson(res, 403, { error: "Forbidden audio source path" }, req);
       }
       const resT = await transcribeMediaAsset({
         mediaPath,

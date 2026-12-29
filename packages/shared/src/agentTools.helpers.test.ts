@@ -248,3 +248,61 @@ describe("runLocalFallbackLinter & autoFixTimelineLocal", () => {
     expect(fixedTwice).toEqual(fixedOnce);
   });
 });
+
+describe("Round-2 coverage: overlay sanitizers, recommendSkill, filler words & white balance", () => {
+  it("normalizes overlay kinds (including custom/canvas aliases) and animations", async () => {
+    const { sanitizeOverlayKind, sanitizeOverlayAnimation } = await import("./agentTools/helpers");
+    expect(sanitizeOverlayKind("custom")).toBe("custom_canvas");
+    expect(sanitizeOverlayKind("canvas")).toBe("custom_canvas");
+    expect(sanitizeOverlayKind("lower_third")).toBe("lower_third");
+    expect(sanitizeOverlayKind("unknown_kind")).toBe("title");
+
+    expect(sanitizeOverlayAnimation("pop")).toBe("pop");
+    expect(sanitizeOverlayAnimation("typewriter")).toBe("typewriter");
+    expect(sanitizeOverlayAnimation("bogus")).toBe("fade");
+  });
+
+  it("recommends matching skills across photo-heavy, talking-head, culled, and general bins", async () => {
+    const { recommendSkill } = await import("./skills");
+    // Photo-heavy bin (>= 4 photos and >= 2x videos) -> travel_montage
+    const photoBin = Array.from({ length: 5 }, (_, i) =>
+      makeAsset({ id: `p${i}`, kind: "photo" })
+    );
+    expect(recommendSkill(photoBin)).toBe("travel_montage");
+
+    // Speech-bearing long video (<= 4 videos) -> talking_head
+    const talkBin = [
+      makeAsset({
+        id: "v1",
+        kind: "video",
+        duration_sec: 35,
+        signals: { speech_segments: [{ start: 0, end: 25 }] },
+      }),
+    ];
+    expect(recommendSkill(talkBin)).toBe("talking_head");
+
+    // All-culled bin falls back cleanly to custom
+    const culledBin = [makeAsset({ id: "v_bad", signals: { culled: true } })];
+    expect(recommendSkill(culledBin)).toBe("custom");
+  });
+
+  it("detects filler words and extracts white balance from measured signals or dominant_hex fallback", async () => {
+    const { isFillerWord, extractAssetWhiteBalance } = await import("./studioFeatures");
+    expect(isFillerWord("um")).toBe(true);
+    expect(isFillerWord("Uh...")).toBe(true);
+    expect(isFillerWord("architecture")).toBe(false);
+
+    const warmAsset = makeAsset({
+      id: "w1",
+      signals: { dominant_hex: "#ffaa66", brightness: 0.55, contrast: 1.0, saturation: 1.1 },
+    });
+    const wbWarm = extractAssetWhiteBalance(warmAsset);
+    expect(Number.isFinite(wbWarm.warmth)).toBe(true);
+    expect(Number.isFinite(wbWarm.tint)).toBe(true);
+    expect(wbWarm.warmth).toBeGreaterThan(0);
+
+    const badHexAsset = makeAsset({ id: "w2", signals: { dominant_hex: "not-hex" } });
+    const wbFallback = extractAssetWhiteBalance(badHexAsset);
+    expect(wbFallback).toEqual({ warmth: 0, tint: 0 });
+  });
+});

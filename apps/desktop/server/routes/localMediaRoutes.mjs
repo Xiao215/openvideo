@@ -23,16 +23,27 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     classifyLocalFileKind,
   } = deps;
 
+  const expandUserHome = (p) => {
+    if (p === "~") return os.homedir();
+    if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
+    return p;
+  };
+
   if (req.method === "POST" && pathname === "/api/project/read-data-asset") {
     const body = await readJsonBody(req);
-    const projectDir = String(body.projectDir || "");
+    const rawProjectDir = String(body.projectDir || "").trim();
     const assetId = String(body.assetId || "").trim();
     const startLine = Math.max(1, Math.round(Number(body.startLine) || 1));
     const limit = Math.max(1, Math.min(500, Math.round(Number(body.limit) || 120)));
     const query =
       typeof body.query === "string" && body.query.trim() ? body.query.trim().toLowerCase() : "";
+    if (!rawProjectDir || !assetId || !isAllowedProjectDir(rawProjectDir, true)) {
+      sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
+      return true;
+    }
+    const projectDir = resolveRealPathSafe(rawProjectDir);
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !assetId || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile)) {
+    if (!fs.existsSync(pfile)) {
       sendJson(res, 400, { error: "Missing projectDir or assetId" }, req);
       return true;
     }
@@ -94,7 +105,16 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       sendJson(res, 400, { error: "Missing dirPath" }, req);
       return true;
     }
-    if (rawDir.startsWith("~")) rawDir = path.join(os.homedir(), rawDir.slice(1));
+    rawDir = expandUserHome(rawDir);
+    if (isBlockedSensitivePath(rawDir)) {
+      sendJson(
+        res,
+        403,
+        { error: "Access to sensitive system/credential directory is blocked." },
+        req
+      );
+      return true;
+    }
     const resolved = path.resolve(rawDir);
     if (isBlockedSensitivePath(resolved)) {
       sendJson(
@@ -146,10 +166,15 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
 
   if (req.method === "POST" && pathname === "/api/project/import-local-media") {
     const body = await readJsonBody(req);
-    const projectDir = String(body.projectDir || "");
+    const rawProjectDir = String(body.projectDir || "").trim();
     const rawPaths = Array.isArray(body.paths) ? body.paths.map(String).slice(0, 20) : [];
+    if (!rawProjectDir || !isAllowedProjectDir(rawProjectDir, true) || rawPaths.length === 0) {
+      sendJson(res, 400, { error: "Missing or forbidden projectDir or paths" }, req);
+      return true;
+    }
+    const projectDir = resolveRealPathSafe(rawProjectDir);
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile) || rawPaths.length === 0) {
+    if (!fs.existsSync(pfile)) {
       sendJson(res, 400, { error: "Missing or forbidden projectDir or paths" }, req);
       return true;
     }
@@ -161,7 +186,10 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
     let fileIdx = 0;
     for (const rawP of rawPaths) {
       fileIdx += 1;
-      const expanded = rawP.startsWith("~") ? path.join(os.homedir(), rawP.slice(1)) : rawP;
+      const expanded = expandUserHome(rawP.trim());
+      if (isBlockedSensitivePath(expanded)) {
+        continue;
+      }
       const resolved = path.resolve(expanded);
       if (
         isBlockedSensitivePath(resolved) ||
@@ -293,7 +321,7 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
       "--project",
       projectDir,
       "--asset-id",
-      assetId,
+      safeAssetId,
       "--out",
       outPath,
       "--start",
@@ -321,10 +349,15 @@ export async function handleLocalMediaRoutes(req, res, pathname, deps) {
 
   if (req.method === "POST" && pathname === "/api/project/remove-asset") {
     const body = await readJsonBody(req);
-    const projectDir = String(body.projectDir || "");
-    const assetId = String(body.assetId || "");
+    const rawProjectDir = String(body.projectDir || "").trim();
+    const assetId = String(body.assetId || "").trim();
+    if (!rawProjectDir || !assetId || !isAllowedProjectDir(rawProjectDir, true)) {
+      sendJson(res, 400, { error: "Missing or forbidden projectDir or assetId" }, req);
+      return true;
+    }
+    const projectDir = resolveRealPathSafe(rawProjectDir);
     const pfile = path.join(projectDir, "project.json");
-    if (!projectDir || !assetId || !isAllowedProjectDir(projectDir, true) || !fs.existsSync(pfile)) {
+    if (!fs.existsSync(pfile)) {
       sendJson(res, 400, { error: "Missing or forbidden projectDir or assetId" }, req);
       return true;
     }

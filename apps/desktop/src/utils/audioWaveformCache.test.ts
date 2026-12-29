@@ -41,6 +41,7 @@ function installMockDecodeContext(opts?: {
 describe("audioWaveformCache decoding, downmix, deduplication, and cache hygiene", () => {
   afterEach(() => {
     clearWaveformCache();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete (globalThis as Record<string, unknown>).window;
   });

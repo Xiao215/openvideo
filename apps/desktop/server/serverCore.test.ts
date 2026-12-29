@@ -126,8 +126,8 @@ describe("Desktop server pure unit tests (fast, zero subprocesses)", () => {
 
     // Deterministic byte-identical output for identical cues
     const cues = [
-      { timeSec: 0.1, type: "pop", gain: 0.9, pan: -1.0 },
-      { timeSec: 0.6, type: "click", gain: 0.7, pan: 1.0 },
+      { time_sec: 0.1, kind: "pop", gain: 0.9, pan: -1.0 },
+      { time_sec: 0.6, kind: "click", gain: 0.8, pan: 1.0 },
     ];
     const r1 = synthesizeSfxTrack({
       projectDir: sfxDir,
@@ -147,18 +147,42 @@ describe("Desktop server pure unit tests (fast, zero subprocesses)", () => {
     const b2 = fs.readFileSync(r2.path);
     expect(b1.equals(b2)).toBe(true);
 
-    // Left-panned pop cue at 0.1s concentrates more energy in the left channel than right
-    let leftEnergy = 0;
-    let rightEnergy = 0;
-    const startFrame = Math.floor(0.1 * 48000);
-    const endFrame = Math.floor(0.25 * 48000);
-    for (let f = startFrame; f < endFrame; f++) {
-      const l = b1.readInt16LE(44 + f * 4);
-      const r = b1.readInt16LE(44 + f * 4 + 2);
-      leftEnergy += l * l;
-      rightEnergy += r * r;
-    }
-    expect(leftEnergy).toBeGreaterThan(rightEnergy * 1.3);
+    const measureStereoWindow = (buf: Buffer, startSec: number, endSec: number) => {
+      let leftEnergy = 0;
+      let rightEnergy = 0;
+      const startFrame = Math.floor(startSec * 48000);
+      const endFrame = Math.floor(endSec * 48000);
+      for (let f = startFrame; f < endFrame; f++) {
+        const l = buf.readInt16LE(44 + f * 4);
+        const r = buf.readInt16LE(44 + f * 4 + 2);
+        leftEnergy += l * l;
+        rightEnergy += r * r;
+      }
+      return { leftEnergy, rightEnergy };
+    };
+
+    // Left-panned pop cue at 0.1s concentrates energy in the left channel
+    const winLeft = measureStereoWindow(b1, 0.1, 0.25);
+    expect(winLeft.leftEnergy).toBeGreaterThan(0);
+    expect(winLeft.leftEnergy).toBeGreaterThan(winLeft.rightEnergy * 5);
+
+    // Right-panned click cue at 0.6s concentrates energy in the right channel
+    const winRight = measureStereoWindow(b1, 0.6, 0.72);
+    expect(winRight.rightEnergy).toBeGreaterThan(0);
+    expect(winRight.rightEnergy).toBeGreaterThan(winRight.leftEnergy * 5);
+
+    // Changing cue kind produces a measurably different waveform (not silently ignored)
+    const rSwapped = synthesizeSfxTrack({
+      projectDir: sfxDir,
+      name: "det_swapped",
+      durationSec: 1.5,
+      roomReverb: 0,
+      cues: [
+        { time_sec: 0.1, kind: "chime", gain: 0.9, pan: -1.0 },
+        { time_sec: 0.6, kind: "click", gain: 0.8, pan: 1.0 },
+      ],
+    });
+    expect(fs.readFileSync(rSwapped.path).equals(b1)).toBe(false);
 
     // synthScore handles ultra-short 1s duration cleanly and deterministically
     const scorePath1 = path.join(sfxDir, "score_short_1.wav");

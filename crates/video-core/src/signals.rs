@@ -1231,4 +1231,139 @@ mod tests {
         assert!((rgb[1] - 0.4).abs() < 1e-6);
         assert!((rgb[2] - 0.6).abs() < 1e-6);
     }
+
+    #[test]
+    fn burst_deduplication_culls_excess_takes_unless_visual_indexed() {
+        let dir = tempdir().unwrap();
+        let make_checker = |name: &str, hi: u8, lo: u8| {
+            let p = dir.path().join(name);
+            let mut img = image::RgbImage::new(128, 128);
+            for y in 0..128 {
+                for x in 0..128 {
+                    let v = if ((x / 4) + (y / 4)) % 2 == 0 { hi } else { lo };
+                    img.put_pixel(x, y, image::Rgb([v, v, 30]));
+                }
+            }
+            img.save(&p).unwrap();
+            p
+        };
+
+        // Four visually near-identical takes (same mean luminance ~128, decreasing edge sharpness):
+        // top 2 kept, #3 culled, #4 protected via visual_indexed
+        let p1 = make_checker("b1.png", 230, 26);
+        let p2 = make_checker("b2.png", 210, 46);
+        let p3 = make_checker("b3.png", 175, 81);
+        let p4 = make_checker("b4.png", 155, 101);
+
+        let mk = |id: &str, p: &Path, indexed: bool| MediaAsset {
+            id: id.to_string(),
+            path: p.to_string_lossy().to_string(),
+            filename: id.to_string(),
+            kind: MediaKind::Photo,
+            width: 128,
+            height: 128,
+            duration_sec: 3.0,
+            fps: 30.0,
+            has_audio: false,
+            proxy_path: p.to_string_lossy().to_string(),
+            thumb_path: p.to_string_lossy().to_string(),
+            keyframes: vec![],
+            captured_at: None,
+            data_preview: None,
+            scene_config: None,
+            attribution: None,
+            signals: AssetSignals {
+                orientation: Orientation::Square,
+                visual_indexed: indexed,
+                ..Default::default()
+            },
+        };
+
+        let mut assets = vec![
+            mk("b1", &p1, false),
+            mk("b2", &p2, false),
+            mk("b3", &p3, false),
+            mk("b4", &p4, true),
+        ];
+        analyze_all_signals(&mut assets).unwrap();
+
+        let grp = assets[0].signals.scene_group;
+        assert!(assets.iter().all(|a| a.signals.scene_group == grp));
+        assert!(!assets[0].signals.culled);
+        assert!(!assets[1].signals.culled);
+        assert!(assets[2].signals.culled);
+        assert!(
+            assets[2]
+                .signals
+                .cull_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Redundant burst duplicate")
+        );
+        assert!(
+            !assets[3].signals.culled,
+            "visual_indexed asset must be exempt from automatic burst culling"
+        );
+    }
+
+    #[test]
+    fn analyze_pcm_f32le_distinguishes_silent_speech_ambient_and_music() {
+        let sr = 16_000usize;
+        let secs = 4usize;
+
+        // 1. Silent PCM -> "silent"
+        let silent_bytes = vec![0u8; sr * secs * 4];
+        let mut s_silent = AssetSignals::default();
+        analyze_pcm_f32le(&silent_bytes, &mut s_silent, true);
+        assert_eq!(s_silent.audio_class.as_deref(), Some("silent"));
+
+        // 2. Steady rhythmic pulsed music -> "music" with finite BPM and beats
+        let mut music_bytes = Vec::with_capacity(sr * secs * 4);
+        for i in 0..(sr * secs) {
+            let t = i as f32 / sr as f32;
+            let env = if (t * 2.0).fract() < 0.35 { 0.8 } else { 0.25 };
+            let sample = ((2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.6
+                + (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4)
+                * env;
+            music_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut s_music = AssetSignals::default();
+        analyze_pcm_f32le(&music_bytes, &mut s_music, true);
+        assert_eq!(s_music.audio_class.as_deref(), Some("music"));
+        assert!(s_music.bpm.is_some_and(|b| b.is_finite() && b > 0.0));
+        assert!(!s_music.beats.is_empty());
+
+        // 3. Spaced voice bursts (800Hz vocal formant with natural pauses) -> "speech" + speech_segments
+        let mut speech_bytes = Vec::with_capacity(sr * secs * 4);
+        for i in 0..(sr * secs) {
+            let t = i as f32 / sr as f32;
+            let in_word = (0.3..1.1).contains(&t) || (1.9..2.9).contains(&t);
+            let sample = if in_word {
+                (2.0 * std::f32::consts::PI * 800.0 * t).sin() * 0.6
+            } else {
+                0.0
+            };
+            speech_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut s_speech = AssetSignals::default();
+        analyze_pcm_f32le(&speech_bytes, &mut s_speech, false);
+        assert_eq!(s_speech.audio_class.as_deref(), Some("speech"));
+        assert!(
+            s_speech.speech_segments.len() >= 2,
+            "spaced vocal bursts must yield speech_segments, got {:?}",
+            s_speech.speech_segments
+        );
+
+        // 4. Steady high-frequency bed (wind/traffic-like high ZCR) -> "ambient" with 0 speech_segments
+        let mut amb_bytes = Vec::with_capacity(sr * secs * 4);
+        for i in 0..(sr * secs) {
+            let t = i as f32 / sr as f32;
+            let sample = (2.0 * std::f32::consts::PI * 3200.0 * t).sin() * 0.45;
+            amb_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut s_amb = AssetSignals::default();
+        analyze_pcm_f32le(&amb_bytes, &mut s_amb, false);
+        assert_eq!(s_amb.audio_class.as_deref(), Some("ambient"));
+        assert!(s_amb.speech_segments.is_empty());
+    }
 }

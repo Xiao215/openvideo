@@ -44,6 +44,7 @@ function makeContext(overrides: Partial<SourcedImportContext> = {}): {
 
 describe("sourcedImport download -> QC -> discard/accept pipeline", () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

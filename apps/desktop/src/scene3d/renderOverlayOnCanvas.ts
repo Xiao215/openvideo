@@ -41,6 +41,7 @@ export function overlayZRank(ov: { kind: string; render_code?: string | null }):
 }
 
 function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
   return v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
@@ -125,26 +126,32 @@ function drawElevatedCard(
   // Subtle top specular highlight
   if (opts?.topHighlight !== false && w > 18 * s) {
     ctx.save();
-    ctx.beginPath();
-    ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
-    ctx.clip();
-    ctx.beginPath();
-    ctx.moveTo(x + r * 0.6, y + 1);
-    ctx.lineTo(x + w - r * 0.6, y + 1);
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-    ctx.lineWidth = Math.max(1, 1.1 * s);
-    ctx.stroke();
-    ctx.restore();
+    try {
+      ctx.beginPath();
+      ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
+      ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(x + r * 0.6, y + 1);
+      ctx.lineTo(x + w - r * 0.6, y + 1);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+      ctx.lineWidth = Math.max(1, 1.1 * s);
+      ctx.stroke();
+    } finally {
+      ctx.restore();
+    }
   }
 
   // Crisp outer hairline border
   ctx.save();
-  ctx.strokeStyle = opts?.borderColor ?? "rgba(255, 255, 255, 0.13)";
-  ctx.lineWidth = Math.max(1, 1.0 * s);
-  ctx.beginPath();
-  ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
-  ctx.stroke();
-  ctx.restore();
+  try {
+    ctx.strokeStyle = opts?.borderColor ?? "rgba(255, 255, 255, 0.13)";
+    ctx.lineWidth = Math.max(1, 1.0 * s);
+    ctx.beginPath();
+    ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
+    ctx.stroke();
+  } finally {
+    ctx.restore();
+  }
 }
 
 /**
@@ -171,21 +178,24 @@ function drawMaskedLine(
   const maskH = fontPx * 1.42;
 
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(clipLeft, centerY - maskH * 0.52, clipWidth, maskH);
-  ctx.clip();
-  ctx.globalAlpha *= Math.min(1, clamp01(enterP) * 1.35) * clamp01(exitP);
-  if (opts?.shadow) {
-    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
-    ctx.shadowBlur = Math.max(8, fontPx * 0.28);
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = Math.max(2, fontPx * 0.06);
+  try {
+    ctx.beginPath();
+    ctx.rect(clipLeft, centerY - maskH * 0.52, clipWidth, maskH);
+    ctx.clip();
+    ctx.globalAlpha *= Math.min(1, clamp01(enterP) * 1.35) * clamp01(exitP);
+    if (opts?.shadow) {
+      ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+      ctx.shadowBlur = Math.max(8, fontPx * 0.28);
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = Math.max(2, fontPx * 0.06);
+    }
+    ctx.fillText(text, drawX, centerY + enterOffset + exitOffset);
+    ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+  } finally {
+    ctx.restore();
   }
-  ctx.fillText(text, drawX, centerY + enterOffset + exitOffset);
-  ctx.shadowColor = "transparent";
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-  ctx.restore();
 }
 
 /**
@@ -203,9 +213,13 @@ export function renderOverlayOnCanvas(
   timelineTime: number,
   assetImgMap?: Map<string, HTMLImageElement>
 ): RenderedOverlayHitBox | null {
-  const safeDur = Math.max(0.2, ov.duration || 3);
-  const remain = Math.max(0, safeDur - elapsed);
-  const inP = easeEditorial(elapsed / 0.42);
+  if (!Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
+    return null;
+  }
+  const safeElapsed = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+  const safeDur = Math.max(0.2, Number.isFinite(ov.duration) && ov.duration > 0 ? ov.duration : 3);
+  const remain = Math.max(0, safeDur - safeElapsed);
+  const inP = easeEditorial(safeElapsed / 0.42);
   const outP = easeEditorial(remain / 0.26);
   const scaleFactor = Math.min(cw, ch) / 720;
   const accent = ov.accent_color || "#6c8cff";
@@ -226,9 +240,12 @@ export function renderOverlayOnCanvas(
   ctx.save();
 
   if (ov.kind === "custom_canvas" && Boolean(ov.render_code || ov.template_id)) {
-    ctx.globalAlpha = Math.min(1, inP * outP);
-    runCustomCanvasOverlay(ctx, ov, cw, ch, elapsed, assetImgMap);
-    ctx.restore();
+    try {
+      ctx.globalAlpha = Math.min(1, inP * outP);
+      runCustomCanvasOverlay(ctx, ov, cw, ch, safeElapsed, assetImgMap);
+    } finally {
+      ctx.restore();
+    }
     return null;
   }
 
@@ -555,10 +572,14 @@ export function renderOverlayOnCanvas(
     ctx.fillStyle = "#ffffff";
     ctx.fillText("REC", m + 32 * scaleFactor, m + 18 * scaleFactor);
 
-    const mins = Math.floor(timelineTime / 60);
-    const secs = Math.floor(timelineTime % 60);
-    const frms = Math.floor((timelineTime % 1) * 30);
-    const tc = `00:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}:${String(frms).padStart(2, "0")}`;
+    const safeTcSec = Number.isFinite(timelineTime) ? Math.max(0, timelineTime) : 0;
+    const totalFrames = Math.floor(safeTcSec * 30);
+    const frms = totalFrames % 30;
+    const totalWholeSec = Math.floor(totalFrames / 30);
+    const secs = totalWholeSec % 60;
+    const mins = Math.floor(totalWholeSec / 60) % 60;
+    const hrs = Math.floor(totalWholeSec / 3600);
+    const tc = `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}:${String(frms).padStart(2, "0")}`;
     ctx.textAlign = "right";
     ctx.fillStyle = accent;
     ctx.fillText(tc, cw - m - 14 * scaleFactor, m + 18 * scaleFactor);
@@ -574,23 +595,28 @@ export function renderOverlayOnCanvas(
   let visibleText = safeText;
   let showTypeCaret = false;
   if (ov.kind === "stat_counter") {
-    const match = safeText.match(/(\d+(?:\.\d+)?)/);
+    const match = safeText.match(/((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)/);
     if (match && match.index !== undefined) {
-      const target = parseFloat(match[1]!);
-      const dec = match[1]!.includes(".") ? match[1]!.split(".")[1]!.length : 0;
-      const pNum = easeEditorial(elapsed / 0.88);
-      const cur = (target * pNum).toFixed(dec);
+      const rawNum = match[1]!;
+      const hasCommas = rawNum.includes(",");
+      const target = parseFloat(rawNum.replace(/,/g, ""));
+      const dec = rawNum.includes(".") ? rawNum.split(".")[1]!.length : 0;
+      const pNum = easeEditorial(safeElapsed / 0.88);
+      const val = Number.isFinite(target) ? target * pNum : 0;
+      const formatted = hasCommas
+        ? val.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })
+        : val.toFixed(dec);
       visibleText =
         safeText.slice(0, match.index) +
-        cur +
-        safeText.slice(match.index + match[1]!.length);
+        formatted +
+        safeText.slice(match.index + rawNum.length);
     }
   } else if (ov.animation === "typewriter") {
     const chars = Array.from(safeText);
-    const rev = clamp01(elapsed / Math.min(1.05, safeDur * 0.45));
+    const rev = clamp01(safeElapsed / Math.min(1.05, safeDur * 0.45));
     const n = Math.max(1, Math.ceil(chars.length * rev));
     visibleText = chars.slice(0, n).join("");
-    showTypeCaret = rev < 1 || Math.floor(elapsed * 3.0) % 2 === 0;
+    showTypeCaret = rev < 1 || Math.floor(safeElapsed * 3.0) % 2 === 0;
   }
 
   // Perceptual spring transform for "pop" animation mode

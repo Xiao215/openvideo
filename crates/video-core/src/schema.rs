@@ -820,6 +820,8 @@ pub struct StylePatch {
     #[serde(default)]
     pub height: Option<u32>,
     #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
     pub color_look: Option<ColorLook>,
     #[serde(default)]
     pub lut_preset: Option<LutPreset>,

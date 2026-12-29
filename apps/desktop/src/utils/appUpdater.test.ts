@@ -204,4 +204,46 @@ describe("createAppUpdaterController", () => {
     expect(res.update?.version).toBe("99.0.1-beta.7");
     await controller.dispose();
   });
+
+  it("does not swallow a channel switch when another check is already in flight", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const urls: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (urls.length === 1) {
+        await firstGate;
+        return new Response(
+          JSON.stringify({ tag_name: `v${APP_VERSION}`, html_url: "https://example.com", assets: [] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: "beta",
+          name: "OpenVideo Beta v99.2.0-beta.1",
+          html_url: "https://example.com/beta",
+          prerelease: true,
+          assets: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const controller = createAppUpdaterController({ fetchImpl: mockFetch, initialChannel: "stable" });
+    const stablePromise = controller.checkForUpdates({ channel: "stable", silent: false });
+    const betaPromise = controller.checkForUpdates({ channel: "beta", silent: false });
+    releaseFirst();
+
+    await stablePromise;
+    const betaRes = await betaPromise;
+    expect(urls.length).toBe(2);
+    expect(urls[1]).toBe(GITHUB_BETA_RELEASE_API);
+    expect(betaRes.channel).toBe("beta");
+    expect(betaRes.update?.version).toBe("99.2.0-beta.1");
+    await controller.dispose();
+  });
 });
