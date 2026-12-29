@@ -1322,10 +1322,6 @@ export default function App() {
     }
   }, [flashToast]);
 
-  const handleDownloadUpdate = useCallback(async () => {
-    await updaterRef.current?.downloadUpdate();
-  }, []);
-
   const handleRestartToUpdate = useCallback(async () => {
     const controller = updaterRef.current;
     if (!controller) return;
@@ -1521,10 +1517,12 @@ export default function App() {
   );
 
   // Auto-check AI endpoint, connectors & auto-load benchmark project if available
+  const aiConfigRef = useRef(aiConfig);
+  aiConfigRef.current = aiConfig;
   useEffect(() => {
     let cancelled = false;
     setObservedModel(null);
-    void listOpenAiModels(aiConfig).then((list) => {
+    void listOpenAiModels(aiConfigRef.current).then((list) => {
       if (cancelled) return;
       setAvailableModels(list);
       setAiConnected(list.length > 0);
@@ -1532,7 +1530,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [aiConfig]);
+  }, [aiConfig.baseUrl, aiConfig.apiKey, aiConfig.model]);
 
   // Capture the exact resolved model returned by the API on Director chat completions
   useEffect(() => {
@@ -2698,7 +2696,8 @@ export default function App() {
 
   const handleSaveSettings = async (
     nextUser: AppSettings,
-    nextProject?: ProjectSettingsOverride
+    nextProject?: ProjectSettingsOverride,
+    opts?: { silent?: boolean }
   ) => {
     const cleanUser = sanitizeAppSettings(nextUser);
     const prevMode = appSettings.director.defaultMode;
@@ -2734,9 +2733,9 @@ export default function App() {
       if (saved.projectSettingsPath && projectRef.current?.project_dir === pdir) {
         setProjectSettingsPath(saved.projectSettingsPath);
       }
-      flashToast("✓ Settings saved");
+      if (!opts?.silent) flashToast("✓ Settings saved");
     } catch {
-      flashToast("✓ Settings saved locally");
+      if (!opts?.silent) flashToast("✓ Settings saved locally");
     }
   };
 
@@ -7392,9 +7391,6 @@ export default function App() {
           initialTab={settingsModalTab}
           updateState={updateState}
           onCheckForUpdates={handleCheckForUpdates}
-          onDownloadUpdate={handleDownloadUpdate}
-          onRestartToUpdate={handleRestartToUpdate}
-          onOpenReleasePage={handleOpenReleasePage}
           onSave={handleSaveSettings}
           onOpenConnectors={stableOpenConnectors}
           onClose={() => setSettingsModalTab(null)}
@@ -7405,7 +7401,6 @@ export default function App() {
         <UpdateModal
           updateState={updateState}
           hasActiveProject={Boolean(project)}
-          onDownload={handleDownloadUpdate}
           onRestartToUpdate={handleRestartToUpdate}
           onOpenReleasePage={handleOpenReleasePage}
           onDismiss={handleDismissUpdate}

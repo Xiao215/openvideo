@@ -1,13 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowUpCircle,
   Check,
   ChevronDown,
   Code2,
   Cpu,
-  Download,
-  ExternalLink,
   Eye,
   EyeOff,
   FolderOpen,
@@ -52,7 +49,6 @@ import {
   type SkillId,
   type TtsProviderId,
   type TtsVoiceOption,
-  type UpdateChannel,
 } from "@video-editor/shared";
 import {
   clearRenderCacheApi,
@@ -90,11 +86,12 @@ interface SettingsModalProps {
   connectors: ConnectorConfig[];
   initialTab?: SettingsTabId;
   updateState?: AppUpdateState;
-  onCheckForUpdates?: (channel?: UpdateChannel) => Promise<void> | void;
-  onDownloadUpdate?: () => Promise<void> | void;
-  onRestartToUpdate?: () => Promise<void> | void;
-  onOpenReleasePage?: () => Promise<void> | void;
-  onSave: (nextUser: AppSettings, nextProject?: ProjectSettingsOverride) => Promise<void> | void;
+  onCheckForUpdates?: (channel?: "stable" | "beta") => Promise<void> | void;
+  onSave: (
+    nextUser: AppSettings,
+    nextProject?: ProjectSettingsOverride,
+    opts?: { silent?: boolean }
+  ) => Promise<void> | void;
   onOpenConnectors: (tab: "gdrive" | "gmail" | "mcp") => void;
   onClose: () => void;
 }
@@ -629,9 +626,6 @@ export function SettingsModal({
   initialTab = "ai",
   updateState,
   onCheckForUpdates,
-  onDownloadUpdate,
-  onRestartToUpdate,
-  onOpenReleasePage,
   onSave,
   onOpenConnectors,
   onClose,
@@ -651,13 +645,7 @@ export function SettingsModal({
   const [jsonText, setJsonText] = useState("");
   const [jsonErr, setJsonErr] = useState("");
   const [saveErr, setSaveErr] = useState("");
-  const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [pendingLeaveAction, setPendingLeaveAction] = useState<
-    | { kind: "close" }
-    | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }
-    | null
-  >(null);
 
   const initialUserJson = useMemo(
     () => JSON.stringify(sanitizeAppSettings(settings)),
@@ -668,34 +656,79 @@ export function SettingsModal({
     [projectOverride]
   );
 
-  const isJsonTextDirty = useMemo(() => {
-    if (!jsonMode) return false;
-    try {
-      const parsed = JSON.parse(jsonText);
-      if (jsonScope === "project") {
-        return JSON.stringify(sanitizeProjectSettingsOverride(parsed)) !== initialProjJson;
+  const lastSavedUserRef = useRef(initialUserJson);
+  const lastSavedProjRef = useRef(initialProjJson);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const draftRef = useRef(draft);
+  const projDraftRef = useRef(projDraft);
+  draftRef.current = draft;
+  projDraftRef.current = projDraft;
+
+  const persistIfChanged = useCallback(
+    async (userToSave: AppSettings, projToSave: ProjectSettingsOverride) => {
+      const nextUserJson = JSON.stringify(userToSave);
+      const nextProjJson = JSON.stringify(projToSave);
+      const userChanged = nextUserJson !== lastSavedUserRef.current;
+      const projChanged = Boolean(projectDir) && nextProjJson !== lastSavedProjRef.current;
+      if (!userChanged && !projChanged) return true;
+
+      const trimmedBaseUrl = userToSave.ai.baseUrl.trim();
+      if (trimmedBaseUrl && !/^https?:\/\/.+/i.test(trimmedBaseUrl)) {
+        setSaveErr("Base URL must start with http:// or https://");
+        return false;
       }
-      return JSON.stringify(sanitizeAppSettings(parsed)) !== initialUserJson;
-    } catch {
+
+      setSaveErr("");
+      lastSavedUserRef.current = nextUserJson;
+      lastSavedProjRef.current = nextProjJson;
+      await onSave(userToSave, projectDir ? projToSave : undefined, { silent: true });
       return true;
-    }
-  }, [jsonMode, jsonText, jsonScope, initialUserJson, initialProjJson]);
+    },
+    [onSave, projectDir]
+  );
 
-  const isDirty = useMemo(() => {
-    if (JSON.stringify(draft) !== initialUserJson) return true;
-    if (projectDir && JSON.stringify(projDraft) !== initialProjJson) return true;
-    return isJsonTextDirty;
-  }, [draft, projDraft, projectDir, initialUserJson, initialProjJson, isJsonTextDirty]);
-
+  // Auto-save settings changes seamlessly (no manual Save button required)
   useEffect(() => {
-    if (!isDirty && pendingLeaveAction) {
-      setPendingLeaveAction(null);
-    }
-  }, [isDirty, pendingLeaveAction]);
+    if (jsonMode) return;
+    if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void persistIfChanged(draftRef.current, projDraftRef.current);
+    }, 220);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [draft, projDraft, jsonMode, persistIfChanged]);
 
-  const executeLeaveAction = useCallback(
-    (action: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }) => {
-      setPendingLeaveAction(null);
+  const handleCloseOrNavigate = useCallback(
+    async (action: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }) => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      let nextUser = draftRef.current;
+      let nextProj = projDraftRef.current;
+      if (jsonMode) {
+        try {
+          const parsed = JSON.parse(jsonText);
+          if (jsonScope === "project") {
+            nextProj = sanitizeProjectSettingsOverride(parsed);
+            setProjDraft(nextProj);
+          } else {
+            nextUser = sanitizeAppSettings(parsed);
+            setDraft(nextUser);
+          }
+          setJsonErr("");
+        } catch (err) {
+          setJsonErr(err instanceof Error ? err.message : "Invalid JSON");
+          return;
+        }
+      }
+      const ok = await persistIfChanged(nextUser, nextProj);
+      if (!ok) return;
       if (action.kind === "connector") {
         onClose();
         onOpenConnectors(action.tab);
@@ -703,19 +736,7 @@ export function SettingsModal({
         onClose();
       }
     },
-    [onClose, onOpenConnectors]
-  );
-
-  const requestLeave = useCallback(
-    (action: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }) => {
-      if (saving) return;
-      if (!isDirty) {
-        executeLeaveAction(action);
-        return;
-      }
-      setPendingLeaveAction(action);
-    },
-    [saving, isDirty, executeLeaveAction]
+    [jsonMode, jsonText, jsonScope, persistIfChanged, onClose, onOpenConnectors]
   );
 
   useEffect(() => {
@@ -725,15 +746,11 @@ export function SettingsModal({
       if (document.querySelector('[data-studio-select-portal="true"]')) return;
       e.preventDefault();
       e.stopPropagation();
-      if (pendingLeaveAction) {
-        setPendingLeaveAction(null);
-        return;
-      }
-      requestLeave({ kind: "close" });
+      void handleCloseOrNavigate({ kind: "close" });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pendingLeaveAction, requestLeave]);
+  }, [handleCloseOrNavigate]);
 
   useEffect(() => {
     if (!confirmReset) return;
@@ -1134,35 +1151,6 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveClick = async (
-    afterSaveAction?: { kind: "close" } | { kind: "connector"; tab: "gdrive" | "gmail" | "mcp" }
-  ) => {
-    const applied = applyJsonDraftToState();
-    if (!applied.ok) return;
-    const trimmedBaseUrl = applied.user.ai.baseUrl.trim();
-    if (trimmedBaseUrl && !/^https?:\/\/.+/i.test(trimmedBaseUrl)) {
-      setSaveErr("Base URL must start with http:// or https://");
-      if (!jsonMode) {
-        setActiveTab("ai");
-      }
-      return;
-    }
-    setSaveErr("");
-    setSaving(true);
-    try {
-      await onSave(applied.user, projectDir ? applied.proj : undefined);
-      setPendingLeaveAction(null);
-      if (afterSaveAction?.kind === "connector") {
-        onClose();
-        onOpenConnectors(afterSaveAction.tab);
-      } else {
-        onClose();
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const gdriveConn = connectors.find((c) => c.kind === "gdrive");
   const gmailConn = connectors.find((c) => c.kind === "gmail");
   const activeMcpCount = connectors.filter((c) => c.kind === "mcp" && c.enabled).length;
@@ -1181,7 +1169,7 @@ export function SettingsModal({
     : "~/.openvideo/settings.json";
 
   return (
-    <div className="modal-backdrop" onClick={() => requestLeave({ kind: "close" })}>
+    <div className="modal-backdrop" onClick={() => void handleCloseOrNavigate({ kind: "close" })}>
       <div
         ref={dialogRef}
         tabIndex={-1}
@@ -1200,14 +1188,6 @@ export function SettingsModal({
             <span className="settings-path-chip" title={settingsPath}>
               {displaySettingsPath}
             </span>
-            {isDirty && (
-              <span
-                className="settings-unsaved-badge"
-                data-testid="settings-unsaved-badge"
-              >
-                Unsaved changes
-              </span>
-            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
@@ -1223,7 +1203,7 @@ export function SettingsModal({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => requestLeave({ kind: "close" })}
+              onClick={() => void handleCloseOrNavigate({ kind: "close" })}
               aria-label="Close settings"
             >
               <X size={15} />
@@ -1294,49 +1274,6 @@ export function SettingsModal({
                   </button>
                 );
               })}
-
-              {updateState && (
-                <button
-                  type="button"
-                  className="settings-sidebar-version"
-                  onClick={() => handleSelectTab("integrations")}
-                  title={`OpenVideo v${updateState.currentVersion} (commit ${updateState.currentCommit}) — click to view updates`}
-                  data-testid="settings-sidebar-version"
-                >
-                  <div className="settings-sidebar-version-top">
-                    <span>v{updateState.currentVersion}</span>
-                    <span className="settings-commit-chip">{updateState.currentCommit}</span>
-                  </div>
-                  <div
-                    className={`settings-sidebar-version-status ${
-                      updateState.phase === "ready_to_restart"
-                        ? "ready"
-                        : updateState.phase === "available" || updateState.phase === "downloading"
-                        ? "available"
-                        : updateState.phase === "up_to_date"
-                        ? "uptodate"
-                        : ""
-                    }`}
-                  >
-                    <span className="settings-sidebar-status-dot" />
-                    <span>
-                      {updateState.phase === "ready_to_restart" && updateState.update
-                        ? `Restart for v${updateState.update.version}`
-                        : updateState.phase === "downloading"
-                        ? `Updating${updateState.downloadProgress !== null ? ` ${updateState.downloadProgress}%` : "…"}`
-                        : updateState.phase === "available" && updateState.update
-                        ? `Update v${updateState.update.version}`
-                        : updateState.phase === "checking"
-                        ? "Checking updates…"
-                        : updateState.phase === "up_to_date"
-                        ? "Up to date"
-                        : updateState.phase === "error"
-                        ? "Check failed"
-                        : "Check updates"}
-                    </span>
-                  </div>
-                </button>
-              )}
             </nav>
 
             {/* Right Panel */}
@@ -2393,7 +2330,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => requestLeave({ kind: "connector", tab: "gdrive" })}
+                      onClick={() => void handleCloseOrNavigate({ kind: "connector", tab: "gdrive" })}
                     >
                       <HardDrive size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2406,7 +2343,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => requestLeave({ kind: "connector", tab: "gmail" })}
+                      onClick={() => void handleCloseOrNavigate({ kind: "connector", tab: "gmail" })}
                     >
                       <Mail size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2419,7 +2356,7 @@ export function SettingsModal({
                     <button
                       type="button"
                       className="settings-connector-card"
-                      onClick={() => requestLeave({ kind: "connector", tab: "mcp" })}
+                      onClick={() => void handleCloseOrNavigate({ kind: "connector", tab: "mcp" })}
                     >
                       <Plug size={15} color="var(--accent)" />
                       <div style={{ textAlign: "left", flex: 1 }}>
@@ -2465,209 +2402,15 @@ export function SettingsModal({
 
                   <div className="settings-divider" />
 
-                  <div className="settings-section-title">Software Updates</div>
-                  <div className="settings-section-desc">
-                    Check for new OpenVideo builds and show a Restart to Update button in the top-right bar. Updates only install when you click it.
-                  </div>
+                  <div className="settings-section-title">Version</div>
 
-                  {updateState && (
-                    <div className="settings-update-box" data-testid="settings-update-box">
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            OpenVideo v{updateState.currentVersion}
-                          </span>
-                          <span
-                            className="settings-commit-chip"
-                            title={`Build commit ${updateState.currentCommit}`}
-                            data-testid="settings-build-commit"
-                          >
-                            {updateState.currentCommit}
-                          </span>
-                          {draft.updates.channel === "beta" && (
-                            <span className="settings-update-badge downloading">Beta</span>
-                          )}
-                          {updateState.phase === "ready_to_restart" && updateState.update && (
-                            <span className="settings-update-badge ready">
-                              v{updateState.update.version}
-                              {updateState.update.commit ? ` (${updateState.update.commit})` : ""} ready
-                            </span>
-                          )}
-                          {updateState.phase === "downloading" && updateState.update && (
-                            <span className="settings-update-badge downloading">
-                              Downloading v{updateState.update.version}
-                              {updateState.downloadProgress !== null
-                                ? ` · ${updateState.downloadProgress}%`
-                                : "..."}
-                            </span>
-                          )}
-                          {updateState.phase === "available" && updateState.update && (
-                            <span className="settings-update-badge available">
-                              v{updateState.update.version}
-                              {updateState.update.commit ? ` (${updateState.update.commit})` : ""} available
-                            </span>
-                          )}
-                          {updateState.phase === "up_to_date" && (
-                            <span className="settings-update-badge uptodate">✓ Up to date</span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>
-                          {updateState.phase === "checking"
-                            ? "Checking GitHub Releases..."
-                            : updateState.phase === "installing"
-                            ? "Saving project, installing update, and restarting OpenVideo..."
-                            : updateState.phase === "ready_to_restart" && updateState.update
-                            ? `v${updateState.update.version} is downloaded and verified. Restart to apply.`
-                            : updateState.phase === "downloading"
-                            ? updateState.totalBytes
-                              ? `${formatBytes(updateState.downloadedBytes)} / ${formatBytes(updateState.totalBytes)}`
-                              : "Downloading update package in the background..."
-                            : updateState.phase === "available" && updateState.update
-                            ? updateState.update.canRestartToUpdate
-                              ? `OpenVideo v${updateState.update.version} is available to download and install.`
-                              : `OpenVideo v${updateState.update.version} is available on GitHub Releases.`
-                            : updateState.error
-                            ? updateState.error
-                            : updateState.lastCheckedAt
-                            ? `Last checked ${new Date(updateState.lastCheckedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-                            : "Checks GitHub Releases for newer builds."}
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                        {updateState.phase === "ready_to_restart" && onRestartToUpdate ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-green"
-                            onClick={() => void onRestartToUpdate()}
-                            data-testid="settings-restart-update-btn"
-                          >
-                            <ArrowUpCircle size={12} />
-                            Restart to Update
-                          </button>
-                        ) : updateState.phase === "available" && updateState.update ? (
-                          updateState.update.canRestartToUpdate && onDownloadUpdate ? (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              onClick={() => void onDownloadUpdate()}
-                              data-testid="settings-download-update-btn"
-                            >
-                              <Download size={12} />
-                              Download v{updateState.update.version}
-                            </button>
-                          ) : onOpenReleasePage ? (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              onClick={() => void onOpenReleasePage()}
-                              data-testid="settings-open-release-btn"
-                            >
-                              <ExternalLink size={12} />
-                              Get v{updateState.update.version}
-                            </button>
-                          ) : null
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={
-                              !onCheckForUpdates ||
-                              updateState.phase === "checking" ||
-                              updateState.phase === "downloading" ||
-                              updateState.phase === "installing"
-                            }
-                            onClick={() => void onCheckForUpdates?.(draft.updates.channel)}
-                            data-testid="settings-check-updates-btn"
-                          >
-                            {updateState.phase === "checking" ||
-                            updateState.phase === "downloading" ||
-                            updateState.phase === "installing" ? (
-                              <Loader2 size={12} className="spin" />
-                            ) : (
-                              <RefreshCw size={12} />
-                            )}
-                            {updateState.phase === "checking"
-                              ? "Checking..."
-                              : updateState.phase === "downloading"
-                              ? "Downloading..."
-                              : updateState.phase === "installing"
-                              ? "Restarting..."
-                              : "Check for Updates"}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="settings-row" style={{ marginTop: 10 }}>
+                  <div className="settings-row" style={{ marginTop: 4 }} data-testid="settings-version-row">
                     <div className="settings-row-info">
-                      <div className="settings-row-label">Update channel</div>
-                      <div className="settings-row-hint">
-                        Stable receives tagged releases; Beta auto-updates from every app build on <code>main</code>.
-                      </div>
+                      <div className="settings-row-label">App version</div>
                     </div>
-                    <div className="settings-seg">
-                      {(
-                        [
-                          ["beta", "Beta (Default)"],
-                          ["stable", "Stable"],
-                        ] as Array<[UpdateChannel, string]>
-                      ).map(([val, lbl]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={draft.updates.channel === val ? "active" : ""}
-                          onClick={() =>
-                            setDraft((d) => ({
-                              ...d,
-                              updates: { ...d.updates, channel: val },
-                            }))
-                          }
-                          data-testid={`settings-update-channel-${val}`}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-label">Check for updates automatically</div>
-                      <div className="settings-row-hint">
-                        Periodically check for newer releases and show &ldquo;Restart to Update&rdquo; in the top-right bar (never installs automatically).
-                      </div>
-                    </div>
-                    <StudioSwitch
-                      checked={draft.updates.autoCheck}
-                      onChange={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          updates: { ...d.updates, autoCheck: !d.updates.autoCheck },
-                        }))
-                      }
-                      ariaLabel="Check for updates automatically"
-                    />
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <div className="settings-row-label">Pre-download updates in background</div>
-                      <div className="settings-row-hint">
-                        Off by default. Turn on to download updates ahead of time before you click &ldquo;Restart to Update&rdquo;.
-                      </div>
-                    </div>
-                    <StudioSwitch
-                      checked={draft.updates.autoDownload}
-                      onChange={() =>
-                        setDraft((d) => ({
-                          ...d,
-                          updates: { ...d.updates, autoDownload: !d.updates.autoDownload },
-                        }))
-                      }
-                      ariaLabel="Download updates in background"
-                    />
+                    <span className="settings-version-value" data-testid="settings-app-version">
+                      {updateState?.currentVersion ?? "0.2.0"}
+                    </span>
                   </div>
                 </div>
               )}
@@ -2676,46 +2419,7 @@ export function SettingsModal({
           </div>
         )}
 
-        {/* Inline unsaved changes confirmation bar */}
-        {pendingLeaveAction && (
-          <div
-            className="settings-discard-bar"
-            role="alert"
-            data-testid="settings-discard-confirm"
-          >
-            <span>
-              You have unsaved settings changes. Discard them before{" "}
-              {pendingLeaveAction.kind === "connector" ? "opening Connectors" : "closing"}?
-            </span>
-            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setPendingLeaveAction(null)}
-              >
-                Keep Editing
-              </button>
-              <button
-                type="button"
-                className="btn btn-red btn-sm"
-                onClick={() => executeLeaveAction(pendingLeaveAction)}
-                data-testid="settings-discard-confirm-btn"
-              >
-                Discard
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={saving}
-                onClick={() => void handleSaveClick(pendingLeaveAction)}
-              >
-                Save &amp; {pendingLeaveAction.kind === "connector" ? "Continue" : "Close"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {saveErr && jsonMode && (
+        {saveErr && (jsonMode || activeTab !== "ai") && (
           <div
             className="settings-discard-bar error"
             role="alert"
@@ -2770,21 +2474,14 @@ export function SettingsModal({
               : "Reset Defaults"}
           </button>
 
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={() => requestLeave({ kind: "close" })}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={saving}
-              onClick={() => void handleSaveClick()}
-              data-testid="settings-save-btn"
-            >
-              <Check size={13} />
-              {saving ? "Saving..." : "Save Settings"}
-            </button>
-          </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void handleCloseOrNavigate({ kind: "close" })}
+            data-testid="settings-close-btn"
+          >
+            Close
+          </button>
         </div>
       </div>
     </div>

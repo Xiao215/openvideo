@@ -670,7 +670,7 @@ async function run() {
         confirmResetText.includes("Confirm Reset?"),
         `Expected 2-step reset button to flip to 'Confirm Reset?', got: ${confirmResetText}`
       );
-      await page.getByRole("button", { name: "Cancel" }).click();
+      await page.locator('[data-testid="settings-close-btn"]').click();
       await resetDefaultsBtn.waitFor({ state: "hidden", timeout: 5_000 });
       console.log("✓ Settings Auto-Index Uploads, Channel Brand Kit & 2-Step Reset Defaults guard verified");
 
@@ -1104,8 +1104,8 @@ async function run() {
       console.log("✓ UntitledExitModal 'Leave as Untitled' persistence & cleanup verified");
 
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join("; ")}`);
-      assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")}`);
       assert.equal(failedRequests.length, 0, `Unexpected HTTP >= 400 responses: ${failedRequests.join("; ")}`);
+      assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join("; ")}`);
       console.log("✓ 0 console errors, 0 uncaught page errors & 0 HTTP >= 400 responses");
       console.log("\nALL E2E CHECKS PASSED!");
     } finally {

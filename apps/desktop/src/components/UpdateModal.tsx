@@ -26,7 +26,6 @@ function formatBytes(bytes: number): string {
 interface UpdateModalProps {
   updateState: AppUpdateState;
   hasActiveProject: boolean;
-  onDownload: () => Promise<void> | void;
   onRestartToUpdate: () => Promise<void> | void;
   onOpenReleasePage: () => Promise<void> | void;
   onDismiss: () => void;
@@ -36,7 +35,6 @@ interface UpdateModalProps {
 export function UpdateModal({
   updateState,
   hasActiveProject,
-  onDownload,
   onRestartToUpdate,
   onOpenReleasePage,
   onDismiss,
@@ -210,7 +208,7 @@ export function UpdateModal({
             {isReady ? (
               <button
                 type="button"
-                className="btn btn-primary update-restart-cta"
+                className="btn update-restart-cta"
                 disabled={isInstalling}
                 onClick={() => void onRestartToUpdate()}
                 data-testid="update-restart-confirm-btn"
@@ -229,26 +227,15 @@ export function UpdateModal({
                 Downloading…
               </button>
             ) : canAutoRestart ? (
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void onDownload()}
-                  data-testid="update-download-btn"
-                >
-                  <Download size={13} />
-                  Download in Background
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void onRestartToUpdate()}
-                  data-testid="update-download-and-restart-btn"
-                >
-                  <RotateCw size={13} />
-                  Update &amp; Restart
-                </button>
-              </>
+              <button
+                type="button"
+                className="btn update-restart-cta"
+                onClick={() => void onRestartToUpdate()}
+                data-testid="update-download-and-restart-btn"
+              >
+                <RotateCw size={13} />
+                Restart to Update
+              </button>
             ) : (
               <button
                 type="button"
