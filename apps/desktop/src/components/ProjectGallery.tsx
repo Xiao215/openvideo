@@ -40,7 +40,6 @@ interface ProjectGalleryProps {
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
   onClickUpdate?: () => void;
-  onCheckForUpdates?: () => Promise<void> | void;
   statusBanner?: ReactNode;
 }
 
@@ -96,7 +95,6 @@ export const ProjectGallery = memo(function ProjectGallery({
   onOpenSettings,
   onOpenShortcuts,
   onClickUpdate,
-  onCheckForUpdates,
   statusBanner,
 }: ProjectGalleryProps) {
   const [query, setQuery] = useState("");
@@ -218,7 +216,6 @@ export const ProjectGallery = memo(function ProjectGallery({
           <TopBarUpdatePill
             updateState={updateState}
             onOpenUpdateModal={onClickUpdate}
-            onCheckForUpdates={onCheckForUpdates}
           />
 
           <button

@@ -42,7 +42,6 @@ interface TopBarProps {
   onOpenShortcuts: () => void;
   updateState?: AppUpdateState;
   onClickUpdate?: () => void;
-  onCheckForUpdates?: () => Promise<void> | void;
 }
 
 export const TopBar = memo(function TopBar({
@@ -64,7 +63,6 @@ export const TopBar = memo(function TopBar({
   onOpenShortcuts,
   updateState,
   onClickUpdate,
-  onCheckForUpdates,
 }: TopBarProps) {
   const branches = project ? Object.keys(project.branches) : [];
   const activeTl = project?.branches[project.active_branch];
@@ -183,7 +181,6 @@ export const TopBar = memo(function TopBar({
         <TopBarUpdatePill
           updateState={updateState}
           onOpenUpdateModal={onClickUpdate}
-          onCheckForUpdates={onCheckForUpdates}
         />
 
         {project && onUndo && onRedo && (

@@ -7567,7 +7567,6 @@ export default function App() {
           onOpenSettings={stableOpenStudioSettings}
           onOpenShortcuts={stableOpenShortcuts}
           onClickUpdate={stableOpenUpdateModal}
-          onCheckForUpdates={handleCheckForUpdates}
           statusBanner={statusBannerEl}
         />
         {sharedModalsEl}
@@ -7613,7 +7612,6 @@ export default function App() {
           onOpenShortcuts={stableOpenShortcuts}
           updateState={updateState}
           onClickUpdate={stableOpenUpdateModal}
-          onCheckForUpdates={handleCheckForUpdates}
         />
         {statusBannerEl}
       </div>
