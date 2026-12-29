@@ -5080,6 +5080,7 @@ struct InstallUpdateResult {
 
 /// Given an executable path inside a macOS `.app` bundle
 /// (`.../OpenVideo.app/Contents/MacOS/<binary>`), returns the enclosing `.app` bundle path.
+#[cfg(any(all(desktop, target_os = "macos"), test))]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
